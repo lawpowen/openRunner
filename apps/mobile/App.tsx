@@ -24,6 +24,7 @@ import { StatsScreen } from './src/screens/StatsScreen';
 import { AiCoachScreen } from './src/screens/AiCoachScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { OnboardingWizard } from './src/components/onboarding/OnboardingWizard';
+import { restoreSavedWebAppIcon } from './src/services/appIconSwitcher';
 import { SPACING, THEME_SKINS, TYPOGRAPHY } from './src/theme/tokens';
 
 type TabKey = 'plan' | 'run' | 'stats' | 'ai' | 'settings';
@@ -102,6 +103,10 @@ function OpenRunnerShell(): React.ReactElement {
     },
     [activePlan?.id, saveProposal],
   );
+
+  useEffect(() => {
+    restoreSavedWebAppIcon();
+  }, []);
 
   useEffect(() => {
     void Linking.getInitialURL().then(handleDeepLink);

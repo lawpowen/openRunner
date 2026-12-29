@@ -10,7 +10,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
-import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { Ionicons } from '@expo/vector-icons';
 import {
   STANDARD_DISTANCES,
   calculatePaceZonesFromVdot,
@@ -39,6 +39,7 @@ import {
   saveSyncConfig,
 } from '../../services/syncClient';
 import { formatIsoDateLocal, parseRaceTimeString } from '../stats/statsHelpers';
+import { AppIconArtwork } from '../settings/AppIconPickerCard';
 
 export interface OnboardingWizardProps {
   onFinished: (targetTab: 'plan' | 'ai' | 'settings') => void;
@@ -454,8 +455,8 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
         {/* Top Progress Header */}
         <View style={[styles.topHeader, { borderBottomColor: hairline }]}>
           <View style={styles.brandRow}>
-            <View style={[styles.brandBadge, { backgroundColor: colors.accent }]}>
-              <MaterialCommunityIcons name="run-fast" size={16} color={colors.accentText} />
+            <View style={[styles.brandBadge, { borderColor: hairline, borderWidth: StyleSheet.hairlineWidth }]}>
+              <AppIconArtwork iconId="r6" size={32} />
             </View>
             <View style={{ flex: 1 }}>
               <Text style={[styles.brandTitle, { color: colors.textPrimary, fontFamily: surface.displayFontFamily }]}>
@@ -1327,9 +1328,10 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   brandBadge: {
-    width: 30,
-    height: 30,
+    width: 32,
+    height: 32,
     borderRadius: 9,
+    overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
   },

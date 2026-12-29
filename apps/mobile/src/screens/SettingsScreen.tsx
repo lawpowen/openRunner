@@ -13,6 +13,7 @@ import { ProviderManagerModal } from '../components/settings/ProviderManagerModa
 import { AndroidGeminiSection } from '../components/settings/AndroidGeminiSection';
 import { SelfHostedSyncSection } from '../components/settings/SelfHostedSyncSection';
 import { DataMigrationSection } from '../components/settings/DataMigrationSection';
+import { AppIconPickerCard } from '../components/settings/AppIconPickerCard';
 
 const HYSTERESIS_OPTIONS = [8, 12, 15, 20] as const;
 const COOLDOWN_OPTIONS = [30, 45, 60, 90] as const;
@@ -244,6 +245,9 @@ export function SettingsScreen(): React.ReactElement {
             </ScrollView>
           )}
         </View>
+
+        {/* 1b. DYNAMIC APP ICON PICKER (R6 default + R5, T4, T4D) */}
+        <AppIconPickerCard />
 
         {/* 2. CLEAN GROUPED PREFERENCES CARD (ZERO ICON BOXES, 1px HAIRLINES) */}
         <View style={surface.cardStyle}>

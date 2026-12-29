@@ -1,0 +1,6 @@
+{
+  "name": "openrunner-icon-switcher",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Expo module for live Android launcher icon switching in openRunner"
+}
