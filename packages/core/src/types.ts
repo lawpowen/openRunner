@@ -348,6 +348,11 @@ export interface AthleteProfile {
   thresholdPaceSecPerKm?: number;
   maxHr?: number;
   restingHr?: number;
+  gender?: 'male' | 'female' | 'other';
+  birthYear?: number;
+  heightCm?: number;
+  weightKg?: number;
+  bio?: string;
   allowOsAiDirectWrite: boolean;
   updatedAt: string;
 }

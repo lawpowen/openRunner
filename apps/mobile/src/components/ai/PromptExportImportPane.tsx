@@ -322,7 +322,7 @@ export function PromptExportImportPane({
 
   const handleCopyContextJson = async (): Promise<void> => {
     await Clipboard.setStringAsync(JSON.stringify(athleteContext, null, 2));
-    flashCopied(isZh ? '已复制档案 JSON' : 'Copied Athlete Context JSON');
+    flashCopied(isZh ? '已复制跑者档案' : 'Copied Athlete Context');
   };
 
   const handlePasteFromClipboard = async (): Promise<void> => {
@@ -424,8 +424,8 @@ export function PromptExportImportPane({
       );
       setImportSuccessText(
         isZh
-          ? '已应用 JSON 调整补丁到当前训练计划'
-          : 'Applied JSON patch to active training plan',
+          ? '已应用调整补丁到当前训练计划'
+          : 'Applied patch to active training plan',
       );
       setPreviewState({ kind: 'idle' });
       onPlanApplied?.();
@@ -813,7 +813,7 @@ export function PromptExportImportPane({
             ]}
           >
             <Text style={[styles.secondaryBtnText, { color: colors.textPrimary }]}>
-              {isZh ? '复制档案 JSON' : 'Copy Context JSON'}
+              {isZh ? '复制跑者档案' : 'Copy Context'}
             </Text>
           </Pressable>
         </View>
@@ -823,7 +823,7 @@ export function PromptExportImportPane({
       <View style={[surface.cardStyle, styles.card]}>
         <View style={styles.cardHeader}>
           <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
-            {isZh ? '粘贴 JSON 批量校验并导入' : 'Paste & Repair Bulk JSON'}
+            {isZh ? '粘贴导入与自动修复' : 'Paste & Repair Import'}
           </Text>
           <View style={styles.inlineTools}>
             <Pressable

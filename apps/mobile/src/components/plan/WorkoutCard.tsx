@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type {
@@ -19,6 +19,8 @@ import {
   formatPaceRange,
 } from '@openrunner/core';
 import { useApp, useTheme } from '../../store/AppContext';
+import { RouteSvg } from '../stats/RouteSvg';
+import { formatShortDate } from '../stats/statsHelpers';
 import {
   formatStepDuration,
   getStepRoleLabel,
@@ -44,6 +46,7 @@ export interface WorkoutCardProps {
   onStartWorkout: () => void;
   onToggleVariant: (choice: VariantChoice) => void;
   onUpdateStatus: (status: WorkoutStatus) => void;
+  onShareActivity?: (activity: ActivityRecord) => void;
 }
 
 export function WorkoutCard({
@@ -59,10 +62,12 @@ export function WorkoutCard({
   onStartWorkout,
   onToggleVariant,
   onUpdateStatus,
+  onShareActivity,
 }: WorkoutCardProps): React.ReactElement {
   const { unitSystem, locale, t } = useApp();
   const { theme } = useTheme();
   const { colors, surface, skinId } = theme;
+  const [cardViewMode, setCardViewMode] = useState(false);
 
   const status: WorkoutStatus = workout.status ?? 'planned';
   const isCompleted = status === 'completed';
@@ -433,6 +438,98 @@ export function WorkoutCard({
     </View>
   );
 
+  if (cardViewMode && linkedActivity) {
+    return (
+      <View
+        style={[
+          styles.card,
+          styles.inlineShareCard,
+          { borderRadius: isZine ? 6 : 16 },
+        ]}
+      >
+        <View style={styles.inlineShareAccent} />
+        <View style={styles.inlineShareInner}>
+          <View style={styles.inlineShareTop}>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={styles.inlineShareDate}>
+                {formatShortDate(linkedActivity.startedAt, locale)}
+              </Text>
+              <Text numberOfLines={1} style={styles.inlineShareTitle}>
+                {expanded.title}
+              </Text>
+            </View>
+            <Text style={styles.inlineShareBrand}>openRunner</Text>
+          </View>
+
+          <View style={styles.inlineShareMain}>
+            <View style={{ flex: 1, gap: 4 }}>
+              <Text style={[styles.inlineShareDist, { fontFamily: numericFont }]}>
+                {formatDistance(linkedActivity.distanceMeters, unitSystem, 2)}
+              </Text>
+              <Text style={[styles.inlineShareMeta, { fontFamily: numericFont }]}>
+                {formatPace(linkedActivity.avgPaceSecPerKm, unitSystem)} ·{' '}
+                {formatDuration(linkedActivity.movingSec || linkedActivity.elapsedSec)}
+              </Text>
+              {linkedActivity.avgHr || linkedActivity.avgGapSecPerKm ? (
+                <Text style={[styles.inlineShareSub, { fontFamily: numericFont }]}>
+                  {[
+                    linkedActivity.avgGapSecPerKm
+                      ? `GAP ${formatPace(linkedActivity.avgGapSecPerKm, unitSystem, false)}`
+                      : null,
+                    linkedActivity.avgHr ? `${linkedActivity.avgHr} bpm` : null,
+                  ]
+                    .filter(Boolean)
+                    .join(' · ')}
+                </Text>
+              ) : null}
+            </View>
+
+            {(linkedActivity.trackpoints?.length ?? 0) >= 2 ? (
+              <RouteSvg
+                trackpoints={linkedActivity.trackpoints}
+                width={96}
+                height={68}
+                padding={6}
+                strokeWidth={3.2}
+                strokeColor="#FF5A1F"
+                glowColor="rgba(255, 90, 31, 0.34)"
+                showMarkers={false}
+              />
+            ) : null}
+          </View>
+
+          <View style={styles.inlineShareActions}>
+            <Pressable
+              onPress={() => setCardViewMode(false)}
+              style={[styles.inlineShareSecondaryBtn, { borderRadius: isZine || isChrono ? 6 : 10 }]}
+            >
+              <Text style={styles.inlineShareSecondaryText}>
+                {pl(locale, 'Back to Plan', '返回课表')}
+              </Text>
+            </Pressable>
+            {onShareActivity ? (
+              <Pressable
+                onPress={() => onShareActivity(linkedActivity)}
+                style={[
+                  styles.inlineSharePrimaryBtn,
+                  {
+                    backgroundColor: '#FF5A1F',
+                    borderRadius: isZine || isChrono ? 6 : 10,
+                  },
+                ]}
+              >
+                <Ionicons name="share-outline" size={14} color="#FFFFFF" />
+                <Text style={styles.inlineSharePrimaryText}>
+                  {pl(locale, 'Share', '分享')}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
+        </View>
+      </View>
+    );
+  }
+
   return (
     <View
       style={[
@@ -524,29 +621,56 @@ export function WorkoutCard({
               ) : null}
             </Pressable>
 
-            {/* Right Controls: Steps Chip and/or Compact A | B Hardware Toggle */}
+            {/* Right Controls: Card toggle (if completed), Steps Chip and/or Compact A | B Hardware Toggle */}
             <View style={styles.headerRight}>
-              {showStepsChip && (
-                <Pressable
-                  onPress={onToggleExpand}
-                  hitSlop={4}
-                  style={[
-                    styles.stepsChip,
-                    {
-                      backgroundColor: colors.surfaceMuted,
-                      borderRadius: 6,
-                    },
-                  ]}
-                  accessibilityRole="button"
-                  accessibilityLabel={
-                    isExpanded ? pl(locale, 'Hide steps', '收起') : pl(locale, 'Show steps', '展开')
-                  }
-                >
-                  <Text style={[styles.stepsChipText, { color: colors.textSecondary }]}>
-                    {isExpanded ? pl(locale, 'Hide', '收起') : pl(locale, 'Steps', '展开')}
-                  </Text>
-                </Pressable>
-              )}
+              <View style={styles.rightChipRow}>
+                {linkedActivity && (
+                  <Pressable
+                    onPress={() => setCardViewMode(true)}
+                    hitSlop={4}
+                    style={[
+                      styles.stepsChip,
+                      {
+                        backgroundColor: colors.accentSoft,
+                        borderRadius: 6,
+                      },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel={pl(locale, 'Card view', '卡片视图')}
+                  >
+                    <Text
+                      style={[
+                        styles.stepsChipText,
+                        { color: isZine ? colors.textPrimary : colors.accent },
+                      ]}
+                    >
+                      {pl(locale, 'Card', '卡片')}
+                    </Text>
+                  </Pressable>
+                )}
+
+                {showStepsChip && (
+                  <Pressable
+                    onPress={onToggleExpand}
+                    hitSlop={4}
+                    style={[
+                      styles.stepsChip,
+                      {
+                        backgroundColor: colors.surfaceMuted,
+                        borderRadius: 6,
+                      },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel={
+                      isExpanded ? pl(locale, 'Hide steps', '收起') : pl(locale, 'Show steps', '展开')
+                    }
+                  >
+                    <Text style={[styles.stepsChipText, { color: colors.textSecondary }]}>
+                      {isExpanded ? pl(locale, 'Hide', '收起') : pl(locale, 'Steps', '展开')}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
 
               {workout.alternative && (
                 <View
@@ -803,6 +927,110 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
     gap: 6,
     flexShrink: 0,
+  },
+  rightChipRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  inlineShareCard: {
+    backgroundColor: '#070B14',
+  },
+  inlineShareAccent: {
+    height: 3,
+    backgroundColor: '#FF5A1F',
+    width: '100%',
+  },
+  inlineShareInner: {
+    padding: 16,
+    gap: 12,
+  },
+  inlineShareTop: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  inlineShareDate: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '500',
+    color: '#94A3B8',
+    fontVariant: ['tabular-nums'],
+  },
+  inlineShareTitle: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '700',
+    color: '#F8FAFC',
+    marginTop: 2,
+  },
+  inlineShareBrand: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '800',
+    color: '#FF5A1F',
+  },
+  inlineShareMain: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  inlineShareDist: {
+    fontSize: 28,
+    lineHeight: 32,
+    fontWeight: '800',
+    color: '#F8FAFC',
+    fontVariant: ['tabular-nums'],
+  },
+  inlineShareMeta: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+    color: '#CBD5E1',
+    fontVariant: ['tabular-nums'],
+  },
+  inlineShareSub: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '500',
+    color: '#94A3B8',
+    fontVariant: ['tabular-nums'],
+  },
+  inlineShareActions: {
+    flexDirection: 'row',
+    gap: 8,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: 'rgba(148,163,184,0.22)',
+  },
+  inlineShareSecondaryBtn: {
+    flex: 1,
+    height: 36,
+    backgroundColor: 'rgba(255,255,255,0.1)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlineShareSecondaryText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+    color: '#E2E8F0',
+  },
+  inlineSharePrimaryBtn: {
+    flex: 1,
+    height: 36,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+  },
+  inlineSharePrimaryText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+    color: '#FFFFFF',
   },
   stepsChip: {
     paddingHorizontal: 8,

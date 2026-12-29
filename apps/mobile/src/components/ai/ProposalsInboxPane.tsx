@@ -29,7 +29,7 @@ function getOriginTitle(origin: AiProposal['origin'], isZh: boolean): string {
     case 'ios_app_intent':
       return isZh ? 'iOS 系统快捷指令' : 'iOS App Intent';
     case 'manual_import':
-      return isZh ? '外部 JSON 导入' : 'External JSON Import';
+      return isZh ? '外部导入' : 'External Import';
     case 'in_app_chat':
     default:
       return isZh ? 'AI 教练建议' : 'AI Coach Proposal';
@@ -189,8 +189,8 @@ export function ProposalsInboxPane({
                 ? '未找到目标活跃训练计划。'
                 : 'No active training plan found to apply this patch.'
               : isZh
-                ? '该提案的补丁 JSON 无法通过校验。'
-                : 'Proposal patch JSON failed schema validation.'}
+                ? '该提案的调整内容无法通过校验。'
+                : 'Proposal patch failed schema validation.'}
           </Text>
           {isPending ? (
             <Pressable
@@ -363,7 +363,7 @@ export function ProposalsInboxPane({
           {proposal.summary}
         </Text>
         <Text style={[styles.subText, { color: colors.danger }]}>
-          {isZh ? '无法解析该计划提案 JSON。' : 'Unable to parse proposal plan JSON.'}
+          {isZh ? '无法解析该计划提案。' : 'Unable to parse proposal plan.'}
         </Text>
       </View>
     );

@@ -20,10 +20,7 @@ import { ShoeTrackerSection } from '../components/stats/ShoeTrackerSection';
 import { RouteSvg } from '../components/stats/RouteSvg';
 import { ActivityDetailModal } from '../components/stats/ActivityDetailModal';
 import { WatchHrMergeModal } from '../components/stats/WatchHrMergeModal';
-import {
-  CheckerboardBackdrop,
-  ShareRunCardModal,
-} from '../components/stats/ShareRunCardModal';
+import { ShareRunCardModal, type ShareCardTemplate } from '../components/stats/ShareRunCardModal';
 import { formatShortDate } from '../components/stats/statsHelpers';
 
 type ActivityFilter = 'all' | 'missing_hr';
@@ -45,7 +42,6 @@ export function StatsScreen({
 
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>('all');
   const [showAllRuns, setShowAllRuns] = useState(false);
-  const [shareStickerMode, setShareStickerMode] = useState(false);
   const [anchorEditorOpen, setAnchorEditorOpen] = useState(false);
 
   const [selectedActivityId, setSelectedActivityId] = useState<string | null>(
@@ -53,9 +49,8 @@ export function StatsScreen({
   );
   const [mergeActivityId, setMergeActivityId] = useState<string | null>(null);
   const [shareActivityId, setShareActivityId] = useState<string | null>(null);
-  const [shareInitialVariant, setShareInitialVariant] = useState<
-    'dark_card' | 'transparent_sticker'
-  >('dark_card');
+  const [shareInitialVariant, setShareInitialVariant] =
+    useState<ShareCardTemplate>('card');
   const [mergeToast, setMergeToast] = useState<string | null>(null);
 
   // Auto-open ActivityDetailModal whenever navigation passes initialActivityId
@@ -84,14 +79,11 @@ export function StatsScreen({
     return filteredActivities.slice(0, DEFAULT_VISIBLE_RUNS);
   }, [activityFilter, filteredActivities, showAllRuns]);
 
-  // Featured run for inline Transparent Overlay Sticker preview (latest GPS run)
-  const featuredActivity = useMemo(
-    () =>
-      activities.find((a) => (a.trackpoints?.length ?? 0) >= 2) ??
-      activities[0] ??
-      null,
-    [activities],
-  );
+  // Latest run strictly sorted by startedAt DESC
+  const latestActivity = useMemo(() => {
+    if (activities.length === 0) return null;
+    return [...activities].sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0] ?? null;
+  }, [activities]);
 
   // Always resolve modal activities from live store state so updates appear immediately
   const selectedActivity = useMemo(
@@ -126,12 +118,7 @@ export function StatsScreen({
   }, []);
 
   const handleOpenShareCard = useCallback((activity: ActivityRecord) => {
-    setShareInitialVariant('dark_card');
-    setShareActivityId(activity.id);
-  }, []);
-
-  const handleOpenStickerExport = useCallback((activity: ActivityRecord) => {
-    setShareInitialVariant('transparent_sticker');
+    setShareInitialVariant('card');
     setShareActivityId(activity.id);
   }, []);
 
@@ -186,82 +173,29 @@ export function StatsScreen({
             </Text>
           </Pressable>
 
-          <Pressable
-            onPress={() => setShareStickerMode((prev) => !prev)}
-            style={({ pressed }) => [
-              styles.shareStickerPill,
-              {
-                backgroundColor: colors.accentSoft,
-                borderRadius: headerPillRadius,
-                borderWidth: isZine ? 1.5 : 0,
-                borderColor: isZine ? '#0D0D0D' : 'transparent',
-                opacity: pressed ? 0.78 : 1,
-              },
-            ]}
-          >
-            <Text style={[styles.shareStickerText, { color: softAccentFg }]}>
-              {shareStickerMode
-                ? locale === 'zh-CN'
-                  ? '关闭贴纸'
-                  : 'Close Card'
-                : locale === 'zh-CN'
-                  ? '透明分享卡'
-                  : 'Share Sticker'}
-            </Text>
-          </Pressable>
-        </View>
-
-        {/* Inline Transparent Overlay Sticker Preview */}
-        {shareStickerMode && featuredActivity && (
-          <Pressable
-            onPress={() => handleOpenStickerExport(featuredActivity)}
-            style={({ pressed }) => [
-              styles.stickerPreviewCard,
-              {
-                borderRadius: isZine ? 6 : 16,
-                opacity: pressed ? 0.92 : 1,
-              },
-            ]}
-          >
-            <View pointerEvents="none" style={StyleSheet.absoluteFill}>
-              <CheckerboardBackdrop width={380} height={148} />
-            </View>
-            <View style={styles.stickerTopRow}>
-              <Text style={styles.stickerEyebrow}>
-                {locale === 'zh-CN' ? '透明底轨迹贴纸' : 'TRANSPARENT STICKER'}
+          {latestActivity ? (
+            <Pressable
+              onPress={() => handleOpenShareCard(latestActivity)}
+              style={({ pressed }) => [
+                styles.shareStickerPill,
+                {
+                  backgroundColor: colors.accentSoft,
+                  borderRadius: headerPillRadius,
+                  borderWidth: isZine ? 1.5 : 0,
+                  borderColor: isZine ? '#0D0D0D' : 'transparent',
+                  opacity: pressed ? 0.78 : 1,
+                },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={locale === 'zh-CN' ? '分享最新训练' : 'Share latest run'}
+            >
+              <Ionicons name="share-outline" size={14} color={softAccentFg} />
+              <Text style={[styles.shareStickerText, { color: softAccentFg }]}>
+                {locale === 'zh-CN' ? '分享' : 'Share'}
               </Text>
-              <Text style={styles.stickerBrand}>openRunner</Text>
-            </View>
-            <View style={styles.stickerMainRow}>
-              <View style={styles.stickerStatsCol}>
-                <Text style={styles.stickerDistance}>
-                  {formatDistance(featuredActivity.distanceMeters, unitSystem, 1)}
-                </Text>
-                <Text numberOfLines={1} style={styles.stickerSub}>
-                  {formatPace(featuredActivity.avgPaceSecPerKm, unitSystem)}
-                  {featuredActivity.avgGapSecPerKm !== undefined
-                    ? ` · GAP ${formatPace(featuredActivity.avgGapSecPerKm, unitSystem, false)}`
-                    : ''}
-                  {featuredActivity.avgHr ? ` · ${featuredActivity.avgHr} bpm` : ''}
-                </Text>
-                <Text numberOfLines={1} style={styles.stickerMeta}>
-                  {formatShortDate(featuredActivity.startedAt, locale)} ·{' '}
-                  {featuredActivity.title || (locale === 'zh-CN' ? '跑步记录' : 'openRunner Run')}
-                </Text>
-              </View>
-              <RouteSvg
-                trackpoints={featuredActivity.trackpoints}
-                width={96}
-                height={64}
-                padding={6}
-                strokeWidth={3.2}
-                strokeColor="#FF5A1F"
-                glowColor="rgba(255, 90, 31, 0.36)"
-                showMarkers={false}
-              />
-            </View>
-          </Pressable>
-        )}
+            </Pressable>
+          ) : null}
+        </View>
 
         {/* Merge Confirmation Toast */}
         {mergeToast && (
@@ -538,65 +472,16 @@ const styles = StyleSheet.create({
     fontVariant: ['tabular-nums'],
   },
   shareStickerPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    height: 36,
     paddingHorizontal: 12,
-    paddingVertical: 6,
   },
   shareStickerText: {
-    fontSize: 11,
-    fontWeight: '700',
-  },
-  stickerPreviewCard: {
-    padding: 16,
-    overflow: 'hidden',
-    position: 'relative',
-  },
-  stickerTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  stickerEyebrow: {
-    fontSize: 10,
-    fontWeight: '600',
-    letterSpacing: 1.1,
-    textTransform: 'uppercase',
-    color: 'rgba(255, 255, 255, 0.75)',
-  },
-  stickerBrand: {
-    fontSize: 10,
-    fontWeight: '800',
-    color: '#FF5A1F',
-  },
-  stickerMainRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 10,
-    marginTop: 12,
-  },
-  stickerStatsCol: {
-    flex: 1,
-    minWidth: 0,
-  },
-  stickerDistance: {
-    fontSize: 28,
-    lineHeight: 31,
-    fontWeight: '900',
-    color: '#FFFFFF',
-    fontVariant: ['tabular-nums'],
-  },
-  stickerSub: {
     fontSize: 12,
     lineHeight: 16,
-    color: 'rgba(255, 255, 255, 0.82)',
-    fontVariant: ['tabular-nums'],
-    marginTop: 4,
-  },
-  stickerMeta: {
-    fontSize: 10,
-    lineHeight: 14,
-    color: 'rgba(255, 255, 255, 0.62)',
-    marginTop: 7,
+    fontWeight: '600',
   },
   toastBanner: {
     flexDirection: 'row',

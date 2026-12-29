@@ -45,6 +45,11 @@ CREATE TABLE IF NOT EXISTS athlete_profiles (
   threshold_pace_sec_per_km INTEGER,
   max_hr INTEGER,
   resting_hr INTEGER,
+  gender TEXT,
+  birth_year INTEGER,
+  height_cm REAL,
+  weight_kg REAL,
+  bio TEXT,
   custom_pace_zones_json TEXT,
   allow_os_ai_direct_write INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL

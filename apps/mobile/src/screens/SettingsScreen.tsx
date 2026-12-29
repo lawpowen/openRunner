@@ -6,12 +6,13 @@ import {
   ScrollView,
   StyleSheet,
   Text,
-  TextInput,
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useApp } from '../store/AppContext';
 import { THEME_SKINS } from '../theme/tokens';
+import { ToggleSwitch } from '../components/common/ToggleSwitch';
+import { AthleteProfileCard } from '../components/settings/AthleteProfileCard';
 import { ProviderManagerModal } from '../components/settings/ProviderManagerModal';
 import { AndroidGeminiSection } from '../components/settings/AndroidGeminiSection';
 import { SelfHostedSyncSection } from '../components/settings/SelfHostedSyncSection';
@@ -35,7 +36,6 @@ const COOLDOWN_OPTIONS = [30, 45, 60, 90] as const;
 
 export function SettingsScreen(): React.ReactElement {
   const {
-    profile,
     activeAiProvider,
     locale,
     unitSystem,
@@ -46,7 +46,6 @@ export function SettingsScreen(): React.ReactElement {
     setLocale,
     setUnitSystem,
     setSkinId,
-    updateProfile,
     updateCoachingSettings,
   } = useApp();
   const { colors, surface, typography } = theme;
@@ -62,7 +61,6 @@ export function SettingsScreen(): React.ReactElement {
   const [coachingExpanded, setCoachingExpanded] = useState(false);
   const [paceEngineExpanded, setPaceEngineExpanded] = useState(false);
   const [voiceModalVisible, setVoiceModalVisible] = useState(false);
-  const [profileExpanded, setProfileExpanded] = useState(false);
   const [bgReadiness, setBgReadiness] = useState<BackgroundRunReadiness | null>(null);
 
   useEffect(() => {
@@ -101,46 +99,6 @@ export function SettingsScreen(): React.ReactElement {
   const voiceRowSummary = `${effectiveVoiceLocale === 'zh-CN' ? '中文' : 'EN'} · ${
     coachingSettings.voiceName || (isZh ? '系统默认' : 'Default')
   } · ${voiceRateLabel}`;
-
-  // Athlete Profile inline edit state
-  const [displayName, setDisplayName] = useState(profile.displayName);
-  const [vdotText, setVdotText] = useState(profile.fitnessVdot.toFixed(1));
-  const [maxHrText, setMaxHrText] = useState(profile.maxHr ? String(profile.maxHr) : '');
-  const [restingHrText, setRestingHrText] = useState(
-    profile.restingHr ? String(profile.restingHr) : '',
-  );
-  const [profileSavedFlash, setProfileSavedFlash] = useState(false);
-
-  useEffect(() => {
-    setDisplayName(profile.displayName);
-    setVdotText(profile.fitnessVdot.toFixed(1));
-    setMaxHrText(profile.maxHr ? String(profile.maxHr) : '');
-    setRestingHrText(profile.restingHr ? String(profile.restingHr) : '');
-  }, [profile.displayName, profile.fitnessVdot, profile.maxHr, profile.restingHr]);
-
-  const handleSaveProfile = async (): Promise<void> => {
-    const parsedVdot = Number(vdotText);
-    const parsedMaxHr = Number(maxHrText);
-    const parsedRestHr = Number(restingHrText);
-
-    await updateProfile({
-      displayName: displayName.trim() || profile.displayName,
-      fitnessVdot:
-        Number.isFinite(parsedVdot) && parsedVdot >= 20 && parsedVdot <= 90
-          ? Math.round(parsedVdot * 10) / 10
-          : profile.fitnessVdot,
-      maxHr:
-        Number.isFinite(parsedMaxHr) && parsedMaxHr >= 120 && parsedMaxHr <= 230
-          ? Math.round(parsedMaxHr)
-          : profile.maxHr,
-      restingHr:
-        Number.isFinite(parsedRestHr) && parsedRestHr >= 30 && parsedRestHr <= 110
-          ? Math.round(parsedRestHr)
-          : profile.restingHr,
-    });
-    setProfileSavedFlash(true);
-    setTimeout(() => setProfileSavedFlash(false), 1800);
-  };
 
   const activeSkinMeta = THEME_SKINS.find((s) => s.id === skinId) ?? THEME_SKINS[9]!;
 
@@ -268,6 +226,9 @@ export function SettingsScreen(): React.ReactElement {
           </Text>
         </View>
 
+        {/* 0. Strava-Style Athlete Profile Card */}
+        <AthleteProfileCard />
+
         {/* 1. COMPACT 10-SKIN VISUAL STRIP / GRID CARD */}
         <View style={[surface.cardStyle, styles.skinCard]}>
           <View style={styles.skinHeaderRow}>
@@ -386,6 +347,8 @@ export function SettingsScreen(): React.ReactElement {
               onPress={() =>
                 updateCoachingSettings({ autoPause: !coachingSettings.autoPause })
               }
+              accessibilityRole="switch"
+              accessibilityState={{ checked: coachingSettings.autoPause }}
               style={({ pressed }) => [
                 styles.prefRow,
                 {
@@ -398,24 +361,7 @@ export function SettingsScreen(): React.ReactElement {
               <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
                 {isZh ? '红绿灯自动暂停' : 'Auto-Pause'}
               </Text>
-              <Text
-                style={[
-                  styles.prefValue,
-                  {
-                    color: coachingSettings.autoPause
-                      ? colors.textSecondary
-                      : colors.textMuted,
-                  },
-                ]}
-              >
-                {coachingSettings.autoPause
-                  ? isZh
-                    ? '开启'
-                    : 'ON'
-                  : isZh
-                    ? '关闭'
-                    : 'OFF'}
-              </Text>
+              <ToggleSwitch interactive={false} value={coachingSettings.autoPause} />
             </Pressable>
 
             {/* Row 5: GAP-Aware Alerts (tap toggles immediately) */}
@@ -423,6 +369,8 @@ export function SettingsScreen(): React.ReactElement {
               onPress={() =>
                 updateCoachingSettings({ useGapAlerts: !coachingSettings.useGapAlerts })
               }
+              accessibilityRole="switch"
+              accessibilityState={{ checked: coachingSettings.useGapAlerts }}
               style={({ pressed }) => [
                 styles.prefRow,
                 {
@@ -435,25 +383,16 @@ export function SettingsScreen(): React.ReactElement {
               <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
                 {isZh ? '坡度配速提醒' : 'GAP-Aware Alerts'}
               </Text>
-              <Text
-                style={[
-                  styles.prefValue,
-                  {
-                    color: coachingSettings.useGapAlerts
-                      ? colors.success
-                      : colors.textMuted,
-                  },
-                ]}
-              >
-                {coachingSettings.useGapAlerts ? (isZh ? '开启' : 'ON') : isZh ? '关闭' : 'OFF'}
-              </Text>
+              <ToggleSwitch interactive={false} value={coachingSettings.useGapAlerts} />
             </Pressable>
 
-            {/* Row 6: Voice Coaching (tap toggles; subtle Tuning link expands haptics/alert timing) */}
+            {/* Row 6: Voice Coaching (tap toggles; subtle Tuning link to the left keeps all switches right-aligned) */}
             <Pressable
               onPress={() =>
                 updateCoachingSettings({ voiceEnabled: !coachingSettings.voiceEnabled })
               }
+              accessibilityRole="switch"
+              accessibilityState={{ checked: coachingSettings.voiceEnabled }}
               style={({ pressed }) => [
                 styles.prefRow,
                 {
@@ -467,18 +406,6 @@ export function SettingsScreen(): React.ReactElement {
                 {isZh ? '语音实时带跑' : 'Voice Coaching'}
               </Text>
               <View style={styles.rightCluster}>
-                <Text
-                  style={[
-                    styles.prefValue,
-                    {
-                      color: coachingSettings.voiceEnabled
-                        ? colors.success
-                        : colors.textMuted,
-                    },
-                  ]}
-                >
-                  {coachingSettings.voiceEnabled ? (isZh ? '开启' : 'ON') : isZh ? '关闭' : 'OFF'}
-                </Text>
                 <Pressable
                   onPress={(e) => {
                     e.stopPropagation();
@@ -490,6 +417,7 @@ export function SettingsScreen(): React.ReactElement {
                     {coachingExpanded ? '▴' : '···'}
                   </Text>
                 </Pressable>
+                <ToggleSwitch interactive={false} value={coachingSettings.voiceEnabled} />
               </View>
             </Pressable>
 
@@ -510,23 +438,14 @@ export function SettingsScreen(): React.ReactElement {
                       hapticsEnabled: !coachingSettings.hapticsEnabled,
                     })
                   }
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: coachingSettings.hapticsEnabled }}
                   style={styles.subInlineRow}
                 >
                   <Text style={[styles.subLabel, { color: colors.textPrimary }]}>
                     {t('settings.hapticCues')}
                   </Text>
-                  <Text
-                    style={[
-                      styles.subVal,
-                      {
-                        color: coachingSettings.hapticsEnabled
-                          ? colors.success
-                          : colors.textMuted,
-                      },
-                    ]}
-                  >
-                    {coachingSettings.hapticsEnabled ? (isZh ? '开启' : 'ON') : isZh ? '关闭' : 'OFF'}
-                  </Text>
+                  <ToggleSwitch interactive={false} value={coachingSettings.hapticsEnabled} />
                 </Pressable>
 
                 <View style={styles.tuningBlock}>
@@ -811,6 +730,8 @@ export function SettingsScreen(): React.ReactElement {
               onPress={() =>
                 updateCoachingSettings({ keepScreenOn: !coachingSettings.keepScreenOn })
               }
+              accessibilityRole="switch"
+              accessibilityState={{ checked: Boolean(coachingSettings.keepScreenOn) }}
               style={({ pressed }) => [
                 styles.prefRow,
                 {
@@ -823,24 +744,7 @@ export function SettingsScreen(): React.ReactElement {
               <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
                 {isZh ? '跑步中屏幕常亮' : 'Keep Screen On'}
               </Text>
-              <Text
-                style={[
-                  styles.prefValue,
-                  {
-                    color: coachingSettings.keepScreenOn
-                      ? colors.accent
-                      : colors.textMuted,
-                  },
-                ]}
-              >
-                {coachingSettings.keepScreenOn
-                  ? isZh
-                    ? '开启'
-                    : 'ON'
-                  : isZh
-                    ? '关闭'
-                    : 'OFF'}
-              </Text>
+              <ToggleSwitch interactive={false} value={Boolean(coachingSettings.keepScreenOn)} />
             </Pressable>
 
             {/* Row 6d: Android Background GPS & Battery Whitelist */}
@@ -886,161 +790,6 @@ export function SettingsScreen(): React.ReactElement {
                       : 'Configure ›'}
                 </Text>
               </Pressable>
-            ) : null}
-
-            {/* Row 7: Athlete Profile (tap expands inline compact editor) */}
-            <Pressable
-              onPress={() => setProfileExpanded((v) => !v)}
-              style={({ pressed }) => [
-                styles.prefRow,
-                {
-                  borderTopWidth: StyleSheet.hairlineWidth,
-                  borderTopColor: hairlineColor,
-                  opacity: pressed ? 0.65 : 1,
-                },
-              ]}
-            >
-              <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
-                {isZh ? '跑者跑力档案' : 'Athlete Profile'}
-              </Text>
-              <Text
-                style={[
-                  styles.prefValue,
-                  {
-                    color: profileExpanded ? colors.accent : colors.textSecondary,
-                    fontFamily: surface.numericFontFamily,
-                  },
-                ]}
-              >
-                {profile.displayName} · VDOT {profile.fitnessVdot.toFixed(1)}{' '}
-                {profileExpanded ? '▾' : '▸'}
-              </Text>
-            </Pressable>
-
-            {profileExpanded ? (
-              <View
-                style={[
-                  styles.inlineDrawer,
-                  {
-                    backgroundColor: colors.surfaceMuted,
-                    borderTopColor: hairlineColor,
-                  },
-                ]}
-              >
-                <View style={styles.inputRow}>
-                  <View style={{ flex: 2 }}>
-                    <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
-                      {t('settings.displayName')}
-                    </Text>
-                    <TextInput
-                      value={displayName}
-                      onChangeText={setDisplayName}
-                      style={[
-                        styles.compactInput,
-                        {
-                          backgroundColor: colors.surface,
-                          color: colors.textPrimary,
-                          borderRadius: blockRadius,
-                        },
-                      ]}
-                    />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
-                      VDOT
-                    </Text>
-                    <TextInput
-                      value={vdotText}
-                      onChangeText={setVdotText}
-                      keyboardType="decimal-pad"
-                      style={[
-                        styles.compactInput,
-                        {
-                          backgroundColor: colors.surface,
-                          color: colors.textPrimary,
-                          borderRadius: blockRadius,
-                          fontFamily: typography.mono.fontFamily,
-                        },
-                      ]}
-                    />
-                  </View>
-                </View>
-
-                <View style={styles.inputRow}>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
-                      {t('settings.maxHr')}
-                    </Text>
-                    <TextInput
-                      value={maxHrText}
-                      onChangeText={setMaxHrText}
-                      keyboardType="number-pad"
-                      placeholder="190"
-                      placeholderTextColor={colors.textMuted}
-                      style={[
-                        styles.compactInput,
-                        {
-                          backgroundColor: colors.surface,
-                          color: colors.textPrimary,
-                          borderRadius: blockRadius,
-                          fontFamily: typography.mono.fontFamily,
-                        },
-                      ]}
-                    />
-                  </View>
-                  <View style={{ flex: 1 }}>
-                    <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
-                      {t('settings.restingHr')}
-                    </Text>
-                    <TextInput
-                      value={restingHrText}
-                      onChangeText={setRestingHrText}
-                      keyboardType="number-pad"
-                      placeholder="50"
-                      placeholderTextColor={colors.textMuted}
-                      style={[
-                        styles.compactInput,
-                        {
-                          backgroundColor: colors.surface,
-                          color: colors.textPrimary,
-                          borderRadius: blockRadius,
-                          fontFamily: typography.mono.fontFamily,
-                        },
-                      ]}
-                    />
-                  </View>
-                </View>
-
-                <Pressable
-                  onPress={() => {
-                    void handleSaveProfile();
-                  }}
-                  style={({ pressed }) => [
-                    styles.saveProfileBtn,
-                    {
-                      backgroundColor: profileSavedFlash
-                        ? colors.success
-                        : pressed
-                          ? colors.accentPressed
-                          : colors.accent,
-                      borderRadius: blockRadius,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      styles.saveProfileText,
-                      {
-                        color: profileSavedFlash
-                          ? colors.textInverse
-                          : colors.accentText,
-                      },
-                    ]}
-                  >
-                    {profileSavedFlash ? t('common.done') : t('common.save')}
-                  </Text>
-                </Pressable>
-              </View>
             ) : null}
 
             {/* Row 8: Android Gemini AppFunctions (embedded hairline row + clean expandable drawer) */}

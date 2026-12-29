@@ -7,6 +7,7 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
@@ -60,6 +61,7 @@ import {
   type NativeTelemetrySnapshot,
 } from '../services/nativeTelemetry';
 import { audioCoach, type AudioCueLogEntry } from '../services/audioCoach';
+import { ToggleSwitch } from '../components/common/ToggleSwitch';
 import {
   clearActiveRunCheckpoint,
   loadActiveRunCheckpoint,
@@ -133,6 +135,39 @@ function getStepTargetMidpointPace(step?: ExpandedStep): number {
     return Math.round((range[0] + range[1]) / 2);
   }
   return DEFAULT_FREE_RUN_PACE_SEC_PER_KM;
+}
+
+function parseFreeRunPaceSecPerKm(
+  raw: string,
+  unitSystem: 'metric' | 'imperial',
+): number | null {
+  const cleaned = raw.trim();
+  if (!cleaned) return null;
+  let totalSec = 0;
+  if (cleaned.includes(':')) {
+    const [mStr, sStr] = cleaned.split(':');
+    const mins = Number(mStr);
+    const secs = Number(sStr ?? 0);
+    if (!Number.isFinite(mins) || !Number.isFinite(secs) || mins < 0 || secs < 0 || secs >= 60) {
+      return null;
+    }
+    totalSec = mins * 60 + secs;
+  } else {
+    const digits = cleaned.replace(/[^\d]/g, '');
+    if (!digits) return null;
+    if (digits.length <= 2) {
+      totalSec = Number(digits) * 60;
+    } else {
+      const mins = Number(digits.slice(0, -2));
+      const secs = Number(digits.slice(-2));
+      if (secs >= 60) return null;
+      totalSec = mins * 60 + secs;
+    }
+  }
+  if (totalSec < 120 || totalSec > 1200) return null;
+  return unitSystem === 'imperial'
+    ? Math.round(totalSec / (METERS_PER_MILE / 1000))
+    : Math.round(totalSec);
 }
 
 function findAutoMatchedShoeId(
@@ -252,6 +287,13 @@ export function RunScreen({
   const [phase, setPhase] = useState<RunScreenPhase>('pre_run');
   const [localWorkout, setLocalWorkout] = useState<PlannedWorkout | null>(selectedWorkout);
   const [useFreeRun, setUseFreeRun] = useState<boolean>(false);
+  const [freeGoalKind, setFreeGoalKind] = useState<'open' | 'distance' | 'time'>('open');
+  const [freeGoalDistText, setFreeGoalDistText] = useState<string>('5');
+  const [freeGoalMinText, setFreeGoalMinText] = useState<string>('30');
+  const [freePaceMode, setFreePaceMode] = useState<'none' | 'zone' | 'custom'>('none');
+  const [freePaceZone, setFreePaceZone] = useState<'E' | 'M' | 'T' | 'I'>('E');
+  const [freeFastPaceText, setFreeFastPaceText] = useState<string>('5:20');
+  const [freeSlowPaceText, setFreeSlowPaceText] = useState<string>('5:45');
   const [previewVariant, setPreviewVariant] = useState<VariantChoice>(
     selectedWorkout?.activeVariant ?? 'A',
   );
@@ -374,6 +416,96 @@ export function RunScreen({
     return expandWorkout(activeWorkout, paceZones, effectiveVariant);
   }, [activeWorkout, paceZones, effectiveVariant]);
 
+  const customFreeRunConfig = useMemo<{ steps: ExpandedStep[]; title: string }>(() => {
+    const isZh = locale === 'zh-CN';
+    const distVal = Number(freeGoalDistText);
+    const hasDist = freeGoalKind === 'distance' && Number.isFinite(distVal) && distVal > 0 && distVal <= 200;
+    const distMeters = hasDist
+      ? Math.round(unitSystem === 'imperial' ? distVal * METERS_PER_MILE : distVal * 1000)
+      : 0;
+
+    const minVal = Number(freeGoalMinText);
+    const hasTime = freeGoalKind === 'time' && Number.isFinite(minVal) && minVal > 0 && minVal <= 720;
+    const timeSec = hasTime ? Math.round(minVal * 60) : 0;
+
+    let resolvedRange: [number, number] | undefined;
+    let paceSource: ExpandedStep['paceSource'] = 'none';
+    if (freePaceMode === 'zone') {
+      resolvedRange = paceZones.zones[freePaceZone];
+      paceSource = 'zone';
+    } else if (freePaceMode === 'custom') {
+      const fast = parseFreeRunPaceSecPerKm(freeFastPaceText, unitSystem);
+      const slow = parseFreeRunPaceSecPerKm(freeSlowPaceText, unitSystem);
+      if (fast && slow) {
+        resolvedRange = [Math.min(fast, slow), Math.max(fast, slow)];
+        paceSource = 'override';
+      } else if (fast || slow) {
+        const single = (fast ?? slow) as number;
+        resolvedRange = [Math.max(120, single - 10), Math.min(1200, single + 10)];
+        paceSource = 'override';
+      }
+    }
+
+    const titleParts: string[] = [];
+    if (hasDist) titleParts.push(formatDistance(distMeters, unitSystem, distVal % 1 === 0 ? 0 : 1));
+    if (hasTime) titleParts.push(isZh ? `${Math.round(minVal)} 分钟` : `${Math.round(minVal)} min`);
+    if (freePaceMode === 'zone') titleParts.push(`${freePaceZone} ${isZh ? '区' : 'Zone'}`);
+    const title =
+      titleParts.length > 0
+        ? `${isZh ? '自由跑' : 'Free Run'} · ${titleParts.join(' · ')}`
+        : isZh
+          ? '户外自由跑'
+          : 'Outdoor Free Run';
+
+    if (!hasDist && !hasTime && !resolvedRange) {
+      return { steps: [], title };
+    }
+
+    const estMidPace = resolvedRange
+      ? Math.round((resolvedRange[0] + resolvedRange[1]) / 2)
+      : DEFAULT_FREE_RUN_PACE_SEC_PER_KM;
+    const duration: ExpandedStep['duration'] = hasDist
+      ? { kind: 'distance', meters: distMeters }
+      : hasTime
+        ? { kind: 'time', seconds: timeSec }
+        : { kind: 'lap_button' };
+    const estDist = hasDist ? distMeters : hasTime ? Math.round((timeSec / estMidPace) * 1000) : 0;
+    const estDur = hasTime ? timeSec : hasDist ? Math.round((distMeters / 1000) * estMidPace) : 0;
+
+    return {
+      title,
+      steps: [
+        {
+          index: 0,
+          role: 'work',
+          label: title,
+          duration,
+          target: resolvedRange
+            ? {
+                paceZone: freePaceMode === 'zone' ? freePaceZone : 'FREE',
+                paceRangeSecPerKm: resolvedRange,
+              }
+            : undefined,
+          resolvedPaceRangeSecPerKm: resolvedRange,
+          paceSource,
+          estimatedDistanceMeters: estDist,
+          estimatedDurationSec: estDur,
+        },
+      ],
+    };
+  }, [
+    freeFastPaceText,
+    freeGoalDistText,
+    freeGoalKind,
+    freeGoalMinText,
+    freePaceMode,
+    freePaceZone,
+    freeSlowPaceText,
+    locale,
+    paceZones,
+    unitSystem,
+  ]);
+
   // Shoes & Auto-Matching (priority: variant.recommendedShoe -> workout.recommendedShoe -> defaultForTypes -> fallback)
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
   const preferredShoeName = useMemo(() => {
@@ -459,6 +591,7 @@ export function RunScreen({
   const runModeRef = useRef<RunExecutionMode>(runMode);
   const activeWorkoutRef = useRef<PlannedWorkout | null>(activeWorkout);
   const expandedWorkoutRef = useRef<ExpandedWorkout | null>(expandedWorkout);
+  const customFreeRunTitleRef = useRef<string>(customFreeRunConfig.title);
   const activePlanIdRef = useRef<string | undefined>(activePlan?.id);
   const selectedShoeIdRef = useRef<string | undefined>(selectedShoeId);
   const prsRef = useRef<PersonalRecord[]>(prs);
@@ -492,6 +625,10 @@ export function RunScreen({
   useEffect(() => {
     expandedWorkoutRef.current = expandedWorkout;
   }, [expandedWorkout]);
+
+  useEffect(() => {
+    customFreeRunTitleRef.current = customFreeRunConfig.title;
+  }, [customFreeRunConfig.title]);
 
   useEffect(() => {
     activePlanIdRef.current = activePlan?.id;
@@ -757,9 +894,7 @@ export function RunScreen({
           ? localeRef.current === 'zh-CN'
             ? '室内跑步机训练'
             : 'Treadmill Run'
-          : localeRef.current === 'zh-CN'
-            ? '户外自由跑'
-            : 'Outdoor Free Run');
+          : customFreeRunTitleRef.current);
       void saveActiveRunCheckpoint({
         version: 1,
         startedAtIso: runStartedAtIsoRef.current,
@@ -951,9 +1086,7 @@ export function RunScreen({
         ? localeRef.current === 'zh-CN'
           ? '室内跑步机训练'
           : 'Treadmill Run'
-        : localeRef.current === 'zh-CN'
-          ? '户外自由跑'
-          : 'Outdoor Free Run');
+        : customFreeRunTitleRef.current);
 
     setCompletedDraft({
       mode: currentRunMode,
@@ -1047,7 +1180,7 @@ export function RunScreen({
     setLatestCue(null);
     enrichedTrackPointsRef.current = [];
 
-    const steps = expandedWorkout?.steps ?? [];
+    const steps = expandedWorkout?.steps ?? customFreeRunConfig.steps;
     const initialPace = getStepTargetMidpointPace(steps[0]);
     const splitDistM = unitSystem === 'imperial' ? METERS_PER_MILE : 1000;
 
@@ -2587,13 +2720,253 @@ export function RunScreen({
             )}
           </View>
         ) : (
-          <View style={[surface.cardStyle, styles.workoutCard]}>
+          <View style={[surface.cardStyle, styles.workoutCard, styles.freeBuilderCard]}>
             <View style={styles.workoutTopRow}>
               <Text style={[styles.workoutEyebrow, { color: colors.accent }]}>
-                {locale === 'zh-CN' ? '开放自由跑 · FREE RUN' : 'OPEN GPS · FREE RUN'}
+                {locale === 'zh-CN' ? '自由跑目标' : 'FREE RUN GOAL'}
               </Text>
-              <Text style={[styles.workoutTss, { color: colors.textMuted }]}>GAP + PR</Text>
+              <Text style={[styles.workoutTss, { color: colors.textMuted }]}>
+                {customFreeRunConfig.steps.length > 0
+                  ? customFreeRunConfig.steps[0]?.resolvedPaceRangeSecPerKm
+                    ? formatPaceRange(
+                        customFreeRunConfig.steps[0].resolvedPaceRangeSecPerKm,
+                        unitSystem,
+                      )
+                    : locale === 'zh-CN'
+                      ? '已设目标'
+                      : 'Goal set'
+                  : 'GAP + PR'}
+              </Text>
             </View>
+
+            {/* Goal Type: 不限 | 定距离 | 定时间 */}
+            <View
+              style={[
+                styles.freeSegTrack,
+                {
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: isZine || isChrono ? 6 : 10,
+                },
+              ]}
+            >
+              {(
+                [
+                  { id: 'open' as const, label: locale === 'zh-CN' ? '不限' : 'Open' },
+                  { id: 'distance' as const, label: locale === 'zh-CN' ? '定距离' : 'Distance' },
+                  { id: 'time' as const, label: locale === 'zh-CN' ? '定时间' : 'Time' },
+                ]
+              ).map((opt) => {
+                const active = freeGoalKind === opt.id;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    onPress={() => setFreeGoalKind(opt.id)}
+                    style={[
+                      styles.freeSegItem,
+                      {
+                        borderRadius: isZine || isChrono ? 4 : 7,
+                        backgroundColor: active ? activeSegmentBg : 'transparent',
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.freeSegText,
+                        {
+                          color: active ? colors.textPrimary : colors.textSecondary,
+                          fontWeight: active ? '600' : '500',
+                        },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {freeGoalKind === 'distance' ? (
+              <View style={styles.freeInputRow}>
+                <Text style={[styles.freeFieldLabel, { color: colors.textSecondary }]}>
+                  {unitSystem === 'imperial'
+                    ? locale === 'zh-CN'
+                      ? '目标里程 (mi)'
+                      : 'Target (mi)'
+                    : locale === 'zh-CN'
+                      ? '目标距离 (km)'
+                      : 'Target (km)'}
+                </Text>
+                <TextInput
+                  value={freeGoalDistText}
+                  onChangeText={setFreeGoalDistText}
+                  keyboardType="decimal-pad"
+                  placeholder="5"
+                  placeholderTextColor={colors.textMuted}
+                  style={[
+                    styles.freeInput,
+                    {
+                      backgroundColor: colors.surfaceMuted,
+                      color: colors.textPrimary,
+                      borderRadius: isZine || isChrono ? 6 : 10,
+                      fontFamily: surface.numericFontFamily,
+                    },
+                  ]}
+                />
+              </View>
+            ) : freeGoalKind === 'time' ? (
+              <View style={styles.freeInputRow}>
+                <Text style={[styles.freeFieldLabel, { color: colors.textSecondary }]}>
+                  {locale === 'zh-CN' ? '目标时长 (分钟)' : 'Target (min)'}
+                </Text>
+                <TextInput
+                  value={freeGoalMinText}
+                  onChangeText={setFreeGoalMinText}
+                  keyboardType="number-pad"
+                  placeholder="30"
+                  placeholderTextColor={colors.textMuted}
+                  style={[
+                    styles.freeInput,
+                    {
+                      backgroundColor: colors.surfaceMuted,
+                      color: colors.textPrimary,
+                      borderRadius: isZine || isChrono ? 6 : 10,
+                      fontFamily: surface.numericFontFamily,
+                    },
+                  ]}
+                />
+              </View>
+            ) : null}
+
+            {/* Pace Mode: 不限 | 配速区间 | 自定义 */}
+            <View
+              style={[
+                styles.freeSegTrack,
+                {
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: isZine || isChrono ? 6 : 10,
+                },
+              ]}
+            >
+              {(
+                [
+                  { id: 'none' as const, label: locale === 'zh-CN' ? '不限配速' : 'Any Pace' },
+                  { id: 'zone' as const, label: locale === 'zh-CN' ? '配速区间' : 'Zone' },
+                  { id: 'custom' as const, label: locale === 'zh-CN' ? '自定义' : 'Custom' },
+                ]
+              ).map((opt) => {
+                const active = freePaceMode === opt.id;
+                return (
+                  <Pressable
+                    key={opt.id}
+                    onPress={() => setFreePaceMode(opt.id)}
+                    style={[
+                      styles.freeSegItem,
+                      {
+                        borderRadius: isZine || isChrono ? 4 : 7,
+                        backgroundColor: active ? activeSegmentBg : 'transparent',
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.freeSegText,
+                        {
+                          color: active ? colors.textPrimary : colors.textSecondary,
+                          fontWeight: active ? '600' : '500',
+                        },
+                      ]}
+                    >
+                      {opt.label}
+                    </Text>
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {freePaceMode === 'zone' ? (
+              <View style={styles.freeZoneRow}>
+                {(['E', 'M', 'T', 'I'] as const).map((z) => {
+                  const active = freePaceZone === z;
+                  const range = paceZones.zones[z];
+                  return (
+                    <Pressable
+                      key={z}
+                      onPress={() => setFreePaceZone(z)}
+                      style={[
+                        styles.freeZoneChip,
+                        {
+                          backgroundColor: active ? colors.accent : colors.surfaceMuted,
+                          borderRadius: isZine || isChrono ? 6 : 8,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.freeZoneCode,
+                          { color: active ? colors.accentText : colors.textPrimary },
+                        ]}
+                      >
+                        {z}
+                      </Text>
+                      <Text
+                        style={[
+                          styles.freeZoneRange,
+                          {
+                            color: active ? colors.accentText : colors.textSecondary,
+                            fontFamily: surface.numericFontFamily,
+                          },
+                        ]}
+                      >
+                        {formatPaceRange(range, unitSystem, false)}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : freePaceMode === 'custom' ? (
+              <View style={styles.freeInputRow}>
+                <View style={{ flex: 1, gap: 4 }}>
+                  <Text style={[styles.freeFieldLabel, { color: colors.textSecondary }]}>
+                    {locale === 'zh-CN' ? '最快配速' : 'Fastest'}
+                  </Text>
+                  <TextInput
+                    value={freeFastPaceText}
+                    onChangeText={setFreeFastPaceText}
+                    placeholder="5:20"
+                    placeholderTextColor={colors.textMuted}
+                    style={[
+                      styles.freeInput,
+                      {
+                        backgroundColor: colors.surfaceMuted,
+                        color: colors.textPrimary,
+                        borderRadius: isZine || isChrono ? 6 : 10,
+                        fontFamily: surface.numericFontFamily,
+                      },
+                    ]}
+                  />
+                </View>
+                <View style={{ flex: 1, gap: 4 }}>
+                  <Text style={[styles.freeFieldLabel, { color: colors.textSecondary }]}>
+                    {locale === 'zh-CN' ? '最慢配速' : 'Slowest'}
+                  </Text>
+                  <TextInput
+                    value={freeSlowPaceText}
+                    onChangeText={setFreeSlowPaceText}
+                    placeholder="5:45"
+                    placeholderTextColor={colors.textMuted}
+                    style={[
+                      styles.freeInput,
+                      {
+                        backgroundColor: colors.surfaceMuted,
+                        color: colors.textPrimary,
+                        borderRadius: isZine || isChrono ? 6 : 10,
+                        fontFamily: surface.numericFontFamily,
+                      },
+                    ]}
+                  />
+                </View>
+              </View>
+            ) : null}
           </View>
         )}
 
@@ -2839,22 +3212,7 @@ export function RunScreen({
             <Text style={[styles.settingLabel, { color: colors.textPrimary }]}>
               {locale === 'zh-CN' ? '红绿灯自动暂停' : 'Auto-Pause'}
             </Text>
-            <Text
-              style={[
-                styles.settingValue,
-                {
-                  color: coachingSettings.autoPause ? colors.success : colors.textMuted,
-                },
-              ]}
-            >
-              {coachingSettings.autoPause
-                ? locale === 'zh-CN'
-                  ? '开启'
-                  : 'ON'
-                : locale === 'zh-CN'
-                  ? '关闭'
-                  : 'OFF'}
-            </Text>
+            <ToggleSwitch interactive={false} value={coachingSettings.autoPause} />
           </Pressable>
 
           <Pressable
@@ -2871,22 +3229,7 @@ export function RunScreen({
             <Text style={[styles.settingLabel, { color: colors.textPrimary }]}>
               {locale === 'zh-CN' ? '坡道 GAP 配速提醒' : 'GAP-Aware Alerts'}
             </Text>
-            <Text
-              style={[
-                styles.settingValue,
-                {
-                  color: coachingSettings.useGapAlerts ? colors.accent : colors.textMuted,
-                },
-              ]}
-            >
-              {coachingSettings.useGapAlerts
-                ? locale === 'zh-CN'
-                  ? '开启'
-                  : 'ON'
-                : locale === 'zh-CN'
-                  ? '关闭'
-                  : 'OFF'}
-            </Text>
+            <ToggleSwitch interactive={false} value={coachingSettings.useGapAlerts} />
           </Pressable>
 
           <Pressable
@@ -2903,22 +3246,7 @@ export function RunScreen({
             <Text style={[styles.settingLabel, { color: colors.textPrimary }]}>
               {locale === 'zh-CN' ? '双语语音教练' : 'Voice Coaching'}
             </Text>
-            <Text
-              style={[
-                styles.settingValue,
-                {
-                  color: coachingSettings.voiceEnabled ? colors.accent : colors.textMuted,
-                },
-              ]}
-            >
-              {coachingSettings.voiceEnabled
-                ? locale === 'zh-CN'
-                  ? '开启'
-                  : 'ON'
-                : locale === 'zh-CN'
-                  ? '静音'
-                  : 'MUTED'}
-            </Text>
+            <ToggleSwitch interactive={false} value={coachingSettings.voiceEnabled} />
           </Pressable>
 
           <Pressable
@@ -2935,22 +3263,7 @@ export function RunScreen({
             <Text style={[styles.settingLabel, { color: colors.textPrimary }]}>
               {locale === 'zh-CN' ? '跑步中屏幕常亮' : 'Keep Screen On'}
             </Text>
-            <Text
-              style={[
-                styles.settingValue,
-                {
-                  color: coachingSettings.keepScreenOn ? colors.accent : colors.textMuted,
-                },
-              ]}
-            >
-              {coachingSettings.keepScreenOn
-                ? locale === 'zh-CN'
-                  ? '开启'
-                  : 'ON'
-                : locale === 'zh-CN'
-                  ? '关闭'
-                  : 'OFF'}
-            </Text>
+            <ToggleSwitch interactive={false} value={Boolean(coachingSettings.keepScreenOn)} />
           </Pressable>
 
           {Platform.OS === 'android' ? (
@@ -3611,5 +3924,62 @@ const styles = StyleSheet.create({
     lineHeight: 20,
     fontWeight: '700',
     letterSpacing: 0.6,
+  },
+  freeBuilderCard: {
+    gap: 10,
+  },
+  freeSegTrack: {
+    flexDirection: 'row',
+    height: 36,
+    padding: 3,
+    gap: 2,
+  },
+  freeSegItem: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  freeSegText: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  freeInputRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  freeFieldLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+  },
+  freeInput: {
+    flex: 1,
+    height: 38,
+    paddingHorizontal: 12,
+    fontSize: 13,
+    lineHeight: 17,
+    fontVariant: ['tabular-nums'],
+  },
+  freeZoneRow: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  freeZoneChip: {
+    flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 4,
+    alignItems: 'center',
+    gap: 2,
+  },
+  freeZoneCode: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  freeZoneRange: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontVariant: ['tabular-nums'],
   },
 });

@@ -57,7 +57,7 @@ function getProposalOriginTitle(
     case 'ios_app_intent':
       return isZh ? 'iOS 系统快捷指令' : 'iOS App Intent';
     case 'manual_import':
-      return isZh ? '外部 JSON 提案' : 'External JSON Proposal';
+      return isZh ? '外部导入提案' : 'External Import Proposal';
     default:
       return isZh ? 'AI 教练建议' : 'AI Coach Proposal';
   }

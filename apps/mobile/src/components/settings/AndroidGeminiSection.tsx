@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { useApp } from '../../store/AppContext';
 import { InfoTipButton } from '../common/InfoTipButton';
+import { ToggleSwitch } from '../common/ToggleSwitch';
 
 export interface AndroidGeminiSectionProps {
   embedded?: boolean;
@@ -94,6 +95,8 @@ export function AndroidGeminiSection({
             onPress={() => {
               void handleToggleDirectWrite();
             }}
+            accessibilityRole="switch"
+            accessibilityState={{ checked: profile.allowOsAiDirectWrite }}
             style={({ pressed }) => [
               styles.subToggleRow,
               { opacity: pressed ? 0.72 : 1 },
@@ -102,18 +105,7 @@ export function AndroidGeminiSection({
             <Text style={[styles.subLabel, { color: colors.textPrimary }]}>
               {isZh ? '允许跳过确认直接写入' : 'Direct Apply (skip confirm)'}
             </Text>
-            <Text
-              style={[
-                styles.subValue,
-                {
-                  color: profile.allowOsAiDirectWrite
-                    ? colors.warning
-                    : colors.textMuted,
-                },
-              ]}
-            >
-              {profile.allowOsAiDirectWrite ? (isZh ? '开启' : 'ON') : isZh ? '关闭' : 'OFF'}
-            </Text>
+            <ToggleSwitch interactive={false} value={profile.allowOsAiDirectWrite} />
           </Pressable>
         </View>
       ) : null}

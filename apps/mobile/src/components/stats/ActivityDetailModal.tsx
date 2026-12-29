@@ -1072,9 +1072,9 @@ export function ActivityDetailModal({
                 },
               ]}
             >
-              <Ionicons name="image-outline" size={18} color={colors.accentText} />
+              <Ionicons name="share-outline" size={18} color={colors.accentText} />
               <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
-                {locale === 'zh-CN' ? '生成分享卡片 / 透明贴纸' : 'Share Card / Sticker'}
+                {locale === 'zh-CN' ? '分享卡片' : 'Share Card'}
               </Text>
             </Pressable>
 

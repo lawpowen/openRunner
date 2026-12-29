@@ -13,6 +13,7 @@ import { Ionicons } from '@expo/vector-icons';
 import type { AiProviderConfig } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
+import { ToggleSwitch } from '../common/ToggleSwitch';
 import {
   AI_PROVIDER_PRESETS,
   deleteProviderApiKey,
@@ -562,19 +563,14 @@ export function ProviderManagerModal({
             >
               <Pressable
                 onPress={() => setIsDefault((v) => !v)}
+                accessibilityRole="switch"
+                accessibilityState={{ checked: isDefault }}
                 style={styles.defaultToggle}
               >
                 <Text style={[styles.defaultLabel, { color: colors.textPrimary }]}>
                   {t('coach.setDefault')}
                 </Text>
-                <Text
-                  style={[
-                    styles.defaultState,
-                    { color: isDefault ? colors.accent : colors.textMuted },
-                  ]}
-                >
-                  {isDefault ? 'ON' : 'OFF'}
-                </Text>
+                <ToggleSwitch interactive={false} value={isDefault} />
               </Pressable>
 
               {selectedExistingId && aiProviders.length > 1 ? (

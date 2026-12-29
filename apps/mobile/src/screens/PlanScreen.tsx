@@ -3,6 +3,7 @@ import { Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View }
 import { Ionicons } from '@expo/vector-icons';
 import { audioCoach } from '../services/audioCoach';
 import type {
+  ActivityRecord,
   ExpandedWorkout,
   PlannedWorkout,
   VariantChoice,
@@ -20,6 +21,7 @@ import { QuickJsonImportModal } from '../components/plan/QuickJsonImportModal';
 import { WorkoutCard } from '../components/plan/WorkoutCard';
 import { WorkoutDetailModal } from '../components/plan/WorkoutDetailModal';
 import { WorkoutLogModal } from '../components/plan/WorkoutLogModal';
+import { ShareRunCardModal } from '../components/stats/ShareRunCardModal';
 import {
   findInitialWeekNumber,
   getTodayIso,
@@ -59,6 +61,7 @@ export function PlanScreen({
   const [expandedWorkoutId, setExpandedWorkoutId] = useState<string | null>(null);
   const [detailWorkoutId, setDetailWorkoutId] = useState<string | null>(null);
   const [logWorkoutId, setLogWorkoutId] = useState<string | null>(null);
+  const [shareActivity, setShareActivity] = useState<ActivityRecord | null>(null);
   const [importModalVisible, setImportModalVisible] = useState(false);
   const [zonesExpanded, setZonesExpanded] = useState(false);
   const [planPickerOpen, setPlanPickerOpen] = useState(false);
@@ -385,9 +388,11 @@ export function PlanScreen({
               },
             ]}
             accessibilityRole="button"
-            accessibilityLabel={pl(locale, 'Import JSON', '导入 JSON')}
+            accessibilityLabel={pl(locale, 'Import Plan', '导入计划')}
           >
-            <Text style={[styles.jsonPillText, { color: colors.textPrimary }]}>+ JSON</Text>
+            <Text style={[styles.jsonPillText, { color: colors.textPrimary }]}>
+              {pl(locale, '+ Import', '+ 导入')}
+            </Text>
           </Pressable>
         </View>
 
@@ -500,7 +505,7 @@ export function PlanScreen({
                 ]}
               >
                 <Text style={[theme.typography.bodyStrong, { color: colors.accentText }]}>
-                  + JSON
+                  {pl(locale, '+ Import Plan', '+ 导入计划')}
                 </Text>
               </Pressable>
               <Pressable
@@ -609,11 +614,14 @@ export function PlanScreen({
               })}
             </Animated.View>
 
-            {/* Quiet notice if tapped day has no scheduled workout object */}
+            {/* Quiet rest-day encouragement card if tapped day has no scheduled workout object */}
             {selectedDayHasNoWorkout && (
               <View style={[styles.restNoticeCard, surface.cardStyle]}>
                 <Text style={[styles.restNoticeLabel, { color: colors.textSecondary }]}>
                   {pl(locale, 'REST DAY', '休息日')}
+                </Text>
+                <Text style={[styles.restNoticeText, { color: colors.textMuted }]}>
+                  {t('plan.restDayTip')}
                 </Text>
               </View>
             )}
@@ -639,6 +647,7 @@ export function PlanScreen({
                   onStartWorkout={() => onStartWorkout(workout)}
                   onToggleVariant={(choice) => handleToggleVariant(workout.id, choice)}
                   onUpdateStatus={(status) => handleUpdateStatus(workout.id, status)}
+                  onShareActivity={(act) => setShareActivity(act)}
                 />
               ))}
             </View>
@@ -682,13 +691,21 @@ export function PlanScreen({
         onClose={() => setLogWorkoutId(null)}
       />
 
-      {/* Quick JSON Plan Import Modal */}
+      {/* Quick Plan Import Modal */}
       <QuickJsonImportModal
         visible={importModalVisible}
         onClose={() => setImportModalVisible(false)}
         onImported={(saved) => {
           setSelectedWeekNumber(findInitialWeekNumber(saved.plan, todayIso));
         }}
+      />
+
+      {/* Share Card Modal for Completed Workouts */}
+      <ShareRunCardModal
+        visible={shareActivity !== null}
+        activity={shareActivity}
+        initialVariant="card"
+        onClose={() => setShareActivity(null)}
       />
     </View>
   );

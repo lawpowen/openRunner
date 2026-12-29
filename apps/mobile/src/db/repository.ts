@@ -272,8 +272,9 @@ async function upsertProfileSqlite(db: SQLite.SQLiteDatabase, profile: AthletePr
   await db.runAsync(
     `INSERT OR REPLACE INTO athlete_profiles (
       id, display_name, unit_system, locale, fitness_vdot, threshold_pace_sec_per_km,
-      max_hr, resting_hr, custom_pace_zones_json, allow_os_ai_direct_write, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      max_hr, resting_hr, gender, birth_year, height_cm, weight_kg, bio,
+      custom_pace_zones_json, allow_os_ai_direct_write, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     profile.id,
     profile.displayName,
     profile.unitSystem,
@@ -282,6 +283,11 @@ async function upsertProfileSqlite(db: SQLite.SQLiteDatabase, profile: AthletePr
     profile.thresholdPaceSecPerKm ?? null,
     profile.maxHr ?? null,
     profile.restingHr ?? null,
+    profile.gender ?? null,
+    profile.birthYear ?? null,
+    profile.heightCm ?? null,
+    profile.weightKg ?? null,
+    profile.bio ?? null,
     null,
     profile.allowOsAiDirectWrite ? 1 : 0,
     profile.updatedAt,
@@ -579,6 +585,11 @@ interface ProfileRow {
   threshold_pace_sec_per_km: number | null;
   max_hr: number | null;
   resting_hr: number | null;
+  gender: string | null;
+  birth_year: number | null;
+  height_cm: number | null;
+  weight_kg: number | null;
+  bio: string | null;
   allow_os_ai_direct_write: number;
   updated_at: string;
 }
@@ -724,6 +735,14 @@ async function loadStateFromSqlite(db: SQLite.SQLiteDatabase): Promise<AppStateS
     thresholdPaceSecPerKm: profileRow.threshold_pace_sec_per_km ?? undefined,
     maxHr: profileRow.max_hr ?? undefined,
     restingHr: profileRow.resting_hr ?? undefined,
+    gender:
+      profileRow.gender === 'male' || profileRow.gender === 'female' || profileRow.gender === 'other'
+        ? profileRow.gender
+        : undefined,
+    birthYear: profileRow.birth_year ?? undefined,
+    heightCm: profileRow.height_cm ?? undefined,
+    weightKg: profileRow.weight_kg ?? undefined,
+    bio: profileRow.bio ?? undefined,
     allowOsAiDirectWrite: profileRow.allow_os_ai_direct_write === 1,
     updatedAt: profileRow.updated_at,
   };
