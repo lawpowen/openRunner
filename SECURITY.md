@@ -15,10 +15,9 @@ Security fixes are applied to the latest release on the `main` branch.
 
 **Please do not report security vulnerabilities via public GitHub issues.**
 
-Instead, use one of the following private channels:
+Instead, report vulnerabilities privately through **GitHub Private Vulnerability Reporting**:
 
-1. **GitHub Private Vulnerability Reporting (Preferred)**: Go to the repository's **Security** tab -> **Advisories** -> **Report a vulnerability**.
-2. **Email**: Send details to `<YOUR_SECURITY_EMAIL>` with the subject `[openRunner Security] <short summary>`.
+1. Go to the repository's **Security** tab -> **Advisories** -> **Report a vulnerability** (or open [New Security Advisory](https://github.com/lawpowen/openRunner/security/advisories/new)).
 
 Please include:
 - A clear description of the vulnerability and potential impact.

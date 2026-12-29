@@ -7,7 +7,7 @@ body:
     attributes:
       value: |
         Every great feature in openRunner starts from something awkward on an actual run.
-        Check [ROADMAP.md](https://github.com/<YOUR_GITHUB_USERNAME>/openRunner/blob/main/ROADMAP.md) first to see if it is already planned.
+        Check [ROADMAP.md](https://github.com/lawpowen/openRunner/blob/main/ROADMAP.md) first to see if it is already planned.
 
   - type: textarea
     id: problem

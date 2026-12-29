@@ -9,17 +9,19 @@
 *The free, open-source, local-first running training & GPS voice coaching app — no subscription, no forced account, no telemetry.*
 
 <p>
-  <a href="https://github.com/<YOUR_GITHUB_USERNAME>/openRunner/stargazers"><img src="https://img.shields.io/github/stars/<YOUR_GITHUB_USERNAME>/openRunner?logo=github&logoColor=white&label=stars&style=flat-square&labelColor=0c0e12&color=22c55e" alt="GitHub Stars"></a>
-  <a href="https://github.com/<YOUR_GITHUB_USERNAME>/openRunner/releases"><img src="https://img.shields.io/github/v/release/<YOUR_GITHUB_USERNAME>/openRunner?label=release&style=flat-square&labelColor=0c0e12&color=22c55e" alt="Latest Release"></a>
-  <a href="https://github.com/<YOUR_GITHUB_USERNAME>/openRunner/releases"><img src="https://img.shields.io/github/downloads/<YOUR_GITHUB_USERNAME>/openRunner/total?label=downloads&style=flat-square&labelColor=0c0e12&color=22c55e" alt="Total Downloads"></a>
-  <a href="https://github.com/<YOUR_GITHUB_USERNAME>/openRunner/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/<YOUR_GITHUB_USERNAME>/openRunner/ci.yml?branch=main&label=CI&style=flat-square&labelColor=0c0e12&color=22c55e" alt="CI Status"></a>
+  <a href="https://github.com/lawpowen/openRunner/stargazers"><img src="https://img.shields.io/github/stars/lawpowen/openRunner?logo=github&logoColor=white&label=stars&style=flat-square&labelColor=0c0e12&color=22c55e" alt="GitHub Stars"></a>
+  <a href="https://github.com/lawpowen/openRunner/releases"><img src="https://img.shields.io/github/v/release/lawpowen/openRunner?label=release&style=flat-square&labelColor=0c0e12&color=22c55e" alt="Latest Release"></a>
+  <a href="https://github.com/lawpowen/openRunner/releases"><img src="https://img.shields.io/github/downloads/lawpowen/openRunner/total?label=downloads&style=flat-square&labelColor=0c0e12&color=22c55e" alt="Total Downloads"></a>
+  <a href="https://github.com/lawpowen/openRunner/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/lawpowen/openRunner/ci.yml?branch=main&label=CI&style=flat-square&labelColor=0c0e12&color=22c55e" alt="CI Status"></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-AGPL--3.0-22c55e?style=flat-square&labelColor=0c0e12" alt="AGPL-3.0 License"></a>
 </p>
 
 <p>
-  <a href="https://github.com/<YOUR_GITHUB_USERNAME>/openRunner/releases/latest"><img src="https://img.shields.io/badge/Download-Android%20APK-16a34a?style=for-the-badge&logo=android&logoColor=white" alt="Download Android APK"></a>
-  <a href="https://github.com/sponsors/<YOUR_GITHUB_USERNAME>"><img src="https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
-  <a href="https://ko-fi.com/<YOUR_KOFI_HANDLE>"><img src="https://img.shields.io/badge/Support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Support on Ko-fi"></a>
+  <a href="https://github.com/lawpowen/openRunner/releases/latest"><img src="https://img.shields.io/badge/Download-Android%20APK-16a34a?style=for-the-badge&logo=android&logoColor=white" alt="Download Android APK"></a>
+  <a href="https://github.com/sponsors/lawpowen"><img src="https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
+  <!-- Uncomment once Ko-fi is configured:
+  <a href="https://ko-fi.com/your-kofi-handle"><img src="https://img.shields.io/badge/Support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Support on Ko-fi"></a>
+  -->
 </p>
 
 [Features](#features) · [Install APK](#install-on-android) · [Quick Start](#quick-start) · [Architecture](docs/architecture_design.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
@@ -88,7 +90,7 @@ Most running apps lock basic training tools behind recurring paywalls — fitnes
 
 ## Install on Android
 
-Every tagged release publishes a signed Android APK and SHA-256 checksums on the [GitHub Releases](https://github.com/<YOUR_GITHUB_USERNAME>/openRunner/releases) page (no Google Play or App Store required):
+Every tagged release publishes a signed Android APK and SHA-256 checksums on the [GitHub Releases](https://github.com/lawpowen/openRunner/releases) page (no Google Play or App Store required):
 
 1. Download `openRunner-vX.Y.Z-release.apk` and `SHA256SUMS.txt` from the latest release.
 2. *(Optional but recommended)* Verify the APK checksum:
@@ -107,7 +109,7 @@ Requires **Node.js `>= 20`**.
 
 ```bash
 # Clone and install workspace dependencies
-git clone https://github.com/<YOUR_GITHUB_USERNAME>/openRunner.git
+git clone https://github.com/lawpowen/openRunner.git
 cd openRunner
 npm install
 
@@ -158,8 +160,10 @@ openRunner/
 
 openRunner is free, open source, and built for the running community. If it saved you a subscription or helped you hit a PR, consider supporting ongoing development:
 
-- [GitHub Sponsors](https://github.com/sponsors/<YOUR_GITHUB_USERNAME>)
-- [Ko-fi](https://ko-fi.com/<YOUR_KOFI_HANDLE>)
+- [GitHub Sponsors](https://github.com/sponsors/lawpowen)
+<!-- Uncomment once Ko-fi is configured:
+- [Ko-fi](https://ko-fi.com/your-kofi-handle)
+-->
 
 ## License
 
