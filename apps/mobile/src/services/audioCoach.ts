@@ -8,9 +8,144 @@ export interface AudioCoachConfig {
   locale: Locale;
   voiceEnabled: boolean;
   hapticsEnabled: boolean;
+  voiceIdentifier?: string;
   rate: number;
   pitch: number;
   volume: number;
+}
+
+export interface VoiceTimbrePreset {
+  id: string;
+  nameZh: string;
+  nameEn: string;
+  descZh: string;
+  descEn: string;
+  rate: number;
+  pitch: number;
+}
+
+export const VOICE_TIMBRE_PRESETS: readonly VoiceTimbrePreset[] = [
+  {
+    id: 'balanced',
+    nameZh: '标准自然',
+    nameEn: 'Balanced',
+    descZh: '清晰平稳 · 默认',
+    descEn: 'Clear & steady',
+    rate: 1.0,
+    pitch: 1.0,
+  },
+  {
+    id: 'bright',
+    nameZh: '清脆活力',
+    nameEn: 'Crisp Bright',
+    descZh: '音色明亮 · 节奏提神',
+    descEn: 'Higher tone · Energetic',
+    rate: 1.06,
+    pitch: 1.18,
+  },
+  {
+    id: 'calm',
+    nameZh: '沉稳教练',
+    nameEn: 'Calm Coach',
+    descZh: '低沉稳重 · 长距离不吵',
+    descEn: 'Lower tone · Steady',
+    rate: 0.96,
+    pitch: 0.84,
+  },
+  {
+    id: 'brisk',
+    nameZh: '轻快竞速',
+    nameEn: 'Brisk Pacer',
+    descZh: '干脆利落 · 间歇报时',
+    descEn: 'Faster cadence · Intervals',
+    rate: 1.15,
+    pitch: 1.05,
+  },
+  {
+    id: 'gentle',
+    nameZh: '柔和慢跑',
+    nameEn: 'Warm Gentle',
+    descZh: '舒缓放松 · 恢复跑',
+    descEn: 'Relaxed · Recovery runs',
+    rate: 0.92,
+    pitch: 0.94,
+  },
+] as const;
+
+export interface SystemTtsVoice {
+  identifier: string;
+  name: string;
+  language: string;
+}
+
+export async function listAvailableSystemVoices(locale: Locale): Promise<SystemTtsVoice[]> {
+  const targetPrefix = locale === 'zh-CN' ? 'zh' : 'en';
+
+  if (Platform.OS === 'web') {
+    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
+      return [];
+    }
+    const readWebVoices = () => window.speechSynthesis.getVoices() ?? [];
+    let raw = readWebVoices();
+    if (raw.length === 0) {
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, 350);
+        try {
+          window.speechSynthesis.onvoiceschanged = () => {
+            clearTimeout(timer);
+            resolve();
+          };
+        } catch {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      raw = readWebVoices();
+    }
+
+    const mapped = raw
+      .filter((v) => v.lang && (v.lang.toLowerCase().startsWith(targetPrefix) || v.lang.toLowerCase().startsWith('zh') || v.lang.toLowerCase().startsWith('en')))
+      .map((v) => ({
+        identifier: v.voiceURI || v.name,
+        name: v.name,
+        language: v.lang,
+      }));
+    mapped.sort((a, b) => {
+      const aMatch = a.language.toLowerCase().startsWith(targetPrefix) ? 0 : 1;
+      const bMatch = b.language.toLowerCase().startsWith(targetPrefix) ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+      return a.name.localeCompare(b.name);
+    });
+    return mapped.slice(0, 14);
+  }
+
+  try {
+    const voices = await Speech.getAvailableVoicesAsync();
+    const seen = new Set<string>();
+    const filtered: SystemTtsVoice[] = [];
+    for (const v of voices) {
+      const lang = (v.language || '').toLowerCase();
+      if (!lang.startsWith(targetPrefix) && !lang.startsWith('zh') && !lang.startsWith('en')) {
+        continue;
+      }
+      if (!v.identifier || seen.has(v.identifier)) continue;
+      seen.add(v.identifier);
+      filtered.push({
+        identifier: v.identifier,
+        name: v.name || v.identifier,
+        language: v.language,
+      });
+    }
+    filtered.sort((a, b) => {
+      const aMatch = a.language.toLowerCase().startsWith(targetPrefix) ? 0 : 1;
+      const bMatch = b.language.toLowerCase().startsWith(targetPrefix) ? 0 : 1;
+      if (aMatch !== bMatch) return aMatch - bMatch;
+      return a.name.localeCompare(b.name);
+    });
+    return filtered.slice(0, 14);
+  } catch {
+    return [];
+  }
 }
 
 export type AudioCueType =
@@ -208,6 +343,14 @@ export class AudioCoach {
           utterance.rate = this.config.rate;
           utterance.pitch = this.config.pitch;
           utterance.volume = this.config.volume;
+          if (this.config.voiceIdentifier) {
+            const matched = (window.speechSynthesis.getVoices() ?? []).find(
+              (v) => v.voiceURI === this.config.voiceIdentifier || v.name === this.config.voiceIdentifier,
+            );
+            if (matched) {
+              utterance.voice = matched;
+            }
+          }
           window.speechSynthesis.speak(utterance);
         } catch {
           // Ignore unsupported browser TTS environments
@@ -222,12 +365,79 @@ export class AudioCoach {
       }
       Speech.speak(trimmed, {
         language: lang,
+        ...(this.config.voiceIdentifier ? { voice: this.config.voiceIdentifier } : {}),
         rate: this.config.rate,
         pitch: this.config.pitch,
         volume: this.config.volume,
       });
     } catch {
       // Ignore TTS runtime errors
+    }
+  }
+
+  /**
+   * Immediately auditions a voice timbre sample (works even when voiceEnabled is off so users
+   * can hear each voice clearly while configuring in Settings).
+   */
+  async previewVoiceSample(override?: {
+    voiceIdentifier?: string;
+    rate?: number;
+    pitch?: number;
+    locale?: Locale;
+    customText?: string;
+  }): Promise<void> {
+    const loc = override?.locale ?? this.config.locale;
+    const rate = override?.rate ?? this.config.rate;
+    const pitch = override?.pitch ?? this.config.pitch;
+    const voiceId =
+      override && 'voiceIdentifier' in override
+        ? override.voiceIdentifier
+        : this.config.voiceIdentifier;
+    const sampleText =
+      override?.customText ??
+      (loc === 'zh-CN'
+        ? '当前坡度配速五分三十秒，节奏很稳，保持轻松呼吸。'
+        : 'Grade adjusted pace five thirty per kilometer. Smooth rhythm, stay relaxed.');
+
+    await this.stop();
+    const lang = getSpeechLanguageTag(loc);
+
+    if (Platform.OS === 'web') {
+      if (
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        typeof SpeechSynthesisUtterance !== 'undefined'
+      ) {
+        try {
+          const utterance = new SpeechSynthesisUtterance(sampleText);
+          utterance.lang = lang;
+          utterance.rate = rate;
+          utterance.pitch = pitch;
+          utterance.volume = this.config.volume;
+          if (voiceId) {
+            const matched = (window.speechSynthesis.getVoices() ?? []).find(
+              (v) => v.voiceURI === voiceId || v.name === voiceId,
+            );
+            if (matched) utterance.voice = matched;
+          }
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          // Ignore browser speech errors
+        }
+      }
+      return;
+    }
+
+    try {
+      Speech.speak(sampleText, {
+        language: lang,
+        ...(voiceId ? { voice: voiceId } : {}),
+        rate,
+        pitch,
+        volume: this.config.volume,
+      });
+    } catch {
+      // Ignore native speech errors
     }
   }
 

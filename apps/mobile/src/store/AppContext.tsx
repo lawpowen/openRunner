@@ -60,6 +60,10 @@ export interface CoachingSettings {
   hapticsEnabled: boolean;
   outOfZoneDurationSec: number;
   alertCooldownSec: number;
+  voicePresetId: string;
+  voiceIdentifier?: string;
+  voiceRate: number;
+  voicePitch: number;
 }
 
 const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
@@ -69,6 +73,10 @@ const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
   hapticsEnabled: true,
   outOfZoneDurationSec: 12,
   alertCooldownSec: 45,
+  voicePresetId: 'balanced',
+  voiceIdentifier: undefined,
+  voiceRate: 1.0,
+  voicePitch: 1.0,
 };
 
 const PREFS_STORAGE_KEY = 'openrunner_ui_prefs_v2';
@@ -276,17 +284,23 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     void refreshState();
   }, [refreshState]);
 
-  // Keep AudioCoach synchronized with active locale and voice/haptics settings
+  // Keep AudioCoach synchronized with active locale and voice/haptics/timbre settings
   useEffect(() => {
     audioCoach.configure({
       locale: snapshot.profile.locale,
       voiceEnabled: coachingSettings.voiceEnabled,
       hapticsEnabled: coachingSettings.hapticsEnabled,
+      voiceIdentifier: coachingSettings.voiceIdentifier,
+      rate: coachingSettings.voiceRate ?? 1.0,
+      pitch: coachingSettings.voicePitch ?? 1.0,
     });
   }, [
     snapshot.profile.locale,
     coachingSettings.voiceEnabled,
     coachingSettings.hapticsEnabled,
+    coachingSettings.voiceIdentifier,
+    coachingSettings.voiceRate,
+    coachingSettings.voicePitch,
   ]);
 
   const setSkinId = useCallback(

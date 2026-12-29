@@ -41,6 +41,7 @@ export function ShoeTrackerSection(): React.ReactElement {
   const [expandedShoeId, setExpandedShoeId] = useState<string | null>(null);
   const [showRetired, setShowRetired] = useState(false);
   const [addModalVisible, setAddModalVisible] = useState(false);
+  const [editingShoe, setEditingShoe] = useState<ShoeRecord | null>(null);
   const [nameInput, setNameInput] = useState('');
   const [brandInput, setBrandInput] = useState('');
   const [initialDistInput, setInitialDistInput] = useState('0');
@@ -54,11 +55,31 @@ export function ShoeTrackerSection(): React.ReactElement {
   const unitLabel = distanceUnitLabel(unitSystem);
 
   const openAddModal = () => {
+    setEditingShoe(null);
     setNameInput('');
     setBrandInput('');
     setInitialDistInput('0');
     setMaxDistInput(unitSystem === 'imperial' ? '375' : '600');
     setSelectedTypes(['easy', 'long']);
+    setFormError(null);
+    setAddModalVisible(true);
+  };
+
+  const openEditModal = (shoe: ShoeRecord) => {
+    setEditingShoe(shoe);
+    setNameInput(shoe.name);
+    setBrandInput(shoe.brand ?? '');
+    const initDisplay =
+      unitSystem === 'imperial'
+        ? metersToMiles(shoe.initialDistanceMeters).toFixed(1).replace(/\.0$/, '')
+        : metersToKm(shoe.initialDistanceMeters).toFixed(1).replace(/\.0$/, '');
+    const maxDisplay =
+      unitSystem === 'imperial'
+        ? metersToMiles(shoe.maxDistanceMeters).toFixed(0)
+        : metersToKm(shoe.maxDistanceMeters).toFixed(0);
+    setInitialDistInput(initDisplay);
+    setMaxDistInput(maxDisplay);
+    setSelectedTypes(shoe.defaultForTypes);
     setFormError(null);
     setAddModalVisible(true);
   };
@@ -90,19 +111,20 @@ export function ShoeTrackerSection(): React.ReactElement {
     const toMeters = (val: number) =>
       Math.round(unitSystem === 'imperial' ? milesToMeters(val) : kmToMeters(val));
 
-    const newShoe: ShoeRecord = {
-      id: `shoe-${Date.now()}`,
+    const savedShoe: ShoeRecord = {
+      id: editingShoe ? editingShoe.id : `shoe-${Date.now()}`,
       name: cleanName,
       brand: brandInput.trim() || undefined,
       initialDistanceMeters: toMeters(parsedInit),
-      loggedDistanceMeters: 0,
+      loggedDistanceMeters: editingShoe ? editingShoe.loggedDistanceMeters : 0,
       maxDistanceMeters: toMeters(parsedMax),
       defaultForTypes: selectedTypes,
-      isRetired: false,
-      createdAt: new Date().toISOString(),
+      isRetired: editingShoe ? editingShoe.isRetired : false,
+      createdAt: editingShoe ? editingShoe.createdAt : new Date().toISOString(),
     };
 
-    await saveShoe(newShoe);
+    await saveShoe(savedShoe);
+    setEditingShoe(null);
     setAddModalVisible(false);
   };
 
@@ -162,17 +184,29 @@ export function ShoeTrackerSection(): React.ReactElement {
           >
             {shoe.name}
           </Text>
-          <Text
-            style={[
-              styles.shoeDist,
-              {
-                color: distColor,
-                fontWeight: isNearLimit && !shoe.isRetired ? '700' : '500',
-              },
-            ]}
-          >
-            {usedDisplay} / {maxDisplay} {unitLabel}
-          </Text>
+          <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+            <Text
+              style={[
+                styles.shoeDist,
+                {
+                  color: distColor,
+                  fontWeight: isNearLimit && !shoe.isRetired ? '700' : '500',
+                },
+              ]}
+            >
+              {usedDisplay} / {maxDisplay} {unitLabel}
+            </Text>
+            <Pressable
+              hitSlop={6}
+              onPress={(e) => {
+                e.stopPropagation();
+                openEditModal(shoe);
+              }}
+              style={{ paddingHorizontal: 2 }}
+            >
+              <Ionicons name="create-outline" size={14} color={colors.accent} />
+            </Pressable>
+          </View>
         </View>
 
         <View style={[styles.progressTrack, { backgroundColor: colors.surfaceMuted }]}>
@@ -203,14 +237,24 @@ export function ShoeTrackerSection(): React.ReactElement {
                     ? `超出 ${formatDistance(Math.abs(remainingMeters), unitSystem, 0)}`
                     : `+${formatDistance(Math.abs(remainingMeters), unitSystem, 0)} over`}
             </Text>
-            <Pressable
-              hitSlop={6}
-              onPress={() => void retireShoe(shoe.id, !shoe.isRetired)}
-            >
-              <Text style={[styles.retireActionText, { color: colors.accent }]}>
-                {shoe.isRetired ? t('stats.unretireShoe') : t('stats.retireShoe')}
-              </Text>
-            </Pressable>
+            <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
+              <Pressable
+                hitSlop={6}
+                onPress={() => openEditModal(shoe)}
+              >
+                <Text style={[styles.retireActionText, { color: colors.textSecondary }]}>
+                  {locale === 'zh-CN' ? '编辑' : 'Edit'}
+                </Text>
+              </Pressable>
+              <Pressable
+                hitSlop={6}
+                onPress={() => void retireShoe(shoe.id, !shoe.isRetired)}
+              >
+                <Text style={[styles.retireActionText, { color: colors.accent }]}>
+                  {shoe.isRetired ? t('stats.unretireShoe') : t('stats.retireShoe')}
+                </Text>
+              </Pressable>
+            </View>
           </View>
         )}
       </Pressable>
@@ -282,7 +326,11 @@ export function ShoeTrackerSection(): React.ReactElement {
               ]}
             >
               <Text style={[typography.h2, { color: colors.textPrimary }]}>
-                {t('stats.addShoe')}
+                {editingShoe
+                  ? locale === 'zh-CN'
+                    ? '编辑跑鞋'
+                    : 'Edit Shoe'
+                  : t('stats.addShoe')}
               </Text>
               <Pressable onPress={() => setAddModalVisible(false)} hitSlop={8}>
                 <Ionicons name="close" size={22} color={colors.textSecondary} />

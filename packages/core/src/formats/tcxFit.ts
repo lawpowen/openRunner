@@ -359,21 +359,19 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
 
   const stats = computeTrackpointMetrics(trackpoints, elevationDeadbandM);
 
-  // Indoor/treadmill fallback when trackpoints record HR/time without GPS or per-point distance
+  // Prefer watch-calibrated <Lap><DistanceMeters> total when present (matches FIT session.totalDistanceM),
+  // falling back to trackpoint Haversine sum when lap distance is absent.
   const distanceMeters =
-    stats.distanceMeters > 0
-      ? stats.distanceMeters
-      : lapTotalDistM > 0
-        ? Math.round(lapTotalDistM * 100) / 100
-        : 0;
-  const elapsedSec = stats.elapsedSec > 0 ? stats.elapsedSec : Math.round(lapTotalTimeSec);
+    lapTotalDistM > 0
+      ? Math.round(lapTotalDistM * 100) / 100
+      : stats.distanceMeters;
+  const elapsedSec =
+    stats.elapsedSec > 0 ? stats.elapsedSec : Math.round(lapTotalTimeSec);
   const movingSec = stats.movingSec > 0 ? stats.movingSec : elapsedSec;
   const avgPaceSecPerKm =
-    stats.avgPaceSecPerKm > 0
-      ? stats.avgPaceSecPerKm
-      : distanceMeters > 0 && movingSec > 0
-        ? Math.round((movingSec / distanceMeters) * 1000)
-        : 0;
+    distanceMeters > 0 && movingSec > 0
+      ? Math.round((movingSec / distanceMeters) * 1000)
+      : stats.avgPaceSecPerKm;
 
   // Use TCX <Lap> metadata when multiple laps are present; otherwise compute 1km splits
   let laps: LapSplit[];

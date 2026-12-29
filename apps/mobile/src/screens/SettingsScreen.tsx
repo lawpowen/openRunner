@@ -14,6 +14,12 @@ import { AndroidGeminiSection } from '../components/settings/AndroidGeminiSectio
 import { SelfHostedSyncSection } from '../components/settings/SelfHostedSyncSection';
 import { DataMigrationSection } from '../components/settings/DataMigrationSection';
 import { AppIconPickerCard } from '../components/settings/AppIconPickerCard';
+import {
+  audioCoach,
+  listAvailableSystemVoices,
+  VOICE_TIMBRE_PRESETS,
+  type SystemTtsVoice,
+} from '../services/audioCoach';
 
 const HYSTERESIS_OPTIONS = [8, 12, 15, 20] as const;
 const COOLDOWN_OPTIONS = [30, 45, 60, 90] as const;
@@ -45,7 +51,48 @@ export function SettingsScreen(): React.ReactElement {
   const [showAllSkins, setShowAllSkins] = useState(false);
   const [providerModalVisible, setProviderModalVisible] = useState(false);
   const [coachingExpanded, setCoachingExpanded] = useState(false);
+  const [voicePickerExpanded, setVoicePickerExpanded] = useState(false);
+  const [systemVoices, setSystemVoices] = useState<SystemTtsVoice[]>([]);
+  const [voicesLoaded, setVoicesLoaded] = useState(false);
+  const [previewingLabel, setPreviewingLabel] = useState<string | null>(null);
   const [profileExpanded, setProfileExpanded] = useState(false);
+
+  useEffect(() => {
+    if (!voicePickerExpanded) return;
+    let active = true;
+    void listAvailableSystemVoices(locale).then((list) => {
+      if (!active) return;
+      setSystemVoices(list);
+      setVoicesLoaded(true);
+    });
+    return () => {
+      active = false;
+    };
+  }, [voicePickerExpanded, locale]);
+
+  const activeVoicePreset =
+    VOICE_TIMBRE_PRESETS.find((p) => p.id === coachingSettings.voicePresetId) ??
+    VOICE_TIMBRE_PRESETS[0]!;
+
+  const activeSystemVoiceObj = coachingSettings.voiceIdentifier
+    ? systemVoices.find((v) => v.identifier === coachingSettings.voiceIdentifier)
+    : undefined;
+
+  const triggerVoicePreview = (
+    label: string,
+    opts: { voiceIdentifier?: string; rate: number; pitch: number },
+  ) => {
+    setPreviewingLabel(label);
+    void audioCoach.previewVoiceSample({
+      locale,
+      voiceIdentifier: opts.voiceIdentifier,
+      rate: opts.rate,
+      pitch: opts.pitch,
+    });
+    setTimeout(() => {
+      setPreviewingLabel((curr) => (curr === label ? null : curr));
+    }, 2600);
+  };
 
   // Athlete Profile inline edit state
   const [displayName, setDisplayName] = useState(profile.displayName);
@@ -560,6 +607,225 @@ export function SettingsScreen(): React.ReactElement {
                       );
                     })}
                   </View>
+                </View>
+              </View>
+            ) : null}
+
+            {/* Row 6b: Voice Timbre & Live Preview Picker (Dedicated Selector) */}
+            <Pressable
+              onPress={() => setVoicePickerExpanded((v) => !v)}
+              style={({ pressed }) => [
+                styles.prefRow,
+                {
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: hairlineColor,
+                  opacity: pressed ? 0.65 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
+                {isZh ? '带跑播报音色' : 'Voice Coach Timbre'}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.prefValue,
+                  {
+                    color: voicePickerExpanded ? colors.accent : colors.textSecondary,
+                    maxWidth: '58%',
+                  },
+                ]}
+              >
+                {isZh ? activeVoicePreset.nameZh : activeVoicePreset.nameEn}
+                {activeSystemVoiceObj ? ` · ${activeSystemVoiceObj.name.slice(0, 10)}` : ''}{' '}
+                {voicePickerExpanded ? '▾' : '▸'}
+              </Text>
+            </Pressable>
+
+            {voicePickerExpanded ? (
+              <View
+                style={[
+                  styles.inlineDrawer,
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    borderTopColor: hairlineColor,
+                  },
+                ]}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
+                    {isZh ? '风格音色（点选即刻试播）' : 'Coach Timbre (tap to preview)'}
+                  </Text>
+                  <Pressable
+                    onPress={() =>
+                      triggerVoicePreview(
+                        isZh ? activeVoicePreset.nameZh : activeVoicePreset.nameEn,
+                        {
+                          voiceIdentifier: coachingSettings.voiceIdentifier,
+                          rate: coachingSettings.voiceRate ?? 1.0,
+                          pitch: coachingSettings.voicePitch ?? 1.0,
+                        },
+                      )
+                    }
+                    style={{
+                      paddingHorizontal: 9,
+                      paddingVertical: 4,
+                      borderRadius: blockRadius,
+                      backgroundColor: colors.accentSoft,
+                    }}
+                  >
+                    <Text style={{ fontSize: 11, fontWeight: '700', color: colors.accent }}>
+                      {previewingLabel
+                        ? isZh
+                          ? `🔊 正在试播：${previewingLabel}`
+                          : `🔊 Playing: ${previewingLabel}`
+                        : isZh
+                          ? '🔊 试播当前音色'
+                          : '🔊 Test Voice'}
+                    </Text>
+                  </Pressable>
+                </View>
+
+                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  {VOICE_TIMBRE_PRESETS.map((preset) => {
+                    const active = activeVoicePreset.id === preset.id;
+                    const label = isZh ? preset.nameZh : preset.nameEn;
+                    return (
+                      <Pressable
+                        key={preset.id}
+                        onPress={() => {
+                          updateCoachingSettings({
+                            voicePresetId: preset.id,
+                            voiceRate: preset.rate,
+                            voicePitch: preset.pitch,
+                          });
+                          triggerVoicePreview(label, {
+                            voiceIdentifier: coachingSettings.voiceIdentifier,
+                            rate: preset.rate,
+                            pitch: preset.pitch,
+                          });
+                        }}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 7,
+                          borderRadius: blockRadius,
+                          backgroundColor: active ? colors.accent : colors.surface,
+                          borderWidth: StyleSheet.hairlineWidth,
+                          borderColor: active ? colors.accent : hairlineColor,
+                          minWidth: '47%',
+                          flexGrow: 1,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 12,
+                            fontWeight: '700',
+                            color: active ? colors.accentText : colors.textPrimary,
+                          }}
+                        >
+                          {active ? '🔊 ' : ''}{label}
+                        </Text>
+                        <Text
+                          style={{
+                            fontSize: 10,
+                            marginTop: 1,
+                            color: active ? colors.accentText : colors.textMuted,
+                            opacity: active ? 0.88 : 1,
+                          }}
+                        >
+                          {isZh ? preset.descZh : preset.descEn}
+                        </Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+
+                <View style={{ gap: 6, marginTop: 4 }}>
+                  <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
+                    {isZh
+                      ? `本机系统语音引擎音色（${systemVoices.length} 个可用，点选试播）`
+                      : `Device TTS Voices (${systemVoices.length} available, tap to preview)`}
+                  </Text>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                    <Pressable
+                      onPress={() => {
+                        updateCoachingSettings({ voiceIdentifier: undefined });
+                        triggerVoicePreview(isZh ? '系统默认' : 'System Default', {
+                          voiceIdentifier: undefined,
+                          rate: coachingSettings.voiceRate ?? 1.0,
+                          pitch: coachingSettings.voicePitch ?? 1.0,
+                        });
+                      }}
+                      style={{
+                        paddingHorizontal: 10,
+                        paddingVertical: 6,
+                        borderRadius: blockRadius,
+                        backgroundColor: !coachingSettings.voiceIdentifier
+                          ? colors.accent
+                          : colors.surface,
+                        borderWidth: StyleSheet.hairlineWidth,
+                        borderColor: !coachingSettings.voiceIdentifier
+                          ? colors.accent
+                          : hairlineColor,
+                      }}
+                    >
+                      <Text
+                        style={{
+                          fontSize: 11,
+                          fontWeight: '700',
+                          color: !coachingSettings.voiceIdentifier
+                            ? colors.accentText
+                            : colors.textPrimary,
+                        }}
+                      >
+                        {isZh ? '系统默认语音' : 'System Default'}
+                      </Text>
+                    </Pressable>
+
+                    {systemVoices.map((v) => {
+                      const selected = coachingSettings.voiceIdentifier === v.identifier;
+                      return (
+                        <Pressable
+                          key={v.identifier}
+                          onPress={() => {
+                            updateCoachingSettings({ voiceIdentifier: v.identifier });
+                            triggerVoicePreview(v.name, {
+                              voiceIdentifier: v.identifier,
+                              rate: coachingSettings.voiceRate ?? 1.0,
+                              pitch: coachingSettings.voicePitch ?? 1.0,
+                            });
+                          }}
+                          style={{
+                            paddingHorizontal: 10,
+                            paddingVertical: 6,
+                            borderRadius: blockRadius,
+                            backgroundColor: selected ? colors.accent : colors.surface,
+                            borderWidth: StyleSheet.hairlineWidth,
+                            borderColor: selected ? colors.accent : hairlineColor,
+                            maxWidth: '100%',
+                          }}
+                        >
+                          <Text
+                            numberOfLines={1}
+                            style={{
+                              fontSize: 11,
+                              fontWeight: selected ? '700' : '600',
+                              color: selected ? colors.accentText : colors.textPrimary,
+                            }}
+                          >
+                            {v.name} ({v.language})
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  {voicesLoaded && systemVoices.length === 0 ? (
+                    <Text style={{ fontSize: 10.5, color: colors.textMuted }}>
+                      {isZh
+                        ? '当前系统仅暴露默认语音；上面的 5 档风格音色依然生效，也可在手机「系统设置 -> 文字转语音」安装更多中文发音人。'
+                        : 'Only default device voice detected; all 5 coach timbre presets above still apply.'}
+                    </Text>
+                  ) : null}
                 </View>
               </View>
             ) : null}

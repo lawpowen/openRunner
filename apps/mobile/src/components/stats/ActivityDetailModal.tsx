@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   LayoutChangeEvent,
   Modal,
@@ -6,17 +6,27 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import {
+  computeRtss,
+  estimateThresholdPaceFromVdot,
   formatDistance,
   formatDuration,
   formatPace,
+  kmToMeters,
+  milesToMeters,
   serializeActivityToGpx,
   type ActivityRecord,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
+import {
+  formatDigitsAsDuration,
+  formatSecondsToDurationInput,
+  parseDurationInput,
+} from '../../utils/digitTimeInput';
 import { ElevationProfileSvg, RouteSvg, type RouteColorMode } from './RouteSvg';
 import {
   exportOrShareTextFile,
@@ -42,12 +52,115 @@ export function ActivityDetailModal({
   onOpenWatchHrMerge,
   onOpenShareCard,
 }: ActivityDetailModalProps): React.ReactElement | null {
-  const { shoes, prs, unitSystem, locale, theme, t } = useApp();
+  const { profile, shoes, prs, unitSystem, locale, theme, t, saveActivity } = useApp();
   const { colors, surface, typography } = theme;
+  const isZh = locale === 'zh-CN';
+  const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
 
   const [routeMode, setRouteMode] = useState<RouteColorMode>('pace');
   const [mapWidth, setMapWidth] = useState(320);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [editingCalibration, setEditingCalibration] = useState(false);
+  const [calTitle, setCalTitle] = useState('');
+  const [calDist, setCalDist] = useState('');
+  const [calDur, setCalDur] = useState('');
+  const [calAvgHr, setCalAvgHr] = useState('');
+  const [calCadence, setCalCadence] = useState('');
+  const [calShoeId, setCalShoeId] = useState<string | undefined>(undefined);
+  const [calError, setCalError] = useState<string | null>(null);
+  const [savingCal, setSavingCal] = useState(false);
+
+  useEffect(() => {
+    if (!visible) {
+      setEditingCalibration(false);
+      setCalError(null);
+    }
+  }, [visible, activity?.id]);
+
+  const openCalibrationEditor = () => {
+    if (!activity) return;
+    setCalTitle(activity.title ?? '');
+    const distUnit =
+      unitSystem === 'imperial'
+        ? activity.distanceMeters / 1609.344
+        : activity.distanceMeters / 1000;
+    setCalDist(distUnit > 0 ? distUnit.toFixed(2) : '');
+    setCalDur(formatSecondsToDurationInput(activity.movingSec || activity.elapsedSec));
+    setCalAvgHr(activity.avgHr ? String(activity.avgHr) : '');
+    setCalCadence(activity.avgCadenceSpm ? String(activity.avgCadenceSpm) : '');
+    setCalShoeId(activity.shoeId);
+    setCalError(null);
+    setEditingCalibration(true);
+  };
+
+  const handleSaveCalibration = async (): Promise<void> => {
+    if (!activity) return;
+    const distVal = Number(calDist.replace(',', '.'));
+    if (!Number.isFinite(distVal) || distVal <= 0) {
+      setCalError(isZh ? '请输入有效距离（例如 6.00）' : 'Enter a valid distance (e.g. 6.00).');
+      return;
+    }
+    const nextMeters = Math.round(
+      unitSystem === 'imperial' ? milesToMeters(distVal) : kmToMeters(distVal),
+    );
+    const durRes = parseDurationInput(calDur);
+    if (durRes.error === 'seconds_overflow' || durRes.error === 'minutes_overflow') {
+      setCalError(isZh ? '用时的分或秒需小于 60' : 'Minutes and seconds must be under 60.');
+      return;
+    }
+    const nextMovingSec = durRes.seconds ?? (activity.movingSec || activity.elapsedSec);
+    const nextElapsedSec = Math.max(nextMovingSec, activity.elapsedSec === activity.movingSec ? nextMovingSec : activity.elapsedSec);
+    const nextPaceSecPerKm =
+      nextMeters > 0 && nextMovingSec > 0
+        ? Math.round((nextMovingSec / nextMeters) * 1000)
+        : activity.avgPaceSecPerKm;
+
+    const hrNum = Number(calAvgHr.replace(/\D/g, ''));
+    const nextAvgHr =
+      calAvgHr.trim().length === 0
+        ? undefined
+        : Number.isFinite(hrNum) && hrNum >= 40 && hrNum <= 240
+          ? Math.round(hrNum)
+          : activity.avgHr;
+    const cadNum = Number(calCadence.replace(/\D/g, ''));
+    const nextCadence =
+      calCadence.trim().length === 0
+        ? undefined
+        : Number.isFinite(cadNum) && cadNum >= 100 && cadNum <= 250
+          ? Math.round(cadNum)
+          : activity.avgCadenceSpm;
+
+    const thresholdPace =
+      profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot);
+    const nextRtss =
+      nextPaceSecPerKm > 0 && nextMovingSec > 0
+        ? Math.round(computeRtss(nextMovingSec, nextPaceSecPerKm, thresholdPace))
+        : activity.computedRtss;
+
+    setSavingCal(true);
+    setCalError(null);
+    try {
+      await saveActivity({
+        ...activity,
+        title: calTitle.trim() || activity.title,
+        distanceMeters: nextMeters,
+        movingSec: nextMovingSec,
+        elapsedSec: nextElapsedSec,
+        avgPaceSecPerKm: nextPaceSecPerKm,
+        avgHr: nextAvgHr,
+        avgCadenceSpm: nextCadence,
+        shoeId: calShoeId,
+        computedRtss: nextRtss,
+      });
+      setEditingCalibration(false);
+      setExportNotice(isZh ? '已校准距离与配速' : 'Calibrated distance & pace');
+      setTimeout(() => setExportNotice(null), 2400);
+    } catch (err) {
+      setCalError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingCal(false);
+    }
+  };
 
   const shoe = useMemo(
     () => (activity?.shoeId ? shoes.find((s) => s.id === activity.shoeId) : undefined),
@@ -453,9 +566,248 @@ export function ActivityDetailModal({
 
           {/* Summary Telemetry Typographic Ledger Card (Zero Nested Mini-Boxes) */}
           <View style={[surface.cardStyle, styles.sectionCard]}>
-            <Text style={[typography.h3, { color: colors.textPrimary }]}>
-              {locale === 'zh-CN' ? '核心运动数据' : 'Telemetry Summary'}
-            </Text>
+            <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+              <Text style={[typography.h3, { color: colors.textPrimary }]}>
+                {isZh ? '核心运动数据' : 'Telemetry Summary'}
+              </Text>
+              <Pressable
+                onPress={() =>
+                  editingCalibration ? setEditingCalibration(false) : openCalibrationEditor()
+                }
+                style={{
+                  paddingHorizontal: 10,
+                  paddingVertical: 5,
+                  borderRadius: surface.pillRadius,
+                  backgroundColor: editingCalibration ? colors.surfaceMuted : colors.accentSoft,
+                }}
+              >
+                <Text
+                  style={[
+                    typography.captionStrong,
+                    { color: editingCalibration ? colors.textSecondary : colors.accent },
+                  ]}
+                >
+                  {editingCalibration
+                    ? isZh
+                      ? '收起'
+                      : 'Close'
+                    : isZh
+                      ? '校准距离 / 编辑'
+                      : 'Calibrate / Edit'}
+                </Text>
+              </Pressable>
+            </View>
+
+            {editingCalibration ? (
+              <View
+                style={{
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: surface.buttonRadius,
+                  padding: 12,
+                  gap: 10,
+                }}
+              >
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                  {isZh
+                    ? '若手表原始 GPS 轨迹计算与手表 App 存在小幅偏差（如 5.82 km vs 6.00 km），可直接在此校准；原轨迹图与心率曲线完整保留。'
+                    : 'Calibrate distance/duration to match your watch or treadmill while keeping the original GPS route & HR curve intact.'}
+                </Text>
+
+                <View style={{ gap: 4 }}>
+                  <Text style={[typography.micro, { color: colors.textMuted }]}>
+                    {isZh ? '活动标题' : 'Title'}
+                  </Text>
+                  <TextInput
+                    value={calTitle}
+                    onChangeText={setCalTitle}
+                    style={{
+                      backgroundColor: colors.surface,
+                      color: colors.textPrimary,
+                      borderRadius: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      fontSize: 13,
+                    }}
+                  />
+                </View>
+
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh
+                        ? `校准距离 (${unitSystem === 'imperial' ? 'mi' : 'km'})`
+                        : `Distance (${unitSystem === 'imperial' ? 'mi' : 'km'})`}
+                    </Text>
+                    <TextInput
+                      value={calDist}
+                      onChangeText={(txt) => {
+                        setCalDist(txt);
+                        setCalError(null);
+                      }}
+                      keyboardType="decimal-pad"
+                      placeholder="6.00"
+                      placeholderTextColor={colors.textMuted}
+                      style={{
+                        backgroundColor: colors.surface,
+                        color: colors.textPrimary,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 14,
+                        fontFamily: typography.mono.fontFamily,
+                      }}
+                    />
+                  </View>
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh ? '用时（纯数字自动补冒号）' : 'Duration (digits only)'}
+                    </Text>
+                    <TextInput
+                      value={calDur}
+                      onChangeText={(txt) => {
+                        setCalDur(formatDigitsAsDuration(txt));
+                        setCalError(null);
+                      }}
+                      keyboardType="number-pad"
+                      placeholder="3600"
+                      placeholderTextColor={colors.textMuted}
+                      style={{
+                        backgroundColor: colors.surface,
+                        color: colors.textPrimary,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 14,
+                        fontFamily: typography.mono.fontFamily,
+                      }}
+                    />
+                  </View>
+                </View>
+
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh ? '平均心率 (bpm)' : 'Avg HR (bpm)'}
+                    </Text>
+                    <TextInput
+                      value={calAvgHr}
+                      onChangeText={(txt) => setCalAvgHr(txt.replace(/\D/g, '').slice(0, 3))}
+                      keyboardType="number-pad"
+                      placeholder="145"
+                      placeholderTextColor={colors.textMuted}
+                      style={{
+                        backgroundColor: colors.surface,
+                        color: colors.textPrimary,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 14,
+                        fontFamily: typography.mono.fontFamily,
+                      }}
+                    />
+                  </View>
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh ? '平均步频 (spm)' : 'Cadence (spm)'}
+                    </Text>
+                    <TextInput
+                      value={calCadence}
+                      onChangeText={(txt) => setCalCadence(txt.replace(/\D/g, '').slice(0, 3))}
+                      keyboardType="number-pad"
+                      placeholder="176"
+                      placeholderTextColor={colors.textMuted}
+                      style={{
+                        backgroundColor: colors.surface,
+                        color: colors.textPrimary,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 14,
+                        fontFamily: typography.mono.fontFamily,
+                      }}
+                    />
+                  </View>
+                </View>
+
+                {activeShoes.length > 0 ? (
+                  <View style={{ gap: 4 }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh ? '关联跑鞋' : 'Shoe'}
+                    </Text>
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={{ gap: 6 }}
+                    >
+                      <Pressable
+                        onPress={() => setCalShoeId(undefined)}
+                        style={{
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: surface.pillRadius,
+                          backgroundColor: !calShoeId ? colors.accent : colors.surface,
+                        }}
+                      >
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: '700',
+                            color: !calShoeId ? colors.accentText : colors.textSecondary,
+                          }}
+                        >
+                          {isZh ? '不指定' : 'None'}
+                        </Text>
+                      </Pressable>
+                      {activeShoes.map((s) => {
+                        const active = calShoeId === s.id;
+                        return (
+                          <Pressable
+                            key={s.id}
+                            onPress={() => setCalShoeId(s.id)}
+                            style={{
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: surface.pillRadius,
+                              backgroundColor: active ? colors.accent : colors.surface,
+                            }}
+                          >
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                fontWeight: '700',
+                                color: active ? colors.accentText : colors.textPrimary,
+                              }}
+                            >
+                              {s.name}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </ScrollView>
+                  </View>
+                ) : null}
+
+                {calError ? (
+                  <Text style={{ fontSize: 11.5, color: colors.danger }}>{calError}</Text>
+                ) : null}
+
+                <Pressable
+                  disabled={savingCal}
+                  onPress={() => void handleSaveCalibration()}
+                  style={{
+                    backgroundColor: colors.accent,
+                    borderRadius: surface.buttonRadius,
+                    paddingVertical: 10,
+                    alignItems: 'center',
+                    opacity: savingCal ? 0.65 : 1,
+                  }}
+                >
+                  <Text style={[typography.captionStrong, { color: colors.accentText }]}>
+                    {isZh ? '保存校准并重算配速与负荷' : 'Save Calibration & Recalculate'}
+                  </Text>
+                </Pressable>
+              </View>
+            ) : null}
 
             <View
               style={[
