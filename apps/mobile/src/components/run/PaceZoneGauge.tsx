@@ -5,7 +5,9 @@ import {
   formatPace,
   formatPaceRange,
   paceUnitLabel,
+  type PaceConfidence,
   type PaceRangeSecPerKm,
+  type PaceVelocitySource,
   type PaceZone,
   type UnitSystem,
 } from '@openrunner/core';
@@ -39,6 +41,10 @@ export interface PaceZoneGaugeProps {
   isAutoPaused?: boolean;
   /** True for indoor treadmill mode */
   isTreadmill?: boolean;
+  /** Sensor fusion confidence (warming / high / medium / low / imu_bridge) */
+  paceConfidence?: PaceConfidence;
+  /** Velocity backing source (gnss_imu_fusion / gnss_doppler / imu_cadence / ...) */
+  velocitySource?: PaceVelocitySource;
 }
 
 function clamp(val: number, min: number, max: number): number {
@@ -57,6 +63,7 @@ export function PaceZoneGauge({
   isPaused,
   isAutoPaused = false,
   isTreadmill = false,
+  paceConfidence,
 }: PaceZoneGaugeProps): React.ReactElement {
   const { theme, locale } = useApp();
   const { colors, surface, typography } = theme;
@@ -126,9 +133,13 @@ export function PaceZoneGauge({
               ? locale === 'zh-CN'
                 ? '自由跑进行中'
                 : 'FREE PACE'
-              : locale === 'zh-CN'
-                ? '等待配速'
-                : 'READY';
+              : paceConfidence === 'warming' && !isTreadmill
+                ? locale === 'zh-CN'
+                  ? 'GPS 稳态锁定中'
+                  : 'LOCKING PACE'
+                : locale === 'zh-CN'
+                  ? '等待配速'
+                  : 'READY';
 
   // Gauge geometry: Left (0%) = slower pace (larger sec/km), Right (100%) = faster pace (smaller sec/km)
   let leftEdgePace = 390;
@@ -186,14 +197,21 @@ export function PaceZoneGauge({
     !isTreadmill && Math.abs(gradePercent) >= 0.8
       ? ` ${gradePercent >= 0 ? '+' : ''}${gradePercent.toFixed(1)}%`
       : '';
+  const fusionBridgeTag =
+    !isTreadmill && paceConfidence === 'imu_bridge'
+      ? locale === 'zh-CN'
+        ? ' · IMU 惯导补全'
+        : ' · IMU BRIDGE'
+      : '';
 
-  const subtitleText = targetRangeSecPerKm
-    ? `${metricPrefix}${gradeTag} ${unitSuffix} · ${locale === 'zh-CN' ? '目标' : 'TARGET'} ${formatPaceRange(targetRangeSecPerKm, unitSystem, false)}`
-    : !isTreadmill && usingGapMetric && rawPaceSecPerKm
-      ? `${metricPrefix}${gradeTag} ${unitSuffix} · ${locale === 'zh-CN' ? '平路' : 'RAW'} ${formatPace(rawPaceSecPerKm, unitSystem, false)}`
-      : !isTreadmill && !usingGapMetric && gapSecPerKm
-        ? `${metricPrefix} ${unitSuffix} · GAP ${formatPace(gapSecPerKm, unitSystem, false)}`
-        : `${metricPrefix} ${unitSuffix}`;
+  const subtitleText =
+    (targetRangeSecPerKm
+      ? `${metricPrefix}${gradeTag} ${unitSuffix} · ${locale === 'zh-CN' ? '目标' : 'TARGET'} ${formatPaceRange(targetRangeSecPerKm, unitSystem, false)}`
+      : !isTreadmill && usingGapMetric && rawPaceSecPerKm
+        ? `${metricPrefix}${gradeTag} ${unitSuffix} · ${locale === 'zh-CN' ? '平路' : 'RAW'} ${formatPace(rawPaceSecPerKm, unitSystem, false)}`
+        : !isTreadmill && !usingGapMetric && gapSecPerKm
+          ? `${metricPrefix} ${unitSuffix} · GAP ${formatPace(gapSecPerKm, unitSystem, false)}`
+          : `${metricPrefix} ${unitSuffix}`) + fusionBridgeTag;
 
   const leftScaleLabel = `${formatPace(leftEdgePace, unitSystem, false)} ${locale === 'zh-CN' ? '慢' : 'SLOW'}`;
   const centerScaleLabel = targetRangeSecPerKm
@@ -214,7 +232,9 @@ export function PaceZoneGauge({
             ? 'pause-circle'
             : status === 'free'
               ? 'radio-button-on'
-              : 'time-outline';
+              : paceConfidence === 'warming'
+                ? 'radio-outline'
+                : 'time-outline';
 
   return (
     <View style={styles.container}>

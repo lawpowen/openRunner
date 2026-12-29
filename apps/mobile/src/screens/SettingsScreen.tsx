@@ -31,7 +31,7 @@ import {
   type BackgroundRunReadiness,
 } from '../services/runKeepAlive';
 import { requestGpsPermissions } from '../services/gpsTracker';
-import type { Locale } from '@openrunner/core';
+import type { Locale, PaceSmoothingProfile } from '@openrunner/core';
 
 const HYSTERESIS_OPTIONS = [8, 12, 15, 20] as const;
 const COOLDOWN_OPTIONS = [30, 45, 60, 90] as const;
@@ -63,6 +63,7 @@ export function SettingsScreen(): React.ReactElement {
   const [showAllSkins, setShowAllSkins] = useState(false);
   const [providerModalVisible, setProviderModalVisible] = useState(false);
   const [coachingExpanded, setCoachingExpanded] = useState(false);
+  const [paceEngineExpanded, setPaceEngineExpanded] = useState(false);
   const [voicePickerExpanded, setVoicePickerExpanded] = useState(false);
   const [systemVoices, setSystemVoices] = useState<SystemTtsVoice[]>([]);
   const [voicesLoaded, setVoicesLoaded] = useState(false);
@@ -662,6 +663,169 @@ export function SettingsScreen(): React.ReactElement {
                       );
                     })}
                   </View>
+                </View>
+              </View>
+            ) : null}
+
+            {/* Row 6a-2: Real-Time Pace Fusion Engine (GPS+IMU Smoothing Profile & Display Quantization) */}
+            <Pressable
+              onPress={() => setPaceEngineExpanded((v) => !v)}
+              style={({ pressed }) => [
+                styles.prefRow,
+                {
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: hairlineColor,
+                  opacity: pressed ? 0.65 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
+                {isZh ? '实时配速引擎 (GPS+IMU)' : 'Live Pace Engine'}
+              </Text>
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.prefValue,
+                  {
+                    color: paceEngineExpanded ? colors.accent : colors.textSecondary,
+                  },
+                ]}
+              >
+                {coachingSettings.paceSmoothingProfile === 'steady'
+                  ? isZh
+                    ? '极稳'
+                    : 'Steady'
+                  : coachingSettings.paceSmoothingProfile === 'responsive'
+                    ? isZh
+                      ? '灵敏'
+                      : 'Fast'
+                    : isZh
+                      ? '均衡'
+                      : 'Balanced'}{' '}
+                ·{' '}
+                {coachingSettings.paceDisplayRoundingSec === 5
+                  ? isZh
+                    ? '5秒稳显'
+                    : '5s Step'
+                  : isZh
+                    ? '1秒精确'
+                    : '1s Exact'}{' '}
+                {paceEngineExpanded ? '▾' : '▸'}
+              </Text>
+            </Pressable>
+
+            {paceEngineExpanded ? (
+              <View
+                style={[
+                  styles.inlineDrawer,
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    borderTopColor: hairlineColor,
+                  },
+                ]}
+              >
+                <View style={{ gap: 8 }}>
+                  <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
+                    {isZh ? '滤波响应风格（多普勒 + 2D卡尔曼 + 步频惯导）' : 'Sensor Fusion Responsiveness'}
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      padding: 4,
+                      gap: 4,
+                      borderRadius: isZine || isChrono ? 8 : 10,
+                      backgroundColor: colors.surface,
+                    }}
+                  >
+                    {(
+                      [
+                        { id: 'steady' as PaceSmoothingProfile, label: isZh ? '极稳 · 巡航' : 'Steady' },
+                        { id: 'balanced' as PaceSmoothingProfile, label: isZh ? '均衡 · 推荐' : 'Balanced' },
+                        { id: 'responsive' as PaceSmoothingProfile, label: isZh ? '灵敏 · 间歇' : 'Fast' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (coachingSettings.paceSmoothingProfile ?? 'balanced') === opt.id;
+                      return (
+                        <Pressable
+                          key={opt.id}
+                          onPress={() => updateCoachingSettings({ paceSmoothingProfile: opt.id })}
+                          style={{
+                            flex: 1,
+                            height: 36,
+                            borderRadius: isZine || isChrono ? 4 : 6,
+                            backgroundColor: active ? colors.accent : 'transparent',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              lineHeight: 16,
+                              fontWeight: active ? '700' : '500',
+                              color: active ? colors.accentText : colors.textPrimary,
+                            }}
+                          >
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                <View style={{ gap: 8 }}>
+                  <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
+                    {isZh ? '主屏配速稳显步进（运动手表防跳字）' : 'Hero Pace Display Rounding'}
+                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      padding: 4,
+                      gap: 4,
+                      borderRadius: isZine || isChrono ? 8 : 10,
+                      backgroundColor: colors.surface,
+                    }}
+                  >
+                    {(
+                      [
+                        { step: 1 as const, label: isZh ? '1 秒精确' : '1s Exact' },
+                        { step: 5 as const, label: isZh ? '5 秒稳显（手表同款）' : '5s Watch Mode' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (coachingSettings.paceDisplayRoundingSec ?? 1) === opt.step;
+                      return (
+                        <Pressable
+                          key={opt.step}
+                          onPress={() => updateCoachingSettings({ paceDisplayRoundingSec: opt.step })}
+                          style={{
+                            flex: 1,
+                            height: 36,
+                            borderRadius: isZine || isChrono ? 4 : 6,
+                            backgroundColor: active ? colors.accent : 'transparent',
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 12,
+                              lineHeight: 16,
+                              fontWeight: active ? '700' : '500',
+                              color: active ? colors.accentText : colors.textPrimary,
+                            }}
+                          >
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                  <Text style={{ fontSize: 11, lineHeight: 16, color: colors.textMuted }}>
+                    {isZh
+                      ? '手机端自动融合 GNSS 硬件多普勒、2D 轨迹卡尔曼与硬件步频 IMU，自动校准个人步幅并在高架桥/隧道中平滑惯导补全。'
+                      : 'Fuses GNSS hardware Doppler, 2D trajectory Kalman & phone IMU cadence with self-calibrating stride dead-reckoning through bridges and tunnels.'}
+                  </Text>
                 </View>
               </View>
             ) : null}

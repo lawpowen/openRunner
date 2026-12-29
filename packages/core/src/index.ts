@@ -10,6 +10,7 @@ export * from './ai/promptBuilder';
 // Pace, VDOT, GAP, Plan Expansion, PRs & Training Load / Fitness Curve
 export * from './pace/units';
 export * from './pace/vdot';
+export * from './pace/racePredictor';
 export * from './pace/gap';
 export * from './pace/expander';
 export * from './pr/bestEfforts';

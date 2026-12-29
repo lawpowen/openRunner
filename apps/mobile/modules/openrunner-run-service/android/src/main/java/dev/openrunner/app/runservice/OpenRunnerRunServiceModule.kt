@@ -13,8 +13,23 @@ import expo.modules.kotlin.modules.Module
 import expo.modules.kotlin.modules.ModuleDefinition
 
 class OpenRunnerRunServiceModule : Module() {
+  private var telemetryManager: OpenRunnerTelemetryManager? = null
+
+  private fun getOrCreateTelemetryManager(): OpenRunnerTelemetryManager? {
+    val ctx = appContext.reactContext?.applicationContext ?: return null
+    val existing = telemetryManager
+    if (existing != null) return existing
+    val created = OpenRunnerTelemetryManager(ctx)
+    telemetryManager = created
+    return created
+  }
+
   override fun definition() = ModuleDefinition {
     Name("OpenRunnerRunService")
+
+    OnDestroy {
+      telemetryManager?.stop()
+    }
 
     AsyncFunction("startServiceAsync") { title: String, body: String ->
       val context = appContext.reactContext
@@ -97,6 +112,41 @@ class OpenRunnerRunServiceModule : Module() {
       return@AsyncFunction context.checkSelfPermission(
         Manifest.permission.POST_NOTIFICATIONS,
       ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    AsyncFunction("hasActivityRecognitionPermissionAsync") {
+      val context = appContext.reactContext ?: return@AsyncFunction false
+      if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) return@AsyncFunction true
+      return@AsyncFunction context.checkSelfPermission(
+        Manifest.permission.ACTIVITY_RECOGNITION,
+      ) == PackageManager.PERMISSION_GRANTED
+    }
+
+    AsyncFunction("startTelemetrySensorsAsync") { enableGnss: Boolean, enableImu: Boolean ->
+      val mgr = getOrCreateTelemetryManager() ?: return@AsyncFunction false
+      return@AsyncFunction try {
+        mgr.start(enableGnss, enableImu)
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
+    AsyncFunction("stopTelemetrySensorsAsync") {
+      try {
+        telemetryManager?.stop()
+      } catch (_: Throwable) {
+        // Ignore teardown errors
+      }
+      return@AsyncFunction true
+    }
+
+    AsyncFunction("getTelemetrySnapshotAsync") {
+      val mgr = telemetryManager ?: return@AsyncFunction emptyMap<String, Any?>()
+      return@AsyncFunction try {
+        mgr.getSnapshot()
+      } catch (_: Throwable) {
+        emptyMap<String, Any?>()
+      }
     }
 
     AsyncFunction("openBatteryOptimizationSettingsAsync") {

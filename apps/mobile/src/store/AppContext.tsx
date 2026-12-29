@@ -15,6 +15,7 @@ import type {
   AthleteProfile,
   DailyFitnessMetric,
   Locale,
+  PaceSmoothingProfile,
   PersonalRecord,
   ShoeRecord,
   UnitSystem,
@@ -60,6 +61,10 @@ export interface CoachingSettings {
   hapticsEnabled: boolean;
   /** Keep display awake while running (helpful on treadmill console; off saves battery in pocket) */
   keepScreenOn: boolean;
+  /** Real-time GPS+IMU pace smoothing responsiveness ('steady' | 'balanced' | 'responsive') */
+  paceSmoothingProfile: PaceSmoothingProfile;
+  /** Hero pace display step: 1s exact or 5s sports-watch hysteresis rounding */
+  paceDisplayRoundingSec: 1 | 5;
   outOfZoneDurationSec: number;
   alertCooldownSec: number;
   voicePresetId: string;
@@ -77,6 +82,8 @@ const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
   voiceEnabled: true,
   hapticsEnabled: true,
   keepScreenOn: false,
+  paceSmoothingProfile: 'balanced',
+  paceDisplayRoundingSec: 1,
   outOfZoneDurationSec: 12,
   alertCooldownSec: 45,
   voicePresetId: 'balanced',

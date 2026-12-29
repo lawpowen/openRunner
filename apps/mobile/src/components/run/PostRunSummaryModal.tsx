@@ -217,6 +217,14 @@ export function PostRunSummaryModal({
     setIsSaving(true);
     setSaveError(null);
     try {
+      const cadenceSamples = draft.trackpoints
+        .map((tp) => tp.cadenceSpm)
+        .filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c >= 90);
+      const computedAvgCadenceSpm =
+        cadenceSamples.length > 0
+          ? Math.round(cadenceSamples.reduce((acc, c) => acc + c, 0) / cadenceSamples.length)
+          : undefined;
+
       const activityId = `act-${Date.now()}`;
       const record: ActivityRecord = {
         id: activityId,
@@ -231,6 +239,7 @@ export function PostRunSummaryModal({
         distanceMeters: Math.round(effectiveDistanceMeters),
         avgPaceSecPerKm: effectiveAvgPaceSecPerKm,
         avgGapSecPerKm: !isTreadmill ? draft.avgGapSecPerKm : undefined,
+        avgCadenceSpm: computedAvgCadenceSpm,
         elevationGainMeters: Math.round(draft.elevationGainMeters),
         elevationLossMeters: Math.round(draft.elevationLossMeters),
         rpe,

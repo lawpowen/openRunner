@@ -343,7 +343,11 @@ export function PrWallSection({
             ]}
           >
             {pr
-              ? getShortSourceLabel(pr.source)
+              ? `${getShortSourceLabel(pr.source)}${
+                  pr.achievedAt && pr.achievedAt.length >= 10
+                    ? ` · ${pr.achievedAt.slice(2, 10).replace(/-/g, '/')}`
+                    : ''
+                }`
               : locale === 'zh-CN'
                 ? '+ 录入'
                 : '+ Log'}

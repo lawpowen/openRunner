@@ -669,40 +669,36 @@ export function WorkoutCard({
               </Pressable>
             )}
 
-            {/* Actual Completed Activity Summary Strip (when manually logged or bound to TCX/GPX/FIT) */}
+            {/* Actual Completed Activity Summary Strip — 12px breathing gap below Start CTA + semantic icon per interface-craft-25 */}
             {linkedActivity ? (
               <Pressable
                 onPress={onOpenLogModal}
                 style={({ pressed }) => [
+                  styles.linkedActivityStrip,
                   {
-                    flexDirection: 'row',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    gap: 8,
-                    paddingHorizontal: 10,
-                    paddingVertical: 7,
-                    borderRadius: ctaRadius,
+                    borderRadius: isZine || isChrono ? 6 : 8,
                     backgroundColor: colors.emeraldSoft,
                     opacity: pressed ? 0.78 : 1,
                   },
                 ]}
               >
+                <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
                 <Text
                   numberOfLines={1}
-                  style={{
-                    fontSize: 11.5,
-                    fontWeight: '700',
-                    color: colors.emerald,
-                    fontFamily: numericFont,
-                    flex: 1,
-                  }}
+                  style={[
+                    styles.linkedActivityText,
+                    {
+                      color: colors.emerald,
+                      fontFamily: numericFont,
+                    },
+                  ]}
                 >
                   {pl(locale, 'Logged: ', '实跑：')}
                   {formatDistance(linkedActivity.distanceMeters, unitSystem, 2)} ·{' '}
                   {formatPace(linkedActivity.avgPaceSecPerKm, unitSystem)}
                   {linkedActivity.avgHr ? ` · ♥ ${linkedActivity.avgHr}` : ''}
                 </Text>
-                <Text style={{ fontSize: 11, fontWeight: '700', color: colors.emerald }}>
+                <Text style={[styles.linkedActivityEdit, { color: colors.emerald }]}>
                   {pl(locale, 'Edit', '修改')}
                 </Text>
               </Pressable>
@@ -941,26 +937,52 @@ const styles = StyleSheet.create({
     borderTopWidth: StyleSheet.hairlineWidth,
   },
 
-  // --- CTA + Secondary Links ---
+  // --- CTA + Secondary Links (8pt rhythm per interface-craft-25 Rules 5, 6, 7) ---
   startCta: {
     marginTop: 12,
-    paddingVertical: 10,
+    minHeight: 44,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
     alignItems: 'center',
     justifyContent: 'center',
   },
   startCtaText: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '700',
+  },
+  linkedActivityStrip: {
+    marginTop: 12,
+    minHeight: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+  },
+  linkedActivityText: {
     fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    flex: 1,
+  },
+  linkedActivityEdit: {
+    fontSize: 12,
+    lineHeight: 16,
     fontWeight: '700',
   },
   footerLinksRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 9,
-    paddingHorizontal: 2,
+    marginTop: 12,
+    paddingHorizontal: 4,
   },
   footerLinkText: {
-    fontSize: 11,
+    fontSize: 12,
+    lineHeight: 16,
     fontWeight: '600',
   },
 });

@@ -550,6 +550,177 @@ describe('GpsPaceSmoother & haversineMeters', () => {
     expect(reanchor.deltaDistanceM).toBe(0);
     expect(smoother.getState().cumDistanceM).toBeCloseTo(distBeforePause, 1);
   });
+
+  it('2D ENU Kalman suppresses lateral GPS zig-zag distance inflation on straight runs', () => {
+    const smoother = new GpsPaceSmoother({ maxAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 29, 7, 0, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+    const lonOffsetForMeters = (m: number) =>
+      m / (111320 * Math.cos((baseLat * Math.PI) / 180));
+
+    // Runner runs straight north at 3.0 m/s for 40s (120m true distance) while GPS alternates +/- 3.0m laterally
+    let rawZigZagSum = 0;
+    let prevLat = baseLat;
+    let prevLon = baseLon;
+    for (let s = 0; s <= 40; s++) {
+      const northM = s * 3.0;
+      const lateralJitterM = s === 0 ? 0 : s % 2 === 0 ? 3.0 : -3.0;
+      const lat = baseLat + latOffsetForMeters(northM);
+      const lon = baseLon + lonOffsetForMeters(lateralJitterM);
+      if (s > 0) {
+        rawZigZagSum += haversineMeters(prevLat, prevLon, lat, lon);
+      }
+      prevLat = lat;
+      prevLon = lon;
+      smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat,
+        lon,
+        accuracyM: 9,
+        speedMps: 3.0,
+        speedAccuracyMps: 0.3,
+      });
+    }
+
+    // Raw GPS Haversine zig-zag inflates 120m to >250m (+115%), whereas 2D ENU Kalman stays tight near 120m!
+    expect(rawZigZagSum).toBeGreaterThan(240);
+    const snap = smoother.getState();
+    expect(snap.cumDistanceM).toBeGreaterThan(112);
+    expect(snap.cumDistanceM).toBeLessThan(142);
+    expect(snap.smoothedPaceSecPerKm).toBeGreaterThanOrEqual(322);
+    expect(snap.smoothedPaceSecPerKm).toBeLessThanOrEqual(345);
+  });
+
+  it('self-calibrates IMU stride length, catches GPS/Doppler lies, and bridges tunnels seamlessly', () => {
+    const smoother = new GpsPaceSmoother({ maxAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 29, 7, 0, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    let dist = 0;
+    // Phase 1: 12s clean outdoor running at 6:00/km (2.778 m/s) & 170 spm -> learns stride ~0.98m
+    for (let s = 0; s <= 12; s++) {
+      if (s > 0) dist += 2.778;
+      smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: 5,
+        speedMps: 2.778,
+        speedAccuracyMps: 0.25,
+        cadenceSpm: 170,
+        isStepping: true,
+      });
+    }
+    const calSnap = smoother.getState();
+    expect(calSnap.calibratedStrideLengthM).toBeDefined();
+    expect(calSnap.calibratedStrideLengthM!).toBeGreaterThan(0.92);
+    expect(calSnap.calibratedStrideLengthM!).toBeLessThan(1.04);
+
+    // Phase 2: Urban canyon glitch — BOTH GPS pos & Doppler falsely claim 5.9 m/s (2:49/km) for 3s while IMU stays 170 spm!
+    let fastestDuringGlitch = 9999;
+    for (let s = 13; s <= 15; s++) {
+      dist += 5.9;
+      const res = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: 14,
+        speedMps: 5.9,
+        speedAccuracyMps: 2.1,
+        cadenceSpm: 170,
+        isStepping: true,
+      });
+      if (res.smoothedPaceSecPerKm) {
+        fastestDuringGlitch = Math.min(fastestDuringGlitch, res.smoothedPaceSecPerKm);
+      }
+    }
+    // IMU Lie Detector prevents pace from plunging toward 2:49/km!
+    expect(fastestDuringGlitch).toBeGreaterThanOrEqual(335);
+
+    // Phase 3: Enter a 10-second tunnel (zero GPS fixes, IMU dead-reckoning bridges smoothly!)
+    const distBeforeTunnel = smoother.getState().cumDistanceM;
+    for (let s = 16; s <= 25; s++) {
+      const imuTick = smoother.addImuDeadReckoningTick(t0 + s * 1000, 170, true);
+      expect(imuTick).not.toBeNull();
+      expect(imuTick!.paceConfidence).toBe('imu_bridge');
+      expect(imuTick!.velocitySource).toBe('imu_cadence');
+    }
+    const afterTunnel = smoother.getState();
+    expect(afterTunnel.cumDistanceM - distBeforeTunnel).toBeGreaterThan(24);
+    expect(afterTunnel.cumDistanceM - distBeforeTunnel).toBeLessThan(31);
+    expect(afterTunnel.smoothedPaceSecPerKm).toBeGreaterThanOrEqual(345);
+    expect(afterTunnel.smoothedPaceSecPerKm).toBeLessThanOrEqual(375);
+
+    // Exit tunnel: fresh GPS fix re-anchors cleanly without teleporting
+    dist += 28;
+    const exitFix = smoother.addSample({
+      timestampMs: t0 + 26000,
+      lat: baseLat + latOffsetForMeters(dist),
+      lon: baseLon,
+      accuracyM: 6,
+      speedMps: 2.778,
+      cadenceSpm: 170,
+      isStepping: true,
+    });
+    expect(exitFix.accepted).toBe(true);
+    expect(exitFix.smoothedPaceSecPerKm).toBeGreaterThanOrEqual(345);
+    expect(exitFix.smoothedPaceSecPerKm).toBeLessThanOrEqual(375);
+  });
+
+  it('enforces hardware IMU stationary lock against urban GPS drift and 5s display quantization hysteresis', () => {
+    const smoother = new GpsPaceSmoother({
+      smoothingProfile: 'steady',
+      paceDisplayRoundingSec: 5,
+      autoPauseEnabled: true,
+      autoPauseSustainedSec: 3,
+    });
+    const t0 = Date.UTC(2026, 11, 29, 7, 0, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    let dist = 0;
+    const displayedPaces: number[] = [];
+    // Run 12s around 6:00/km with slight +/- 1.5% realistic noise -> 5s quantization should hold rock-solid 360s (6:00)
+    for (let s = 0; s <= 12; s++) {
+      const spd = s % 2 === 0 ? 2.79 : 2.76; // 5:58 vs 6:02
+      if (s > 0) dist += spd;
+      const res = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: 5,
+        speedMps: spd,
+        cadenceSpm: 170,
+        isStepping: true,
+      });
+      if (res.displayPaceSecPerKm !== undefined && s >= 3) {
+        displayedPaces.push(res.displayPaceSecPerKm);
+      }
+    }
+    expect(displayedPaces.length).toBeGreaterThan(5);
+    // Every single displayed value locked calmly at 360 (6:00) with zero 5:55 <-> 6:05 flicker!
+    expect(displayedPaces.every((p) => p === 360)).toBe(true);
+
+    // Now runner stops at red light (isStepping: false) while GPS drifts 3.5m every second!
+    const distAtStop = smoother.getState().cumDistanceM;
+    for (let s = 13; s <= 18; s++) {
+      dist += 3.5;
+      const res = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: 10,
+        speedMps: 2.5,
+        cadenceSpm: 0,
+        isStepping: false,
+      });
+      expect(res.deltaDistanceM).toBe(0);
+    }
+    expect(smoother.getState().isPaused).toBe(true);
+    expect(smoother.getState().cumDistanceM).toBeCloseTo(distAtStop, 1);
+  });
 });
 
 // ============================================================================

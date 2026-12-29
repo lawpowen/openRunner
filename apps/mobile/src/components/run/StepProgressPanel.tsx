@@ -5,6 +5,8 @@ import {
   formatDistance,
   formatDuration,
   METERS_PER_MILE,
+  type PaceConfidence,
+  type PaceVelocitySource,
   type UnitSystem,
   type WorkoutRunnerSnapshot,
 } from '@openrunner/core';
@@ -17,6 +19,10 @@ export interface StepProgressPanelProps {
   snapshot: WorkoutRunnerSnapshot;
   runMode: RunExecutionMode;
   gpsAccuracyM?: number;
+  paceConfidence?: PaceConfidence;
+  velocitySource?: PaceVelocitySource;
+  satellitesUsed?: number;
+  hasDualBandL5?: boolean;
   isAutoPaused: boolean;
   isManualPaused: boolean;
   unitSystem: UnitSystem;
@@ -33,6 +39,8 @@ export function StepProgressPanel({
   snapshot,
   runMode,
   gpsAccuracyM,
+  paceConfidence,
+  hasDualBandL5,
   unitSystem,
   voiceEnabled,
   useGapAlerts,
@@ -74,12 +82,19 @@ export function StepProgressPanel({
         : `FREE RUN · LAP ${snapshot.laps.length + 1}`;
   }
 
-  // Row 1 Right: compact mode badge ("GPS 4m" / "SIM" / "TM")
+  // Row 1 Right: compact mode badge with explicit semantic signal icon (interface-craft-25 Rule 21)
+  const isImuBridge = runMode === 'gps_live' && paceConfidence === 'imu_bridge';
   const modePillLabel =
     runMode === 'gps_live'
-      ? gpsAccuracyM !== undefined
-        ? `GPS ${Math.round(gpsAccuracyM)}m`
-        : 'GPS ...'
+      ? isImuBridge
+        ? locale === 'zh-CN'
+          ? 'IMU 惯导'
+          : 'IMU'
+        : gpsAccuracyM !== undefined
+          ? `${hasDualBandL5 ? 'L5' : 'GPS'} ${Math.round(gpsAccuracyM)}m`
+          : locale === 'zh-CN'
+            ? '搜星中'
+            : 'GPS ...'
       : runMode === 'treadmill'
         ? locale === 'zh-CN'
           ? '跑步机'
@@ -87,6 +102,28 @@ export function StepProgressPanel({
         : runMode === 'sim_track'
           ? 'SIM 400m'
           : 'SIM';
+
+  const gpsSignalIcon: keyof typeof Ionicons.glyphMap | null =
+    runMode !== 'gps_live'
+      ? null
+      : isImuBridge
+        ? 'footsteps-outline'
+        : gpsAccuracyM !== undefined && gpsAccuracyM <= 10
+          ? 'radio'
+          : gpsAccuracyM !== undefined && gpsAccuracyM <= 20
+            ? 'radio-outline'
+            : 'locate-outline';
+
+  const gpsSignalColor =
+    runMode !== 'gps_live'
+      ? colors.hudTextPrimary
+      : isImuBridge
+        ? colors.hudAccent
+        : gpsAccuracyM !== undefined && gpsAccuracyM <= 10
+          ? hud.good
+          : gpsAccuracyM !== undefined && gpsAccuracyM <= 20
+            ? hud.warn
+            : colors.hudTextSecondary;
 
   // Row 2 Left: bold 16px step title (serif on heritage)
   const stepTitle = currentStep ? currentStep.label : workoutTitle || t('run.freeRun');
@@ -215,6 +252,9 @@ export function StepProgressPanel({
               },
             ]}
           >
+            {gpsSignalIcon ? (
+              <Ionicons name={gpsSignalIcon} size={14} color={gpsSignalColor} />
+            ) : null}
             <Text style={[styles.pillText, { color: colors.hudTextPrimary }]}>
               {modePillLabel}
             </Text>
@@ -331,6 +371,8 @@ const styles = StyleSheet.create({
   },
   statusTagShell: {
     height: 40,
+    flexDirection: 'row',
+    gap: 6,
     paddingHorizontal: 12,
     alignItems: 'center',
     justifyContent: 'center',

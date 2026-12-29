@@ -51,6 +51,10 @@ import {
   computeWeeklySummary,
 } from '../src/load/trainingLoad';
 import { computeFitnessCurve } from '../src/load/fitnessCurve';
+import {
+  computeDetrainingDecayFraction,
+  estimateRealisticFitnessAndRaces,
+} from '../src/pace/racePredictor';
 
 /** Helper to generate synthetic constant-pace GPS trackpoints. */
 function makeTrackSegment(params: {
@@ -1038,5 +1042,161 @@ describe('load/fitnessCurve', () => {
     expect(sliced[0]!.ctl).toBeCloseTo(full[1]!.ctl, 10);
     expect(sliced[0]!.atl).toBeCloseTo(full[1]!.atl, 10);
     expect(sliced[0]!.tsb).toBeCloseTo(full[1]!.tsb, 10);
+  });
+});
+
+describe('pace/racePredictor (Coyle 1984, Mujika 2000, Vickers 2016, Emig 2020)', () => {
+  it('reproduces Coyle (1984) & Zheng (2022) two-compartment VO2max detraining curve', () => {
+    expect(computeDetrainingDecayFraction(0)).toBe(0);
+    // ~3.5-4.5% at 7 idle days (2 weeks total incl. 7d grace)
+    expect(computeDetrainingDecayFraction(7)).toBeGreaterThan(0.03);
+    expect(computeDetrainingDecayFraction(7)).toBeLessThan(0.05);
+    // ~6-8% at 14-21 idle days (3-4 weeks total)
+    expect(computeDetrainingDecayFraction(14)).toBeGreaterThan(0.055);
+    expect(computeDetrainingDecayFraction(14)).toBeLessThan(0.08);
+    // ~12-15% at 56-84 idle days, plateauing <= 20% even after a year
+    expect(computeDetrainingDecayFraction(77)).toBeGreaterThan(0.125);
+    expect(computeDetrainingDecayFraction(77)).toBeLessThan(0.16);
+    expect(computeDetrainingDecayFraction(365)).toBeLessThanOrEqual(0.2);
+  });
+
+  it('decays old PR VDOT when unmaintained, but preserves VDOT when actively training', () => {
+    const oldPr: PersonalRecord = {
+      id: 'pr-5k-old',
+      distanceCategory: '5K',
+      distanceMeters: 5000,
+      durationSec: 1200, // 20:00 -> VDOT ~49.8
+      avgPaceSecPerKm: 240,
+      estimatedVdot: calculateVdotFromRace(5000, 1200),
+      achievedAt: '2026-09-01T08:00:00.000Z', // 90 days before ref date
+      source: 'manual_race',
+      isAllTimeBest: true,
+    };
+
+    // Case A: Zero runs in last 90 days -> significant detraining (~13-15%)
+    const detrained = estimateRealisticFitnessAndRaces({
+      prs: [oldPr],
+      activities: [],
+      anchorVdot: 49.8,
+      referenceDateIso: '2026-11-30',
+    });
+    expect(detrained.detrainingPct).toBeGreaterThan(11);
+    expect(detrained.detrainingPct).toBeLessThan(17);
+    expect(detrained.effectiveVdot).toBeLessThan(44.5);
+    expect(detrained.predictions['5K'].predictedSec).toBeGreaterThan(1310);
+
+    // Case B: Consistent 4x/week training (~48 km/wk) with tempo work -> preserves VDOT!
+    const refMs = Date.parse('2026-11-30T12:00:00.000Z');
+    const steadyRuns: ActivityRecord[] = [];
+    for (let d = 1; d <= 42; d += 2) {
+      const dtIso = new Date(refMs - d * 86_400_000).toISOString();
+      const isTempo = d % 6 === 1;
+      steadyRuns.push({
+        id: `run-${d}`,
+        source: 'phone_gps',
+        title: isTempo ? 'Tempo' : 'Easy',
+        startedAt: dtIso,
+        endedAt: dtIso,
+        elapsedSec: isTempo ? 2700 : 3000,
+        movingSec: isTempo ? 2700 : 3000,
+        distanceMeters: isTempo ? 10000 : 9500,
+        avgPaceSecPerKm: isTempo ? 270 : 315,
+        rpe: isTempo ? 7 : 4,
+        elevationGainMeters: 40,
+        elevationLossMeters: 40,
+        laps: [],
+      });
+    }
+
+    const maintained = estimateRealisticFitnessAndRaces({
+      prs: [oldPr],
+      activities: steadyRuns,
+      anchorVdot: 49.8,
+      referenceDateIso: '2026-11-30',
+    });
+    expect(maintained.maintenanceScorePct).toBeGreaterThanOrEqual(85);
+    expect(maintained.detrainingPct).toBeLessThan(2.5);
+    expect(maintained.effectiveVdot).toBeGreaterThan(48.5);
+  });
+
+  it('adjusts HM/FM realistically using Vickers-Vertosick mileage & Emig-Peltonen personal exponent', () => {
+    const pr5k: PersonalRecord = {
+      id: 'pr-5k',
+      distanceCategory: '5K',
+      distanceMeters: 5000,
+      durationSec: 1457, // 24:17 -> VDOT 39.8
+      avgPaceSecPerKm: 291,
+      estimatedVdot: calculateVdotFromRace(5000, 1457),
+      achievedAt: '2026-12-15T08:00:00.000Z',
+      source: 'manual_training',
+      isAllTimeBest: true,
+    };
+    const pr10k: PersonalRecord = {
+      id: 'pr-10k',
+      distanceCategory: '10K',
+      distanceMeters: 10000,
+      durationSec: 3191, // 53:11 -> empirical k = 1.131
+      avgPaceSecPerKm: 319,
+      estimatedVdot: calculateVdotFromRace(10000, 3191),
+      achievedAt: '2026-12-20T08:00:00.000Z',
+      source: 'manual_training',
+      isAllTimeBest: true,
+    };
+
+    const refMs = Date.parse('2026-12-29T12:00:00.000Z');
+    const makeRuns = (count: number, distM: number): ActivityRecord[] =>
+      Array.from({ length: count }, (_, idx) => {
+        const dtIso = new Date(refMs - (idx * 2 + 1) * 86_400_000).toISOString();
+        return {
+          id: `r-${distM}-${idx}`,
+          source: 'phone_gps',
+          title: 'Run',
+          startedAt: dtIso,
+          endedAt: dtIso,
+          elapsedSec: Math.round((distM / 1000) * 365),
+          movingSec: Math.round((distM / 1000) * 365),
+          distanceMeters: distM,
+          avgPaceSecPerKm: 365,
+          elevationGainMeters: 30,
+          elevationLossMeters: 30,
+          laps: [],
+        };
+      });
+
+    // Low-volume recreational runner (~25 km/wk, longest 8 km)
+    const lowVol = estimateRealisticFitnessAndRaces({
+      prs: [pr5k, pr10k],
+      activities: makeRuns(18, 8000),
+      anchorVdot: 39.8,
+      referenceDateIso: '2026-12-29',
+    });
+
+    // High-volume marathon-trained runner with same PRs (~75 km/wk, longest 30 km)
+    const highVolRuns = makeRuns(18, 22000);
+    highVolRuns[0]!.distanceMeters = 30000;
+    const highVol = estimateRealisticFitnessAndRaces({
+      prs: [pr5k, pr10k],
+      activities: highVolRuns,
+      anchorVdot: 39.8,
+      referenceDateIso: '2026-12-29',
+    });
+
+    // Pure Daniels FM for VDOT 39.8 is ~3:49 (~13740s), far too optimistic for a 25 km/wk runner!
+    expect(lowVol.predictions.FM.predictedSec).toBeGreaterThan(lowVol.predictions.FM.danielsTheoreticalSec + 900);
+    // Higher weekly volume & 30km long runs meaningfully improve marathon readiness & finish time
+    expect(highVol.predictions.FM.predictedSec).toBeLessThan(lowVol.predictions.FM.predictedSec - 600);
+    expect(lowVol.predictions.FM.readiness).toBe('undertrained');
+    expect(highVol.predictions.FM.readiness).toBe('ready');
+
+    // Strictly slower pace across 5K < 10K < HM < FM
+    expect(lowVol.predictions['5K'].predictedPaceSecPerKm).toBeLessThan(
+      lowVol.predictions['10K'].predictedPaceSecPerKm,
+    );
+    expect(lowVol.predictions['10K'].predictedPaceSecPerKm).toBeLessThan(
+      lowVol.predictions.HM.predictedPaceSecPerKm,
+    );
+    expect(lowVol.predictions.HM.predictedPaceSecPerKm).toBeLessThan(
+      lowVol.predictions.FM.predictedPaceSecPerKm,
+    );
   });
 });

@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import * as Location from 'expo-location';
 import {
   calculateGapSecPerKm,
   calculatePaceZonesFromThreshold,
@@ -31,6 +32,8 @@ import {
   type DistanceCategory,
   type ExpandedStep,
   type ExpandedWorkout,
+  type PaceConfidence,
+  type PaceVelocitySource,
   type PaceZone,
   type PersonalRecord,
   type PlannedWorkout,
@@ -44,10 +47,18 @@ import {
 } from '@openrunner/core';
 import { useApp } from '../store/AppContext';
 import {
+  checkGpsPermissions,
   createGpsTracker,
   requestGpsPermissions,
   type GpsSample as TrackerGpsSample,
 } from '../services/gpsTracker';
+import {
+  getNativeTelemetrySnapshot,
+  isNativeTelemetrySupported,
+  startNativeTelemetrySensors,
+  stopNativeTelemetrySensors,
+  type NativeTelemetrySnapshot,
+} from '../services/nativeTelemetry';
 import { audioCoach, type AudioCueLogEntry } from '../services/audioCoach';
 import {
   clearActiveRunCheckpoint,
@@ -82,12 +93,29 @@ type ModeCategory = 'gps' | 'sim' | 'treadmill';
 interface LiveTelemetryState {
   snapshot: WorkoutRunnerSnapshot;
   smoothedPaceSecPerKm?: number;
+  displayPaceSecPerKm?: number;
   currentGapSecPerKm?: number;
+  paceConfidence?: PaceConfidence;
+  velocitySource?: PaceVelocitySource;
+  liveCadenceSpm?: number;
+  calibratedStrideLengthM?: number;
+  satellitesUsed?: number;
+  hasDualBandL5?: boolean;
   gradePercent: number;
   elevationGainM: number;
   elevationLossM: number;
   isAutoPaused: boolean;
   gpsAccuracyM?: number;
+}
+
+interface PreRunGpsLockState {
+  state: 'needs_permission' | 'searching' | 'weak' | 'locked';
+  accuracyM?: number;
+  satellitesUsed: number;
+  satellitesInView: number;
+  hasDualBandL5: boolean;
+  signalBars: 0 | 1 | 2 | 3 | 4;
+  imuReady: boolean;
 }
 
 const DEFAULT_FREE_RUN_PACE_SEC_PER_KM = 300; // 5:00/km
@@ -377,7 +405,15 @@ export function RunScreen({
   }));
   const [latestCue, setLatestCue] = useState<AudioCueLogEntry | null>(null);
   const [showFinishConfirm, setShowFinishConfirm] = useState(false);
-  const [showSecondaryStrip, setShowSecondaryStrip] = useState(false);
+  const [telemetryStripMode, setTelemetryStripMode] = useState<0 | 1 | 2>(0);
+  const [preRunGpsLock, setPreRunGpsLock] = useState<PreRunGpsLockState>({
+    state: 'searching',
+    satellitesUsed: 0,
+    satellitesInView: 0,
+    hasDualBandL5: false,
+    signalBars: 0,
+    imuReady: isNativeTelemetrySupported(),
+  });
 
   // Simulator interactive controls state
   const [simPreset, setSimPreset] = useState<SimPacePreset>('on_pace');
@@ -399,6 +435,9 @@ export function RunScreen({
   const runnerEngineRef = useRef<WorkoutRunnerEngine | null>(null);
   const alertPolicyRef = useRef<PaceAlertPolicy | null>(null);
   const treadmillTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const telemetryPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const nativeTelemetryRef = useRef<NativeTelemetrySnapshot | null>(null);
+  const lastAcceptedGpsWallMsRef = useRef<number>(0);
   const enrichedTrackPointsRef = useRef<TrackPoint[]>([]);
 
   // Virtual monotonic timeline refs (keeps 5x simulator mathematically faithful for pace/alerts/PRs)
@@ -428,6 +467,8 @@ export function RunScreen({
   useEffect(() => {
     coachingRef.current = coachingSettings;
     smootherRef.current?.setAutoPauseEnabled(coachingSettings.autoPause);
+    smootherRef.current?.setSmoothingProfile(coachingSettings.paceSmoothingProfile ?? 'balanced');
+    smootherRef.current?.setDisplayRoundingSec(coachingSettings.paceDisplayRoundingSec ?? 1);
     alertPolicyRef.current?.setUseGapWhenAvailable(coachingSettings.useGapAlerts);
   }, [coachingSettings]);
 
@@ -525,13 +566,143 @@ export function RunScreen({
     return () => {
       void gpsTrackerRef.current.stop();
       void stopRunKeepAlive();
+      void stopNativeTelemetrySensors();
       if (treadmillTimerRef.current) {
         clearInterval(treadmillTimerRef.current);
         treadmillTimerRef.current = null;
       }
+      if (telemetryPollRef.current) {
+        clearInterval(telemetryPollRef.current);
+        telemetryPollRef.current = null;
+      }
       void audioCoach.stop();
     };
   }, []);
+
+  // Pre-Run GNSS Warm-Up Radar: acquires warm satellite lock BEFORE pressing Start (like Garmin/Coros)
+  useEffect(() => {
+    if (phase !== 'pre_run' || modeCategory !== 'gps') {
+      return;
+    }
+
+    let cancelled = false;
+    let warmupLocSub: Location.LocationSubscription | null = null;
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let latestAccM: number | undefined;
+
+    const startWarmup = async () => {
+      const perms = await checkGpsPermissions();
+      if (cancelled) return;
+
+      if (!perms.foreground) {
+        setPreRunGpsLock({
+          state: 'needs_permission',
+          satellitesUsed: 0,
+          satellitesInView: 0,
+          hasDualBandL5: false,
+          signalBars: 0,
+          imuReady: isNativeTelemetrySupported(),
+        });
+        return;
+      }
+
+      setPreRunGpsLock({
+        state: 'searching',
+        satellitesUsed: 0,
+        satellitesInView: 0,
+        hasDualBandL5: false,
+        signalBars: 0,
+        imuReady: isNativeTelemetrySupported(),
+      });
+
+      if (Platform.OS === 'android') {
+        void startNativeTelemetrySensors({
+          enableGnss: true,
+          enableImu: false,
+          requestStepPermission: false,
+        });
+      }
+
+      if (Platform.OS !== 'web') {
+        try {
+          warmupLocSub = await Location.watchPositionAsync(
+            {
+              accuracy: Location.Accuracy.High,
+              timeInterval: 1500,
+              distanceInterval: 0,
+            },
+            (loc) => {
+              if (cancelled) return;
+              const acc = loc.coords.accuracy ?? undefined;
+              if (typeof acc === 'number' && Number.isFinite(acc)) {
+                latestAccM = acc;
+              }
+            },
+          );
+        } catch {
+          // Ignore warm-up watcher errors on restricted devices
+        }
+      }
+
+      const updateStatus = async () => {
+        if (cancelled) return;
+        const snap = await getNativeTelemetrySnapshot();
+        if (cancelled) return;
+        const acc = snap.nativeAccuracyM ?? latestAccM;
+        const bars: 0 | 1 | 2 | 3 | 4 =
+          snap.signalBars > 0
+            ? snap.signalBars
+            : acc !== undefined
+              ? acc <= 6
+                ? 4
+                : acc <= 12
+                  ? 3
+                  : acc <= 20
+                    ? 2
+                    : 1
+              : 0;
+        const lockState: PreRunGpsLockState['state'] =
+          acc !== undefined && acc <= 12
+            ? 'locked'
+            : acc !== undefined || snap.satellitesUsed >= 4
+              ? 'weak'
+              : 'searching';
+        setPreRunGpsLock({
+          state: lockState,
+          accuracyM: acc !== undefined ? Math.round(acc) : undefined,
+          satellitesUsed: snap.satellitesUsed,
+          satellitesInView: snap.satellitesInView,
+          hasDualBandL5: snap.hasDualBandL5,
+          signalBars: bars,
+          imuReady: isNativeTelemetrySupported(),
+        });
+      };
+
+      void updateStatus();
+      pollTimer = setInterval(() => {
+        void updateStatus();
+      }, 1200);
+    };
+
+    void startWarmup();
+
+    return () => {
+      cancelled = true;
+      if (pollTimer) {
+        clearInterval(pollTimer);
+      }
+      if (warmupLocSub) {
+        try {
+          warmupLocSub.remove();
+        } catch {
+          // Ignore
+        }
+      }
+      if (Platform.OS === 'android' && phase === 'pre_run') {
+        void stopNativeTelemetrySensors();
+      }
+    };
+  }, [phase, modeCategory]);
 
   const syncLockScreenNotification = useCallback(
     (snap: WorkoutRunnerSnapshot, paceSecPerKm?: number, force = false) => {
@@ -687,9 +858,14 @@ export function RunScreen({
 
     void gpsTrackerRef.current.stop();
     void stopRunKeepAlive();
+    void stopNativeTelemetrySensors();
     if (treadmillTimerRef.current) {
       clearInterval(treadmillTimerRef.current);
       treadmillTimerRef.current = null;
+    }
+    if (telemetryPollRef.current) {
+      clearInterval(telemetryPollRef.current);
+      telemetryPollRef.current = null;
     }
 
     const engine = runnerEngineRef.current;
@@ -866,7 +1042,7 @@ export function RunScreen({
     isFinishingRef.current = false;
     setCompletedDraft(null);
     setShowFinishConfirm(false);
-    setShowSecondaryStrip(false);
+    setTelemetryStripMode(0);
     audioCoach.clearHistory();
     setLatestCue(null);
     enrichedTrackPointsRef.current = [];
@@ -879,6 +1055,8 @@ export function RunScreen({
     const smoother = new GpsPaceSmoother({
       autoPauseEnabled: coachingSettings.autoPause,
       maxAccuracyM: runMode === 'gps_live' ? 20 : 25,
+      smoothingProfile: coachingSettings.paceSmoothingProfile ?? 'balanced',
+      paceDisplayRoundingSec: coachingSettings.paceDisplayRoundingSec ?? 1,
     });
     const engine = new WorkoutRunnerEngine({
       mode: isTreadmillMode ? 'treadmill' : 'gps',
@@ -903,6 +1081,9 @@ export function RunScreen({
     runStartWallMsRef.current = startWallMs;
     liveGpsClockOffsetMsRef.current = null;
     lastLiveSampleTsRef.current = null;
+    lastAcceptedGpsWallMsRef.current = startWallMs;
+    nativeTelemetryRef.current = null;
+    setTelemetryStripMode(0);
     runStartedAtIsoRef.current = new Date(startWallMs).toISOString();
     lastCheckpointAtMsRef.current = startWallMs;
     setPendingCheckpoint(null);
@@ -1027,29 +1208,54 @@ export function RunScreen({
       }
 
       const preStepIdx = currentEngine.getSnapshot().currentStepIndex;
+      const hwSnap = !sample.simulated ? nativeTelemetryRef.current : null;
+      const hwFixFresh = hwSnap !== null && hwSnap.nativeFixAgeMs !== null && hwSnap.nativeFixAgeMs <= 3500;
+      const effectiveSpeedMps =
+        sample.speedMps !== null && sample.speedMps >= 0
+          ? sample.speedMps
+          : hwFixFresh && hwSnap.nativeSpeedMps !== null && hwSnap.nativeSpeedMps >= 0
+            ? hwSnap.nativeSpeedMps
+            : null;
+      const effectiveSpeedAccMps = hwFixFresh ? hwSnap.nativeSpeedAccuracyMps : null;
+      const hwImuActive = hwSnap !== null && hwSnap.active && hwSnap.imuAvailable;
+      const hwCadenceSpm =
+        hwImuActive && hwSnap.isStepping && hwSnap.cadenceSpm >= 60 ? hwSnap.cadenceSpm : undefined;
+      const hwIsStepping = hwImuActive ? hwSnap.isStepping : undefined;
+
       const update = currentSmoother.addSample({
         timestampMs: sampleTsMs,
         lat: sample.lat,
         lon: sample.lon,
         elevationM: sample.elevationM,
         accuracyM: sample.accuracyM,
-        speedMps: sample.speedMps,
+        speedMps: effectiveSpeedMps,
+        speedAccuracyMps: effectiveSpeedAccMps,
+        headingDeg: sample.headingDeg,
+        cadenceSpm: hwCadenceSpm,
+        isStepping: hwIsStepping,
         stepIndex: preStepIdx,
       });
+
+      if (update.accepted) {
+        lastAcceptedGpsWallMsRef.current = Date.now();
+      }
 
       // Cold-start display & voice gate on real outdoor GPS (4s & 12m warm-up like Garmin/Apple Watch)
       const livePaceReady =
         sample.simulated || (update.movingSec >= 4 && update.cumDistanceM >= 12);
-      const displaySmoothedPace = livePaceReady ? update.smoothedPaceSecPerKm : undefined;
+      const exactSmoothedPace = livePaceReady ? update.smoothedPaceSecPerKm : undefined;
+      const heroDisplayPace = livePaceReady
+        ? (update.displayPaceSecPerKm ?? update.smoothedPaceSecPerKm)
+        : undefined;
 
       let liveGapSecPerKm: number | undefined;
       if (
-        displaySmoothedPace !== undefined &&
-        displaySmoothedPace > 0 &&
+        exactSmoothedPace !== undefined &&
+        exactSmoothedPace > 0 &&
         !update.isPaused
       ) {
         liveGapSecPerKm = Math.round(
-          calculateGapSecPerKm(displaySmoothedPace, update.gradePercent / 100),
+          calculateGapSecPerKm(exactSmoothedPace, update.gradePercent / 100),
         );
       }
 
@@ -1063,8 +1269,9 @@ export function RunScreen({
       const events = currentEngine.tick({
         timestampMs: sampleTsMs,
         deltaDistanceM: update.accepted ? update.deltaDistanceM : 0,
-        currentPaceSecPerKm: displaySmoothedPace,
+        currentPaceSecPerKm: exactSmoothedPace,
         currentGapSecPerKm: liveGapSecPerKm,
+        cadenceSpm: update.liveCadenceSpm,
         isAutoPaused: update.isPaused,
       });
 
@@ -1072,8 +1279,15 @@ export function RunScreen({
 
       setLiveTelemetry({
         snapshot: snap,
-        smoothedPaceSecPerKm: displaySmoothedPace,
+        smoothedPaceSecPerKm: exactSmoothedPace,
+        displayPaceSecPerKm: heroDisplayPace,
         currentGapSecPerKm: liveGapSecPerKm,
+        paceConfidence: livePaceReady ? update.paceConfidence : 'warming',
+        velocitySource: update.velocitySource,
+        liveCadenceSpm: update.liveCadenceSpm,
+        calibratedStrideLengthM: update.calibratedStrideLengthM,
+        satellitesUsed: hwSnap?.satellitesUsed,
+        hasDualBandL5: hwSnap?.hasDualBandL5,
         gradePercent: update.gradePercent,
         elevationGainM: update.elevationGainM,
         elevationLossM: update.elevationLossM,
@@ -1082,7 +1296,7 @@ export function RunScreen({
       });
 
       processRunnerEvents(events, snap);
-      syncLockScreenNotification(snap, liveGapSecPerKm ?? displaySmoothedPace);
+      syncLockScreenNotification(snap, liveGapSecPerKm ?? heroDisplayPace);
       persistCheckpointIfDue(snap, update.elevationGainM, update.elevationLossM);
 
       // Anti-spam Pace Alert Policy evaluation
@@ -1093,7 +1307,7 @@ export function RunScreen({
           stepLabel: snap.currentStep?.label,
           stepElapsedSec: snap.stepMovingSec,
           targetPaceRangeSecPerKm: snap.currentStep?.resolvedPaceRangeSecPerKm,
-          currentPaceSecPerKm: displaySmoothedPace,
+          currentPaceSecPerKm: exactSmoothedPace,
           currentGapSecPerKm: liveGapSecPerKm,
           isPaused: update.isPaused,
         });
@@ -1126,6 +1340,67 @@ export function RunScreen({
         keepScreenOn: Boolean(coachingSettings.keepScreenOn),
       });
 
+      if (trackerMode === 'live' && Platform.OS === 'android') {
+        await startNativeTelemetrySensors({
+          enableGnss: true,
+          enableImu: true,
+          requestStepPermission: true,
+        });
+        if (telemetryPollRef.current) {
+          clearInterval(telemetryPollRef.current);
+        }
+        telemetryPollRef.current = setInterval(() => {
+          void getNativeTelemetrySnapshot().then((hwSnap) => {
+            nativeTelemetryRef.current = hwSnap;
+            // Tunnel / Overpass seamless IMU dead-reckoning bridge when GPS stalls > 2.2s while actively stepping
+            const currentSmoother = smootherRef.current;
+            const currentEngine = runnerEngineRef.current;
+            if (!currentSmoother || !currentEngine || isFinishingRef.current) return;
+            const curSnap = currentEngine.getSnapshot();
+            if (curSnap.status !== 'running') return;
+            const nowMs = Date.now();
+            const msSinceGps = nowMs - lastAcceptedGpsWallMsRef.current;
+            if (msSinceGps >= 2200 && hwSnap.imuAvailable && hwSnap.isStepping && hwSnap.cadenceSpm >= 115) {
+              const bridgeTs = Math.max(virtualClockMsRef.current + 1000, nowMs);
+              const bridgeUpdate = currentSmoother.addImuDeadReckoningTick(
+                bridgeTs,
+                hwSnap.cadenceSpm,
+                true,
+              );
+              if (bridgeUpdate) {
+                virtualClockMsRef.current = bridgeTs;
+                const bridgeEvents = currentEngine.tick({
+                  timestampMs: bridgeTs,
+                  deltaDistanceM: bridgeUpdate.deltaDistanceM,
+                  currentPaceSecPerKm: bridgeUpdate.smoothedPaceSecPerKm,
+                  cadenceSpm: bridgeUpdate.liveCadenceSpm,
+                  isAutoPaused: false,
+                });
+                const nextSnap = currentEngine.getSnapshot();
+                setLiveTelemetry((prev) => ({
+                  ...prev,
+                  snapshot: nextSnap,
+                  smoothedPaceSecPerKm: bridgeUpdate.smoothedPaceSecPerKm,
+                  displayPaceSecPerKm: bridgeUpdate.displayPaceSecPerKm ?? bridgeUpdate.smoothedPaceSecPerKm,
+                  paceConfidence: 'imu_bridge',
+                  velocitySource: 'imu_cadence',
+                  liveCadenceSpm: bridgeUpdate.liveCadenceSpm,
+                  calibratedStrideLengthM: bridgeUpdate.calibratedStrideLengthM,
+                  satellitesUsed: hwSnap.satellitesUsed,
+                  hasDualBandL5: hwSnap.hasDualBandL5,
+                  isAutoPaused: false,
+                }));
+                processRunnerEvents(bridgeEvents, nextSnap);
+                syncLockScreenNotification(
+                  nextSnap,
+                  bridgeUpdate.displayPaceSecPerKm ?? bridgeUpdate.smoothedPaceSecPerKm,
+                );
+              }
+            }
+          });
+        }, 1000);
+      }
+
       await gpsTrackerRef.current.start({
         mode: trackerMode,
         timeIntervalMs: 1000,
@@ -1142,6 +1417,11 @@ export function RunScreen({
       processRunnerEvents(startEvents, initSnap);
     } catch (err) {
       void stopRunKeepAlive();
+      void stopNativeTelemetrySensors();
+      if (telemetryPollRef.current) {
+        clearInterval(telemetryPollRef.current);
+        telemetryPollRef.current = null;
+      }
       setGpsLaunchError(err instanceof Error ? err.message : String(err));
       setPhase('pre_run');
     }
@@ -1153,6 +1433,8 @@ export function RunScreen({
     coachingSettings.alertCooldownSec,
     coachingSettings.useGapAlerts,
     coachingSettings.keepScreenOn,
+    coachingSettings.paceSmoothingProfile,
+    coachingSettings.paceDisplayRoundingSec,
     isTreadmillMode,
     runMode,
     processRunnerEvents,
@@ -1223,10 +1505,15 @@ export function RunScreen({
     setShowFinishConfirm(false);
     void gpsTrackerRef.current.stop();
     void stopRunKeepAlive();
+    void stopNativeTelemetrySensors();
     void clearActiveRunCheckpoint();
     if (treadmillTimerRef.current) {
       clearInterval(treadmillTimerRef.current);
       treadmillTimerRef.current = null;
+    }
+    if (telemetryPollRef.current) {
+      clearInterval(telemetryPollRef.current);
+      telemetryPollRef.current = null;
     }
     void audioCoach.stop();
     setCompletedDraft(null);
@@ -1350,7 +1637,7 @@ export function RunScreen({
 
     const heroPace = useGapForHero
       ? liveTelemetry.currentGapSecPerKm
-      : liveTelemetry.smoothedPaceSecPerKm;
+      : (liveTelemetry.displayPaceSecPerKm ?? liveTelemetry.smoothedPaceSecPerKm);
 
     const distNumericStr =
       unitSystem === 'imperial'
@@ -1400,40 +1687,78 @@ export function RunScreen({
         : 'Coach: Locked smoothly on pace';
     })();
 
-    const col1Label = showSecondaryStrip
-      ? locale === 'zh-CN'
-        ? '总用时'
-        : 'ELAPSED'
-      : locale === 'zh-CN'
-        ? '总距离'
-        : 'DIST';
-    const col1Value = showSecondaryStrip ? formatDuration(snap.totalElapsedSec) : distNumericStr;
+    const col1Label =
+      telemetryStripMode === 0
+        ? locale === 'zh-CN'
+          ? '总距离'
+          : 'DIST'
+        : telemetryStripMode === 1
+          ? locale === 'zh-CN'
+            ? '总用时'
+            : 'ELAPSED'
+          : locale === 'zh-CN'
+            ? '实时步频'
+            : 'CADENCE';
+    const col1Value =
+      telemetryStripMode === 0
+        ? distNumericStr
+        : telemetryStripMode === 1
+          ? formatDuration(snap.totalElapsedSec)
+          : liveTelemetry.liveCadenceSpm
+            ? `${liveTelemetry.liveCadenceSpm}`
+            : '--';
     const col1Color =
-      showSecondaryStrip && hasElapsedGap ? hud.warn : colors.hudTextPrimary;
+      telemetryStripMode === 1 && hasElapsedGap ? hud.warn : colors.hudTextPrimary;
 
-    const col2Label = showSecondaryStrip
-      ? locale === 'zh-CN'
-        ? '总爬升'
-        : 'ELEV'
-      : locale === 'zh-CN'
-        ? '移动耗时'
-        : 'MOVING';
-    const col2Value = showSecondaryStrip ? elevDisplay : formatDuration(snap.totalMovingSec);
+    const col2Label =
+      telemetryStripMode === 0
+        ? locale === 'zh-CN'
+          ? '移动耗时'
+          : 'MOVING'
+        : telemetryStripMode === 1
+          ? locale === 'zh-CN'
+            ? '总爬升'
+            : 'ELEV'
+          : locale === 'zh-CN'
+            ? '自校准步幅'
+            : 'STRIDE';
+    const col2Value =
+      telemetryStripMode === 0
+        ? formatDuration(snap.totalMovingSec)
+        : telemetryStripMode === 1
+          ? elevDisplay
+          : liveTelemetry.calibratedStrideLengthM
+            ? `${Math.round(liveTelemetry.calibratedStrideLengthM * 100)} cm`
+            : '--';
 
-    const col3Label = showSecondaryStrip
-      ? locale === 'zh-CN'
-        ? '平均配速'
-        : 'AVG'
-      : locale === 'zh-CN'
-        ? '本段配速'
-        : 'LAP';
-    const col3Value = showSecondaryStrip
-      ? overallPaceVal
-        ? formatPace(overallPaceVal, unitSystem, false)
-        : '--:--'
-      : currentLapPaceVal
-        ? formatPace(currentLapPaceVal, unitSystem, false)
-        : '--:--';
+    const col3Label =
+      telemetryStripMode === 0
+        ? locale === 'zh-CN'
+          ? '本段配速'
+          : 'LAP'
+        : telemetryStripMode === 1
+          ? locale === 'zh-CN'
+            ? '平均配速'
+            : 'AVG'
+          : locale === 'zh-CN'
+            ? '定位质量'
+            : 'GNSS';
+    const col3Value =
+      telemetryStripMode === 0
+        ? currentLapPaceVal
+          ? formatPace(currentLapPaceVal, unitSystem, false)
+          : '--:--'
+        : telemetryStripMode === 1
+          ? overallPaceVal
+            ? formatPace(overallPaceVal, unitSystem, false)
+            : '--:--'
+          : liveTelemetry.paceConfidence === 'imu_bridge'
+            ? 'IMU'
+            : liveTelemetry.gpsAccuracyM !== undefined
+              ? liveTelemetry.satellitesUsed
+                ? `${Math.round(liveTelemetry.gpsAccuracyM)}m·${liveTelemetry.satellitesUsed}★`
+                : `${Math.round(liveTelemetry.gpsAccuracyM)}m`
+              : '--';
 
     return (
       <View style={[styles.hudRoot, { backgroundColor: colors.hudBg }]}>
@@ -1447,6 +1772,10 @@ export function RunScreen({
             snapshot={snap}
             runMode={runMode}
             gpsAccuracyM={liveTelemetry.gpsAccuracyM}
+            paceConfidence={liveTelemetry.paceConfidence}
+            velocitySource={liveTelemetry.velocitySource}
+            satellitesUsed={liveTelemetry.satellitesUsed}
+            hasDualBandL5={liveTelemetry.hasDualBandL5}
             isAutoPaused={liveTelemetry.isAutoPaused}
             isManualPaused={isManualPaused}
             unitSystem={unitSystem}
@@ -1477,11 +1806,15 @@ export function RunScreen({
             isPaused={isEffectivelyPaused}
             isAutoPaused={liveTelemetry.isAutoPaused && !isManualPaused}
             isTreadmill={isTreadmillMode}
+            paceConfidence={liveTelemetry.paceConfidence}
+            velocitySource={liveTelemetry.velocitySource}
           />
 
-          {/* ZONE 3: ONE Single Crisp 3-Column Typographic Strip (tap to toggle Elapsed/Elev/Avg) */}
+          {/* ZONE 3: ONE Single Crisp 3-Column Typographic Strip (tap to cycle Primary / Secondary / Pro Kinematics) */}
           <Pressable
-            onPress={() => setShowSecondaryStrip((prev) => !prev)}
+            onPress={() =>
+              setTelemetryStripMode((prev) => (prev === 0 ? 1 : prev === 1 ? 2 : 0))
+            }
             accessibilityRole="button"
             accessibilityLabel={
               locale === 'zh-CN'
@@ -2329,6 +2662,132 @@ export function RunScreen({
             })}
           </View>
 
+          {modeCategory === 'gps' && (
+            <Pressable
+              disabled={preRunGpsLock.state !== 'needs_permission'}
+              onPress={() => {
+                if (preRunGpsLock.state === 'needs_permission') {
+                  void requestGpsPermissions(true).then((p) => {
+                    if (p.foreground) {
+                      setPreRunGpsLock((prev) => ({ ...prev, state: 'searching' }));
+                    }
+                  });
+                }
+              }}
+              style={[
+                styles.gpsWarmupBar,
+                {
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: isZine || isChrono ? 6 : 10,
+                  borderWidth: isZine ? 1.5 : 0,
+                  borderColor: isZine ? colors.border : 'transparent',
+                },
+              ]}
+            >
+              <View style={styles.gpsWarmupLeft}>
+                <Ionicons
+                  name={
+                    preRunGpsLock.state === 'locked'
+                      ? 'checkmark-circle'
+                      : preRunGpsLock.state === 'weak'
+                        ? 'radio-outline'
+                        : preRunGpsLock.state === 'needs_permission'
+                          ? 'location-outline'
+                          : 'locate-outline'
+                  }
+                  size={16}
+                  color={
+                    preRunGpsLock.state === 'locked'
+                      ? colors.success
+                      : preRunGpsLock.state === 'weak'
+                        ? colors.warning
+                        : colors.textSecondary
+                  }
+                />
+                <View style={styles.gpsBarsWrap}>
+                  {([1, 2, 3, 4] as const).map((level) => (
+                    <View
+                      key={level}
+                      style={[
+                        styles.gpsSignalBar,
+                        {
+                          height: 4 + level * 3,
+                          backgroundColor:
+                            preRunGpsLock.signalBars >= level
+                              ? preRunGpsLock.state === 'locked'
+                                ? colors.success
+                                : colors.warning
+                              : colors.border,
+                        },
+                      ]}
+                    />
+                  ))}
+                </View>
+                <Text
+                  style={[
+                    styles.gpsWarmupText,
+                    { color: colors.textPrimary, fontFamily: surface.numericFontFamily },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {preRunGpsLock.state === 'locked'
+                    ? locale === 'zh-CN'
+                      ? `GPS 已锁定 · ${preRunGpsLock.accuracyM}m${
+                          preRunGpsLock.satellitesUsed > 0
+                            ? ` · ${preRunGpsLock.satellitesUsed}星`
+                            : ''
+                        }${preRunGpsLock.hasDualBandL5 ? ' · L5' : ''}`
+                      : `GPS Locked · ${preRunGpsLock.accuracyM}m${
+                          preRunGpsLock.satellitesUsed > 0
+                            ? ` · ${preRunGpsLock.satellitesUsed} sat`
+                            : ''
+                        }${preRunGpsLock.hasDualBandL5 ? ' · L5' : ''}`
+                    : preRunGpsLock.state === 'weak'
+                      ? locale === 'zh-CN'
+                        ? `GPS 信号一般${
+                            preRunGpsLock.accuracyM !== undefined
+                              ? ` · ${preRunGpsLock.accuracyM}m`
+                              : ''
+                          }${
+                            preRunGpsLock.satellitesUsed > 0
+                              ? ` · ${preRunGpsLock.satellitesUsed}星`
+                              : ''
+                          }`
+                        : `GPS Weak${
+                            preRunGpsLock.accuracyM !== undefined
+                              ? ` · ${preRunGpsLock.accuracyM}m`
+                              : ''
+                          }`
+                      : preRunGpsLock.state === 'needs_permission'
+                        ? locale === 'zh-CN'
+                          ? '点击授予定位，开跑前自动热启动搜星'
+                          : 'Tap to grant GPS for pre-run satellite lock'
+                        : locale === 'zh-CN'
+                          ? 'GPS 预热搜星中 · 空旷处锁定更快'
+                          : 'Warming up GPS satellite lock...'}
+                </Text>
+              </View>
+
+              <View
+                style={[
+                  styles.gpsWarmupTag,
+                  {
+                    backgroundColor: colors.surface,
+                    borderRadius: 6,
+                  },
+                ]}
+              >
+                <Text style={[styles.gpsWarmupTagText, { color: colors.textSecondary }]}>
+                  {preRunGpsLock.imuReady
+                    ? 'GPS+IMU'
+                    : locale === 'zh-CN'
+                      ? '2D 滤波'
+                      : '2D KF'}
+                </Text>
+              </View>
+            </Pressable>
+          )}
+
           {modeCategory === 'sim' && (
             <View style={styles.simCourseRow}>
               <Pressable
@@ -2340,7 +2799,7 @@ export function RunScreen({
                       simTrackKind === 'simulated_outdoor'
                         ? colors.accentSoft
                         : colors.surfaceMuted,
-                    borderRadius: isZine || isChrono ? 6 : 9999,
+                    borderRadius: isZine || isChrono ? 6 : 8,
                   },
                 ]}
               >
@@ -2368,7 +2827,7 @@ export function RunScreen({
                       simTrackKind === 'simulated_track'
                         ? colors.accentSoft
                         : colors.surfaceMuted,
-                    borderRadius: isZine || isChrono ? 6 : 9999,
+                    borderRadius: isZine || isChrono ? 6 : 8,
                   },
                 ]}
               >
@@ -3047,6 +3506,51 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 14,
     fontWeight: '600',
+  },
+  gpsWarmupBar: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+  },
+  gpsWarmupLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    minWidth: 0,
+  },
+  gpsBarsWrap: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    gap: 2,
+    height: 16,
+  },
+  gpsSignalBar: {
+    width: 3,
+    borderRadius: 1.5,
+  },
+  gpsWarmupText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  gpsWarmupTag: {
+    height: 24,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gpsWarmupTagText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
+    letterSpacing: 0.3,
   },
   togglesCard: {
     overflow: 'hidden',

@@ -14,6 +14,7 @@ import {
 } from '@openrunner/core';
 import { useApp } from '../store/AppContext';
 import { PrWallSection } from '../components/stats/PrWallSection';
+import { RacePredictionCard } from '../components/stats/RacePredictionCard';
 import { FitnessCurveChart } from '../components/stats/FitnessCurveChart';
 import { ShoeTrackerSection } from '../components/stats/ShoeTrackerSection';
 import { RouteSvg } from '../components/stats/RouteSvg';
@@ -151,7 +152,7 @@ export function StatsScreen({
     [t],
   );
 
-  const headerPillRadius = isZine || isChrono ? 6 : 999;
+  const headerPillRadius = isZine || isChrono ? 6 : 10;
   const mergeBtnRadius = isZine || isChrono ? 6 : 10;
 
   return (
@@ -286,6 +287,9 @@ export function StatsScreen({
           anchorEditorOpen={anchorEditorOpen}
           onToggleAnchorEditor={() => setAnchorEditorOpen((prev) => !prev)}
         />
+
+        {/* 2b. Reality-Calibrated VDOT Detraining & 5K / 10K / HM / FM Finish Forecast */}
+        <RacePredictionCard />
 
         {/* 3. Minimalist CTL / ATL / TSB Card */}
         <FitnessCurveChart />

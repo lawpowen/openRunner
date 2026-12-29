@@ -1,6 +1,7 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Animated, PanResponder, Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { audioCoach } from '../services/audioCoach';
 import type {
   ExpandedWorkout,
   PlannedWorkout,
@@ -64,6 +65,109 @@ export function PlanScreen({
 
   const prevPlanIdRef = useRef<string | null>(activePlan?.id ?? null);
   const prevWeekKeyRef = useRef<string | null>(null);
+  const calendarSwipeX = useRef(new Animated.Value(0)).current;
+  const swipeStateRef = useRef<{
+    weeks: number[];
+    currentWeek: number;
+  }>({ weeks: [], currentWeek: selectedWeekNumber });
+
+  const sortedWeekNumbers = useMemo(
+    () =>
+      activePlan
+        ? activePlan.plan.weeks.map((w) => w.weekNumber).sort((a, b) => a - b)
+        : [],
+    [activePlan],
+  );
+
+  useEffect(() => {
+    swipeStateRef.current = {
+      weeks: sortedWeekNumbers,
+      currentWeek: selectedWeekNumber,
+    };
+  }, [sortedWeekNumbers, selectedWeekNumber]);
+
+  const animateWeekStep = useCallback(
+    (direction: -1 | 1) => {
+      const { weeks, currentWeek } = swipeStateRef.current;
+      const curIdx = weeks.indexOf(currentWeek);
+      if (curIdx === -1) {
+        Animated.spring(calendarSwipeX, {
+          toValue: 0,
+          useNativeDriver: true,
+          bounciness: 6,
+          speed: 22,
+        }).start();
+        return;
+      }
+      const nextIdx = curIdx + direction;
+      if (nextIdx < 0 || nextIdx >= weeks.length) {
+        Animated.spring(calendarSwipeX, {
+          toValue: 0,
+          useNativeDriver: true,
+          bounciness: 6,
+          speed: 22,
+        }).start();
+        return;
+      }
+      const targetWeek = weeks[nextIdx]!;
+      void audioCoach.triggerHaptic('light');
+      Animated.timing(calendarSwipeX, {
+        toValue: direction > 0 ? -44 : 44,
+        duration: 90,
+        useNativeDriver: true,
+      }).start(() => {
+        setSelectedWeekNumber(targetWeek);
+        calendarSwipeX.setValue(direction > 0 ? 44 : -44);
+        Animated.spring(calendarSwipeX, {
+          toValue: 0,
+          useNativeDriver: true,
+          bounciness: 4,
+          speed: 24,
+        }).start();
+      });
+    },
+    [calendarSwipeX],
+  );
+
+  const calendarPanResponder = useMemo(
+    () =>
+      PanResponder.create({
+        onStartShouldSetPanResponder: () => false,
+        onMoveShouldSetPanResponder: (_evt, gs) =>
+          Math.abs(gs.dx) > 12 && Math.abs(gs.dx) > Math.abs(gs.dy) * 1.35,
+        onPanResponderMove: (_evt, gs) => {
+          const { weeks, currentWeek } = swipeStateRef.current;
+          const idx = weeks.indexOf(currentWeek);
+          const atStart = idx <= 0 && gs.dx > 0;
+          const atEnd = idx >= weeks.length - 1 && gs.dx < 0;
+          const damp = atStart || atEnd ? 0.25 : 0.65;
+          calendarSwipeX.setValue(Math.max(-64, Math.min(64, gs.dx * damp)));
+        },
+        onPanResponderRelease: (_evt, gs) => {
+          if (gs.dx <= -36 || gs.vx <= -0.45) {
+            animateWeekStep(1);
+          } else if (gs.dx >= 36 || gs.vx >= 0.45) {
+            animateWeekStep(-1);
+          } else {
+            Animated.spring(calendarSwipeX, {
+              toValue: 0,
+              useNativeDriver: true,
+              bounciness: 6,
+              speed: 22,
+            }).start();
+          }
+        },
+        onPanResponderTerminate: () => {
+          Animated.spring(calendarSwipeX, {
+            toValue: 0,
+            useNativeDriver: true,
+            bounciness: 6,
+            speed: 22,
+          }).start();
+        },
+      }),
+    [animateWeekStep, calendarSwipeX],
+  );
 
   // Sync selected week whenever activePlan switches (e.g. after importing or switching plans)
   useEffect(() => {
@@ -274,7 +378,7 @@ export function PlanScreen({
               styles.jsonPill,
               {
                 backgroundColor: colors.surfaceMuted,
-                borderRadius: isZine || isChrono ? 6 : 999,
+                borderRadius: isZine || isChrono ? 6 : 10,
                 borderWidth: isZine ? 1.5 : 0,
                 borderColor: '#0D0D0D',
                 opacity: pressed ? 0.78 : 1,
@@ -449,8 +553,14 @@ export function PlanScreen({
               />
             )}
 
-            {/* 4. 7-Day Horizontal Calendar Strip */}
-            <View style={styles.calendarStrip}>
+            {/* 4. 7-Day Horizontal Calendar Strip (Swipe Left/Right to switch weeks smoothly) */}
+            <Animated.View
+              {...calendarPanResponder.panHandlers}
+              style={[
+                styles.calendarStrip,
+                { transform: [{ translateX: calendarSwipeX }] },
+              ]}
+            >
               {weekDays.map((day) => {
                 const active = selectedDayOfWeek === day.dayOfWeek;
                 const w = day.workout;
@@ -475,7 +585,7 @@ export function PlanScreen({
                     style={[
                       styles.calendarDayCell,
                       {
-                        borderRadius: isZine || isChrono ? 6 : 12,
+                        borderRadius: isZine || isChrono ? 6 : 10,
                         backgroundColor: active ? colors.accent : 'transparent',
                         borderWidth: active && isZine ? 1.5 : 0,
                         borderColor: '#0D0D0D',
@@ -509,7 +619,7 @@ export function PlanScreen({
                   </Pressable>
                 );
               })}
-            </View>
+            </Animated.View>
 
             {/* Quiet notice if tapped day has no scheduled workout object */}
             {selectedDayHasNoWorkout && (
