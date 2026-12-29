@@ -88,8 +88,8 @@ export function StepProgressPanel({
     runMode === 'gps_live'
       ? isImuBridge
         ? locale === 'zh-CN'
-          ? 'IMU 惯导'
-          : 'IMU'
+          ? '步频估算'
+          : 'CADENCE'
         : gpsAccuracyM !== undefined
           ? `${hasDualBandL5 ? 'L5' : 'GPS'} ${Math.round(gpsAccuracyM)}m`
           : locale === 'zh-CN'

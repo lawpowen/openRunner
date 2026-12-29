@@ -610,22 +610,19 @@ export function estimateRealisticFitnessAndRaces(
     FM: buildPred('FM', predFmSec, danielsFm, 0.045, readinessFm, readinessFm === 'ready' ? 88 : 83),
   };
 
-  // Human-readable bilingual physiological summary
+  // Human-readable bilingual plain-runner summary (no internal model names)
   const maintenanceScorePct = Math.round(training.maintenanceScore * 100);
   let summaryEn: string;
   let summaryZh: string;
   if (actualDecayPct >= 2.0) {
-    summaryZh = `因 PR 距今 ${governingPrAgeDays ?? 0} 天且近 6 周训练保持度 ${maintenanceScorePct}%（周均 ${training.weeklyKm42d} km），按 Coyle/Mujika 停训衰减模型现实 VDOT 下调 ${actualDecayPct.toFixed(1)}%（${peakVdotRounded.toFixed(1)} → ${effectiveVdot.toFixed(1)}）。`;
-    summaryEn = `PR is ${governingPrAgeDays ?? 0}d old with ${maintenanceScorePct}% training maintenance (${training.weeklyKm42d} km/wk); realistic VDOT adjusted -${actualDecayPct.toFixed(1)}% (${peakVdotRounded.toFixed(1)} -> ${effectiveVdot.toFixed(1)}).`;
+    summaryZh = `PR 距今 ${governingPrAgeDays ?? 0} 天，近 6 周均量 ${training.weeklyKm42d} km`;
+    summaryEn = `PR ${governingPrAgeDays ?? 0}d ago · ${training.weeklyKm42d} km/wk (6w)`;
   } else if (training.daysSinceLastRun === null) {
-    summaryZh = `暂无近期跑步记录，当前基于基准 VDOT ${effectiveVdot.toFixed(1)} 与常规跑量保守预估；导入或记录实跑后将自动按周跑量与停训曲线精准校准。`;
-    summaryEn = `No recent runs logged yet; conservative forecast from baseline VDOT ${effectiveVdot.toFixed(1)}. Log or import runs to unlock mileage & detraining calibration.`;
-  } else if (training.weeklyKm42d < 35) {
-    summaryZh = `当前跑力保持良好（VDOT ${effectiveVdot.toFixed(1)}，保持度 ${maintenanceScorePct}%）；近 6 周周跑量 ${training.weeklyKm42d} km（最长单次 ${training.longestRunKm42d} km），半马/全马已按 Vickers 跑量模型做现实折减。`;
-    summaryEn = `Fitness well maintained (VDOT ${effectiveVdot.toFixed(1)}, ${maintenanceScorePct}%); HM/FM predictions calibrated for ${training.weeklyKm42d} km/wk volume & ${training.longestRunKm42d} km long run.`;
+    summaryZh = `记录或导入跑步后自动校准`;
+    summaryEn = `Auto-calibrates once runs are logged`;
   } else {
-    summaryZh = `近期训练连贯（周均 ${training.weeklyKm42d} km · 最长 ${training.longestRunKm42d} km · 耐力指数 k=${enduranceExponent.toFixed(3)}），当前 VDOT ${effectiveVdot.toFixed(1)} 处于高置信度状态。`;
-    summaryEn = `Consistent training (${training.weeklyKm42d} km/wk, ${training.longestRunKm42d} km long run, durability k=${enduranceExponent.toFixed(3)}); current VDOT ${effectiveVdot.toFixed(1)} is well-calibrated.`;
+    summaryZh = `近 6 周均量 ${training.weeklyKm42d} km · 最长 ${training.longestRunKm42d} km`;
+    summaryEn = `${training.weeklyKm42d} km/wk · Longest ${training.longestRunKm42d} km`;
   }
 
   return {

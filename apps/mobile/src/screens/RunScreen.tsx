@@ -2594,8 +2594,8 @@ export function RunScreen({
             </View>
             <Text style={[styles.freeRunSub, { color: colors.textSecondary }]}>
               {locale === 'zh-CN'
-                ? '实时卡尔曼配速平滑、GAP 坡度等强配速、自动分段播报与严格 PR 识别。'
-                : 'Kalman-smoothed pace, live GAP, automatic split cues & strict elapsed-time PR detection.'}
+                ? '实时配速、坡度等强配速、分段播报与 PR 识别。'
+                : 'Live pace, GAP, split cues & PR detection.'}
             </Text>
           </View>
         )}
@@ -2765,24 +2765,6 @@ export function RunScreen({
                         : locale === 'zh-CN'
                           ? 'GPS 预热搜星中 · 空旷处锁定更快'
                           : 'Warming up GPS satellite lock...'}
-                </Text>
-              </View>
-
-              <View
-                style={[
-                  styles.gpsWarmupTag,
-                  {
-                    backgroundColor: colors.surface,
-                    borderRadius: 6,
-                  },
-                ]}
-              >
-                <Text style={[styles.gpsWarmupTagText, { color: colors.textSecondary }]}>
-                  {preRunGpsLock.imuReady
-                    ? 'GPS+IMU'
-                    : locale === 'zh-CN'
-                      ? '2D 滤波'
-                      : '2D KF'}
                 </Text>
               </View>
             </Pressable>

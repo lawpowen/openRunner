@@ -200,8 +200,8 @@ export function PaceZoneGauge({
   const fusionBridgeTag =
     !isTreadmill && paceConfidence === 'imu_bridge'
       ? locale === 'zh-CN'
-        ? ' · IMU 惯导补全'
-        : ' · IMU BRIDGE'
+        ? ' · 步频估算'
+        : ' · CADENCE'
       : '';
 
   const subtitleText =

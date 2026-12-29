@@ -24,7 +24,6 @@ export function RacePredictionCard(): React.ReactElement {
   const tagRadius = isZine || isChrono ? 4 : 6;
   const btnRadius = isZine || isChrono ? 6 : 10;
 
-  const [detailsOpen, setDetailsOpen] = useState(false);
   const [syncSaved, setSyncSaved] = useState(false);
 
   const forecast = useMemo(
@@ -119,22 +118,6 @@ export function RacePredictionCard(): React.ReactElement {
         <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
           {isZh ? '现实跑力与完赛预估' : 'REALISTIC FITNESS & RACE FORECAST'}
         </Text>
-        <Pressable
-          onPress={() => setDetailsOpen((v) => !v)}
-          hitSlop={8}
-          accessibilityRole="button"
-          style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
-        >
-          <Text style={[styles.detailsToggle, { color: colors.accent }]}>
-            {detailsOpen
-              ? isZh
-                ? '收起依据 ▴'
-                : 'Hide Model ▴'
-              : isZh
-                ? '算法依据 ▾'
-                : 'Model Info ▾'}
-          </Text>
-        </Pressable>
       </View>
 
       {/* 2. Asymmetric Hero: Effective Realistic VDOT vs Peak PR + Maintenance Status */}
@@ -195,23 +178,24 @@ export function RacePredictionCard(): React.ReactElement {
             </Text>
           </Text>
           <Text style={[styles.metaStatLine, { color: colors.textSecondary }]}>
-            {isZh ? '耐力系数' : 'Decay k'}{' '}
+            {isZh ? '最长单次' : 'Longest'}{' '}
             <Text
               style={[
                 styles.metaStatNum,
                 { color: colors.textPrimary, fontFamily: typography.mono.fontFamily },
               ]}
             >
-              {forecast.enduranceExponent.toFixed(3)}
+              {forecast.longestRunKm42d.toFixed(0)} km
             </Text>
           </Text>
         </View>
       </View>
 
-      {/* 3. Concise Reality Explanation */}
-      <Text style={[styles.summaryCopy, { color: colors.textSecondary }]}>
-        {forecast.summary[locale]}
-      </Text>
+      {hasNoRuns && (
+        <Text style={[styles.summaryCopy, { color: colors.textMuted }]}>
+          {forecast.summary[locale]}
+        </Text>
+      )}
 
       {/* 4. Hairline-Divided 5K / 10K / HM / FM Forecast Table (Zero Nested Borders!) */}
       <View style={[styles.tableWrap, { borderTopColor: dividerColor }]}>
@@ -321,45 +305,6 @@ export function RacePredictionCard(): React.ReactElement {
           </Text>
         </Pressable>
       )}
-
-      {/* 6. Collapsible Scientific Provenance Drawer */}
-      {detailsOpen && (
-        <View
-          style={[
-            styles.modelDrawer,
-            {
-              backgroundColor: colors.surfaceMuted,
-              borderRadius: isZine || isChrono ? 6 : 12,
-            },
-          ]}
-        >
-          <Text style={[styles.modelTitle, { color: colors.textPrimary }]}>
-            {isZh ? '模型依据（同行评审运动生理论文）' : 'Peer-Reviewed Physiology Basis'}
-          </Text>
-          <Text style={[styles.modelBody, { color: colors.textSecondary }]}>
-            {isZh
-              ? '• 停训衰减：Coyle (1984, J Appl Physiol) + Mujika & Padilla (2000, Sports Med) + Zheng (2022 Meta分析) 双室指数模型（21天无练约降 6–7%，56–84天趋稳于 14–16%）；近期保持频率与强度可大幅阻断衰减。\n• 全马/半马现实折减：Vickers & Vertosick (2016, BMC Sports Sci, n=2,303) 周跑量回归方程 + Emig & Peltonen (2020, Nature Commun, n=14,000+) 个人耐力衰减指数 k。'
-              : '• Detraining decay: Coyle (1984) + Mujika & Padilla (2000) + Zheng (2022) two-compartment exponential curve (~6-7% loss at 21d idle, plateau ~14-16% at 56-84d), buffered by logged frequency & intensity.\n• HM/FM realism: Vickers & Vertosick (2016, n=2,303) weekly-mileage regression + Emig & Peltonen (2020, Nature Commun, n=14,000+) individual durability exponent k.'}
-          </Text>
-          {forecast.prAssessments.length > 0 && (
-            <View style={[styles.prAuditWrap, { borderTopColor: dividerColor }]}>
-              {forecast.prAssessments.map((item) => (
-                <Text
-                  key={item.category}
-                  style={[
-                    styles.prAuditRow,
-                    { color: colors.textMuted, fontFamily: typography.mono.fontFamily },
-                  ]}
-                >
-                  {item.category}: VDOT {item.rawVdot.toFixed(1)} → {item.decayedVdot.toFixed(1)} (
-                  {isZh ? `${item.ageDays}天前` : `${item.ageDays}d ago`}
-                  {item.decayPct > 0 ? `, -${item.decayPct.toFixed(1)}%` : ''})
-                </Text>
-              ))}
-            </View>
-          )}
-        </View>
-      )}
     </View>
   );
 }
@@ -381,11 +326,6 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     letterSpacing: 0.7,
     textTransform: 'uppercase',
-  },
-  detailsToggle: {
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: '600',
   },
   heroRow: {
     flexDirection: 'row',
@@ -522,29 +462,5 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 16,
     fontWeight: '700',
-  },
-  modelDrawer: {
-    padding: 12,
-    gap: 8,
-  },
-  modelTitle: {
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: '700',
-  },
-  modelBody: {
-    fontSize: 11,
-    lineHeight: 17,
-    fontWeight: '400',
-  },
-  prAuditWrap: {
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 8,
-    gap: 4,
-  },
-  prAuditRow: {
-    fontSize: 11,
-    lineHeight: 15,
-    fontVariant: ['tabular-nums'],
   },
 });

@@ -680,7 +680,7 @@ export function SettingsScreen(): React.ReactElement {
               ]}
             >
               <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
-                {isZh ? '实时配速引擎 (GPS+IMU)' : 'Live Pace Engine'}
+                {isZh ? '实时配速平滑' : 'Live Pace Smoothing'}
               </Text>
               <Text
                 numberOfLines={1}
@@ -726,7 +726,7 @@ export function SettingsScreen(): React.ReactElement {
               >
                 <View style={{ gap: 8 }}>
                   <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
-                    {isZh ? '滤波响应风格（多普勒 + 2D卡尔曼 + 步频惯导）' : 'Sensor Fusion Responsiveness'}
+                    {isZh ? '响应速度' : 'Responsiveness'}
                   </Text>
                   <View
                     style={{
@@ -776,7 +776,7 @@ export function SettingsScreen(): React.ReactElement {
 
                 <View style={{ gap: 8 }}>
                   <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
-                    {isZh ? '主屏配速稳显步进（运动手表防跳字）' : 'Hero Pace Display Rounding'}
+                    {isZh ? '显示步进' : 'Display Step'}
                   </Text>
                   <View
                     style={{
@@ -790,7 +790,7 @@ export function SettingsScreen(): React.ReactElement {
                     {(
                       [
                         { step: 1 as const, label: isZh ? '1 秒精确' : '1s Exact' },
-                        { step: 5 as const, label: isZh ? '5 秒稳显（手表同款）' : '5s Watch Mode' },
+                        { step: 5 as const, label: isZh ? '5 秒步进' : '5s Step' },
                       ] as const
                     ).map((opt) => {
                       const active = (coachingSettings.paceDisplayRoundingSec ?? 1) === opt.step;
@@ -821,11 +821,6 @@ export function SettingsScreen(): React.ReactElement {
                       );
                     })}
                   </View>
-                  <Text style={{ fontSize: 11, lineHeight: 16, color: colors.textMuted }}>
-                    {isZh
-                      ? '手机端自动融合 GNSS 硬件多普勒、2D 轨迹卡尔曼与硬件步频 IMU，自动校准个人步幅并在高架桥/隧道中平滑惯导补全。'
-                      : 'Fuses GNSS hardware Doppler, 2D trajectory Kalman & phone IMU cadence with self-calibrating stride dead-reckoning through bridges and tunnels.'}
-                  </Text>
                 </View>
               </View>
             ) : null}
