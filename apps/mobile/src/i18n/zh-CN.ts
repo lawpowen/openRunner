@@ -201,7 +201,7 @@ export const zhCN: TranslationDict = {
   'run.summaryTitle': '训练完成',
   'run.saveActivity': '保存跑步记录',
   'run.splits': '分段与计圈',
-  'run.rateEffort': '主观疲劳度 (RPE 1–10)',
+  'run.rateEffort': '体感强度 RPE',
   'run.notesPlaceholder': '记录今天的呼吸、腿部状态或天气情况...',
   'run.latestVoiceCue': '教练播报',
 

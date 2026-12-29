@@ -30,6 +30,7 @@ import {
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
+import { InfoTipButton } from '../common/InfoTipButton';
 import type { ThemeColors } from '../../theme/tokens';
 import type { RunExecutionMode } from './StepProgressPanel';
 
@@ -717,9 +718,32 @@ export function PostRunSummaryModal({
           {/* EDITABLE RPE 1-10 PILL SELECTOR */}
           <View style={[surface.cardStyle, styles.cardBody, { padding: spacing.md }]}>
             <View style={styles.rpeHeader}>
-              <Text style={[typography.h3, { color: colors.textPrimary }]}>
-                {t('run.rateEffort')}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                <Text style={[typography.h3, { color: colors.textPrimary }]}>
+                  {t('run.rateEffort')}
+                </Text>
+                <InfoTipButton
+                  title={locale === 'zh-CN' ? '体感强度 RPE 参考' : 'RPE 1–10 Guide'}
+                  accessibilityLabel={locale === 'zh-CN' ? 'RPE 参考说明' : 'RPE guide'}
+                  items={
+                    locale === 'zh-CN'
+                      ? [
+                          '1–2 极轻松：极慢恢复跑，呼吸毫无负担',
+                          '3–4 轻松有氧：可以完整聊天，对应轻松跑 / LSD',
+                          '5–6 中等稳态：只能说短句，接近马拉松配速',
+                          '7–8 较吃力：呼吸急促但可控，对应阈值 / 节奏跑',
+                          '9–10 极限强度：高强度间歇或比赛全力冲刺',
+                        ]
+                      : [
+                          '1–2 Very Easy: Recovery jog, effortless breathing',
+                          '3–4 Easy Aerobic: Full-sentence conversation (Easy / LSD)',
+                          '5–6 Moderate: Short phrases only (Steady / Marathon pace)',
+                          '7–8 Hard: Controlled discomfort (Threshold / Tempo)',
+                          '9–10 Max Effort: Hard intervals or all-out race finish',
+                        ]
+                  }
+                />
+              </View>
               <Text style={[typography.captionStrong, { color: activeRpeColor }]}>
                 RPE {rpe}/10
               </Text>

@@ -68,6 +68,9 @@ export function PlanScreen({
 
   const prevPlanIdRef = useRef<string | null>(activePlan?.id ?? null);
   const prevWeekKeyRef = useRef<string | null>(null);
+  const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
+  const workoutsListYRef = useRef<number>(0);
+  const workoutCardYRef = useRef<Record<string, number>>({});
   const calendarSwipeX = useRef(new Animated.Value(0)).current;
   const swipeStateRef = useRef<{
     weeks: number[];
@@ -233,7 +236,7 @@ export function PlanScreen({
     setExpandedWorkoutId(defaultWorkout?.id ?? null);
   }, [activePlan, selectedWeek, weekDays, todayIso]);
 
-  // Expanded workouts for the selected week
+  // Expanded workouts for the selected week — strictly chronological (Mon → Sun)
   const expandedWorkouts = useMemo<
     Array<{ workout: PlannedWorkout; expanded: ExpandedWorkout }>
   >(() => {
@@ -244,15 +247,6 @@ export function PlanScreen({
       expanded: expandWorkout(workout, paceZones),
     }));
   }, [selectedWeek, paceZones]);
-
-  // Pin selected day's workout FIRST so Today's (or tapped day's) workout is always immediately above the fold
-  const orderedWorkouts = useMemo(() => {
-    if (expandedWorkouts.length === 0) return [];
-    const selected = expandedWorkouts.filter((w) => w.workout.dayOfWeek === selectedDayOfWeek);
-    const upcoming = expandedWorkouts.filter((w) => w.workout.dayOfWeek > selectedDayOfWeek);
-    const earlier = expandedWorkouts.filter((w) => w.workout.dayOfWeek < selectedDayOfWeek);
-    return [...selected, ...upcoming, ...earlier];
-  }, [expandedWorkouts, selectedDayOfWeek]);
 
   // Live scheduled distance & TSS sums reflecting active A/B variant choices
   const scheduledExpandedTotals = useMemo(() => {
@@ -321,6 +315,15 @@ export function PlanScreen({
     setSelectedDayOfWeek(dayOfWeek);
     if (workout) {
       setExpandedWorkoutId(workout.id);
+      setTimeout(() => {
+        const cardY = workoutCardYRef.current[workout.id];
+        if (cardY !== undefined) {
+          scrollViewRef.current?.scrollTo({
+            y: Math.max(0, workoutsListYRef.current + cardY - 12),
+            animated: true,
+          });
+        }
+      }, 60);
     } else {
       setExpandedWorkoutId(null);
     }
@@ -338,6 +341,7 @@ export function PlanScreen({
   return (
     <View style={[styles.root, { backgroundColor: colors.bg }]}>
       <ScrollView
+        ref={scrollViewRef}
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
@@ -626,29 +630,40 @@ export function PlanScreen({
               </View>
             )}
 
-            {/* 5. Clean Inline-Expandable Workout Cards */}
-            <View style={styles.workoutsList}>
-              {orderedWorkouts.map(({ workout, expanded }) => (
-                <WorkoutCard
+            {/* 5. Clean Inline-Expandable Workout Cards (strictly Mon → Sun order) */}
+            <View
+              style={styles.workoutsList}
+              onLayout={(e) => {
+                workoutsListYRef.current = e.nativeEvent.layout.y;
+              }}
+            >
+              {expandedWorkouts.map(({ workout, expanded }) => (
+                <View
                   key={workout.id}
-                  workout={workout}
-                  expanded={expanded}
-                  paceZones={paceZones}
-                  linkedActivity={findLinkedActivity(workout)}
-                  isToday={workout.date === todayIso}
-                  isExpanded={expandedWorkoutId === workout.id}
-                  onToggleExpand={() =>
-                    setExpandedWorkoutId((prev) =>
-                      prev === workout.id ? null : workout.id,
-                    )
-                  }
-                  onOpenDetails={() => setDetailWorkoutId(workout.id)}
-                  onOpenLogModal={() => setLogWorkoutId(workout.id)}
-                  onStartWorkout={() => onStartWorkout(workout)}
-                  onToggleVariant={(choice) => handleToggleVariant(workout.id, choice)}
-                  onUpdateStatus={(status) => handleUpdateStatus(workout.id, status)}
-                  onShareActivity={(act) => setShareActivity(act)}
-                />
+                  onLayout={(e) => {
+                    workoutCardYRef.current[workout.id] = e.nativeEvent.layout.y;
+                  }}
+                >
+                  <WorkoutCard
+                    workout={workout}
+                    expanded={expanded}
+                    paceZones={paceZones}
+                    linkedActivity={findLinkedActivity(workout)}
+                    isToday={workout.date === todayIso}
+                    isExpanded={expandedWorkoutId === workout.id}
+                    onToggleExpand={() =>
+                      setExpandedWorkoutId((prev) =>
+                        prev === workout.id ? null : workout.id,
+                      )
+                    }
+                    onOpenDetails={() => setDetailWorkoutId(workout.id)}
+                    onOpenLogModal={() => setLogWorkoutId(workout.id)}
+                    onStartWorkout={() => onStartWorkout(workout)}
+                    onToggleVariant={(choice) => handleToggleVariant(workout.id, choice)}
+                    onUpdateStatus={(status) => handleUpdateStatus(workout.id, status)}
+                    onShareActivity={(act) => setShareActivity(act)}
+                  />
+                </View>
               ))}
             </View>
           </>

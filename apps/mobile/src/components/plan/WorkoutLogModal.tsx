@@ -823,9 +823,51 @@ export function WorkoutLogModal({
 
                 {/* Optional RPE */}
                 <View style={styles.fieldGroup}>
-                  <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
-                    {isZh ? '体感强度 RPE（选填 1–10）' : 'Perceived Effort RPE (optional 1–10)'}
-                  </Text>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      alignItems: 'center',
+                      justifyContent: 'space-between',
+                    }}
+                  >
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                      <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+                        {isZh ? '体感强度 RPE' : 'Perceived Effort RPE'}
+                      </Text>
+                      <InfoTipButton
+                        title={isZh ? '体感强度 RPE 参考' : 'RPE 1–10 Guide'}
+                        accessibilityLabel={isZh ? 'RPE 参考说明' : 'RPE guide'}
+                        items={
+                          isZh
+                            ? [
+                                '1–2 极轻松：极慢恢复跑，呼吸毫无负担',
+                                '3–4 轻松有氧：可以完整聊天，对应轻松跑 / LSD',
+                                '5–6 中等稳态：只能说短句，接近马拉松配速',
+                                '7–8 较吃力：呼吸急促但可控，对应阈值 / 节奏跑',
+                                '9–10 极限强度：高强度间歇或比赛全力冲刺',
+                              ]
+                            : [
+                                '1–2 Very Easy: Recovery jog, effortless breathing',
+                                '3–4 Easy Aerobic: Full-sentence conversation (Easy / LSD)',
+                                '5–6 Moderate: Short phrases only (Steady / Marathon pace)',
+                                '7–8 Hard: Controlled discomfort (Threshold / Tempo)',
+                                '9–10 Max Effort: Hard intervals or all-out race finish',
+                              ]
+                        }
+                      />
+                    </View>
+                    <Text
+                      style={[
+                        styles.fieldLabel,
+                        {
+                          color: rpe !== undefined ? colors.accent : colors.textMuted,
+                          fontVariant: ['tabular-nums'],
+                        },
+                      ]}
+                    >
+                      {rpe !== undefined ? `RPE ${rpe}/10` : isZh ? '选填' : 'Optional'}
+                    </Text>
+                  </View>
                   <View style={styles.rpeRow}>
                     {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => {
                       const active = rpe === n;
