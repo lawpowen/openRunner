@@ -115,6 +115,10 @@ export function WorkoutCard({
     } else if (surfaceLabel) {
       parts.push(surfaceLabel);
     }
+    const shoeLabel = activeVariantObj.recommendedShoe ?? workout.recommendedShoe;
+    if (shoeLabel) {
+      parts.push(shoeLabel);
+    }
     return parts.join(' · ') || activeVariantObj.summary || '';
   })();
 

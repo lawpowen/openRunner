@@ -163,6 +163,7 @@ export function PostRunSummaryModal({
   }, [draft, activeShoes, unitSystem, profile.fitnessVdot]);
 
   const isTreadmill = draft?.mode === 'treadmill';
+  const isSimulated = draft?.mode === 'sim_hills' || draft?.mode === 'sim_track';
 
   const effectiveDistanceMeters = useMemo(() => {
     if (!draft) return 0;
@@ -218,8 +219,8 @@ export function PostRunSummaryModal({
       const activityId = `act-${Date.now()}`;
       const record: ActivityRecord = {
         id: activityId,
-        plannedWorkoutId: draft.linkedWorkout?.id,
-        shoeId: selectedShoeId,
+        plannedWorkoutId: isSimulated ? undefined : draft.linkedWorkout?.id,
+        shoeId: isSimulated ? undefined : selectedShoeId,
         source: isTreadmill ? 'treadmill' : 'phone_gps',
         title: title.trim() || draft.defaultTitle,
         startedAt: draft.startedAt,
@@ -240,7 +241,7 @@ export function PostRunSummaryModal({
 
       const saved = await saveActivity(record);
 
-      if (draft.linkedPlanId && draft.linkedWorkout) {
+      if (!isSimulated && draft.linkedPlanId && draft.linkedWorkout) {
         await updateWorkoutStatus(
           draft.linkedPlanId,
           draft.linkedWorkout.id,
@@ -249,7 +250,7 @@ export function PostRunSummaryModal({
         );
       }
 
-      if (!isTreadmill && draft.prEvaluation.newPrs.length > 0) {
+      if (!isTreadmill && !isSimulated && draft.prEvaluation.newPrs.length > 0) {
         for (const candidate of draft.prEvaluation.newPrs) {
           const newPr: PersonalRecord = {
             id: `pr-${candidate.distanceCategory.toLowerCase()}-${Date.now()}-${Math.floor(Math.random() * 1000)}`,
@@ -372,6 +373,28 @@ export function PostRunSummaryModal({
           contentContainerStyle={[styles.scrollContent, { padding: spacing.lg, gap: spacing.lg }]}
           showsVerticalScrollIndicator={false}
         >
+          {isSimulated && (
+            <View
+              style={[
+                surface.subtleWellStyle,
+                {
+                  paddingHorizontal: spacing.md,
+                  paddingVertical: spacing.sm,
+                  flexDirection: 'row',
+                  alignItems: 'center',
+                  gap: spacing.sm,
+                },
+              ]}
+            >
+              <Ionicons name="shield-checkmark-outline" size={16} color={colors.amber} />
+              <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
+                {locale === 'zh-CN'
+                  ? '模拟测试模式：保存后不计入真实 PR 墙、跑鞋里程或计划完课状态。'
+                  : 'Simulator test run: excluded from official PR Wall, shoe mileage, and plan completion.'}
+              </Text>
+            </View>
+          )}
+
           {/* PR CELEBRATION CARD (Zero Rainbow Borders) */}
           {newPrs.length > 0 && (
             <View style={[surface.cardStyle, styles.cardBody, { padding: spacing.lg }]}>

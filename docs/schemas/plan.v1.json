@@ -46,6 +46,25 @@
         }
       }
     },
+    "shoes": {
+      "type": "array",
+      "description": "Optional shoe rotation roster with current mileage & workout-type defaults (missing shoes auto-created on import)",
+      "items": {
+        "type": "object",
+        "required": ["name"],
+        "additionalProperties": false,
+        "properties": {
+          "name": { "type": "string", "minLength": 1, "maxLength": 100 },
+          "brand": { "type": "string", "maxLength": 60 },
+          "initialDistanceMeters": { "type": "number", "minimum": 0 },
+          "maxDistanceMeters": { "type": "number", "minimum": 1000 },
+          "defaultForTypes": {
+            "type": "array",
+            "items": { "$ref": "#/$defs/WorkoutType" }
+          }
+        }
+      }
+    },
     "phases": {
       "type": "array",
       "minItems": 1,
@@ -135,6 +154,7 @@
         },
         "type": { "$ref": "#/$defs/WorkoutType" },
         "estimatedTss": { "type": "number", "minimum": 0 },
+        "recommendedShoe": { "type": "string", "minLength": 1, "maxLength": 100 },
         "primary": { "$ref": "#/$defs/WorkoutVariant" },
         "alternative": {
           "$ref": "#/$defs/WorkoutVariant",
@@ -170,6 +190,7 @@
         },
         "estimatedDistanceMeters": { "type": "number", "minimum": 0 },
         "estimatedDurationSec": { "type": "integer", "minimum": 0 },
+        "recommendedShoe": { "type": "string", "minLength": 1, "maxLength": 100 },
         "steps": {
           "type": "array",
           "items": {

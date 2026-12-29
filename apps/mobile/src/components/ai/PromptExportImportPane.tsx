@@ -13,6 +13,8 @@ import {
   buildAutoRepairPrompt,
   buildConversationalPatchPrompt,
   buildExternalCopyPastePrompt,
+  buildExtractPlanFromTablePrompt,
+  extractPlanShoeSpecs,
   formatDistance,
   parseAndRepairPatchJson,
   parseAndRepairPlanJson,
@@ -88,6 +90,10 @@ function buildSampleFencedPlanJson(): string {
     '    "referenceVdot": 49.5,',
     '    "tags": ["external-import", "10k"]',
     '  },',
+    '  "shoes": [',
+    '    { "name": "ASICS Novablast 4", "brand": "ASICS", "initialDistanceKm": 280, "maxDistanceKm": 650, "defaultForTypes": ["easy", "long"] },',
+    '    { "name": "Saucony Endorphin Pro 4", "brand": "Saucony", "initialDistanceKm": 45, "maxDistanceKm": 450, "defaultForTypes": ["threshold", "interval", "race"] }',
+    '  ],',
     '  "phases": [',
     '    { "id": "p1", "name": "Threshold Build", "type": "build", "startWeek": 1, "endWeek": 1 },',
     '    { "id": "p2", "name": "Race Week", "type": "taper", "startWeek": 2, "endWeek": 2 }',
@@ -105,6 +111,7 @@ function buildSampleFencedPlanJson(): string {
     '          "dayOfWeek": 2,',
     '          "type": "threshold",',
     '          "estimatedTss": 72,',
+    '          "recommendedShoe": "Saucony Endorphin Pro 4",',
     '          "primary": {',
     '            "title": "4 × 2000m @ Race Pace",',
     '            "surface": "road",',
@@ -197,6 +204,7 @@ export function PromptExportImportPane({
     prs,
     activities,
     dailyFitness,
+    shoes,
     activePlan,
     savePlan,
     theme,
@@ -219,6 +227,7 @@ export function PromptExportImportPane({
   const [targetTimeStr, setTargetTimeStr] = useState('1:34:00');
   const [daysPerWeek, setDaysPerWeek] = useState<number>(5);
   const [notes, setNotes] = useState('Tuesday track intervals, Sunday long run, treadmill Plan B');
+  const [promptMode, setPromptMode] = useState<'generate' | 'extract'>('extract');
   const [showGoalEditor, setShowGoalEditor] = useState(false);
   const [showFullPrompt, setShowFullPrompt] = useState(false);
   const [copiedBanner, setCopiedBanner] = useState<string | null>(null);
@@ -235,8 +244,9 @@ export function PromptExportImportPane({
         prs,
         activities,
         dailyFitness,
+        shoes,
       }),
-    [profile, prs, activities, dailyFitness],
+    [profile, prs, activities, dailyFitness, shoes],
   );
 
   const selectedDistance =
@@ -258,16 +268,22 @@ export function PromptExportImportPane({
   );
 
   const generatedPrompt = useMemo(
-    () => buildExternalCopyPastePrompt(athleteContext, goalInput),
-    [athleteContext, goalInput],
+    () =>
+      promptMode === 'extract'
+        ? buildExtractPlanFromTablePrompt(athleteContext)
+        : buildExternalCopyPastePrompt(athleteContext, goalInput),
+    [promptMode, athleteContext, goalInput],
   );
 
   const latestFit = athleteContext.latestFitness;
-  const compactPromptSnippet = `System: Elite running coach. VDOT=${profile.fitnessVdot.toFixed(1)}${
-    latestFit
-      ? `, CTL=${latestFit.ctl.toFixed(1)}, TSB=${latestFit.tsb >= 0 ? '+' : ''}${latestFit.tsb.toFixed(1)}`
-      : ''
-  }. Goal: ${selectedDistance.key} (${targetTimeStr}, ${daysPerWeek}d/wk). Return valid OpenRunnerPlanV1 JSON with Plan A/B...`;
+  const compactPromptSnippet =
+    promptMode === 'extract'
+      ? `System: Strict extraction agent for openRunner. Auto-detect columns/rows from any spreadsheet, CSV, table, or document (incl. shoe roster + mileage + per-workout shoes) and return valid OpenRunnerPlanV1 JSON...`
+      : `System: Elite running coach. VDOT=${profile.fitnessVdot.toFixed(1)}${
+          latestFit
+            ? `, CTL=${latestFit.ctl.toFixed(1)}, TSB=${latestFit.tsb >= 0 ? '+' : ''}${latestFit.tsb.toFixed(1)}`
+            : ''
+        }. Goal: ${selectedDistance.key} (${targetTimeStr}, ${daysPerWeek}d/wk). Return valid OpenRunnerPlanV1 JSON with Plan A/B & shoes...`;
 
   const flashCopied = (label: string) => {
     setCopiedBanner(label);
@@ -444,26 +460,67 @@ export function PromptExportImportPane({
         </View>
       ) : null}
 
-      {/* Card 1: Zero-Config External AI Flow (exact preview density) */}
+      {/* Card 1: Zero-Config External AI Flow (Generate OR Extract from Table/Document) */}
       <View style={[surface.cardStyle, styles.card]}>
         <View style={styles.cardHeader}>
           <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
-            {isZh ? '零配置外部 AI 协作流' : 'Zero-Config External AI Flow'}
+            {isZh ? '零配置外部 AI / Agent 提示词' : 'Zero-Config AI / Agent Prompts'}
           </Text>
-          <Pressable
-            onPress={() => setShowGoalEditor((v) => !v)}
-            hitSlop={6}
-          >
-            <Text style={[styles.actionLink, { color: colors.accent }]}>
-              {showGoalEditor
-                ? isZh
-                  ? '收起目标'
-                  : 'Hide Goal'
-                : isZh
-                  ? '自定义目标'
-                  : 'Edit Goal'}
-            </Text>
-          </Pressable>
+          {promptMode === 'generate' ? (
+            <Pressable
+              onPress={() => setShowGoalEditor((v) => !v)}
+              hitSlop={6}
+            >
+              <Text style={[styles.actionLink, { color: colors.accent }]}>
+                {showGoalEditor
+                  ? isZh
+                    ? '收起目标'
+                    : 'Hide Goal'
+                  : isZh
+                    ? '自定义目标'
+                    : 'Edit Goal'}
+              </Text>
+            </Pressable>
+          ) : null}
+        </View>
+
+        {/* Brand-Neutral Mode Switcher: Extract from Table/Doc vs Generate New Plan */}
+        <View
+          style={[
+            styles.segTrack,
+            { backgroundColor: colors.surfaceMuted, borderRadius: innerRadius },
+          ]}
+        >
+          {(
+            [
+              ['extract', isZh ? '从表格 / 文档提取' : 'Extract Table / Doc'],
+              ['generate', isZh ? '从零生成新计划' : 'Generate New Plan'],
+            ] as const
+          ).map(([modeKey, label]) => {
+            const active = promptMode === modeKey;
+            return (
+              <Pressable
+                key={modeKey}
+                onPress={() => setPromptMode(modeKey)}
+                style={[
+                  styles.segBtn,
+                  {
+                    backgroundColor: active ? colors.surface : 'transparent',
+                    borderRadius: Math.max(4, innerRadius - 2),
+                  },
+                ]}
+              >
+                <Text
+                  style={[
+                    styles.segText,
+                    { color: active ? colors.textPrimary : colors.textSecondary },
+                  ]}
+                >
+                  {label}
+                </Text>
+              </Pressable>
+            );
+          })}
         </View>
 
         {/* Monospace Live Prompt Snippet (tap to toggle full view) */}
@@ -501,7 +558,7 @@ export function PromptExportImportPane({
         </Pressable>
 
         {/* Collapsible Goal Parameters */}
-        {showGoalEditor ? (
+        {promptMode === 'generate' && showGoalEditor ? (
           <View
             style={[
               styles.goalEditor,
@@ -914,6 +971,11 @@ export function PromptExportImportPane({
         {previewState.kind === 'valid_plan'
           ? (() => {
               const stats = estimatePlanStats(previewState.plan);
+              const detectedShoes = extractPlanShoeSpecs(previewState.plan);
+              const existingNames = new Set(shoes.map((s) => s.name.trim().toLowerCase()));
+              const newShoes = detectedShoes.filter(
+                (s) => !existingNames.has(s.name.trim().toLowerCase()),
+              );
               return (
                 <View
                   style={[
@@ -958,6 +1020,18 @@ export function PromptExportImportPane({
                     {isZh ? '节训练' : 'runs'} ·{' '}
                     {formatDistance(stats.totalDistanceMeters, unitSystem, 0)}
                   </Text>
+
+                  {detectedShoes.length > 0 ? (
+                    <Text style={[styles.repairNote, { color: colors.success }]}>
+                      {newShoes.length > 0
+                        ? isZh
+                          ? `检测到 ${detectedShoes.length} 双跑鞋（导入时将自动新建 ${newShoes.length} 双：${newShoes.map((s) => s.name).join('、')}）`
+                          : `${detectedShoes.length} shoe(s) linked (${newShoes.length} new will be auto-created: ${newShoes.map((s) => s.name).join(', ')})`
+                        : isZh
+                          ? `已自动关联现有鞋柜中的 ${detectedShoes.length} 双跑鞋`
+                          : `Matched ${detectedShoes.length} shoe(s) from your rotation`}
+                    </Text>
+                  ) : null}
 
                   {previewState.warnings.length > 0 ? (
                     <Text style={[styles.repairNote, { color: colors.warning }]}>

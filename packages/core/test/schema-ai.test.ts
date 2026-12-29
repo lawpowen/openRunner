@@ -17,6 +17,7 @@ import {
 } from '../src/schema/plan.schema';
 import { OpenRunnerPatchV1Schema } from '../src/schema/patch.schema';
 import {
+  extractPlanShoeSpecs,
   parseAndRepairMacroOutlineJson,
   parseAndRepairPatchJson,
   parseAndRepairPlanJson,
@@ -26,6 +27,7 @@ import {
   buildAutoRepairPrompt,
   buildConversationalPatchPrompt,
   buildExternalCopyPastePrompt,
+  buildExtractPlanFromTablePrompt,
   buildStage1MacroPrompt,
   buildStage2WeeksPrompt,
   summarizePlanForPatch,
@@ -1227,5 +1229,108 @@ describe('Published Docs Schemas & Example Plan Validation', () => {
       'https://json-schema.org/draft/2020-12/schema',
     );
     expect(patchSchema.title).toBe('OpenRunnerPatchV1');
+  });
+
+  it('supports shoes[] + recommendedShoe, repairs km shoe fields, extracts missing shoe specs, and builds brand-neutral table extraction prompts', () => {
+    const raw = JSON.stringify({
+      schemaVersion: '1.0.0',
+      meta: { title: 'Shoe-Aware Plan', startDate: '2027-01-04' },
+      shoes: [
+        {
+          name: 'ASICS Novablast 4',
+          brand: 'ASICS',
+          initialDistanceKm: 240,
+          maxDistanceKm: 650,
+          defaultForTypes: ['easy', 'long'],
+        },
+      ],
+      phases: [{ id: 'p1', name: 'Base', type: 'base', startWeek: 1, endWeek: 1 }],
+      weeks: [
+        {
+          weekNumber: 1,
+          phaseId: 'p1',
+          workouts: [
+            {
+              id: 'w1_d2',
+              dayOfWeek: 2,
+              type: 'interval',
+              recommendedShoe: 'Nike Vaporfly 3',
+              primary: {
+                title: '5x1000m',
+                steps: [
+                  {
+                    kind: 'step',
+                    role: 'work',
+                    duration: { kind: 'distance', meters: 5000 },
+                    target: { paceZone: 'I' },
+                  },
+                ],
+              },
+              alternative: {
+                title: 'Treadmill Easy',
+                recommendedShoe: 'ASICS Novablast 4',
+                steps: [
+                  {
+                    kind: 'step',
+                    role: 'work',
+                    duration: { kind: 'time', seconds: 1800 },
+                    target: { paceZone: 'E' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const parsed = parseAndRepairPlanJson(raw);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.data.shoes?.[0]?.initialDistanceMeters).toBe(240000);
+      expect(parsed.data.shoes?.[0]?.maxDistanceMeters).toBe(650000);
+      expect(parsed.data.weeks[0]?.workouts[0]?.recommendedShoe).toBe('Nike Vaporfly 3');
+
+      const extracted = extractPlanShoeSpecs(parsed.data);
+      expect(extracted).toHaveLength(2);
+      const vaporfly = extracted.find((s) => s.name === 'Nike Vaporfly 3');
+      expect(vaporfly?.maxDistanceMeters).toBe(600000);
+      expect(vaporfly?.defaultForTypes).toContain('interval');
+    }
+
+    const sampleCtx: AthleteContextSnapshot = {
+      profile: {
+        id: 'u1',
+        displayName: 'Runner',
+        unitSystem: 'metric',
+        locale: 'en',
+        fitnessVdot: 49.5,
+        allowOsAiDirectWrite: false,
+        updatedAt: '2027-01-01T00:00:00Z',
+      },
+      paceZones: {
+        vdot: 49.5,
+        thresholdPaceSecPerKm: 257,
+        zones: {
+          RECOVERY: [340, 370],
+          E: [296, 328],
+          M: [269, 278],
+          T: [254, 261],
+          I: [232, 239],
+          R: [216, 223],
+        },
+      },
+      allTimePrs: {},
+      shoesSummary: [
+        { name: 'ASICS Novablast 4', usedKm: 280, maxKm: 650, defaultForTypes: ['easy', 'long'] },
+      ],
+      recentActivitiesSummary: [],
+    };
+
+    const extractPrompt = buildExtractPlanFromTablePrompt(sampleCtx);
+    expect(extractPrompt).toContain('spreadsheet, CSV, table, document');
+    expect(extractPrompt).toContain('ASICS Novablast 4: 280 / 650 km');
+    expect(extractPrompt).toContain('recommendedShoe');
+    expect(extractPrompt).not.toMatch(/google sheet/i);
   });
 });

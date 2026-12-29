@@ -271,6 +271,7 @@ export const WorkoutVariantSchema = z
     surface: SurfaceTypeSchema.optional(),
     estimatedDistanceMeters: z.number().min(0).optional(),
     estimatedDurationSec: z.number().int().min(0).optional(),
+    recommendedShoe: z.string().min(1).max(100).optional(),
     steps: z.array(WorkoutStepNodeSchema),
   })
   .strict();
@@ -282,11 +283,22 @@ export const PlannedWorkoutSchema = z
     date: IsoDateSchema.optional(),
     type: WorkoutTypeSchema,
     estimatedTss: z.number().min(0).optional(),
+    recommendedShoe: z.string().min(1).max(100).optional(),
     primary: WorkoutVariantSchema,
     alternative: WorkoutVariantSchema.optional(),
     activeVariant: VariantChoiceSchema.optional(),
     status: WorkoutStatusSchema.optional(),
     linkedActivityId: z.string().optional(),
+  })
+  .strict();
+
+export const PlanShoeSpecSchema = z
+  .object({
+    name: z.string().min(1).max(100),
+    brand: z.string().max(60).optional(),
+    initialDistanceMeters: z.number().min(0).optional(),
+    maxDistanceMeters: z.number().min(1000).optional(),
+    defaultForTypes: z.array(WorkoutTypeSchema).optional(),
   })
   .strict();
 
@@ -349,6 +361,7 @@ export const OpenRunnerPlanV1Schema = z
   .object({
     schemaVersion: z.literal('1.0.0'),
     meta: PlanMetaSchema,
+    shoes: z.array(PlanShoeSpecSchema).optional(),
     phases: z.array(PlanPhaseSchema).min(1),
     weeks: z.array(PlanWeekSchema).min(1),
   })

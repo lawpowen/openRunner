@@ -72,6 +72,8 @@ export interface WorkoutVariant {
   surface?: SurfaceType;
   estimatedDistanceMeters?: number;
   estimatedDurationSec?: number;
+  /** Optional shoe model name recommended specifically for this variant (overrides workout.recommendedShoe) */
+  recommendedShoe?: string;
   steps: WorkoutStepNode[];
 }
 
@@ -83,12 +85,25 @@ export interface PlannedWorkout {
   date?: string;
   type: WorkoutType;
   estimatedTss?: number;
+  /** Optional shoe model name recommended for this session (auto-created on import if missing) */
+  recommendedShoe?: string;
   primary: WorkoutVariant;
   alternative?: WorkoutVariant;
   /** Runtime execution state (managed by app, optional in raw plan JSON) */
   activeVariant?: VariantChoice;
   status?: WorkoutStatus;
   linkedActivityId?: string;
+}
+
+export interface PlanShoeSpec {
+  name: string;
+  brand?: string;
+  /** Already logged mileage before importing this plan (meters) */
+  initialDistanceMeters?: number;
+  /** Retirement alert limit in meters (defaults to 600000 = 600 km if omitted) */
+  maxDistanceMeters?: number;
+  /** Workout types this shoe is automatically assigned to when a workout has no explicit recommendedShoe */
+  defaultForTypes?: WorkoutType[];
 }
 
 export interface PlanPhase {
@@ -132,6 +147,8 @@ export interface PlanMeta {
 export interface OpenRunnerPlanV1 {
   schemaVersion: '1.0.0';
   meta: PlanMeta;
+  /** Optional shoe rotation roster with current mileage & workout-type defaults (missing shoes auto-created on import) */
+  shoes?: PlanShoeSpec[];
   phases: PlanPhase[];
   weeks: PlanWeek[];
 }
@@ -340,6 +357,13 @@ export interface AthleteContextSnapshot {
   allTimePrs: Partial<Record<DistanceCategory, PersonalRecord>>;
   latestFitness?: DailyFitnessMetric;
   recentWeeklyKm?: number;
+  shoesSummary?: Array<{
+    name: string;
+    brand?: string;
+    usedKm: number;
+    maxKm: number;
+    defaultForTypes: WorkoutType[];
+  }>;
   recentActivitiesSummary: Array<{
     date: string;
     title: string;

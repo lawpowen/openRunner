@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { OpenRunnerPatchV1, OpenRunnerPlanV1 } from '../types';
+import type { OpenRunnerPatchV1, OpenRunnerPlanV1, PlanShoeSpec, WorkoutType } from '../types';
 import {
   MacroOutlineSchema,
   OpenRunnerPlanV1Schema,
@@ -200,6 +200,25 @@ function normalizeParsedTree(
   }
 
   const record = { ...(node as Record<string, unknown>) };
+
+  // Normalize km-based shoe fields if an LLM emits initialDistanceKm / currentDistanceKm / maxDistanceKm
+  if ('name' in record && typeof record.name === 'string') {
+    const kmAliases: Array<[string, 'initialDistanceMeters' | 'maxDistanceMeters']> = [
+      ['initialDistanceKm', 'initialDistanceMeters'],
+      ['currentDistanceKm', 'initialDistanceMeters'],
+      ['loggedDistanceKm', 'initialDistanceMeters'],
+      ['maxDistanceKm', 'maxDistanceMeters'],
+    ];
+    for (const [alias, targetKey] of kmAliases) {
+      if (alias in record && typeof record[alias] === 'number' && Number.isFinite(record[alias])) {
+        if (!(targetKey in record)) {
+          record[targetKey] = Math.round((record[alias] as number) * 1000);
+        }
+        delete record[alias];
+        warnings.push(`Normalized shoe field "${alias}" to "${targetKey}" (meters) at ${path || '$'}.`);
+      }
+    }
+  }
 
   // Normalize simpleRun shorthand on WorkoutVariant if steps is absent
   if (
@@ -559,4 +578,65 @@ export function parseAndRepairMacroOutlineJson(
     data: validated.data,
     warnings,
   };
+}
+
+/**
+ * Extracts a deduplicated list of shoe specifications declared in `plan.shoes`
+ * plus any shoe names referenced via `workout.recommendedShoe` or `variant.recommendedShoe`.
+ * Useful when importing a plan to auto-create any shoes missing from the athlete's local roster.
+ */
+export function extractPlanShoeSpecs(plan: OpenRunnerPlanV1): PlanShoeSpec[] {
+  const byKey = new Map<string, PlanShoeSpec>();
+  const inferredTypes = new Map<string, Set<WorkoutType>>();
+
+  const recordInferredType = (rawName: string | undefined, workoutType: WorkoutType) => {
+    const trimmed = rawName?.trim();
+    if (!trimmed) return;
+    const key = trimmed.toLowerCase();
+    if (!inferredTypes.has(key)) {
+      inferredTypes.set(key, new Set<WorkoutType>());
+    }
+    if (workoutType !== 'rest') {
+      inferredTypes.get(key)!.add(workoutType);
+    }
+    if (!byKey.has(key)) {
+      byKey.set(key, {
+        name: trimmed,
+        initialDistanceMeters: 0,
+        maxDistanceMeters: 600_000,
+      });
+    }
+  };
+
+  for (const shoe of plan.shoes ?? []) {
+    const trimmed = shoe.name.trim();
+    if (!trimmed) continue;
+    const key = trimmed.toLowerCase();
+    byKey.set(key, {
+      name: trimmed,
+      brand: shoe.brand?.trim() || undefined,
+      initialDistanceMeters: shoe.initialDistanceMeters ?? 0,
+      maxDistanceMeters: shoe.maxDistanceMeters ?? 600_000,
+      defaultForTypes: shoe.defaultForTypes ? [...new Set(shoe.defaultForTypes)] : undefined,
+    });
+  }
+
+  for (const week of plan.weeks) {
+    for (const workout of week.workouts) {
+      recordInferredType(workout.recommendedShoe, workout.type);
+      recordInferredType(workout.primary.recommendedShoe, workout.type);
+      recordInferredType(workout.alternative?.recommendedShoe, workout.type);
+    }
+  }
+
+  return Array.from(byKey.entries()).map(([key, spec]) => {
+    const types =
+      spec.defaultForTypes && spec.defaultForTypes.length > 0
+        ? spec.defaultForTypes
+        : Array.from(inferredTypes.get(key) ?? []);
+    return {
+      ...spec,
+      ...(types.length > 0 ? { defaultForTypes: types } : {}),
+    };
+  });
 }

@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: GitHub Discussions (Questions & Training Plan Sharing)
+    url: https://github.com/<YOUR_GITHUB_USERNAME>/openRunner/discussions
+    about: Ask questions, share OpenRunnerPlanV1 JSON plans, or discuss ideas with other runners.
+  - name: Security Vulnerability Report
+    url: https://github.com/<YOUR_GITHUB_USERNAME>/openRunner/security/advisories/new
+    about: Privately report security or privacy vulnerabilities instead of opening a public issue.

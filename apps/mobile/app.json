@@ -21,6 +21,7 @@
     },
     "android": {
       "package": "dev.openrunner.app",
+      "versionCode": 1,
       "adaptiveIcon": {
         "backgroundColor": "#0B1220",
         "foregroundImage": "./assets/android-icon-foreground.png",
@@ -58,7 +59,8 @@
           "isAndroidBackgroundLocationEnabled": true,
           "isAndroidForegroundServiceEnabled": true
         }
-      ]
+      ],
+      "./plugins/withAndroidReleaseSigning"
     ]
   }
 }

@@ -1,0 +1,77 @@
+name: Bug Report
+description: Report a bug in openRunner (GPS tracking, voice cues, watch import, AI coach, UI, or build)
+title: "[Bug]: "
+labels: ["bug", "triage"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting a bug! Please include enough detail so we can reproduce it reliably.
+        Never paste private API keys or sensitive personal location files without redacting them.
+
+  - type: dropdown
+    id: platform
+    attributes:
+      label: Platform
+      options:
+        - Android (Release APK)
+        - Android (Dev Build)
+        - iOS
+        - Web Preview
+        - "@openrunner/core (CLI / Tests)"
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: App Version / Commit
+      placeholder: "e.g. v1.0.0 or main@69aea16"
+    validations:
+      required: true
+
+  - type: input
+    id: environment
+    attributes:
+      label: Device, OS & Watch (if relevant)
+      placeholder: "e.g. Pixel 9 (Android 16), Xiaomi Watch S4 (Mi Fitness), Garmin FR 265"
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Affected Area
+      options:
+        - Plan & Calendar (A/B, VDOT, JSON import)
+        - Live GPS Run & Voice Coaching
+        - Stats, PR Wall, CTL/ATL/TSB & Shoes
+        - Watch HR Merge / GPX / TCX / FIT / Strava Import
+        - BYO AI Coach / Local LLM / Prompt Export
+        - Settings, Themes & i18n
+        - Build / CI / Release Packaging
+    validations:
+      required: true
+
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the bug clearly and what you expected to happen instead.
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to Reproduce
+      placeholder: |
+        1. Go to '...'
+        2. Tap '...'
+        3. Observe '...'
+    validations:
+      required: true
+
+  - type: textarea
+    id: evidence
+    attributes:
+      label: Screenshots, Logs, or Sanitized Sample File
+      description: Attach screenshots, console/logcat output, or a minimal sanitized JSON/GPX snippet if applicable.

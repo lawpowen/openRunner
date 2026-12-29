@@ -9,6 +9,7 @@ import {
   type DistanceCategory,
   type OpenRunnerPlanV1,
   type PersonalRecord,
+  type ShoeRecord,
 } from '@openrunner/core';
 import type { StoredTrainingPlan } from '../../store/AppContext';
 import { formatIsoDate } from '../../db/seedData';
@@ -20,8 +21,9 @@ export function buildAthleteContextSnapshot(params: {
   prs: PersonalRecord[];
   activities: ActivityRecord[];
   dailyFitness: DailyFitnessMetric[];
+  shoes?: ShoeRecord[];
 }): AthleteContextSnapshot {
-  const { profile, prs, activities, dailyFitness } = params;
+  const { profile, prs, activities, dailyFitness, shoes = [] } = params;
   const safeVdot = Number.isFinite(profile.fitnessVdot) && profile.fitnessVdot > 20
     ? profile.fitnessVdot
     : 45;
@@ -61,12 +63,23 @@ export function buildAthleteContextSnapshot(params: {
     load: act.computedTrimp ?? act.computedRtss,
   }));
 
+  const shoesSummary = shoes
+    .filter((s) => !s.isRetired)
+    .map((s) => ({
+      name: s.name,
+      brand: s.brand,
+      usedKm: Math.round(((s.initialDistanceMeters + s.loggedDistanceMeters) / 1000) * 10) / 10,
+      maxKm: Math.round((s.maxDistanceMeters / 1000) * 10) / 10,
+      defaultForTypes: s.defaultForTypes,
+    }));
+
   return {
     profile,
     paceZones,
     allTimePrs,
     latestFitness,
     recentWeeklyKm: Math.round((recent7dMeters / 1000) * 10) / 10,
+    ...(shoesSummary.length > 0 ? { shoesSummary } : {}),
     recentActivitiesSummary,
   };
 }

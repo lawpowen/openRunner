@@ -156,6 +156,15 @@ function formatAthleteProfileSection(
     );
   }
 
+  if (context.shoesSummary && context.shoesSummary.length > 0) {
+    const shoeLines = context.shoesSummary.map((shoe) => {
+      const types =
+        shoe.defaultForTypes.length > 0 ? ` [default: ${shoe.defaultForTypes.join(', ')}]` : '';
+      return `  - ${shoe.name}: ${shoe.usedKm.toFixed(0)} / ${shoe.maxKm.toFixed(0)} km${types}`;
+    });
+    lines.push(`- Current Running Shoe Rotation:\n${shoeLines.join('\n')}`);
+  }
+
   if (goalInput) {
     const goalDist =
       goalInput.goalDistanceLabel ??
@@ -215,6 +224,13 @@ export const COMPACT_PLAN_V1_SCHEMA_REF = `{
     "referenceVdot": "number (20..90)?",
     "tags": ["string"]
   },
+  "shoes": [{
+    "name": "string (shoe model name; missing shoes auto-created on import)",
+    "brand": "string?",
+    "initialDistanceMeters": "number>=0? (existing mileage in meters, e.g. 280 km -> 280000)",
+    "maxDistanceMeters": "number>=1000? (retirement limit in meters, default 600000)",
+    "defaultForTypes": ["easy|long|tempo|threshold|interval|race..."]
+  }],
   "phases": [{ "id": "slug", "name": "string", "type": "base|build|peak|taper|recovery", "startWeek": "int>=1", "endWeek": "int>=startWeek", "focus": "string?" }],
   "weeks": [{
     "weekNumber": "int>=1",
@@ -229,12 +245,13 @@ export const COMPACT_PLAN_V1_SCHEMA_REF = `{
       "date": "YYYY-MM-DD? (optional; auto-computed from startDate)",
       "type": "easy|recovery|long|tempo|threshold|interval|repetition|fartlek|progression|marathon_pace|strides|race|cross_training|rest",
       "estimatedTss": "number>=0?",
+      "recommendedShoe": "string? (exact shoe name matching shoes[] or athlete rotation)",
       "primary": "WorkoutVariant",
       "alternative": "WorkoutVariant? (Plan B fallback)"
     }]
   }]
 }
-WorkoutVariant = { "title": "string(1..100)", "summary": "string?", "surface": "road|track|trail|treadmill|any?", "estimatedDistanceMeters": "number?", "estimatedDurationSec": "int?", "steps": [AtomicStep | RepeatBlock] }
+WorkoutVariant = { "title": "string(1..100)", "summary": "string?", "surface": "road|track|trail|treadmill|any?", "estimatedDistanceMeters": "number?", "estimatedDurationSec": "int?", "recommendedShoe": "string? (optional variant-specific shoe override)", "steps": [AtomicStep | RepeatBlock] }
 AtomicStep = { "kind": "step", "role": "warmup|work|recovery|rest|cooldown|strides", "label": "string?", "duration": { "kind": "distance", "meters": "number>=10" } | { "kind": "time", "seconds": "int>=5" } | { "kind": "lap_button" }, "target": { "paceZone": "RECOVERY|E|M|T|I|R|FREE?", "paceRangeSecPerKm": "[fastIntSec, slowIntSec] (120..900, fast<=slow)?", "hrZone": "Z1..Z5?", "hrBpmRange": "[min,max]?", "rpeRange": "[1..10,1..10]?" }, "audioCue": "string?" }
 RepeatBlock = { "kind": "repeat", "label": "string?", "repeats": "int 2..50", "steps": [AtomicStep | RepeatBlock] }`;
 
@@ -336,12 +353,57 @@ export function buildExternalCopyPastePrompt(
     '2. Use canonical units: distances in meters, durations in seconds, explicit paces in integer seconds per km (`[fastSecPerKm, slowSecPerKm]` where `fastSecPerKm <= slowSecPerKm`).',
     '3. Prefer relative `paceZone` (`"RECOVERY" | "E" | "M" | "T" | "I" | "R"`) so openRunner expands exact paces from the athlete\'s VDOT; only add `paceRangeSecPerKm` for race-specific pace overrides.',
     '4. Include periodization `phases` (`base`, `build`, `peak`, `taper`), weekly `maxDistanceMeters` caps, `targetTss`, and provide a Plan B `alternative` (e.g., treadmill or lower-impact fallback) on every key quality workout (`interval`, `threshold`, `tempo`, `long`).',
-    '5. Use `repeat` blocks for intervals/strides and include warmup/cooldown steps on quality sessions. Do not add extra/unknown properties.',
+    '5. Shoe Rotation: If the athlete has shoes listed above, assign `recommendedShoe` on workouts (and optional variant overrides) matching exact shoe names; if recommending a new shoe rotation, declare them in top-level `shoes[]` with `maxDistanceMeters` and `defaultForTypes` so openRunner auto-creates any missing shoes on import.',
+    '6. Use `repeat` blocks for intervals/strides and include warmup/cooldown steps on quality sessions. Do not add extra/unknown properties.',
     '',
     '## Target JSON Schema (Compact Reference)',
     '```json',
     COMPACT_PLAN_V1_SCHEMA_REF,
     '```',
+  ].join('\n');
+}
+
+/**
+ * Brand-neutral extraction prompt for converting any existing spreadsheet, CSV,
+ * markdown table, document, or coach notes into OpenRunnerPlanV1 JSON faithfully
+ * (including automatic shoe roster + mileage + per-workout shoe assignment).
+ */
+export function buildExtractPlanFromTablePrompt(
+  context: AthleteContextSnapshot,
+): string {
+  return [
+    'You are a strict training-plan extraction agent for the openRunner app.',
+    'Read the attached or pasted training plan (from any spreadsheet, CSV, table, document, or coach notes) and convert it faithfully into a single valid `OpenRunnerPlanV1` JSON object.',
+    '',
+    formatAthleteProfileSection(context),
+    '',
+    '## STRICT EXTRACTION & CONVERSION RULES',
+    '1. FAITHFUL EXTRACTION ONLY: Automatically detect columns/sections (weeks, dates, workout types, distances, paces, intervals, notes, shoes) and preserve every workout, rest day, and target from the source. Do NOT invent or redesign the plan.',
+    '2. OUTPUT FORMAT: Return ONLY a single valid JSON code block matching `OpenRunnerPlanV1` (`schemaVersion: "1.0.0"`). No explanatory prose outside the JSON block.',
+    '3. CANONICAL UNITS:',
+    '   - Distances in meters (`10 km` -> `10000`, `400 m` -> `400`).',
+    '   - Durations in seconds (`20 min` -> `1200`, `90 s` -> `90`).',
+    '   - Explicit paces in integer seconds per km `[fastSecPerKm, slowSecPerKm]` with `fastSecPerKm <= slowSecPerKm` (e.g., `4:15/km` -> `[252, 258]`, `4:10-4:20/km` -> `[250, 260]`).',
+    '4. DUAL-MODE PACING:',
+    '   - When the source specifies an exact pace, set BOTH `paceRangeSecPerKm` AND the closest `paceZone` (`RECOVERY|E|M|T|I|R|FREE`).',
+    '   - When the source only specifies a zone (e.g., `Easy`, `E`, `T`, `M`, `Threshold`, `Interval`), set `paceZone` only so openRunner dynamically expands exact paces from the athlete\'s VDOT.',
+    '5. RUNNING SHOES & MILEAGE (AUTO-CREATE SUPPORT):',
+    '   - If the source table/document mentions running shoes, current shoe mileage, or retirement limits, populate top-level `shoes[]` (`name`, `brand?`, `initialDistanceMeters`, `maxDistanceMeters`, `defaultForTypes`).',
+    '   - If specific workouts specify which shoe to wear (e.g., a Shoe column or note), set `workout.recommendedShoe` (or `primary.recommendedShoe` / `alternative.recommendedShoe`) using the exact shoe name. If a workout does not specify a shoe, match from the athlete\'s existing rotation when clear, or omit it so openRunner applies `defaultForTypes`.',
+    '   - Any shoe referenced in `shoes[]` or `recommendedShoe` that does not yet exist in openRunner will be automatically created on import.',
+    '6. STRUCTURED STEPS & PERIODIZATION:',
+    '   - Parse shorthand like "2km WU + 5x1000m @ 3:55 (400m jog) + 2km CD" into `warmup` -> `repeat` (`repeats: 5`, work + recovery steps) -> `cooldown`.',
+    '   - Simple continuous runs need only 1 `step` inside `steps`; rest days use `type: "rest"` and `steps: []`.',
+    '   - If phases are not explicitly named in the source, group week ranges into sensible `phases` (`base`/`build`/`peak`/`taper`) so every week\'s `phaseId` matches a valid `phases[].id`.',
+    '   - Set `meta.startDate` to the Monday (`YYYY-MM-DD`) of Week 1, `dayOfWeek` (`1=Mon..7=Sun`), and explicit `date` (`YYYY-MM-DD`) whenever dates exist in the source. Every workout `id` must match `^[a-zA-Z0-9_-]+$` (e.g., `w01_d1`).',
+    '',
+    '## Target JSON Schema (Compact Reference)',
+    '```json',
+    COMPACT_PLAN_V1_SCHEMA_REF,
+    '```',
+    '',
+    '## SOURCE TRAINING PLAN (PASTE TABLE / CSV / NOTES OR ATTACH FILE BELOW)',
+    '<Paste your spreadsheet, table, CSV, or attach your training document here>',
   ].join('\n');
 }
 

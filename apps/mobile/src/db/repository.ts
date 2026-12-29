@@ -1,26 +1,27 @@
 import { Platform } from 'react-native';
 import type * as SQLite from 'expo-sqlite';
-import type {
-  ActivityRecord,
-  ActivitySource,
-  AiProposal,
-  AiProviderConfig,
-  AthleteProfile,
-  DailyFitnessMetric,
-  DistanceCategory,
-  HrMergeSource,
-  LapSplit,
-  Locale,
-  OpenRunnerPlanV1,
-  PersonalRecord,
-  PlannedWorkout,
-  ShoeRecord,
-  TrackPoint,
-  UnitSystem,
-  VariantChoice,
-  WorkoutStatus,
-  WorkoutType,
-  WorkoutVariant,
+import {
+  extractPlanShoeSpecs,
+  type ActivityRecord,
+  type ActivitySource,
+  type AiProposal,
+  type AiProviderConfig,
+  type AthleteProfile,
+  type DailyFitnessMetric,
+  type DistanceCategory,
+  type HrMergeSource,
+  type LapSplit,
+  type Locale,
+  type OpenRunnerPlanV1,
+  type PersonalRecord,
+  type PlannedWorkout,
+  type ShoeRecord,
+  type TrackPoint,
+  type UnitSystem,
+  type VariantChoice,
+  type WorkoutStatus,
+  type WorkoutType,
+  type WorkoutVariant,
 } from '@openrunner/core';
 import { CLEAR_ALL_TABLES_SQL, DB_NAME, PRAGMA_WAL_SQL, SCHEMA_SQL } from './schemaSql';
 import {
@@ -920,6 +921,32 @@ export async function savePlan(
     updatedAt: nowIso,
   };
 
+  const planShoes = extractPlanShoeSpecs(normalized.plan);
+
+  const buildMissingShoes = (existingShoes: ShoeRecord[]): ShoeRecord[] => {
+    const existingNames = new Set(existingShoes.map((s) => s.name.trim().toLowerCase()));
+    const created: ShoeRecord[] = [];
+    for (let i = 0; i < planShoes.length; i += 1) {
+      const spec = planShoes[i]!;
+      const key = spec.name.trim().toLowerCase();
+      if (!key || existingNames.has(key)) continue;
+      existingNames.add(key);
+      const slug = key.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'shoe';
+      created.push({
+        id: `shoe-auto-${slug}-${Date.now()}-${i}`,
+        name: spec.name.trim(),
+        brand: spec.brand?.trim() || undefined,
+        initialDistanceMeters: Math.max(0, Math.round(spec.initialDistanceMeters ?? 0)),
+        loggedDistanceMeters: 0,
+        maxDistanceMeters: Math.max(1000, Math.round(spec.maxDistanceMeters ?? 600_000)),
+        defaultForTypes: spec.defaultForTypes ?? [],
+        isRetired: false,
+        createdAt: nowIso,
+      });
+    }
+    return created;
+  };
+
   if (isWeb) {
     const state = await loadAppState();
     const plans = state.plans.map((p) =>
@@ -934,11 +961,29 @@ export async function savePlan(
       plans.unshift(normalized);
     }
     state.plans = plans;
+    const autoShoes = buildMissingShoes(state.shoes);
+    if (autoShoes.length > 0) {
+      state.shoes = [...autoShoes, ...state.shoes];
+    }
     writeWebStore(state);
     return normalized;
   }
 
   const db = await getNativeDb();
+  const existingShoeRows = await db.getAllAsync<ShoeRow>('SELECT * FROM shoes');
+  const existingShoes: ShoeRecord[] = existingShoeRows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    brand: row.brand ?? undefined,
+    initialDistanceMeters: row.initial_distance_meters,
+    loggedDistanceMeters: row.logged_distance_meters,
+    maxDistanceMeters: row.max_distance_meters,
+    defaultForTypes: safeJsonParse<WorkoutType[]>(row.default_for_types_json, []),
+    isRetired: row.is_retired === 1,
+    createdAt: row.created_at,
+  }));
+  const autoShoes = buildMissingShoes(existingShoes);
+
   await db.withTransactionAsync(async () => {
     if (options?.setActive) {
       await db.runAsync(
@@ -948,6 +993,10 @@ export async function savePlan(
       );
     }
     await upsertPlanSqlite(db, normalized);
+    for (const shoe of autoShoes) {
+      await upsertShoeSqlite(db, shoe);
+      await recordSyncChangelogSqlite(db, 'shoe', shoe.id, 'upsert', shoe);
+    }
     await recordSyncChangelogSqlite(db, 'training_plan', normalized.id, 'upsert', {
       id: normalized.id,
       title: normalized.plan.meta.title,

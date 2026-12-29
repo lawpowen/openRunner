@@ -140,6 +140,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
     prs,
     activities,
     dailyFitness,
+    shoes,
     plans,
     activePlan,
     activeAiProvider,
@@ -172,8 +173,9 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         prs,
         activities,
         dailyFitness,
+        shoes,
       }),
-    [profile, prs, activities, dailyFitness],
+    [profile, prs, activities, dailyFitness, shoes],
   );
 
   const activePlanSummary = useMemo(

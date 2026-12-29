@@ -1,0 +1,287 @@
+name: Release Android APK
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version name (e.g. 1.0.0). Leave empty to use apps/mobile/app.json.'
+        required: false
+        type: string
+      version_code:
+        description: 'Optional integer Android versionCode override.'
+        required: false
+        type: string
+      publish_release:
+        description: 'Create/update a GitHub Release with APK + SHA256SUMS.txt'
+        required: false
+        default: false
+        type: boolean
+      prerelease:
+        description: 'Mark the GitHub Release as a prerelease'
+        required: false
+        default: false
+        type: boolean
+      allow_unsigned:
+        description: 'Allow unsigned dry-run APK (only for workflow_dispatch when publish_release is false)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: release-android-${{ github.ref }}
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  verify:
+    name: Pre-Release Quality Gate
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run @openrunner/core unit tests
+        run: npm run test
+
+      - name: Run workspace TypeScript checks
+        run: npm run typecheck
+
+  build-android:
+    name: Build Signed Android APK & Release
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Resolve version & release parameters
+        id: meta
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+          INPUT_VERSION_CODE: ${{ inputs.version_code }}
+          INPUT_PUBLISH: ${{ inputs.publish_release }}
+          INPUT_PRERELEASE: ${{ inputs.prerelease }}
+          INPUT_ALLOW_UNSIGNED: ${{ inputs.allow_unsigned }}
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          node -e '
+            const fs = require("fs");
+            const appJson = JSON.parse(fs.readFileSync("apps/mobile/app.json", "utf8"));
+            const isTag = process.env.GITHUB_EVENT_NAME === "push" && process.env.GITHUB_REF_NAME.startsWith("v");
+            const rawVersion = isTag
+              ? process.env.GITHUB_REF_NAME.replace(/^v/, "")
+              : (process.env.INPUT_VERSION || appJson.expo.version).replace(/^v/, "");
+            const tagName = isTag ? process.env.GITHUB_REF_NAME : `v${rawVersion}`;
+
+            let versionCode = Number.parseInt(process.env.INPUT_VERSION_CODE || "", 10);
+            if (!Number.isInteger(versionCode) || versionCode < 1) {
+              const m = rawVersion.match(/^(\d+)\.(\d+)\.(\d+)/);
+              if (m) {
+                versionCode = Number(m[1]) * 10000 + Number(m[2]) * 100 + Number(m[3]);
+              }
+              if (!versionCode || versionCode < 1) {
+                versionCode = Number(process.env.GITHUB_RUN_NUMBER) || 1;
+              }
+            }
+
+            const isPrerelease = isTag
+              ? rawVersion.includes("-")
+              : process.env.INPUT_PRERELEASE === "true" || rawVersion.includes("-");
+            const shouldPublish = isTag || process.env.INPUT_PUBLISH === "true";
+            const allowUnsigned = !isTag && !shouldPublish && process.env.INPUT_ALLOW_UNSIGNED === "true";
+
+            const out = [
+              `version_name=${rawVersion}`,
+              `version_code=${versionCode}`,
+              `tag_name=${tagName}`,
+              `is_prerelease=${isPrerelease}`,
+              `should_publish=${shouldPublish}`,
+              `allow_unsigned=${allowUnsigned}`,
+            ].join("\n") + "\n";
+            fs.appendFileSync(process.env.GITHUB_OUTPUT, out);
+            console.log(out);
+          '
+
+      - name: Decode Android release keystore
+        id: signing
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ALLOW_UNSIGNED: ${{ steps.meta.outputs.allow_unsigned }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ] && [ -n "$KEYSTORE_PASSWORD" ] && [ -n "$KEY_ALIAS" ]; then
+            KEYSTORE_PATH="${RUNNER_TEMP}/openrunner-release.keystore"
+            printf '%s' "$KEYSTORE_B64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_PATH"
+            chmod 600 "$KEYSTORE_PATH"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=${KEYSTORE_PATH}" >> "$GITHUB_OUTPUT"
+            echo "Release keystore decoded successfully."
+          elif [ "$ALLOW_UNSIGNED" = "true" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "keystore_path=" >> "$GITHUB_OUTPUT"
+            echo "::warning::Building unsigned dry-run APK because signing secrets are not configured and allow_unsigned=true."
+          else
+            echo "::error::Missing Android signing secrets (ANDROID_KEYSTORE_BASE64, ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS). See docs/ANDROID_RELEASE.md."
+            exit 1
+          fi
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Setup Android SDK & accept licenses
+        uses: android-actions/setup-android@v3
+
+      - name: Accept Android SDK licenses
+        run: yes | sdkmanager --licenses > /dev/null || true
+
+      - name: Setup Gradle caching
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Expo Prebuild (Android)
+        working-directory: apps/mobile
+        env:
+          OPENRUNNER_VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          OPENRUNNER_VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+        run: npx expo prebuild --platform android --clean --no-install
+
+      - name: Assemble Android Release APK
+        working-directory: apps/mobile/android
+        env:
+          OPENRUNNER_UPLOAD_STORE_FILE: ${{ steps.signing.outputs.keystore_path }}
+          OPENRUNNER_UPLOAD_STORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          OPENRUNNER_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          OPENRUNNER_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          chmod +x ./gradlew
+          ./gradlew assembleRelease --no-daemon
+
+      - name: Package APK, verify signature & compute SHA-256
+        id: package
+        env:
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          IS_SIGNED: ${{ steps.signing.outputs.signed }}
+        run: |
+          mkdir -p release-artifacts
+          if [ "$IS_SIGNED" = "true" ]; then
+            SRC_APK="apps/mobile/android/app/build/outputs/apk/release/app-release.apk"
+            APK_NAME="openRunner-v${VERSION_NAME}-release.apk"
+          else
+            SRC_APK="apps/mobile/android/app/build/outputs/apk/release/app-release-unsigned.apk"
+            APK_NAME="openRunner-v${VERSION_NAME}-unsigned.apk"
+          fi
+
+          if [ ! -f "$SRC_APK" ]; then
+            echo "::error::Expected APK not found at ${SRC_APK}"
+            ls -la apps/mobile/android/app/build/outputs/apk/release/ || true
+            exit 1
+          fi
+
+          cp "$SRC_APK" "release-artifacts/${APK_NAME}"
+
+          if [ "$IS_SIGNED" = "true" ]; then
+            APKSIGNER="$(find "${ANDROID_HOME}/build-tools" -name apksigner | sort -V | tail -n 1)"
+            if [ -n "$APKSIGNER" ]; then
+              "$APKSIGNER" verify --print-certs "release-artifacts/${APK_NAME}"
+            fi
+          fi
+
+          (
+            cd release-artifacts
+            sha256sum "${APK_NAME}" > SHA256SUMS.txt
+            cat SHA256SUMS.txt
+          )
+
+          SHA256="$(awk '{print $1}' release-artifacts/SHA256SUMS.txt)"
+          echo "apk_name=${APK_NAME}" >> "$GITHUB_OUTPUT"
+          echo "sha256=${SHA256}" >> "$GITHUB_OUTPUT"
+
+      - name: Upload workflow build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: openRunner-android-v${{ steps.meta.outputs.version_name }}
+          path: |
+            release-artifacts/*.apk
+            release-artifacts/SHA256SUMS.txt
+          retention-days: 30
+
+      - name: Publish GitHub Release
+        if: steps.meta.outputs.should_publish == 'true' && steps.signing.outputs.signed == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG_NAME: ${{ steps.meta.outputs.tag_name }}
+          VERSION_NAME: ${{ steps.meta.outputs.version_name }}
+          VERSION_CODE: ${{ steps.meta.outputs.version_code }}
+          IS_PRERELEASE: ${{ steps.meta.outputs.is_prerelease }}
+          APK_NAME: ${{ steps.package.outputs.apk_name }}
+          SHA256: ${{ steps.package.outputs.sha256 }}
+        run: |
+          cat <<EOF > release-notes-header.md
+          ### Android APK Download
+
+          - **APK**: \`${APK_NAME}\` (version \`${VERSION_NAME}\`, \`versionCode ${VERSION_CODE}\`)
+          - **SHA-256**: \`${SHA256}\`
+
+          Verify before installing:
+          \`\`\`bash
+          sha256sum -c SHA256SUMS.txt
+          \`\`\`
+
+          ---
+          EOF
+
+          if gh release view "$TAG_NAME" > /dev/null 2>&1; then
+            gh release upload "$TAG_NAME" \
+              "release-artifacts/${APK_NAME}" \
+              "release-artifacts/SHA256SUMS.txt" \
+              --clobber
+          else
+            PRERELEASE_FLAG=""
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              PRERELEASE_FLAG="--prerelease"
+            fi
+            gh release create "$TAG_NAME" \
+              "release-artifacts/${APK_NAME}" \
+              "release-artifacts/SHA256SUMS.txt" \
+              --title "openRunner ${TAG_NAME}" \
+              --notes "$(cat release-notes-header.md)" \
+              --generate-notes \
+              $PRERELEASE_FLAG
+          fi
+
+      - name: Clean up temporary keystore
+        if: always()
+        run: |
+          rm -f "${RUNNER_TEMP}/openrunner-release.keystore"

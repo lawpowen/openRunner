@@ -14,6 +14,7 @@ import * as Clipboard from 'expo-clipboard';
 import { Ionicons } from '@expo/vector-icons';
 import type { OpenRunnerPlanV1, ParseRepairResult } from '@openrunner/core';
 import {
+  extractPlanShoeSpecs,
   formatDistance,
   formatDuration,
   parseAndRepairPlanJson,
@@ -37,7 +38,7 @@ export function QuickJsonImportModal({
   onClose,
   onImported,
 }: QuickJsonImportModalProps): React.ReactElement {
-  const { savePlan, unitSystem, locale, t } = useApp();
+  const { savePlan, shoes, unitSystem, locale, t } = useApp();
   const { theme } = useTheme();
 
   const [rawJson, setRawJson] = useState('');
@@ -125,11 +126,18 @@ export function QuickJsonImportModal({
               }
             }
           }
+          const detectedShoes = extractPlanShoeSpecs(plan);
+          const existingShoeNames = new Set(shoes.map((s) => s.name.trim().toLowerCase()));
+          const newShoes = detectedShoes.filter(
+            (s) => !existingShoeNames.has(s.name.trim().toLowerCase()),
+          );
           return {
             plan,
             weekCount: plan.weeks.length,
             totalWorkouts,
             totalDistanceMeters,
+            detectedShoes,
+            newShoes,
           };
         })()
       : null;
@@ -540,6 +548,25 @@ export function QuickJsonImportModal({
                       {previewSummary.plan.meta.goalRace.targetTimeSec
                         ? ` · ${formatDuration(previewSummary.plan.meta.goalRace.targetTimeSec)}`
                         : ''}
+                    </Text>
+                  </View>
+                )}
+
+                {previewSummary.detectedShoes.length > 0 && (
+                  <View style={styles.previewGoalLine}>
+                    <Ionicons name="footsteps-outline" size={13} color={theme.colors.emerald} />
+                    <Text style={[theme.typography.caption, { color: theme.colors.textPrimary, flex: 1 }]}>
+                      {previewSummary.newShoes.length > 0
+                        ? pl(
+                            locale,
+                            `${previewSummary.detectedShoes.length} shoe(s) linked · auto-creating ${previewSummary.newShoes.length} new (${previewSummary.newShoes.map((s) => s.name).join(', ')})`,
+                            `关联 ${previewSummary.detectedShoes.length} 双跑鞋 · 将自动新建 ${previewSummary.newShoes.length} 双（${previewSummary.newShoes.map((s) => s.name).join('、')}）`,
+                          )
+                        : pl(
+                            locale,
+                            `Matched ${previewSummary.detectedShoes.length} existing shoe(s) from rotation`,
+                            `已匹配现有鞋柜中的 ${previewSummary.detectedShoes.length} 双跑鞋`,
+                          )}
                     </Text>
                   </View>
                 )}

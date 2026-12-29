@@ -13,3 +13,7 @@ web-build/
 coverage/
 .env
 .env.local
+*.keystore
+*.jks
+keystore.properties
+release-artifacts/

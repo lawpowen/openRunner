@@ -88,9 +88,21 @@ function getStepTargetMidpointPace(step?: ExpandedStep): number {
 function findAutoMatchedShoeId(
   shoes: readonly ShoeRecord[],
   workoutType?: WorkoutType,
+  preferredShoeName?: string,
 ): string | undefined {
   const active = shoes.filter((s) => !s.isRetired);
   if (active.length === 0) return undefined;
+  const preferredTrimmed = preferredShoeName?.trim().toLowerCase();
+  if (preferredTrimmed) {
+    const namedExact = active.find((s) => s.name.trim().toLowerCase() === preferredTrimmed);
+    if (namedExact) return namedExact.id;
+    const namedPartial = active.find(
+      (s) =>
+        s.name.trim().toLowerCase().includes(preferredTrimmed) ||
+        preferredTrimmed.includes(s.name.trim().toLowerCase()),
+    );
+    if (namedPartial) return namedPartial.id;
+  }
   if (workoutType) {
     const exact = active.find((s) => s.defaultForTypes.includes(workoutType));
     if (exact) return exact.id;
@@ -306,11 +318,20 @@ export function RunScreen({
     return expandWorkout(activeWorkout, paceZones, effectiveVariant);
   }, [activeWorkout, paceZones, effectiveVariant]);
 
-  // Shoes & Auto-Matching
+  // Shoes & Auto-Matching (priority: variant.recommendedShoe -> workout.recommendedShoe -> defaultForTypes -> fallback)
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
+  const preferredShoeName = useMemo(() => {
+    if (!activeWorkout) return undefined;
+    const activeVariantObj =
+      effectiveVariant === 'B' && activeWorkout.alternative
+        ? activeWorkout.alternative
+        : activeWorkout.primary;
+    return activeVariantObj.recommendedShoe ?? activeWorkout.recommendedShoe;
+  }, [activeWorkout, effectiveVariant]);
+
   const autoMatchedShoeId = useMemo(
-    () => findAutoMatchedShoeId(shoes, activeWorkout?.type),
-    [shoes, activeWorkout?.type],
+    () => findAutoMatchedShoeId(shoes, activeWorkout?.type, preferredShoeName),
+    [shoes, activeWorkout?.type, preferredShoeName],
   );
   const [selectedShoeId, setSelectedShoeId] = useState<string | undefined>(autoMatchedShoeId);
 
@@ -503,7 +524,9 @@ export function RunScreen({
       suggestedVdot: null,
     };
 
-    if (!isTreadmill && normalizedTrackpoints.length >= 2) {
+    const isSimulated = currentRunMode === 'sim_hills' || currentRunMode === 'sim_track';
+
+    if (!isTreadmill && !isSimulated && normalizedTrackpoints.length >= 2) {
       bestEfforts = detectBestEfforts(normalizedTrackpoints);
       const existingPrsMap: Partial<Record<DistanceCategory, PersonalRecord>> = {};
       for (const existing of prsRef.current) {
