@@ -16,10 +16,12 @@ import { DataMigrationSection } from '../components/settings/DataMigrationSectio
 import { AppIconPickerCard } from '../components/settings/AppIconPickerCard';
 import {
   audioCoach,
+  inferLocaleFromVoice,
   listAvailableSystemVoices,
   VOICE_TIMBRE_PRESETS,
   type SystemTtsVoice,
 } from '../services/audioCoach';
+import type { Locale } from '@openrunner/core';
 
 const HYSTERESIS_OPTIONS = [8, 12, 15, 20] as const;
 const COOLDOWN_OPTIONS = [30, 45, 60, 90] as const;
@@ -57,10 +59,21 @@ export function SettingsScreen(): React.ReactElement {
   const [previewingLabel, setPreviewingLabel] = useState<string | null>(null);
   const [profileExpanded, setProfileExpanded] = useState(false);
 
+  const effectiveVoiceLocale: Locale =
+    coachingSettings.voiceLocale === 'zh-CN' || coachingSettings.voiceLocale === 'en'
+      ? coachingSettings.voiceLocale
+      : coachingSettings.voiceLanguage || coachingSettings.voiceIdentifier
+        ? inferLocaleFromVoice(
+            coachingSettings.voiceLanguage,
+            coachingSettings.voiceIdentifier,
+            locale,
+          )
+        : locale;
+
   useEffect(() => {
     if (!voicePickerExpanded) return;
     let active = true;
-    void listAvailableSystemVoices(locale).then((list) => {
+    void listAvailableSystemVoices(effectiveVoiceLocale).then((list) => {
       if (!active) return;
       setSystemVoices(list);
       setVoicesLoaded(true);
@@ -68,7 +81,7 @@ export function SettingsScreen(): React.ReactElement {
     return () => {
       active = false;
     };
-  }, [voicePickerExpanded, locale]);
+  }, [voicePickerExpanded, effectiveVoiceLocale]);
 
   const activeVoicePreset =
     VOICE_TIMBRE_PRESETS.find((p) => p.id === coachingSettings.voicePresetId) ??
@@ -80,12 +93,25 @@ export function SettingsScreen(): React.ReactElement {
 
   const triggerVoicePreview = (
     label: string,
-    opts: { voiceIdentifier?: string; rate: number; pitch: number },
+    opts: {
+      voiceIdentifier?: string;
+      voiceLanguage?: string;
+      voiceLocale?: Locale;
+      rate: number;
+      pitch: number;
+    },
   ) => {
     setPreviewingLabel(label);
+    const previewVoiceLocale =
+      opts.voiceLocale ??
+      (opts.voiceLanguage || opts.voiceIdentifier
+        ? inferLocaleFromVoice(opts.voiceLanguage, opts.voiceIdentifier, effectiveVoiceLocale)
+        : effectiveVoiceLocale);
     void audioCoach.previewVoiceSample({
       locale,
+      voiceLocale: previewVoiceLocale,
       voiceIdentifier: opts.voiceIdentifier,
+      voiceLanguage: opts.voiceLanguage,
       rate: opts.rate,
       pitch: opts.pitch,
     });
@@ -636,6 +662,7 @@ export function SettingsScreen(): React.ReactElement {
                   },
                 ]}
               >
+                {effectiveVoiceLocale === 'zh-CN' ? '中文' : 'EN'} ·{' '}
                 {isZh ? activeVoicePreset.nameZh : activeVoicePreset.nameEn}
                 {activeSystemVoiceObj ? ` · ${activeSystemVoiceObj.name.slice(0, 10)}` : ''}{' '}
                 {voicePickerExpanded ? '▾' : '▸'}
@@ -654,6 +681,75 @@ export function SettingsScreen(): React.ReactElement {
               >
                 <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
                   <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
+                    {isZh ? '播报语言（独立于界面语言）' : 'Spoken Language'}
+                  </Text>
+                  <View style={{ flexDirection: 'row', gap: 5 }}>
+                    {(
+                      [
+                        { id: 'auto' as const, label: isZh ? '跟随界面' : 'Auto' },
+                        { id: 'zh-CN' as const, label: '中文' },
+                        { id: 'en' as const, label: 'English' },
+                      ] as const
+                    ).map((opt) => {
+                      const active = (coachingSettings.voiceLocale ?? 'auto') === opt.id;
+                      return (
+                        <Pressable
+                          key={opt.id}
+                          onPress={() => {
+                            const nextEffLocale: Locale =
+                              opt.id === 'auto' ? locale : opt.id;
+                            const keepCurrentVoice =
+                              coachingSettings.voiceIdentifier &&
+                              inferLocaleFromVoice(
+                                coachingSettings.voiceLanguage,
+                                coachingSettings.voiceIdentifier,
+                                nextEffLocale,
+                              ) === nextEffLocale;
+                            const nextVoiceId = keepCurrentVoice
+                              ? coachingSettings.voiceIdentifier
+                              : undefined;
+                            const nextVoiceLang = keepCurrentVoice
+                              ? coachingSettings.voiceLanguage
+                              : undefined;
+                            updateCoachingSettings({
+                              voiceLocale: opt.id,
+                              voiceIdentifier: nextVoiceId,
+                              voiceLanguage: nextVoiceLang,
+                            });
+                            triggerVoicePreview(opt.label, {
+                              voiceLocale: nextEffLocale,
+                              voiceIdentifier: nextVoiceId,
+                              voiceLanguage: nextVoiceLang,
+                              rate: coachingSettings.voiceRate ?? 1.0,
+                              pitch: coachingSettings.voicePitch ?? 1.0,
+                            });
+                          }}
+                          style={{
+                            paddingHorizontal: 9,
+                            paddingVertical: 4,
+                            borderRadius: blockRadius,
+                            backgroundColor: active ? colors.accent : colors.surface,
+                            borderWidth: StyleSheet.hairlineWidth,
+                            borderColor: active ? colors.accent : hairlineColor,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: '700',
+                              color: active ? colors.accentText : colors.textPrimary,
+                            }}
+                          >
+                            {opt.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                  <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
                     {isZh ? '风格音色（点选即刻试播）' : 'Coach Timbre (tap to preview)'}
                   </Text>
                   <Pressable
@@ -661,7 +757,9 @@ export function SettingsScreen(): React.ReactElement {
                       triggerVoicePreview(
                         isZh ? activeVoicePreset.nameZh : activeVoicePreset.nameEn,
                         {
+                          voiceLocale: effectiveVoiceLocale,
                           voiceIdentifier: coachingSettings.voiceIdentifier,
+                          voiceLanguage: coachingSettings.voiceLanguage,
                           rate: coachingSettings.voiceRate ?? 1.0,
                           pitch: coachingSettings.voicePitch ?? 1.0,
                         },
@@ -679,9 +777,13 @@ export function SettingsScreen(): React.ReactElement {
                         ? isZh
                           ? `🔊 正在试播：${previewingLabel}`
                           : `🔊 Playing: ${previewingLabel}`
-                        : isZh
-                          ? '🔊 试播当前音色'
-                          : '🔊 Test Voice'}
+                        : effectiveVoiceLocale === 'zh-CN'
+                          ? isZh
+                            ? '🔊 试播中文语音'
+                            : '🔊 Test Chinese Voice'
+                          : isZh
+                            ? '🔊 试播英文语音'
+                            : '🔊 Test English Voice'}
                     </Text>
                   </Pressable>
                 </View>
@@ -700,7 +802,9 @@ export function SettingsScreen(): React.ReactElement {
                             voicePitch: preset.pitch,
                           });
                           triggerVoicePreview(label, {
+                            voiceLocale: effectiveVoiceLocale,
                             voiceIdentifier: coachingSettings.voiceIdentifier,
+                            voiceLanguage: coachingSettings.voiceLanguage,
                             rate: preset.rate,
                             pitch: preset.pitch,
                           });
@@ -749,9 +853,14 @@ export function SettingsScreen(): React.ReactElement {
                   <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
                     <Pressable
                       onPress={() => {
-                        updateCoachingSettings({ voiceIdentifier: undefined });
-                        triggerVoicePreview(isZh ? '系统默认' : 'System Default', {
+                        updateCoachingSettings({
                           voiceIdentifier: undefined,
+                          voiceLanguage: undefined,
+                        });
+                        triggerVoicePreview(isZh ? '系统默认' : 'System Default', {
+                          voiceLocale: effectiveVoiceLocale,
+                          voiceIdentifier: undefined,
+                          voiceLanguage: undefined,
                           rate: coachingSettings.voiceRate ?? 1.0,
                           pitch: coachingSettings.voicePitch ?? 1.0,
                         });
@@ -784,13 +893,20 @@ export function SettingsScreen(): React.ReactElement {
 
                     {systemVoices.map((v) => {
                       const selected = coachingSettings.voiceIdentifier === v.identifier;
+                      const voiceLoc = inferLocaleFromVoice(v.language, v.identifier, effectiveVoiceLocale);
                       return (
                         <Pressable
                           key={v.identifier}
                           onPress={() => {
-                            updateCoachingSettings({ voiceIdentifier: v.identifier });
-                            triggerVoicePreview(v.name, {
+                            updateCoachingSettings({
                               voiceIdentifier: v.identifier,
+                              voiceLanguage: v.language,
+                              voiceLocale: voiceLoc,
+                            });
+                            triggerVoicePreview(v.name, {
+                              voiceLocale: voiceLoc,
+                              voiceIdentifier: v.identifier,
+                              voiceLanguage: v.language,
                               rate: coachingSettings.voiceRate ?? 1.0,
                               pitch: coachingSettings.voicePitch ?? 1.0,
                             });

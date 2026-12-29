@@ -820,7 +820,7 @@ export function RunScreen({
         });
 
         if (cue) {
-          const spoken = cue.text[localeRef.current];
+          const spoken = cue.text[audioCoach.getEffectiveLocale()];
           void audioCoach.triggerHaptic('warning');
           void audioCoach.speak(spoken, {
             interrupt: true,
@@ -1294,22 +1294,31 @@ export function RunScreen({
               />
             )}
 
-            {/* Sleek 1-Row Treadmill Belt Pace Strip (ONLY in Treadmill mode) */}
+            {/* Runner-Grade Big Tactile Treadmill Belt Pace Controls (ONLY in Treadmill mode) */}
             {isTreadmillMode && (
               <View style={styles.treadmillRow}>
                 <Pressable
-                  onPress={() => handleAdjustTreadmillPace(5)}
+                  onPress={() => {
+                    void audioCoach.triggerHaptic('light');
+                    handleAdjustTreadmillPace(5);
+                  }}
+                  hitSlop={4}
+                  accessibilityRole="button"
+                  accessibilityLabel={locale === 'zh-CN' ? '调慢 5 秒每公里' : 'Slower by 5 seconds'}
                   style={({ pressed }) => [
                     styles.treadmillPill,
                     {
                       backgroundColor: hud.pillBg,
-                      borderRadius: hud.simPillRadius,
-                      opacity: pressed ? 0.75 : 1,
+                      borderRadius: hud.hudButtonRadius,
+                      borderWidth: 1,
+                      borderColor: colors.hudBorder,
+                      opacity: pressed ? 0.72 : 1,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
                     },
                   ]}
                 >
-                  <Text style={[styles.treadmillPillText, { color: colors.hudTextPrimary }]}>
-                    {locale === 'zh-CN' ? '慢 +5s' : 'Slower +5s'}
+                  <Text style={[styles.treadmillActionText, { color: colors.hudTextPrimary }]}>
+                    {locale === 'zh-CN' ? '− 慢 5s' : '− Slow 5s'}
                   </Text>
                 </Pressable>
 
@@ -1318,56 +1327,83 @@ export function RunScreen({
                     styles.treadmillPillCenter,
                     {
                       backgroundColor: hud.softAccentBg,
-                      borderRadius: hud.simPillRadius,
+                      borderRadius: hud.hudButtonRadius,
                     },
                   ]}
                 >
                   <Text
                     style={[
-                      styles.treadmillPillText,
+                      styles.treadmillCenterPace,
                       {
                         color: hud.softAccentFg,
                         fontFamily: surface.numericFontFamily,
                       },
                     ]}
+                    numberOfLines={1}
+                  >
+                    {formatPace(treadmillBeltPace, unitSystem)}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.treadmillCenterSpeed,
+                      {
+                        color: colors.hudTextSecondary,
+                        fontFamily: surface.numericFontFamily,
+                      },
+                    ]}
+                    numberOfLines={1}
                   >
                     {locale === 'zh-CN' ? '跑带 ' : 'Belt '}
-                    {formatPace(treadmillBeltPace, unitSystem)}
+                    {(3600 / Math.max(120, treadmillBeltPace)).toFixed(1)} km/h
                   </Text>
                 </View>
 
                 <Pressable
-                  onPress={() => handleAdjustTreadmillPace(-5)}
+                  onPress={() => {
+                    void audioCoach.triggerHaptic('light');
+                    handleAdjustTreadmillPace(-5);
+                  }}
+                  hitSlop={4}
+                  accessibilityRole="button"
+                  accessibilityLabel={locale === 'zh-CN' ? '调快 5 秒每公里' : 'Faster by 5 seconds'}
                   style={({ pressed }) => [
                     styles.treadmillPill,
                     {
                       backgroundColor: hud.pillBg,
-                      borderRadius: hud.simPillRadius,
-                      opacity: pressed ? 0.75 : 1,
+                      borderRadius: hud.hudButtonRadius,
+                      borderWidth: 1,
+                      borderColor: colors.hudBorder,
+                      opacity: pressed ? 0.72 : 1,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
                     },
                   ]}
                 >
-                  <Text style={[styles.treadmillPillText, { color: colors.hudTextPrimary }]}>
-                    {locale === 'zh-CN' ? '快 -5s' : 'Faster -5s'}
+                  <Text style={[styles.treadmillActionText, { color: colors.hudTextPrimary }]}>
+                    {locale === 'zh-CN' ? '+ 快 5s' : '+ Fast 5s'}
                   </Text>
                 </Pressable>
               </View>
             )}
 
-            {/* Balanced 3-Column Equal-Width Tactile Controls */}
+            {/* Large Runner-Grade Tactile Controls (68px+ thumb targets) */}
             {showFinishConfirm ? (
               <View style={styles.controlsRow}>
                 <Pressable
-                  onPress={() => setShowFinishConfirm(false)}
+                  onPress={() => {
+                    void audioCoach.triggerHaptic('light');
+                    setShowFinishConfirm(false);
+                  }}
+                  hitSlop={4}
                   accessibilityRole="button"
                   style={({ pressed }) => [
                     styles.controlBtn,
                     {
                       backgroundColor: hud.pillBg,
                       borderRadius: hud.hudButtonRadius,
-                      borderWidth: hud.isZine ? 1.5 : 0,
-                      borderColor: hud.isZine ? colors.hudBorder : 'transparent',
-                      opacity: pressed ? 0.78 : 1,
+                      borderWidth: hud.isZine ? 1.5 : 1,
+                      borderColor: colors.hudBorder,
+                      opacity: pressed ? 0.75 : 1,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
                     },
                   ]}
                 >
@@ -1377,16 +1413,21 @@ export function RunScreen({
                 </Pressable>
 
                 <Pressable
-                  onPress={handleDiscardActiveRun}
+                  onPress={() => {
+                    void audioCoach.triggerHaptic('warning');
+                    handleDiscardActiveRun();
+                  }}
+                  hitSlop={4}
                   accessibilityRole="button"
                   style={({ pressed }) => [
                     styles.controlBtn,
                     {
                       backgroundColor: hud.pillBg,
                       borderRadius: hud.hudButtonRadius,
-                      borderWidth: hud.isZine ? 1.5 : 0,
-                      borderColor: hud.isZine ? colors.hudBorder : 'transparent',
-                      opacity: pressed ? 0.78 : 1,
+                      borderWidth: hud.isZine ? 1.5 : 1,
+                      borderColor: colors.hudBorder,
+                      opacity: pressed ? 0.75 : 1,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
                     },
                   ]}
                 >
@@ -1396,19 +1437,25 @@ export function RunScreen({
                 </Pressable>
 
                 <Pressable
-                  onPress={finalizeRun}
+                  onPress={() => {
+                    void audioCoach.triggerHaptic('medium');
+                    finalizeRun();
+                  }}
+                  hitSlop={4}
                   accessibilityRole="button"
                   style={({ pressed }) => [
-                    styles.controlBtn,
+                    styles.controlBtnPrimary,
                     {
                       backgroundColor: colors.hudAccent,
                       borderRadius: hud.hudButtonRadius,
                       borderWidth: hud.isZine ? 1.5 : 0,
                       borderColor: hud.isZine ? colors.hudBorder : 'transparent',
                       opacity: pressed ? 0.85 : 1,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
                     },
                   ]}
                 >
+                  <Ionicons name="checkmark-circle" size={20} color={colors.hudAccentFg} />
                   <Text style={[styles.controlBtnPrimaryText, { color: colors.hudAccentFg }]}>
                     {locale === 'zh-CN' ? '确认结束' : 'Confirm'}
                   </Text>
@@ -1417,38 +1464,54 @@ export function RunScreen({
             ) : (
               <View style={styles.controlsRow}>
                 <Pressable
-                  onPress={handlePressLap}
+                  onPress={() => {
+                    void audioCoach.triggerHaptic('medium');
+                    handlePressLap();
+                  }}
+                  hitSlop={4}
                   accessibilityRole="button"
                   style={({ pressed }) => [
                     styles.controlBtn,
                     {
                       backgroundColor: hud.pillBg,
                       borderRadius: hud.hudButtonRadius,
-                      borderWidth: hud.isZine ? 1.5 : 0,
-                      borderColor: hud.isZine ? colors.hudBorder : 'transparent',
-                      opacity: pressed ? 0.78 : 1,
+                      borderWidth: hud.isZine ? 1.5 : 1,
+                      borderColor: colors.hudBorder,
+                      opacity: pressed ? 0.75 : 1,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
                     },
                   ]}
                 >
+                  <Ionicons name="flag-outline" size={18} color={colors.hudTextPrimary} />
                   <Text style={[styles.controlBtnText, { color: colors.hudTextPrimary }]}>
                     {locale === 'zh-CN' ? '记圈' : 'Lap'}
                   </Text>
                 </Pressable>
 
                 <Pressable
-                  onPress={handleTogglePause}
+                  onPress={() => {
+                    void audioCoach.triggerHaptic('medium');
+                    handleTogglePause();
+                  }}
+                  hitSlop={4}
                   accessibilityRole="button"
                   style={({ pressed }) => [
-                    styles.controlBtn,
+                    styles.controlBtnPrimary,
                     {
                       backgroundColor: colors.hudAccent,
                       borderRadius: hud.hudButtonRadius,
                       borderWidth: hud.isZine ? 1.5 : 0,
                       borderColor: hud.isZine ? colors.hudBorder : 'transparent',
                       opacity: pressed ? 0.85 : 1,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
                     },
                   ]}
                 >
+                  <Ionicons
+                    name={isManualPaused ? 'play' : 'pause'}
+                    size={21}
+                    color={colors.hudAccentFg}
+                  />
                   <Text style={[styles.controlBtnPrimaryText, { color: colors.hudAccentFg }]}>
                     {isManualPaused
                       ? locale === 'zh-CN'
@@ -1461,19 +1524,25 @@ export function RunScreen({
                 </Pressable>
 
                 <Pressable
-                  onPress={() => setShowFinishConfirm(true)}
+                  onPress={() => {
+                    void audioCoach.triggerHaptic('warning');
+                    setShowFinishConfirm(true);
+                  }}
+                  hitSlop={4}
                   accessibilityRole="button"
                   style={({ pressed }) => [
                     styles.controlBtn,
                     {
                       backgroundColor: hud.pillBg,
                       borderRadius: hud.hudButtonRadius,
-                      borderWidth: hud.isZine ? 1.5 : 0,
-                      borderColor: hud.isZine ? colors.hudBorder : 'transparent',
-                      opacity: pressed ? 0.78 : 1,
+                      borderWidth: hud.isZine ? 1.5 : 1,
+                      borderColor: colors.hudBorder,
+                      opacity: pressed ? 0.75 : 1,
+                      transform: [{ scale: pressed ? 0.97 : 1 }],
                     },
                   ]}
                 >
+                  <Ionicons name="stop-circle-outline" size={19} color={hud.danger} />
                   <Text style={[styles.controlBtnText, { color: hud.danger }]}>
                     {locale === 'zh-CN' ? '结束' : 'Finish'}
                   </Text>
@@ -2152,7 +2221,7 @@ export function RunScreen({
             },
           ]}
         >
-          <Ionicons name="play" size={16} color={colors.accentText} />
+          <Ionicons name="play" size={20} color={colors.accentText} />
           <Text style={[styles.startCtaText, { color: colors.accentText }]}>
             {t('run.start').toUpperCase()}
           </Text>
@@ -2236,48 +2305,77 @@ const styles = StyleSheet.create({
   },
   treadmillRow: {
     flexDirection: 'row',
-    gap: 6,
+    gap: 10,
   },
   treadmillPill: {
-    flex: 1,
-    paddingVertical: 6,
-    paddingHorizontal: 6,
+    flex: 1.05,
+    minHeight: 58,
+    paddingVertical: 14,
+    paddingHorizontal: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
   treadmillPillCenter: {
-    flex: 1.4,
-    paddingVertical: 6,
-    paddingHorizontal: 6,
+    flex: 1.2,
+    minHeight: 58,
+    paddingVertical: 8,
+    paddingHorizontal: 8,
     alignItems: 'center',
     justifyContent: 'center',
+    gap: 2,
   },
-  treadmillPillText: {
-    fontSize: 10,
-    lineHeight: 13,
-    fontWeight: '700',
+  treadmillActionText: {
+    fontSize: 16,
+    lineHeight: 20,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  treadmillCenterPace: {
+    fontSize: 15,
+    lineHeight: 19,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+  },
+  treadmillCenterSpeed: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
     fontVariant: ['tabular-nums'],
   },
   controlsRow: {
     flexDirection: 'row',
-    gap: 8,
+    gap: 10,
     paddingTop: 4,
   },
   controlBtn: {
     flex: 1,
-    paddingVertical: 13,
+    minHeight: 68,
+    flexDirection: 'row',
+    gap: 6,
+    paddingVertical: 18,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  controlBtnPrimary: {
+    flex: 1.35,
+    minHeight: 68,
+    flexDirection: 'row',
+    gap: 7,
+    paddingVertical: 18,
+    paddingHorizontal: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
   controlBtnText: {
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: '700',
+    fontSize: 16,
+    lineHeight: 20,
+    fontWeight: '800',
   },
   controlBtnPrimaryText: {
-    fontSize: 12,
-    lineHeight: 16,
-    fontWeight: '800',
+    fontSize: 18,
+    lineHeight: 22,
+    fontWeight: '900',
   },
 
   // ================= PRE-RUN LAUNCH VIEW =================
@@ -2314,13 +2412,16 @@ const styles = StyleSheet.create({
     letterSpacing: -0.3,
   },
   headerPillBtn: {
-    paddingHorizontal: 12,
-    paddingVertical: 6,
+    minHeight: 38,
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
     flexShrink: 0,
   },
   headerPillText: {
-    fontSize: 11,
-    lineHeight: 14,
+    fontSize: 13,
+    lineHeight: 16,
     fontWeight: '700',
   },
   workoutCard: {
@@ -2445,14 +2546,15 @@ const styles = StyleSheet.create({
   },
   modeSegBtn: {
     flex: 1,
-    paddingVertical: 8,
-    paddingHorizontal: 6,
+    minHeight: 44,
+    paddingVertical: 11,
+    paddingHorizontal: 8,
     alignItems: 'center',
     justifyContent: 'center',
   },
   modeSegText: {
-    fontSize: 11,
-    lineHeight: 15,
+    fontSize: 13,
+    lineHeight: 17,
     fontWeight: '700',
   },
   simCourseRow: {
@@ -2542,13 +2644,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 8,
-    paddingVertical: 15,
-    paddingHorizontal: 20,
+    gap: 9,
+    minHeight: 60,
+    paddingVertical: 17,
+    paddingHorizontal: 22,
   },
   startCtaText: {
-    fontSize: 14,
-    lineHeight: 18,
+    fontSize: 17,
+    lineHeight: 21,
     fontWeight: '800',
     letterSpacing: 0.8,
   },

@@ -1445,4 +1445,45 @@ describe('createOpenRunnerBackup & parseOpenRunnerBackup', () => {
     expect(merged.activity.hrSource).toBe('tcx_merge');
     expect(merged.matchedHrPoints).toBe(1);
   });
+
+  it('prefers watch-calibrated lap/extension distance, climb, flat HR, and steps in outdoor TCX & GPX', () => {
+    const outdoorTcx = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<TrainingCenterDatabase creator="Watch Export" version="1.0" xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">
+  <Activities><Activity Sport=""><Id>2026-12-22T21:05:10.000Z</Id>
+    <Lap><TotalTimeSeconds>2357</TotalTimeSeconds><DistanceMeters>6003</DistanceMeters>
+      <CumulativeClimb>17.84</CumulativeClimb><CumulativeDecrease>15.39</CumulativeDecrease>
+      <HeartRateBpm>150</HeartRateBpm><Steps>6644</Steps>
+      <Track>
+        <Trackpoint><Time>2026-12-22T21:05:10.000Z</Time><Position><LatitudeDegrees>3.02915</LatitudeDegrees><LongitudeDegrees>101.62191</LongitudeDegrees><AltitudeMeters>57.6</AltitudeMeters></Position></Trackpoint>
+        <Trackpoint><Time>2026-12-22T21:44:45.000Z</Time><Position><LatitudeDegrees>3.02932</LatitudeDegrees><LongitudeDegrees>101.62181</LongitudeDegrees><AltitudeMeters>58.3</AltitudeMeters></Position></Trackpoint>
+      </Track>
+    </Lap>
+  </Activity></Activities>
+</TrainingCenterDatabase>`;
+
+    const tcxAct = parseTcxActivity(outdoorTcx);
+    expect(tcxAct.distanceMeters).toBe(6003);
+    expect(tcxAct.movingSec).toBe(2357);
+    expect(tcxAct.avgPaceSecPerKm).toBe(393); // 6:33/km
+    expect(tcxAct.avgHr).toBe(150);
+    expect(tcxAct.avgCadenceSpm).toBe(169);
+    expect(tcxAct.elevationGainMeters).toBe(17.8);
+    expect(tcxAct.elevationLossMeters).toBe(15.4);
+
+    const outdoorGpx = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<gpx version="1.0" xmlns="http://www.topografix.com/GPX/1/1">
+  <name>20261222Outdoor running</name>
+  <trk><extensions><totalDistance>6003</totalDistance><cumulativeClimb>17.83559</cumulativeClimb><cumulativeDecrease>15.385929</cumulativeDecrease></extensions>
+    <trkseg>
+      <trkpt lat="3.02915" lon="101.62191"><ele>57.6</ele><time>2026-12-22T21:05:10.000Z</time></trkpt>
+      <trkpt lat="3.02932" lon="101.62181"><ele>58.3</ele><time>2026-12-22T21:44:45.000Z</time></trkpt>
+    </trkseg>
+  </trk>
+</gpx>`;
+
+    const gpxAct = parseGpxActivity(outdoorGpx);
+    expect(gpxAct.distanceMeters).toBe(6003);
+    expect(gpxAct.elevationGainMeters).toBe(17.8);
+    expect(gpxAct.elevationLossMeters).toBe(15.4);
+  });
 });

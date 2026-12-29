@@ -469,6 +469,35 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
   const startedAt = new Date(trackpoints[0]!.timestampMs).toISOString();
   const endedAt = new Date(trackpoints[trackpoints.length - 1]!.timestampMs).toISOString();
 
+  // Read optional track-level calibrated extensions (e.g. <totalDistance>, <cumulativeClimb>, <cumulativeDecrease>)
+  const gpxHeaderOnly = gpxXml.replace(/<trkseg\b[\s\S]*?<\/trkseg>/gi, '');
+  const extDistRaw = extractFirstTagText(gpxHeaderOnly, 'totalDistance');
+  const extDistVal = extDistRaw !== undefined ? Number(extDistRaw) : Number.NaN;
+  const distanceMeters =
+    Number.isFinite(extDistVal) && extDistVal > 0
+      ? Math.round(extDistVal * 100) / 100
+      : stats.distanceMeters;
+
+  const extClimbRaw = extractFirstTagText(gpxHeaderOnly, 'cumulativeClimb');
+  const extClimbVal = extClimbRaw !== undefined ? Number(extClimbRaw) : Number.NaN;
+  const elevationGainMeters =
+    Number.isFinite(extClimbVal) && extClimbVal >= 0
+      ? Math.round(extClimbVal * 10) / 10
+      : stats.elevationGainMeters;
+
+  const extDecreaseRaw = extractFirstTagText(gpxHeaderOnly, 'cumulativeDecrease');
+  const extDecreaseVal = extDecreaseRaw !== undefined ? Number(extDecreaseRaw) : Number.NaN;
+  const elevationLossMeters =
+    Number.isFinite(extDecreaseVal) && extDecreaseVal >= 0
+      ? Math.round(extDecreaseVal * 10) / 10
+      : stats.elevationLossMeters;
+
+  const paceBaseSec = stats.movingSec > 0 ? stats.movingSec : stats.elapsedSec;
+  const avgPaceSecPerKm =
+    distanceMeters > 0 && paceBaseSec > 0
+      ? Math.round((paceBaseSec / distanceMeters) * 1000)
+      : stats.avgPaceSecPerKm;
+
   return {
     id: options.id ?? `gpx_${trackpoints[0]!.timestampMs}`,
     source: options.source ?? 'gpx_import',
@@ -479,10 +508,10 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
     endedAt,
     elapsedSec: stats.elapsedSec,
     movingSec: stats.movingSec,
-    distanceMeters: stats.distanceMeters,
-    avgPaceSecPerKm: stats.avgPaceSecPerKm,
-    elevationGainMeters: stats.elevationGainMeters,
-    elevationLossMeters: stats.elevationLossMeters,
+    distanceMeters,
+    avgPaceSecPerKm,
+    elevationGainMeters,
+    elevationLossMeters,
     avgHr: stats.avgHr,
     maxHr: stats.maxHr,
     avgCadenceSpm: stats.avgCadenceSpm,

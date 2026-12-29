@@ -166,10 +166,19 @@ export function WatchHrMergeModal({
     });
 
     if (mergeResult.matchedHrPoints === 0 && !mergeResult.activity.avgHr) {
+      const sensorAct = !Array.isArray(sensorInput) ? (sensorInput as ActivityRecord) : null;
+      const inputHasNoHr =
+        sensorAct !== null &&
+        !sensorAct.avgHr &&
+        !(sensorAct.trackpoints ?? []).some((tp) => tp.hrBpm !== undefined && tp.hrBpm > 0);
       setErrorMsg(
-        locale === 'zh-CN'
-          ? '未能匹配到重叠时间段的心率样本，请确认传感器文件对应本次跑步时间。'
-          : 'No overlapping heart-rate timestamps matched this activity window. Verify the .gpx / .fit / .tcx file matches this run.',
+        inputHasNoHr
+          ? locale === 'zh-CN'
+            ? '该文件本身不含心率数据（部分手表导出的 .gpx 仅含 GPS 轨迹）。请改选包含心率的 .tcx / .fit 文件，或在详情页点击「校准距离 / 编辑」手动填入心率。'
+            : 'This file contains no heart-rate data (some .gpx exports store GPS coordinates only). Use a .tcx/.fit file with HR, or edit HR directly in Activity Details.'
+          : locale === 'zh-CN'
+            ? '未能匹配到重叠时间段的心率样本，请确认传感器文件对应本次跑步时间。'
+            : 'No overlapping heart-rate timestamps matched this activity window. Verify the .gpx / .fit / .tcx file matches this run.',
       );
       setPreview(null);
       return;

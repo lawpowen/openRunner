@@ -143,6 +143,7 @@ export function StepProgressPanel({
           {runMode !== 'treadmill' && (
             <Pressable
               onPress={onToggleGap}
+              hitSlop={10}
               accessibilityRole="button"
               style={({ pressed }) => [
                 styles.compactPill,
@@ -174,6 +175,7 @@ export function StepProgressPanel({
           {isSimulatorMode && onToggleSpeed5x && (
             <Pressable
               onPress={onToggleSpeed5x}
+              hitSlop={10}
               accessibilityRole="button"
               style={({ pressed }) => [
                 styles.compactPill,
@@ -204,6 +206,7 @@ export function StepProgressPanel({
 
           <Pressable
             onPress={onToggleVoice}
+            hitSlop={10}
             accessibilityRole="button"
             accessibilityLabel={
               voiceEnabled
@@ -224,7 +227,7 @@ export function StepProgressPanel({
           >
             <Ionicons
               name={voiceEnabled ? 'volume-high' : 'volume-mute'}
-              size={12}
+              size={18}
               color={voiceEnabled ? colors.hudTextPrimary : colors.hudTextSecondary}
             />
           </Pressable>
@@ -297,26 +300,29 @@ const styles = StyleSheet.create({
   pillsRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
+    gap: 8,
     flexShrink: 0,
   },
   compactPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+    minHeight: 38,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
     borderRadius: 9999,
     alignItems: 'center',
     justifyContent: 'center',
   },
   mutePill: {
-    paddingHorizontal: 7,
-    paddingVertical: 3,
+    minWidth: 44,
+    minHeight: 38,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
     borderRadius: 9999,
     alignItems: 'center',
     justifyContent: 'center',
   },
   pillText: {
-    fontSize: 10,
-    lineHeight: 13,
+    fontSize: 12,
+    lineHeight: 16,
     fontWeight: '700',
     letterSpacing: 0.2,
   },

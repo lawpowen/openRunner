@@ -84,15 +84,17 @@ export function SimulatorControlStrip({
         <Pressable
           key={item.key}
           onPress={item.onPress}
+          hitSlop={4}
           accessibilityRole="button"
           style={({ pressed }) => [
             styles.pill,
             {
               backgroundColor: item.active ? item.activeBg : hud.pillBg,
-              borderRadius: hud.simPillRadius,
-              borderWidth: hud.isZine ? 1.5 : 0,
-              borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+              borderRadius: hud.hudButtonRadius,
+              borderWidth: hud.isZine ? 1.5 : 1,
+              borderColor: item.active ? item.activeBg : colors.hudBorder,
               opacity: pressed ? 0.78 : 1,
+              transform: [{ scale: pressed ? 0.97 : 1 }],
             },
           ]}
         >
@@ -114,19 +116,20 @@ export function SimulatorControlStrip({
 const styles = StyleSheet.create({
   row: {
     flexDirection: 'row',
-    gap: 6,
+    gap: 8,
     width: '100%',
   },
   pill: {
     flex: 1,
-    paddingVertical: 6,
-    paddingHorizontal: 4,
+    minHeight: 48,
+    paddingVertical: 12,
+    paddingHorizontal: 6,
     alignItems: 'center',
     justifyContent: 'center',
   },
   label: {
-    fontSize: 10,
-    lineHeight: 13,
-    fontWeight: '700',
+    fontSize: 14,
+    lineHeight: 18,
+    fontWeight: '800',
   },
 });

@@ -151,6 +151,8 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     maxHr?: number;
     avgCadenceSpm?: number;
     steps?: number;
+    climbMeters?: number;
+    decreaseMeters?: number;
   }> = [];
 
   const parseTrackpointsFromBlock = (blockXml: string, lapIndex: number): void => {
@@ -210,6 +212,8 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
       const cadRaw =
         extractNumberTag(headerOnly, 'RunCadence') ?? extractNumberTag(headerOnly, 'Cadence');
       const steps = extractNumberTag(headerOnly, 'Steps');
+      const climbMeters = extractNumberTag(headerOnly, 'CumulativeClimb');
+      const decreaseMeters = extractNumberTag(headerOnly, 'CumulativeDecrease');
       const avgCadenceSpm =
         cadRaw !== undefined && cadRaw > 0
           ? normalizeCadenceToSpm(cadRaw, normalizeHalfCadence)
@@ -223,6 +227,8 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
         maxHr,
         avgCadenceSpm,
         steps,
+        climbMeters,
+        decreaseMeters,
       });
       parseTrackpointsFromBlock(lapBlock.body, idx);
     });
@@ -234,6 +240,14 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
   const lapTotalTimeSec = parsedLapMeta.reduce((acc, m) => acc + (m.totalTimeSeconds ?? 0), 0);
   const lapTotalDistM = parsedLapMeta.reduce((acc, m) => acc + (m.distanceMeters ?? 0), 0);
   const lapTotalSteps = parsedLapMeta.reduce((acc, m) => acc + (m.steps ?? 0), 0);
+  const hasLapClimb = parsedLapMeta.some((m) => m.climbMeters !== undefined);
+  const lapTotalClimbM = hasLapClimb
+    ? Math.round(parsedLapMeta.reduce((acc, m) => acc + (m.climbMeters ?? 0), 0) * 10) / 10
+    : undefined;
+  const hasLapDecrease = parsedLapMeta.some((m) => m.decreaseMeters !== undefined);
+  const lapTotalDecreaseM = hasLapDecrease
+    ? Math.round(parsedLapMeta.reduce((acc, m) => acc + (m.decreaseMeters ?? 0), 0) * 10) / 10
+    : undefined;
 
   let lapHrWeightedSum = 0;
   let lapHrWeight = 0;
@@ -359,15 +373,16 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
 
   const stats = computeTrackpointMetrics(trackpoints, elevationDeadbandM);
 
-  // Prefer watch-calibrated <Lap><DistanceMeters> total when present (matches FIT session.totalDistanceM),
-  // falling back to trackpoint Haversine sum when lap distance is absent.
+  // Prefer watch-calibrated <Lap><DistanceMeters> and <TotalTimeSeconds> when present (matches FIT session),
+  // falling back to trackpoint Haversine metrics when absent.
   const distanceMeters =
     lapTotalDistM > 0
       ? Math.round(lapTotalDistM * 100) / 100
       : stats.distanceMeters;
   const elapsedSec =
     stats.elapsedSec > 0 ? stats.elapsedSec : Math.round(lapTotalTimeSec);
-  const movingSec = stats.movingSec > 0 ? stats.movingSec : elapsedSec;
+  const movingSec =
+    lapTotalTimeSec > 0 ? Math.round(lapTotalTimeSec) : stats.movingSec > 0 ? stats.movingSec : elapsedSec;
   const avgPaceSecPerKm =
     distanceMeters > 0 && movingSec > 0
       ? Math.round((movingSec / distanceMeters) * 1000)
@@ -415,8 +430,8 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     movingSec,
     distanceMeters,
     avgPaceSecPerKm,
-    elevationGainMeters: stats.elevationGainMeters,
-    elevationLossMeters: stats.elevationLossMeters,
+    elevationGainMeters: lapTotalClimbM ?? stats.elevationGainMeters,
+    elevationLossMeters: lapTotalDecreaseM ?? stats.elevationLossMeters,
     avgHr: stats.avgHr ?? summaryAvgHr,
     maxHr: stats.maxHr ?? lapMaxHr,
     avgCadenceSpm: stats.avgCadenceSpm ?? summaryAvgCadence,

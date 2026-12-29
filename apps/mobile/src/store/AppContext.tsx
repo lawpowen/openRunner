@@ -61,7 +61,10 @@ export interface CoachingSettings {
   outOfZoneDurationSec: number;
   alertCooldownSec: number;
   voicePresetId: string;
+  /** 'auto' follows UI locale; 'zh-CN' or 'en' forces spoken coaching & preview language */
+  voiceLocale?: 'auto' | Locale;
   voiceIdentifier?: string;
+  voiceLanguage?: string;
   voiceRate: number;
   voicePitch: number;
 }
@@ -74,7 +77,9 @@ const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
   outOfZoneDurationSec: 12,
   alertCooldownSec: 45,
   voicePresetId: 'balanced',
+  voiceLocale: 'auto',
   voiceIdentifier: undefined,
+  voiceLanguage: undefined,
   voiceRate: 1.0,
   voicePitch: 1.0,
 };
@@ -288,17 +293,24 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   useEffect(() => {
     audioCoach.configure({
       locale: snapshot.profile.locale,
+      voiceLocale:
+        coachingSettings.voiceLocale === 'zh-CN' || coachingSettings.voiceLocale === 'en'
+          ? coachingSettings.voiceLocale
+          : undefined,
       voiceEnabled: coachingSettings.voiceEnabled,
       hapticsEnabled: coachingSettings.hapticsEnabled,
       voiceIdentifier: coachingSettings.voiceIdentifier,
+      voiceLanguage: coachingSettings.voiceLanguage,
       rate: coachingSettings.voiceRate ?? 1.0,
       pitch: coachingSettings.voicePitch ?? 1.0,
     });
   }, [
     snapshot.profile.locale,
+    coachingSettings.voiceLocale,
     coachingSettings.voiceEnabled,
     coachingSettings.hapticsEnabled,
     coachingSettings.voiceIdentifier,
+    coachingSettings.voiceLanguage,
     coachingSettings.voiceRate,
     coachingSettings.voicePitch,
   ]);

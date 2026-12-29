@@ -6,12 +6,42 @@ import { translate } from '../i18n';
 
 export interface AudioCoachConfig {
   locale: Locale;
+  /** Optional override so voice cues & auditions can speak Chinese or English independently of UI locale. */
+  voiceLocale?: Locale;
   voiceEnabled: boolean;
   hapticsEnabled: boolean;
   voiceIdentifier?: string;
+  voiceLanguage?: string;
   rate: number;
   pitch: number;
   volume: number;
+}
+
+function isChineseLangTag(lang: string): boolean {
+  const lower = lang.toLowerCase();
+  return lower.startsWith('zh') || lower.startsWith('cmn') || lower.startsWith('yue');
+}
+
+export function inferLocaleFromVoice(
+  voiceLanguage?: string,
+  voiceIdentifier?: string,
+  fallback: Locale = 'zh-CN',
+): Locale {
+  const lang = (voiceLanguage ?? '').toLowerCase();
+  if (isChineseLangTag(lang)) return 'zh-CN';
+  if (lang.startsWith('en')) return 'en';
+  const id = (voiceIdentifier ?? '').toLowerCase();
+  if (
+    /(?:^|[-_\s])(zh|cmn|yue)(?:[-_\s]|$)|chinese|mandarin|cantonese|普通话|中文|xiaoxiao|yunxi|yunyang|huihui|yaoyao|kangkang|tingting|sinji|meijia/.test(
+      id,
+    )
+  ) {
+    return 'zh-CN';
+  }
+  if (/(?:^|[-_\s])en(?:[-_\s]|$)|english/.test(id)) {
+    return 'en';
+  }
+  return fallback;
 }
 
 export interface VoiceTimbrePreset {
@@ -78,8 +108,26 @@ export interface SystemTtsVoice {
   language: string;
 }
 
+function formatSystemVoiceDisplayName(rawName: string, language: string, indexInLang: number): string {
+  const trimmed = (rawName || '').trim();
+  // Android Google TTS often returns raw machine IDs like "cmn-cn-x-ccc-local" or "zh-cn-x-ccd-network"
+  const androidIdMatch = trimmed.match(/^(zh|cmn|yue|en)[-_]([a-z]{2})[-_]x[-_]([a-z0-9]+)[-_](local|network)$/i);
+  if (androidIdMatch) {
+    const [, langCode, region, variant, mode] = androidIdMatch;
+    const isZhVoice = isChineseLangTag(langCode ?? language);
+    const modeTag = (mode ?? '').toLowerCase() === 'network' ? (isZhVoice ? '云端' : 'Cloud') : isZhVoice ? '本地' : 'Local';
+    const regionTag = (region ?? '').toUpperCase();
+    return isZhVoice
+      ? `中文音色 ${indexInLang} (${variant?.toUpperCase()} · ${modeTag})`
+      : `English ${indexInLang} (${regionTag}-${variant?.toUpperCase()} · ${modeTag})`;
+  }
+  return trimmed || `${language} #${indexInLang}`;
+}
+
 export async function listAvailableSystemVoices(locale: Locale): Promise<SystemTtsVoice[]> {
-  const targetPrefix = locale === 'zh-CN' ? 'zh' : 'en';
+  const preferZh = locale === 'zh-CN';
+  const matchesPreferred = (lang: string) =>
+    preferZh ? isChineseLangTag(lang) : lang.toLowerCase().startsWith('en');
 
   if (Platform.OS === 'web') {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
@@ -104,45 +152,59 @@ export async function listAvailableSystemVoices(locale: Locale): Promise<SystemT
     }
 
     const mapped = raw
-      .filter((v) => v.lang && (v.lang.toLowerCase().startsWith(targetPrefix) || v.lang.toLowerCase().startsWith('zh') || v.lang.toLowerCase().startsWith('en')))
+      .filter((v) => v.lang && (isChineseLangTag(v.lang) || v.lang.toLowerCase().startsWith('en')))
       .map((v) => ({
         identifier: v.voiceURI || v.name,
         name: v.name,
         language: v.lang,
       }));
     mapped.sort((a, b) => {
-      const aMatch = a.language.toLowerCase().startsWith(targetPrefix) ? 0 : 1;
-      const bMatch = b.language.toLowerCase().startsWith(targetPrefix) ? 0 : 1;
+      const aMatch = matchesPreferred(a.language) ? 0 : 1;
+      const bMatch = matchesPreferred(b.language) ? 0 : 1;
       if (aMatch !== bMatch) return aMatch - bMatch;
       return a.name.localeCompare(b.name);
     });
-    return mapped.slice(0, 14);
+    return mapped.slice(0, 16);
   }
 
   try {
     const voices = await Speech.getAvailableVoicesAsync();
     const seen = new Set<string>();
-    const filtered: SystemTtsVoice[] = [];
+    const rawFiltered: Array<{ identifier: string; name: string; language: string }> = [];
     for (const v of voices) {
       const lang = (v.language || '').toLowerCase();
-      if (!lang.startsWith(targetPrefix) && !lang.startsWith('zh') && !lang.startsWith('en')) {
+      if (!isChineseLangTag(lang) && !lang.startsWith('en')) {
         continue;
       }
       if (!v.identifier || seen.has(v.identifier)) continue;
       seen.add(v.identifier);
-      filtered.push({
+      rawFiltered.push({
         identifier: v.identifier,
         name: v.name || v.identifier,
         language: v.language,
       });
     }
-    filtered.sort((a, b) => {
-      const aMatch = a.language.toLowerCase().startsWith(targetPrefix) ? 0 : 1;
-      const bMatch = b.language.toLowerCase().startsWith(targetPrefix) ? 0 : 1;
+    rawFiltered.sort((a, b) => {
+      const aMatch = matchesPreferred(a.language) ? 0 : 1;
+      const bMatch = matchesPreferred(b.language) ? 0 : 1;
       if (aMatch !== bMatch) return aMatch - bMatch;
+      // Prefer local voices before network voices on Android for offline reliability
+      const aLocal = a.identifier.toLowerCase().includes('local') ? 0 : 1;
+      const bLocal = b.identifier.toLowerCase().includes('local') ? 0 : 1;
+      if (aLocal !== bLocal) return aLocal - bLocal;
       return a.name.localeCompare(b.name);
     });
-    return filtered.slice(0, 14);
+    let zhIdx = 0;
+    let enIdx = 0;
+    return rawFiltered.slice(0, 16).map((v) => {
+      const isZhV = isChineseLangTag(v.language);
+      const idx = isZhV ? ++zhIdx : ++enIdx;
+      return {
+        identifier: v.identifier,
+        name: formatSystemVoiceDisplayName(v.name, v.language, idx),
+        language: v.language,
+      };
+    });
   } catch {
     return [];
   }
@@ -181,8 +243,37 @@ const DEFAULT_CONFIG: AudioCoachConfig = {
   volume: 1.0,
 };
 
-function getSpeechLanguageTag(locale: Locale): string {
+function getSpeechLanguageTag(locale: Locale, voiceLanguage?: string): string {
+  if (voiceLanguage) {
+    const lower = voiceLanguage.toLowerCase();
+    if (locale === 'zh-CN' && isChineseLangTag(lower)) return voiceLanguage;
+    if (locale === 'en' && lower.startsWith('en')) return voiceLanguage;
+  }
   return locale === 'zh-CN' ? 'zh-CN' : 'en-US';
+}
+
+function resolveWebVoice(
+  voiceId: string | undefined,
+  effectiveLocale: Locale,
+): SpeechSynthesisVoice | undefined {
+  if (typeof window === 'undefined' || !('speechSynthesis' in window)) return undefined;
+  const voices = window.speechSynthesis.getVoices() ?? [];
+  if (voices.length === 0) return undefined;
+  if (voiceId) {
+    const exact = voices.find((v) => v.voiceURI === voiceId || v.name === voiceId);
+    if (exact) return exact;
+  }
+  // When no explicit voice is selected, pick a native voice matching the target speech language
+  // so an English OS does not try to read Chinese text with an English voice.
+  const preferredTag = effectiveLocale === 'zh-CN' ? 'zh-cn' : 'en-us';
+  return (
+    voices.find((v) => (v.lang || '').toLowerCase() === preferredTag) ??
+    voices.find((v) =>
+      effectiveLocale === 'zh-CN'
+        ? isChineseLangTag(v.lang || '')
+        : (v.lang || '').toLowerCase().startsWith('en'),
+    )
+  );
 }
 
 function playWebBeep(frequencyHz: number, durationMs: number): void {
@@ -228,6 +319,31 @@ export class AudioCoach {
 
   getConfig(): AudioCoachConfig {
     return { ...this.config };
+  }
+
+  getEffectiveLocale(override?: {
+    locale?: Locale;
+    voiceLocale?: Locale;
+    voiceIdentifier?: string;
+    voiceLanguage?: string;
+  }): Locale {
+    if (override?.voiceLocale) return override.voiceLocale;
+    if (override?.voiceLanguage || override?.voiceIdentifier) {
+      return inferLocaleFromVoice(
+        override.voiceLanguage,
+        override.voiceIdentifier,
+        override.locale ?? this.config.voiceLocale ?? this.config.locale,
+      );
+    }
+    if (this.config.voiceLocale) return this.config.voiceLocale;
+    if (this.config.voiceLanguage || this.config.voiceIdentifier) {
+      return inferLocaleFromVoice(
+        this.config.voiceLanguage,
+        this.config.voiceIdentifier,
+        override?.locale ?? this.config.locale,
+      );
+    }
+    return override?.locale ?? this.config.locale;
   }
 
   getHistory(): AudioCueLogEntry[] {
@@ -326,7 +442,8 @@ export class AudioCoach {
       return;
     }
 
-    const lang = getSpeechLanguageTag(this.config.locale);
+    const effectiveLocale = this.getEffectiveLocale();
+    const lang = getSpeechLanguageTag(effectiveLocale, this.config.voiceLanguage);
 
     if (Platform.OS === 'web') {
       if (
@@ -339,18 +456,16 @@ export class AudioCoach {
             window.speechSynthesis.cancel();
           }
           const utterance = new SpeechSynthesisUtterance(trimmed);
-          utterance.lang = lang;
+          const matched = resolveWebVoice(this.config.voiceIdentifier, effectiveLocale);
+          if (matched) {
+            utterance.voice = matched;
+            utterance.lang = matched.lang || lang;
+          } else {
+            utterance.lang = lang;
+          }
           utterance.rate = this.config.rate;
           utterance.pitch = this.config.pitch;
           utterance.volume = this.config.volume;
-          if (this.config.voiceIdentifier) {
-            const matched = (window.speechSynthesis.getVoices() ?? []).find(
-              (v) => v.voiceURI === this.config.voiceIdentifier || v.name === this.config.voiceIdentifier,
-            );
-            if (matched) {
-              utterance.voice = matched;
-            }
-          }
           window.speechSynthesis.speak(utterance);
         } catch {
           // Ignore unsupported browser TTS environments
@@ -381,26 +496,52 @@ export class AudioCoach {
    */
   async previewVoiceSample(override?: {
     voiceIdentifier?: string;
+    voiceLanguage?: string;
+    voiceLocale?: Locale;
     rate?: number;
     pitch?: number;
     locale?: Locale;
     customText?: string;
   }): Promise<void> {
-    const loc = override?.locale ?? this.config.locale;
     const rate = override?.rate ?? this.config.rate;
     const pitch = override?.pitch ?? this.config.pitch;
     const voiceId =
       override && 'voiceIdentifier' in override
         ? override.voiceIdentifier
         : this.config.voiceIdentifier;
+    const voiceLang =
+      override && 'voiceLanguage' in override
+        ? override.voiceLanguage
+        : this.config.voiceLanguage;
+
+    // Derive spoken sample language from explicit voiceLocale -> selected voice's own language -> UI locale
+    let effectiveLocale = override?.voiceLocale;
+    if (!effectiveLocale && (voiceLang || voiceId)) {
+      let detectedWebLang = voiceLang;
+      if (!detectedWebLang && Platform.OS === 'web' && typeof window !== 'undefined' && 'speechSynthesis' in window) {
+        const found = (window.speechSynthesis.getVoices() ?? []).find(
+          (v) => v.voiceURI === voiceId || v.name === voiceId,
+        );
+        if (found?.lang) detectedWebLang = found.lang;
+      }
+      effectiveLocale = inferLocaleFromVoice(
+        detectedWebLang,
+        voiceId,
+        this.config.voiceLocale ?? override?.locale ?? this.config.locale,
+      );
+    }
+    if (!effectiveLocale) {
+      effectiveLocale = this.config.voiceLocale ?? override?.locale ?? this.config.locale;
+    }
+
     const sampleText =
       override?.customText ??
-      (loc === 'zh-CN'
+      (effectiveLocale === 'zh-CN'
         ? '当前坡度配速五分三十秒，节奏很稳，保持轻松呼吸。'
         : 'Grade adjusted pace five thirty per kilometer. Smooth rhythm, stay relaxed.');
 
     await this.stop();
-    const lang = getSpeechLanguageTag(loc);
+    const lang = getSpeechLanguageTag(effectiveLocale, voiceLang);
 
     if (Platform.OS === 'web') {
       if (
@@ -410,17 +551,24 @@ export class AudioCoach {
       ) {
         try {
           const utterance = new SpeechSynthesisUtterance(sampleText);
-          utterance.lang = lang;
+          const matched = resolveWebVoice(voiceId, effectiveLocale);
+          if (matched) {
+            utterance.voice = matched;
+            utterance.lang = matched.lang || lang;
+          } else {
+            utterance.lang = lang;
+          }
           utterance.rate = rate;
           utterance.pitch = pitch;
           utterance.volume = this.config.volume;
-          if (voiceId) {
-            const matched = (window.speechSynthesis.getVoices() ?? []).find(
-              (v) => v.voiceURI === voiceId || v.name === voiceId,
-            );
-            if (matched) utterance.voice = matched;
-          }
-          window.speechSynthesis.speak(utterance);
+          // Small tick after cancel avoids Chrome dropping the first queued utterance
+          setTimeout(() => {
+            try {
+              window.speechSynthesis.speak(utterance);
+            } catch {
+              // Ignore browser speech errors
+            }
+          }, 30);
         } catch {
           // Ignore browser speech errors
         }
@@ -452,7 +600,7 @@ export class AudioCoach {
         : direction === 'too_slow'
           ? 'tts.too_slow'
           : 'tts.in_zone';
-    const text = translate(this.config.locale, key, {
+    const text = translate(this.getEffectiveLocale(), key, {
       pace: currentPaceText,
       target: targetPaceText,
     });
@@ -465,12 +613,13 @@ export class AudioCoach {
     targetPaceText?: string,
     customCue?: string,
   ): Promise<void> {
+    const loc = this.getEffectiveLocale();
     const baseText = targetPaceText
-      ? translate(this.config.locale, 'tts.step_start_with_pace', {
+      ? translate(loc, 'tts.step_start_with_pace', {
           label: stepLabel,
           target: targetPaceText,
         })
-      : translate(this.config.locale, 'tts.step_start', { label: stepLabel });
+      : translate(loc, 'tts.step_start', { label: stepLabel });
 
     const fullText = customCue ? `${baseText} ${customCue}` : baseText;
     await this.triggerHaptic('medium');
@@ -478,10 +627,11 @@ export class AudioCoach {
   }
 
   async announceCountdown(secondsLeft: 3 | 2 | 1 | 0, nextStepLabel?: string): Promise<void> {
+    const loc = this.getEffectiveLocale();
     if (secondsLeft === 0) {
       playWebBeep(1046, 220);
       await this.triggerHaptic('heavy');
-      const goText = translate(this.config.locale, 'tts.countdown_go', {
+      const goText = translate(loc, 'tts.countdown_go', {
         label: nextStepLabel ?? '',
       }).replace(/\s+\./g, '.');
       await this.speak(goText, { interrupt: true, type: 'countdown_go' });
@@ -490,7 +640,7 @@ export class AudioCoach {
 
     playWebBeep(660, 120);
     await this.triggerHaptic('light');
-    const text = translate(this.config.locale, 'tts.countdown', { seconds: secondsLeft });
+    const text = translate(loc, 'tts.countdown', { seconds: secondsLeft });
     await this.speak(text, { interrupt: true, type: 'countdown' });
   }
 
@@ -525,7 +675,7 @@ export class AudioCoach {
   ): Promise<void> {
     const key = unitSystem === 'imperial' ? 'tts.mile_split' : 'tts.km_split';
     const type: AudioCueType = unitSystem === 'imperial' ? 'mile_split' : 'km_split';
-    const text = translate(this.config.locale, key, {
+    const text = translate(this.getEffectiveLocale(), key, {
       split: splitNumber,
       pace: splitPaceText,
     });
@@ -535,7 +685,7 @@ export class AudioCoach {
 
   async announcePauseState(paused: boolean): Promise<void> {
     const key = paused ? 'tts.paused' : 'tts.resumed';
-    const text = translate(this.config.locale, key);
+    const text = translate(this.getEffectiveLocale(), key);
     await this.triggerHaptic('medium');
     await this.speak(text, { interrupt: true, type: paused ? 'paused' : 'resumed' });
   }
@@ -547,7 +697,7 @@ export class AudioCoach {
   ): Promise<void> {
     playWebBeep(880, 180);
     await this.triggerHaptic('success');
-    const text = translate(this.config.locale, 'tts.workout_complete', {
+    const text = translate(this.getEffectiveLocale(), 'tts.workout_complete', {
       distance: distanceText,
       duration: durationText,
       pace: avgPaceText,

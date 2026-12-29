@@ -4,7 +4,6 @@ import {
   Linking,
   Platform,
   Pressable,
-  ScrollView,
   StyleSheet,
   Text,
   View,
@@ -26,7 +25,7 @@ import { SettingsScreen } from './src/screens/SettingsScreen';
 import { OnboardingWizard } from './src/components/onboarding/OnboardingWizard';
 import { restoreSavedWebAppIcon } from './src/services/appIconSwitcher';
 import { useAiChatStore } from './src/services/aiChatStore';
-import { SPACING, THEME_SKINS, TYPOGRAPHY } from './src/theme/tokens';
+import { SPACING, TYPOGRAPHY } from './src/theme/tokens';
 
 type TabKey = 'plan' | 'run' | 'stats' | 'ai' | 'settings';
 type AiSubTab = 'chat' | 'prompt' | 'proposals';
@@ -41,7 +40,7 @@ function OpenRunnerShell(): React.ReactElement {
     activePlan,
     saveProposal,
   } = useApp();
-  const { theme, skinId, setSkinId } = useTheme();
+  const { theme, skinId } = useTheme();
   const { colors, surface } = theme;
   const aiChatState = useAiChatStore();
   const hasRunningAiJob = Object.values(aiChatState.sendingSessionIds).some(Boolean);
@@ -51,7 +50,6 @@ function OpenRunnerShell(): React.ReactElement {
   const [statsFocusActivityId, setStatsFocusActivityId] = useState<string | null>(null);
   const [aiInitialTab, setAiInitialTab] = useState<AiSubTab>('chat');
   const [aiTabNonce, setAiTabNonce] = useState<number>(0);
-  const [skinDrawerOpen, setSkinDrawerOpen] = useState<boolean>(false);
 
   const handleDeepLink = useCallback(
     async (url: string | null | undefined) => {
@@ -187,15 +185,11 @@ function OpenRunnerShell(): React.ReactElement {
 
   const isRunHudDark = activeTab === 'run' && surface.hudIsDark;
   const isDarkStatusBar = theme.mode === 'dark' || isRunHudDark;
-  const activeSkinMeta = THEME_SKINS.find((s) => s.id === skinId) ?? THEME_SKINS[9]!;
   const isFloatingDock = surface.dockVariant === 'floating';
   const isZine = skinId === 'zine';
   const isChrono = skinId === 'chrono';
 
-  const topBarBg = activeTab === 'run' ? colors.hudBg : colors.bg;
-  const topBarText = activeTab === 'run' ? colors.hudTextPrimary : colors.textPrimary;
-  const topBarSub = activeTab === 'run' ? colors.hudTextSecondary : colors.textMuted;
-  const topBarChipBg = activeTab === 'run' ? colors.hudSurface : colors.surfaceMuted;
+  const topSafeBg = activeTab === 'run' ? colors.hudBg : colors.bg;
 
   return (
     <View
@@ -216,109 +210,13 @@ function OpenRunnerShell(): React.ReactElement {
         style={[
           styles.appContainer,
           {
-            backgroundColor: topBarBg,
+            backgroundColor: topSafeBg,
             borderColor: colors.border,
           },
           Platform.OS === 'web' ? styles.webMobileShell : null,
         ]}
       >
         <StatusBar style={isDarkStatusBar ? 'light' : 'dark'} />
-
-        {/* Ultra-slim Top Utility Strip (1-tap skin drawer) */}
-        <View style={[styles.skinBarHost, { backgroundColor: topBarBg }]}>
-          <View style={styles.skinBarHeader}>
-            <Text
-              style={[
-                styles.brandMark,
-                { color: topBarSub, fontFamily: surface.numericFontFamily },
-              ]}
-            >
-              openRunner
-            </Text>
-            <Pressable
-              onPress={() => setSkinDrawerOpen((v) => !v)}
-              accessibilityRole="button"
-              accessibilityLabel={locale === 'zh-CN' ? '切换界面皮肤' : 'Switch UI skin'}
-              style={({ pressed }) => [
-                styles.skinTrigger,
-                {
-                  backgroundColor: topBarChipBg,
-                  borderRadius: isZine || isChrono ? 6 : 999,
-                  borderWidth: isZine ? 1.5 : 0,
-                  borderColor: colors.border,
-                  opacity: pressed ? 0.78 : 1,
-                },
-              ]}
-            >
-              <View style={styles.swatchRow}>
-                <View style={[styles.miniSwatch, { backgroundColor: activeSkinMeta.swatches[0] }]} />
-                <View style={[styles.miniSwatch, { backgroundColor: activeSkinMeta.swatches[3] }]} />
-              </View>
-              <Text style={[styles.skinTriggerLabel, { color: topBarText }]}>
-                {activeSkinMeta.code} {locale === 'zh-CN' ? activeSkinMeta.shortZh : activeSkinMeta.shortEn}
-              </Text>
-              <Ionicons
-                name={skinDrawerOpen ? 'chevron-up' : 'chevron-down'}
-                size={11}
-                color={topBarSub}
-              />
-            </Pressable>
-          </View>
-
-          {skinDrawerOpen ? (
-            <ScrollView
-              horizontal
-              showsHorizontalScrollIndicator={false}
-              contentContainerStyle={styles.skinPillScroll}
-            >
-              {THEME_SKINS.map((skin) => {
-                const selected = skin.id === skinId;
-                return (
-                  <Pressable
-                    key={skin.id}
-                    onPress={() => {
-                      setSkinId(skin.id);
-                      setSkinDrawerOpen(false);
-                    }}
-                    style={({ pressed }) => [
-                      styles.skinChip,
-                      {
-                        backgroundColor: selected
-                          ? colors.accent
-                          : activeTab === 'run'
-                            ? colors.hudSurface
-                            : colors.surface,
-                        borderRadius: isZine || isChrono ? 6 : 999,
-                        borderWidth: isZine ? 1.5 : StyleSheet.hairlineWidth,
-                        borderColor: selected ? colors.accent : colors.border,
-                        opacity: pressed ? 0.8 : 1,
-                      },
-                    ]}
-                  >
-                    <View style={styles.swatchRow}>
-                      <View style={[styles.miniSwatch, { backgroundColor: skin.swatches[0] }]} />
-                      <View style={[styles.miniSwatch, { backgroundColor: skin.swatches[3] }]} />
-                    </View>
-                    <Text
-                      style={[
-                        styles.skinChipText,
-                        {
-                          color: selected
-                            ? colors.accentText
-                            : activeTab === 'run'
-                              ? colors.hudTextPrimary
-                              : colors.textPrimary,
-                        },
-                      ]}
-                    >
-                      {skin.code} {locale === 'zh-CN' ? skin.shortZh : skin.shortEn}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </ScrollView>
-          ) : null}
-        </View>
 
         <View style={styles.screenHost}>
           {activeTab === 'plan' && (
@@ -501,60 +399,6 @@ const styles = StyleSheet.create({
     maxWidth: 420,
     borderLeftWidth: StyleSheet.hairlineWidth,
     borderRightWidth: StyleSheet.hairlineWidth,
-  },
-  skinBarHost: {
-    paddingHorizontal: SPACING.lg,
-    paddingTop: 6,
-    paddingBottom: 2,
-  },
-  skinBarHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  brandMark: {
-    fontSize: 10,
-    fontWeight: '700',
-    letterSpacing: 0.6,
-  },
-  skinTrigger: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-  },
-  swatchRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 2,
-  },
-  miniSwatch: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: 'rgba(128,128,128,0.4)',
-  },
-  skinTriggerLabel: {
-    fontSize: 10,
-    fontWeight: '700',
-  },
-  skinPillScroll: {
-    paddingTop: 6,
-    paddingBottom: 4,
-    gap: 6,
-  },
-  skinChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-  },
-  skinChipText: {
-    fontSize: 11,
-    fontWeight: '700',
   },
   screenHost: {
     flex: 1,
