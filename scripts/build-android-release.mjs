@@ -31,6 +31,7 @@ function parseArgs(argv) {
     debugSigned: false,
     version: null,
     versionCode: null,
+    abi: null,
   };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
@@ -41,6 +42,8 @@ function parseArgs(argv) {
       opts.version = argv[++i];
     } else if (arg === '--version-code' && argv[i + 1]) {
       opts.versionCode = argv[++i];
+    } else if (arg === '--abi' && argv[i + 1]) {
+      opts.abi = argv[++i];
     }
   }
   return opts;
@@ -49,9 +52,10 @@ function parseArgs(argv) {
 function runOrFail(cmd, args, options) {
   const label = `${cmd} ${args.join(' ')}`;
   console.log(`\n> ${label}`);
+  const needsWinShell = process.platform === 'win32' && /\.(cmd|bat)$/i.test(cmd);
   const result = spawnSync(cmd, args, {
     stdio: 'inherit',
-    shell: false,
+    shell: needsWinShell,
     ...options,
   });
   if (result.error) {
@@ -68,6 +72,21 @@ function sha256File(filePath) {
   const hash = crypto.createHash('sha256');
   hash.update(fs.readFileSync(filePath));
   return hash.digest('hex');
+}
+
+function findPreferredCmakeVersion(androidHome) {
+  if (!androidHome) return null;
+  const cmakeDir = path.join(androidHome, 'cmake');
+  if (!fs.existsSync(cmakeDir)) return null;
+  const versions = fs
+    .readdirSync(cmakeDir)
+    .filter((entry) => /^\d+\.\d+\.\d+/.test(entry))
+    .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
+  // Prefer CMake >= 3.30 (ships Ninja 1.12+ with Windows long-path support)
+  return versions.find((v) => {
+    const [maj, min] = v.split('.').map(Number);
+    return maj > 3 || (maj === 3 && min >= 30);
+  }) ?? null;
 }
 
 function findApksigner(androidHome) {
@@ -119,6 +138,22 @@ function main() {
     ANDROID_SDK_ROOT: androidHome,
     OPENRUNNER_VERSION_NAME: versionName,
   };
+  if (process.platform === 'win32') {
+    if (!env.OPENRUNNER_CMAKE_VERSION) {
+      const modernCmake = findPreferredCmakeVersion(androidHome);
+      if (modernCmake) {
+        env.OPENRUNNER_CMAKE_VERSION = modernCmake;
+        console.log(`Using Android SDK CMake ${modernCmake} (Ninja 1.12+ Windows long-path support).`);
+      }
+    }
+    if (!env.OPENRUNNER_CMAKE_OBJECT_PATH_MAX) {
+      // Forces CMake Ninja to MD5-hash long object directories so Windows stays under MAX_PATH (260)
+      env.OPENRUNNER_CMAKE_OBJECT_PATH_MAX = '200';
+    }
+    if (!env.OPENRUNNER_CMAKE_STAGING_DIR) {
+      env.OPENRUNNER_CMAKE_STAGING_DIR = path.join(repoRoot, '.cxx');
+    }
+  }
   if (opts.versionCode) {
     env.OPENRUNNER_VERSION_CODE = String(opts.versionCode);
   }
@@ -142,7 +177,11 @@ function main() {
     fs.chmodSync(gradlewCmd, 0o755);
   }
 
-  runOrFail(gradlewCmd, ['assembleRelease', '--no-daemon'], { cwd: androidDir, env });
+  const gradleArgs = ['assembleRelease', '--no-daemon'];
+  if (opts.abi) {
+    gradleArgs.push(`-PreactNativeArchitectures=${opts.abi}`);
+  }
+  runOrFail(gradlewCmd, gradleArgs, { cwd: androidDir, env });
 
   const outputsDir = path.join(androidDir, 'app', 'build', 'outputs', 'apk', 'release');
   const signedApk = path.join(outputsDir, 'app-release.apk');

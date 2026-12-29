@@ -46,8 +46,9 @@ android {
     signingConfigs {
         release {
             if (openRunnerHasReleaseSigning) {
-                def candidate = file(openRunnerStoreFile)
-                if (!candidate.isAbsolute()) {
+                def rawFile = new File(openRunnerStoreFile)
+                def candidate = rawFile
+                if (!rawFile.isAbsolute()) {
                     def fromMobileRoot = rootProject.file("../" + openRunnerStoreFile)
                     candidate = fromMobileRoot.exists()
                         ? fromMobileRoot
@@ -68,6 +69,30 @@ android {
                 signingConfig signingConfigs.debug
             } else {
                 signingConfig null
+            }
+        }
+    }
+    def openRunnerCmakeVersion = System.getenv("OPENRUNNER_CMAKE_VERSION")
+    def openRunnerCmakeStaging = System.getenv("OPENRUNNER_CMAKE_STAGING_DIR")
+    def openRunnerCmakeObjMax = System.getenv("OPENRUNNER_CMAKE_OBJECT_PATH_MAX")
+    if (openRunnerCmakeObjMax != null && !openRunnerCmakeObjMax.trim().isEmpty()) {
+        defaultConfig {
+            externalNativeBuild {
+                cmake {
+                    arguments "-DCMAKE_OBJECT_PATH_MAX=" + openRunnerCmakeObjMax.trim()
+                }
+            }
+        }
+    }
+    if ((openRunnerCmakeVersion != null && !openRunnerCmakeVersion.trim().isEmpty()) || (openRunnerCmakeStaging != null && !openRunnerCmakeStaging.trim().isEmpty())) {
+        externalNativeBuild {
+            cmake {
+                if (openRunnerCmakeVersion != null && !openRunnerCmakeVersion.trim().isEmpty()) {
+                    version openRunnerCmakeVersion.trim()
+                }
+                if (openRunnerCmakeStaging != null && !openRunnerCmakeStaging.trim().isEmpty()) {
+                    buildStagingDirectory file(openRunnerCmakeStaging.trim())
+                }
             }
         }
     }
@@ -101,7 +126,7 @@ android {
     signingConfigs {
         create("openRunnerRelease") {
             if (openRunnerHasReleaseSigning) {
-                val rawFile = file(openRunnerStoreFile!!)
+                val rawFile = java.io.File(openRunnerStoreFile!!)
                 val resolved = if (rawFile.isAbsolute) {
                     rawFile
                 } else {
@@ -121,6 +146,30 @@ android {
                 openRunnerHasReleaseSigning -> signingConfigs.getByName("openRunnerRelease")
                 System.getenv("OPENRUNNER_ALLOW_DEBUG_RELEASE_SIGNING") == "1" -> signingConfigs.getByName("debug")
                 else -> null
+            }
+        }
+    }
+    val openRunnerCmakeVersion = System.getenv("OPENRUNNER_CMAKE_VERSION")?.trim()
+    val openRunnerCmakeStaging = System.getenv("OPENRUNNER_CMAKE_STAGING_DIR")?.trim()
+    val openRunnerCmakeObjMax = System.getenv("OPENRUNNER_CMAKE_OBJECT_PATH_MAX")?.trim()
+    if (!openRunnerCmakeObjMax.isNullOrEmpty()) {
+        defaultConfig {
+            externalNativeBuild {
+                cmake {
+                    arguments("-DCMAKE_OBJECT_PATH_MAX=$openRunnerCmakeObjMax")
+                }
+            }
+        }
+    }
+    if (!openRunnerCmakeVersion.isNullOrEmpty() || !openRunnerCmakeStaging.isNullOrEmpty()) {
+        externalNativeBuild {
+            cmake {
+                if (!openRunnerCmakeVersion.isNullOrEmpty()) {
+                    version = openRunnerCmakeVersion
+                }
+                if (!openRunnerCmakeStaging.isNullOrEmpty()) {
+                    buildStagingDirectory = file(openRunnerCmakeStaging)
+                }
             }
         }
     }

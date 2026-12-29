@@ -23,7 +23,8 @@ import {
   type WorkoutType,
   type WorkoutVariant,
 } from '@openrunner/core';
-import { CLEAR_ALL_TABLES_SQL, DB_NAME, PRAGMA_WAL_SQL, SCHEMA_SQL } from './schemaSql';
+import { CLEAR_ALL_TABLES_SQL } from './schemaSql';
+import { openOpenRunnerNativeDb, type NativeSqliteDb } from './sqliteDriver';
 import {
   addDaysIso,
   computeDailyFitnessSeries,
@@ -56,7 +57,6 @@ const WEB_STORAGE_KEY = 'openrunner_local_state_v1';
 
 const isWeb = Platform.OS === 'web';
 
-let nativeDbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
 let initialized = false;
 let webMemoryCache: AppStateSnapshot | null = null;
 
@@ -105,19 +105,8 @@ function writeWebStore(state: AppStateSnapshot): void {
   }
 }
 
-async function getNativeDb(): Promise<SQLite.SQLiteDatabase> {
-  if (!nativeDbPromise) {
-    nativeDbPromise = (async () => {
-      // Lazy require on native only so Metro web bundle does not trigger wa-sqlite wasm worker fetch
-      // eslint-disable-next-line @typescript-eslint/no-require-imports
-      const sqliteMod = require('expo-sqlite') as typeof SQLite;
-      const db = await sqliteMod.openDatabaseAsync(DB_NAME);
-      await db.execAsync(PRAGMA_WAL_SQL);
-      await db.execAsync(SCHEMA_SQL);
-      return db;
-    })();
-  }
-  return nativeDbPromise;
+async function getNativeDb(): Promise<NativeSqliteDb> {
+  return openOpenRunnerNativeDb();
 }
 
 function recomputeShoesAndFitness(state: AppStateSnapshot): AppStateSnapshot {

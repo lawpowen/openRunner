@@ -11,6 +11,7 @@ import { useApp } from '../store/AppContext';
 import { THEME_SKINS } from '../theme/tokens';
 import { ProviderManagerModal } from '../components/settings/ProviderManagerModal';
 import { AndroidGeminiSection } from '../components/settings/AndroidGeminiSection';
+import { SelfHostedSyncSection } from '../components/settings/SelfHostedSyncSection';
 import { DataMigrationSection } from '../components/settings/DataMigrationSection';
 
 const HYSTERESIS_OPTIONS = [8, 12, 15, 20] as const;
@@ -702,6 +703,9 @@ export function SettingsScreen(): React.ReactElement {
 
             {/* Row 8: Android Gemini AppFunctions (embedded hairline row + clean expandable drawer) */}
             <AndroidGeminiSection embedded hairlineColor={hairlineColor} />
+
+            {/* Row 9: Self-Hosted Sync Hub (embedded hairline row + clean expandable drawer) */}
+            <SelfHostedSyncSection embedded hairlineColor={hairlineColor} />
           </View>
         </View>
 

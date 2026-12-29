@@ -1,0 +1,1464 @@
+import http from 'node:http';
+import https from 'node:https';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { pathToFileURL } from 'node:url';
+import { DatabaseSync } from 'node:sqlite';
+
+const SERVICE_NAME = 'openrunner-hub';
+const SERVICE_VERSION = '0.1.0';
+const HISTORY_LIMIT = 15;
+const DEFAULT_HOST = '0.0.0.0';
+const DEFAULT_PORT = 8792;
+const DEFAULT_DATA_DIR = '/data';
+const DEFAULT_WEB_DIR = '/app/public';
+const DEFAULT_DOWNLOADS_DIR = '/downloads';
+const DEFAULT_LLM_UPSTREAM = 'http://host.docker.internal:11434';
+const DEFAULT_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
+const DEFAULT_LLM_TIMEOUT_MS = 120_000;
+
+const CORS_HEADERS = Object.freeze({
+  'Access-Control-Allow-Origin': '*',
+  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-OpenRunner-Device, X-Device-Id',
+  'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
+  'Access-Control-Expose-Headers':
+    'X-OpenRunner-Revision, X-OpenRunner-Updated-At, X-OpenRunner-Sha256',
+});
+
+const HOP_BY_HOP_HEADERS = new Set([
+  'connection',
+  'keep-alive',
+  'proxy-authenticate',
+  'proxy-authorization',
+  'te',
+  'trailers',
+  'transfer-encoding',
+  'upgrade',
+]);
+
+const MIME_TYPES = Object.freeze({
+  '.html': 'text/html; charset=utf-8',
+  '.htm': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.mjs': 'application/javascript; charset=utf-8',
+  '.cjs': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.json': 'application/json; charset=utf-8',
+  '.map': 'application/json; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.ico': 'image/x-icon',
+  '.woff': 'font/woff',
+  '.woff2': 'font/woff2',
+  '.ttf': 'font/ttf',
+  '.otf': 'font/otf',
+  '.wasm': 'application/wasm',
+  '.txt': 'text/plain; charset=utf-8',
+  '.sha256': 'text/plain; charset=utf-8',
+  '.asc': 'text/plain; charset=utf-8',
+  '.sig': 'text/plain; charset=utf-8',
+  '.xml': 'application/xml; charset=utf-8',
+  '.webmanifest': 'application/manifest+json; charset=utf-8',
+  '.apk': 'application/vnd.android.package-archive',
+});
+
+function parseInteger(value, fallback, { min = 0 } = {}) {
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  const num = Number(value);
+  if (!Number.isInteger(num) || num < min) {
+    return fallback;
+  }
+  return num;
+}
+
+function resolveConfig(overrides = {}) {
+  const host = String(overrides.host ?? process.env.HOST ?? DEFAULT_HOST);
+  const port = parseInteger(overrides.port ?? process.env.PORT, DEFAULT_PORT, { min: 0 });
+  const dataDir = path.resolve(
+    String(overrides.dataDir ?? process.env.DATA_DIR ?? DEFAULT_DATA_DIR),
+  );
+  const webDir = path.resolve(
+    String(overrides.webDir ?? process.env.WEB_DIR ?? DEFAULT_WEB_DIR),
+  );
+  const downloadsDir = path.resolve(
+    String(overrides.downloadsDir ?? process.env.DOWNLOADS_DIR ?? DEFAULT_DOWNLOADS_DIR),
+  );
+  const syncToken = String(
+    overrides.syncToken ?? process.env.OPENRUNNER_SYNC_TOKEN ?? '',
+  ).trim();
+  const llmUpstreamRaw =
+    overrides.llmUpstream !== undefined
+      ? overrides.llmUpstream
+      : (process.env.OPENRUNNER_LLM_UPSTREAM ?? DEFAULT_LLM_UPSTREAM);
+  const llmUpstream = String(llmUpstreamRaw ?? '').trim().replace(/\/+$/, '');
+  const llmApiKey = String(
+    overrides.llmApiKey ?? process.env.OPENRUNNER_LLM_API_KEY ?? '',
+  ).trim();
+  const maxSnapshotBytes = parseInteger(
+    overrides.maxSnapshotBytes ?? process.env.MAX_SNAPSHOT_BYTES,
+    DEFAULT_MAX_SNAPSHOT_BYTES,
+    { min: 1 },
+  );
+  const llmTimeoutMs = parseInteger(
+    overrides.llmTimeoutMs ?? process.env.OPENRUNNER_LLM_TIMEOUT_MS,
+    DEFAULT_LLM_TIMEOUT_MS,
+    { min: 500 },
+  );
+
+  return {
+    host,
+    port,
+    dataDir,
+    webDir,
+    downloadsDir,
+    syncToken,
+    llmUpstream,
+    llmApiKey,
+    maxSnapshotBytes,
+    llmTimeoutMs,
+  };
+}
+
+function timingSafeTokenMatch(expected, provided) {
+  const expectedDigest = crypto.createHash('sha256').update(expected, 'utf8').digest();
+  const providedDigest = crypto.createHash('sha256').update(provided, 'utf8').digest();
+  return crypto.timingSafeEqual(expectedDigest, providedDigest);
+}
+
+function extractBearerToken(authorizationHeader) {
+  if (typeof authorizationHeader !== 'string') {
+    return null;
+  }
+  const match = /^Bearer\s+(.+)$/i.exec(authorizationHeader.trim());
+  if (!match) {
+    return null;
+  }
+  const token = match[1].trim();
+  return token.length > 0 ? token : null;
+}
+
+function isAuthorized(req, expectedToken) {
+  if (!expectedToken) {
+    return true;
+  }
+  const provided = extractBearerToken(req.headers.authorization);
+  if (!provided) {
+    return false;
+  }
+  return timingSafeTokenMatch(expectedToken, provided);
+}
+
+function sendJson(res, statusCode, payload, extraHeaders = {}) {
+  const body = JSON.stringify(payload);
+  res.writeHead(statusCode, {
+    ...CORS_HEADERS,
+    'Content-Type': 'application/json; charset=utf-8',
+    'Content-Length': Buffer.byteLength(body, 'utf8'),
+    'Cache-Control': 'no-store',
+    ...extraHeaders,
+  });
+  if (res.req?.method === 'HEAD') {
+    res.end();
+    return;
+  }
+  res.end(body);
+}
+
+function sendUnauthorized(res, realm = 'openRunner Hub') {
+  sendJson(
+    res,
+    401,
+    {
+      ok: false,
+      error: 'Unauthorized',
+      message: 'Missing or invalid Bearer token',
+    },
+    {
+      'WWW-Authenticate': `Bearer realm="${realm}"`,
+    },
+  );
+}
+
+function sendMethodNotAllowed(res, allowedMethods) {
+  sendJson(
+    res,
+    405,
+    {
+      ok: false,
+      error: 'Method Not Allowed',
+      allowed: allowedMethods,
+    },
+    {
+      Allow: allowedMethods.join(', '),
+    },
+  );
+}
+
+function splitRawUrl(rawUrl) {
+  const input = typeof rawUrl === 'string' && rawUrl.length > 0 ? rawUrl : '/';
+  const hashIndex = input.indexOf('#');
+  const withoutHash = hashIndex >= 0 ? input.slice(0, hashIndex) : input;
+  const queryIndex = withoutHash.indexOf('?');
+  if (queryIndex >= 0) {
+    return {
+      rawPath: withoutHash.slice(0, queryIndex) || '/',
+      rawSearch: withoutHash.slice(queryIndex),
+    };
+  }
+  return {
+    rawPath: withoutHash || '/',
+    rawSearch: '',
+  };
+}
+
+function inspectRawPath(rawPath) {
+  if (rawPath.includes('\0') || rawPath.includes('\\')) {
+    return { ok: false, status: 403, reason: 'Forbidden path characters' };
+  }
+  if (rawPath.split('/').some((seg) => seg === '..')) {
+    return { ok: false, status: 403, reason: 'Path traversal blocked' };
+  }
+
+  let decoded;
+  try {
+    decoded = decodeURIComponent(rawPath);
+  } catch {
+    return { ok: false, status: 400, reason: 'Malformed URL encoding' };
+  }
+
+  if (decoded.includes('\0') || decoded.includes('\\')) {
+    return { ok: false, status: 403, reason: 'Path traversal blocked' };
+  }
+  if (decoded.split('/').some((seg) => seg === '..')) {
+    return { ok: false, status: 403, reason: 'Path traversal blocked' };
+  }
+
+  // Catch double-encoded traversal attempts like %252e%252e
+  try {
+    const decodedTwice = decodeURIComponent(decoded);
+    if (
+      decodedTwice.includes('\0') ||
+      decodedTwice.includes('\\') ||
+      decodedTwice.split('/').some((seg) => seg === '..')
+    ) {
+      return { ok: false, status: 403, reason: 'Path traversal blocked' };
+    }
+  } catch {
+    // Valid literal '%' sequences in filenames are fine after the first decode.
+  }
+
+  return { ok: true, decodedPath: decoded };
+}
+
+function isInsideDir(baseDir, candidatePath) {
+  const rel = path.relative(baseDir, candidatePath);
+  return rel === '' || (!rel.startsWith('..') && !path.isAbsolute(rel));
+}
+
+function getRealFileInsideDir(baseDir, relativePath) {
+  const resolvedBase = path.resolve(baseDir);
+  if (!fs.existsSync(resolvedBase)) {
+    return null;
+  }
+
+  const candidate = path.resolve(resolvedBase, relativePath);
+  if (!isInsideDir(resolvedBase, candidate)) {
+    return { forbidden: true };
+  }
+
+  let stat;
+  try {
+    stat = fs.statSync(candidate);
+  } catch {
+    return null;
+  }
+
+  let realBase;
+  let realCandidate;
+  try {
+    realBase = fs.realpathSync(resolvedBase);
+    realCandidate = fs.realpathSync(candidate);
+  } catch {
+    return null;
+  }
+
+  if (!isInsideDir(realBase, realCandidate)) {
+    return { forbidden: true };
+  }
+
+  return {
+    forbidden: false,
+    filePath: realCandidate,
+    stat,
+  };
+}
+
+function getMimeType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  return MIME_TYPES[ext] ?? 'application/octet-stream';
+}
+
+function formatBytes(bytes) {
+  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+function escapeHtml(value) {
+  return String(value)
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;')
+    .replaceAll("'", '&#39;');
+}
+
+function readRequestBody(req, maxBytes) {
+  return new Promise((resolve, reject) => {
+    const contentLengthHeader = req.headers['content-length'];
+    if (contentLengthHeader !== undefined) {
+      const declaredLength = Number(contentLengthHeader);
+      if (Number.isFinite(declaredLength) && declaredLength > maxBytes) {
+        const err = new Error(`Payload exceeds limit of ${maxBytes} bytes`);
+        err.code = 'PAYLOAD_TOO_LARGE';
+        req.resume();
+        reject(err);
+        return;
+      }
+    }
+
+    const chunks = [];
+    let totalBytes = 0;
+    let settled = false;
+
+    const fail = (err) => {
+      if (settled) return;
+      settled = true;
+      reject(err);
+    };
+
+    req.on('data', (chunk) => {
+      if (settled) return;
+      totalBytes += chunk.length;
+      if (totalBytes > maxBytes) {
+        const err = new Error(`Payload exceeds limit of ${maxBytes} bytes`);
+        err.code = 'PAYLOAD_TOO_LARGE';
+        req.pause();
+        req.resume();
+        fail(err);
+        return;
+      }
+      chunks.push(chunk);
+    });
+
+    req.on('end', () => {
+      if (settled) return;
+      settled = true;
+      resolve(Buffer.concat(chunks, totalBytes));
+    });
+
+    req.on('error', (err) => fail(err));
+    req.on('aborted', () => {
+      const err = new Error('Client aborted request');
+      err.code = 'REQUEST_ABORTED';
+      fail(err);
+    });
+  });
+}
+
+function isValidSnapshotObject(parsed) {
+  if (typeof parsed !== 'object' || parsed === null || Array.isArray(parsed)) {
+    return false;
+  }
+  const hasBackupVersion =
+    Object.prototype.hasOwnProperty.call(parsed, 'backupVersion') &&
+    parsed.backupVersion !== null &&
+    parsed.backupVersion !== undefined;
+  const hasData =
+    Object.prototype.hasOwnProperty.call(parsed, 'data') &&
+    typeof parsed.data === 'object' &&
+    parsed.data !== null &&
+    !Array.isArray(parsed.data);
+  return hasBackupVersion || hasData;
+}
+
+function extractDeviceId(req, parsedPayload) {
+  const candidates = [
+    req.headers['x-openrunner-device'],
+    req.headers['x-device-id'],
+    parsedPayload?.deviceId,
+    parsedPayload?.device_id,
+    parsedPayload?.meta?.deviceId,
+  ];
+  for (const candidate of candidates) {
+    if (typeof candidate === 'string') {
+      const trimmed = candidate.trim();
+      if (trimmed.length > 0) {
+        return trimmed.slice(0, 128);
+      }
+    }
+  }
+  return null;
+}
+
+function buildUpstreamUrl(upstreamBase, reqPath, rawSearch) {
+  const baseUrl = new URL(upstreamBase);
+  const basePathname = baseUrl.pathname.replace(/\/+$/, '');
+
+  let combinedPath;
+  if (!basePathname || basePathname === '/') {
+    combinedPath = reqPath;
+  } else if (basePathname.endsWith('/v1') && (reqPath === '/v1' || reqPath.startsWith('/v1/'))) {
+    combinedPath = `${basePathname}${reqPath.slice(3)}`;
+  } else {
+    combinedPath = `${basePathname}${reqPath}`;
+  }
+
+  return new URL(`${combinedPath}${rawSearch}`, baseUrl.origin);
+}
+
+function streamStaticFile(req, res, filePath, stat, extraHeaders = {}) {
+  const contentType = getMimeType(filePath);
+  const etag = `W/"${stat.size.toString(16)}-${Math.trunc(stat.mtimeMs).toString(16)}"`;
+  const lastModified = stat.mtime.toUTCString();
+  const baseHeaders = {
+    ...CORS_HEADERS,
+    'Content-Type': contentType,
+    ETag: etag,
+    'Last-Modified': lastModified,
+    'Accept-Ranges': 'bytes',
+    ...extraHeaders,
+  };
+
+  if (req.headers['if-none-match'] === etag && !req.headers.range) {
+    res.writeHead(304, baseHeaders);
+    res.end();
+    return;
+  }
+
+  const rangeHeader = req.headers.range;
+  if (typeof rangeHeader === 'string' && rangeHeader.startsWith('bytes=')) {
+    const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
+    if (match && stat.size > 0) {
+      let start = match[1] === '' ? null : Number(match[1]);
+      let end = match[2] === '' ? null : Number(match[2]);
+
+      if (start === null && end !== null) {
+        start = Math.max(0, stat.size - end);
+        end = stat.size - 1;
+      } else if (start !== null && end === null) {
+        end = stat.size - 1;
+      }
+
+      if (
+        start !== null &&
+        end !== null &&
+        Number.isInteger(start) &&
+        Number.isInteger(end) &&
+        start >= 0 &&
+        end >= start &&
+        start < stat.size
+      ) {
+        end = Math.min(end, stat.size - 1);
+        const chunkLength = end - start + 1;
+        res.writeHead(206, {
+          ...baseHeaders,
+          'Content-Range': `bytes ${start}-${end}/${stat.size}`,
+          'Content-Length': chunkLength,
+        });
+        if (req.method === 'HEAD') {
+          res.end();
+          return;
+        }
+        const stream = fs.createReadStream(filePath, { start, end });
+        stream.on('error', () => {
+          if (!res.headersSent) {
+            sendJson(res, 500, { ok: false, error: 'Failed to read file' });
+          } else {
+            res.destroy();
+          }
+        });
+        stream.pipe(res);
+        return;
+      }
+
+      res.writeHead(416, {
+        ...baseHeaders,
+        'Content-Range': `bytes */${stat.size}`,
+      });
+      res.end();
+      return;
+    }
+  }
+
+  res.writeHead(200, {
+    ...baseHeaders,
+    'Content-Length': stat.size,
+  });
+
+  if (req.method === 'HEAD') {
+    res.end();
+    return;
+  }
+
+  const stream = fs.createReadStream(filePath);
+  stream.on('error', () => {
+    if (!res.headersSent) {
+      sendJson(res, 500, { ok: false, error: 'Failed to read file' });
+    } else {
+      res.destroy();
+    }
+  });
+  stream.pipe(res);
+}
+
+function hashFileSha256(filePath) {
+  return new Promise((resolve, reject) => {
+    const hash = crypto.createHash('sha256');
+    const stream = fs.createReadStream(filePath);
+    stream.on('data', (chunk) => hash.update(chunk));
+    stream.on('error', reject);
+    stream.on('end', () => resolve(hash.digest('hex')));
+  });
+}
+
+function renderDownloadsHtml(apkEntries, hasSha256Sums) {
+  const rows =
+    apkEntries.length === 0
+      ? `<div class="empty">
+          <p>No <code>.apk</code> builds found in <code>DOWNLOADS_DIR</code> yet.</p>
+          <p class="muted">Drop signed Android release APKs into the mounted downloads folder to publish them here.</p>
+        </div>`
+      : `<ul class="list">
+          ${apkEntries
+            .map((entry) => {
+              const safeName = escapeHtml(entry.name);
+              const href = `/downloads/${encodeURIComponent(entry.name)}`;
+              return `<li class="card">
+                <div class="row">
+                  <div class="meta">
+                    <a class="file-link" href="${href}" download="${safeName}">${safeName}</a>
+                    <div class="sub">
+                      <span title="${entry.size} bytes">${escapeHtml(formatBytes(entry.size))}</span>
+                      <span>&middot;</span>
+                      <span>${escapeHtml(entry.updatedAt)}</span>
+                    </div>
+                  </div>
+                  <a class="btn" href="${href}" download="${safeName}">Download APK</a>
+                </div>
+                <div class="hash">
+                  <span class="label">SHA-256</span>
+                  <code>${escapeHtml(entry.sha256)}</code>
+                </div>
+              </li>`;
+            })
+            .join('\n')}
+        </ul>`;
+
+  const sumsBanner = hasSha256Sums
+    ? `<p class="sums"><a href="/downloads/SHA256SUMS.txt">SHA256SUMS.txt</a></p>`
+    : '';
+
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>openRunner Downloads</title>
+  <style>
+    :root {
+      color-scheme: light dark;
+      --bg: #0c0e12;
+      --surface: #151922;
+      --border: #252c3b;
+      --text: #eef2f7;
+      --muted: #9aa4b6;
+      --accent: #ccff00;
+      --accent-ink: #0b0e11;
+    }
+    @media (prefers-color-scheme: light) {
+      :root {
+        --bg: #f6f7f9;
+        --surface: #ffffff;
+        --border: #dfe4ec;
+        --text: #11161f;
+        --muted: #5a6578;
+        --accent: #11161f;
+        --accent-ink: #ffffff;
+      }
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      padding: 32px 16px;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    main { max-width: 720px; margin: 0 auto; }
+    header { display: flex; justify-content: space-between; align-items: baseline; gap: 12px; margin-bottom: 24px; }
+    h1 { margin: 0; font-size: 1.5rem; letter-spacing: -0.02em; }
+    .tag { font-size: 0.8rem; color: var(--muted); }
+    .list { list-style: none; padding: 0; margin: 0; display: grid; gap: 14px; }
+    .card, .empty {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 16px 18px;
+    }
+    .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .file-link { color: var(--text); font-weight: 600; text-decoration: none; word-break: break-all; }
+    .file-link:hover { text-decoration: underline; }
+    .sub { font-size: 0.85rem; color: var(--muted); display: flex; gap: 8px; margin-top: 2px; }
+    .btn {
+      display: inline-block;
+      padding: 8px 14px;
+      border-radius: 8px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-weight: 600;
+      font-size: 0.875rem;
+      text-decoration: none;
+      white-space: nowrap;
+    }
+    .hash {
+      margin-top: 12px;
+      padding-top: 10px;
+      border-top: 1px solid var(--border);
+      font-size: 0.8rem;
+      color: var(--muted);
+      display: flex;
+      gap: 8px;
+      align-items: baseline;
+      flex-wrap: wrap;
+    }
+    .hash code {
+      font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      color: var(--text);
+      word-break: break-all;
+    }
+    .label { font-weight: 600; text-transform: uppercase; font-size: 0.72rem; letter-spacing: 0.04em; }
+    .muted { color: var(--muted); }
+    .sums { margin-top: 18px; font-size: 0.875rem; }
+    .sums a { color: var(--muted); }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <h1>openRunner Android Builds</h1>
+      <span class="tag">${escapeHtml(SERVICE_NAME)} v${escapeHtml(SERVICE_VERSION)}</span>
+    </header>
+    ${rows}
+    ${sumsBanner}
+  </main>
+</body>
+</html>
+`;
+}
+
+export function createOpenRunnerHubServer(overrides = {}) {
+  const config = resolveConfig(overrides);
+
+  fs.mkdirSync(config.dataDir, { recursive: true });
+  const dbPath = path.join(config.dataDir, 'openrunner-sync.db');
+  const db = new DatabaseSync(dbPath);
+  db.exec('PRAGMA journal_mode = WAL;');
+  db.exec('PRAGMA synchronous = NORMAL;');
+  db.exec('PRAGMA busy_timeout = 5000;');
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS sync_snapshots (
+      revision INTEGER PRIMARY KEY AUTOINCREMENT,
+      created_at TEXT NOT NULL,
+      device_id TEXT,
+      sha256 TEXT NOT NULL,
+      size_bytes INTEGER NOT NULL,
+      payload_json TEXT NOT NULL
+    );
+  `);
+
+  const selectLatestMetaStmt = db.prepare(`
+    SELECT revision, created_at, device_id, sha256, size_bytes
+    FROM sync_snapshots
+    ORDER BY revision DESC
+    LIMIT 1
+  `);
+
+  const selectLatestSnapshotStmt = db.prepare(`
+    SELECT revision, created_at, device_id, sha256, size_bytes, payload_json
+    FROM sync_snapshots
+    ORDER BY revision DESC
+    LIMIT 1
+  `);
+
+  const selectSnapshotByRevisionStmt = db.prepare(`
+    SELECT revision, created_at, device_id, sha256, size_bytes, payload_json
+    FROM sync_snapshots
+    WHERE revision = ?
+    LIMIT 1
+  `);
+
+  const selectHistoryStmt = db.prepare(`
+    SELECT revision, created_at, device_id, sha256, size_bytes
+    FROM sync_snapshots
+    ORDER BY revision DESC
+    LIMIT ?
+  `);
+
+  const insertSnapshotStmt = db.prepare(`
+    INSERT INTO sync_snapshots (created_at, device_id, sha256, size_bytes, payload_json)
+    VALUES (?, ?, ?, ?, ?)
+  `);
+
+  const trimSnapshotsStmt = db.prepare(`
+    DELETE FROM sync_snapshots
+    WHERE revision NOT IN (
+      SELECT revision FROM sync_snapshots ORDER BY revision DESC LIMIT ?
+    )
+  `);
+
+  const sha256Cache = new Map();
+
+  function getCachedSha256(filePath, stat) {
+    const cacheKey = `${filePath}:${stat.size}:${stat.mtimeMs}`;
+    const existing = sha256Cache.get(cacheKey);
+    if (existing) {
+      return Promise.resolve(existing);
+    }
+    return hashFileSha256(filePath).then((digest) => {
+      if (sha256Cache.size >= 100) {
+        const oldestKey = sha256Cache.keys().next().value;
+        if (oldestKey !== undefined) {
+          sha256Cache.delete(oldestKey);
+        }
+      }
+      sha256Cache.set(cacheKey, digest);
+      return digest;
+    });
+  }
+
+  function listApkFilenames() {
+    try {
+      const entries = fs.readdirSync(config.downloadsDir, { withFileTypes: true });
+      return entries
+        .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.apk'))
+        .map((entry) => entry.name)
+        .sort((a, b) => a.localeCompare(b));
+    } catch {
+      return [];
+    }
+  }
+
+  function hasWebIndex() {
+    const indexResult = getRealFileInsideDir(config.webDir, 'index.html');
+    return Boolean(indexResult && !indexResult.forbidden && indexResult.stat.isFile());
+  }
+
+  function formatSyncMeta(row) {
+    if (!row) {
+      return {
+        revision: 0,
+        updatedAt: null,
+        sizeBytes: 0,
+        sha256: null,
+        deviceId: null,
+      };
+    }
+    return {
+      revision: Number(row.revision),
+      updatedAt: row.created_at,
+      sizeBytes: Number(row.size_bytes),
+      sha256: row.sha256,
+      deviceId: row.device_id ?? null,
+    };
+  }
+
+  function handleHealth(req, res) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, ['GET', 'HEAD', 'OPTIONS']);
+      return;
+    }
+    const latest = selectLatestMetaStmt.get();
+    sendJson(res, 200, {
+      ok: true,
+      service: SERVICE_NAME,
+      version: SERVICE_VERSION,
+      revision: latest ? Number(latest.revision) : 0,
+      hasSyncToken: Boolean(config.syncToken),
+      llmUpstreamConfigured: Boolean(config.llmUpstream),
+      hasWeb: hasWebIndex(),
+      apkFiles: listApkFilenames(),
+    });
+  }
+
+  function handleSyncStatus(req, res) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, ['GET', 'HEAD', 'OPTIONS']);
+      return;
+    }
+    if (!isAuthorized(req, config.syncToken)) {
+      sendUnauthorized(res, 'openRunner Sync');
+      return;
+    }
+    const latest = selectLatestMetaStmt.get();
+    sendJson(res, 200, formatSyncMeta(latest));
+  }
+
+  function handleSyncHistory(req, res) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, ['GET', 'HEAD', 'OPTIONS']);
+      return;
+    }
+    if (!isAuthorized(req, config.syncToken)) {
+      sendUnauthorized(res, 'openRunner Sync');
+      return;
+    }
+    const rows = selectHistoryStmt.all(HISTORY_LIMIT);
+    const revisions = rows.map(formatSyncMeta);
+    sendJson(res, 200, {
+      ok: true,
+      count: revisions.length,
+      revisions,
+    });
+  }
+
+  async function handleSyncSnapshot(req, res, rawSearch) {
+    if (req.method !== 'GET' && req.method !== 'HEAD' && req.method !== 'PUT') {
+      sendMethodNotAllowed(res, ['GET', 'HEAD', 'PUT', 'OPTIONS']);
+      return;
+    }
+    if (!isAuthorized(req, config.syncToken)) {
+      sendUnauthorized(res, 'openRunner Sync');
+      return;
+    }
+
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      const searchParams = new URLSearchParams(rawSearch.startsWith('?') ? rawSearch.slice(1) : '');
+      const revisionParam = searchParams.get('revision');
+      let row;
+      if (revisionParam !== null) {
+        const revNum = Number(revisionParam);
+        if (!Number.isInteger(revNum) || revNum <= 0) {
+          sendJson(res, 400, {
+            ok: false,
+            error: 'Bad Request',
+            message: 'Invalid revision query parameter',
+          });
+          return;
+        }
+        row = selectSnapshotByRevisionStmt.get(revNum);
+      } else {
+        row = selectLatestSnapshotStmt.get();
+      }
+
+      if (!row) {
+        sendJson(res, 404, {
+          ok: false,
+          error: 'Not Found',
+          message: 'No sync snapshot stored yet',
+        });
+        return;
+      }
+
+      const payloadBuffer = Buffer.from(row.payload_json, 'utf8');
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': 'application/json; charset=utf-8',
+        'Content-Length': payloadBuffer.length,
+        'Cache-Control': 'no-store',
+        'X-OpenRunner-Revision': String(row.revision),
+        'X-OpenRunner-Updated-At': row.created_at,
+        'X-OpenRunner-Sha256': row.sha256,
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      res.end(payloadBuffer);
+      return;
+    }
+
+    // PUT /api/sync/snapshot
+    let rawBuffer;
+    try {
+      rawBuffer = await readRequestBody(req, config.maxSnapshotBytes);
+    } catch (err) {
+      if (err?.code === 'PAYLOAD_TOO_LARGE') {
+        sendJson(
+          res,
+          413,
+          {
+            ok: false,
+            error: 'Payload Too Large',
+            maxBytes: config.maxSnapshotBytes,
+          },
+          { Connection: 'close' },
+        );
+        return;
+      }
+      if (err?.code === 'REQUEST_ABORTED') {
+        return;
+      }
+      sendJson(res, 400, {
+        ok: false,
+        error: 'Bad Request',
+        message: 'Failed to read request body',
+      });
+      return;
+    }
+
+    const rawText = rawBuffer.toString('utf8').replace(/^\uFEFF/, '').trim();
+    if (!rawText) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'Bad Request',
+        message: 'Snapshot body cannot be empty',
+      });
+      return;
+    }
+
+    let parsed;
+    try {
+      parsed = JSON.parse(rawText);
+    } catch {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'Bad Request',
+        message: 'Snapshot body must be valid JSON',
+      });
+      return;
+    }
+
+    if (!isValidSnapshotObject(parsed)) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'Bad Request',
+        message: 'Snapshot must be a JSON object containing "backupVersion" or "data"',
+      });
+      return;
+    }
+
+    const updatedAt = new Date().toISOString();
+    const deviceId = extractDeviceId(req, parsed);
+    const sizeBytes = Buffer.byteLength(rawText, 'utf8');
+    const sha256 = crypto.createHash('sha256').update(rawText, 'utf8').digest('hex');
+
+    let revision;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const info = insertSnapshotStmt.run(updatedAt, deviceId, sha256, sizeBytes, rawText);
+      trimSnapshotsStmt.run(HISTORY_LIMIT);
+      db.exec('COMMIT');
+      revision = Number(info.lastInsertRowid);
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+
+    sendJson(
+      res,
+      200,
+      {
+        ok: true,
+        revision,
+        updatedAt,
+        sizeBytes,
+        sha256,
+      },
+      {
+        'X-OpenRunner-Revision': String(revision),
+        'X-OpenRunner-Updated-At': updatedAt,
+        'X-OpenRunner-Sha256': sha256,
+      },
+    );
+  }
+
+  function handleLlmProxy(req, res, decodedPath, rawSearch) {
+    if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, ['GET', 'POST', 'HEAD', 'OPTIONS']);
+      return;
+    }
+
+    if (!isAuthorized(req, config.llmApiKey)) {
+      sendUnauthorized(res, 'openRunner LLM Proxy');
+      return;
+    }
+
+    if (!config.llmUpstream) {
+      sendJson(res, 502, {
+        ok: false,
+        error: 'Bad Gateway',
+        message: 'LLM upstream is not configured',
+      });
+      return;
+    }
+
+    let targetUrl;
+    try {
+      targetUrl = buildUpstreamUrl(config.llmUpstream, decodedPath, rawSearch);
+    } catch {
+      sendJson(res, 502, {
+        ok: false,
+        error: 'Bad Gateway',
+        message: 'Invalid OPENRUNNER_LLM_UPSTREAM URL',
+      });
+      return;
+    }
+
+    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+      sendJson(res, 502, {
+        ok: false,
+        error: 'Bad Gateway',
+        message: `Unsupported LLM upstream protocol: ${targetUrl.protocol}`,
+      });
+      return;
+    }
+
+    const forwardHeaders = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (value === undefined) continue;
+      const lowerKey = key.toLowerCase();
+      if (HOP_BY_HOP_HEADERS.has(lowerKey) || lowerKey === 'host') {
+        continue;
+      }
+      // Strip incoming Authorization header when hub LLM API key matched
+      if (lowerKey === 'authorization' && config.llmApiKey) {
+        continue;
+      }
+      forwardHeaders[key] = value;
+    }
+    forwardHeaders.host = targetUrl.host;
+
+    const transport = targetUrl.protocol === 'https:' ? https : http;
+    const upstreamReq = transport.request(
+      targetUrl,
+      {
+        method: req.method,
+        headers: forwardHeaders,
+        timeout: config.llmTimeoutMs,
+      },
+      (upstreamRes) => {
+        const responseHeaders = { ...CORS_HEADERS };
+        for (const [key, value] of Object.entries(upstreamRes.headers)) {
+          if (value === undefined) continue;
+          const lowerKey = key.toLowerCase();
+          if (
+            HOP_BY_HOP_HEADERS.has(lowerKey) ||
+            lowerKey.startsWith('access-control-')
+          ) {
+            continue;
+          }
+          responseHeaders[key] = value;
+        }
+
+        const contentType = String(upstreamRes.headers['content-type'] ?? '').toLowerCase();
+        const isStreaming =
+          contentType.includes('text/event-stream') ||
+          contentType.includes('application/x-ndjson') ||
+          upstreamRes.headers['transfer-encoding'] === 'chunked';
+
+        if (contentType.includes('text/event-stream')) {
+          responseHeaders['Cache-Control'] = 'no-cache, no-transform';
+          responseHeaders['X-Accel-Buffering'] = 'no';
+        }
+
+        res.writeHead(upstreamRes.statusCode || 502, responseHeaders);
+        if (isStreaming) {
+          res.flushHeaders();
+        }
+
+        upstreamRes.on('error', () => {
+          if (!res.writableEnded) {
+            res.destroy();
+          }
+        });
+
+        upstreamRes.pipe(res);
+      },
+    );
+
+    const handleUpstreamFailure = (message, detail) => {
+      if (!res.headersSent) {
+        sendJson(res, 502, {
+          ok: false,
+          error: 'Bad Gateway',
+          message,
+          detail,
+        });
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    };
+
+    upstreamReq.on('timeout', () => {
+      upstreamReq.destroy(new Error('LLM upstream request timed out'));
+    });
+
+    upstreamReq.on('error', (err) => {
+      handleUpstreamFailure('LLM upstream unreachable', err?.message || 'Connection failed');
+    });
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        upstreamReq.destroy();
+      }
+    });
+
+    req.on('error', () => {
+      upstreamReq.destroy();
+    });
+
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      upstreamReq.end();
+    } else {
+      req.pipe(upstreamReq);
+    }
+  }
+
+  async function handleDownloads(req, res, decodedPath) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, ['GET', 'HEAD', 'OPTIONS']);
+      return;
+    }
+
+    if (decodedPath === '/downloads' || decodedPath === '/downloads/') {
+      const apkNames = listApkFilenames();
+      const entries = [];
+      for (const name of apkNames) {
+        const fileInfo = getRealFileInsideDir(config.downloadsDir, name);
+        if (!fileInfo || fileInfo.forbidden || !fileInfo.stat.isFile()) {
+          continue;
+        }
+        const sha256 = await getCachedSha256(fileInfo.filePath, fileInfo.stat);
+        entries.push({
+          name,
+          size: fileInfo.stat.size,
+          updatedAt: fileInfo.stat.mtime.toISOString(),
+          sha256,
+        });
+      }
+
+      const sumsFile = getRealFileInsideDir(config.downloadsDir, 'SHA256SUMS.txt');
+      const hasSha256Sums = Boolean(sumsFile && !sumsFile.forbidden && sumsFile.stat.isFile());
+      const html = renderDownloadsHtml(entries, hasSha256Sums);
+      const buffer = Buffer.from(html, 'utf8');
+      res.writeHead(200, {
+        ...CORS_HEADERS,
+        'Content-Type': 'text/html; charset=utf-8',
+        'Content-Length': buffer.length,
+        'Cache-Control': 'no-cache',
+      });
+      if (req.method === 'HEAD') {
+        res.end();
+        return;
+      }
+      res.end(buffer);
+      return;
+    }
+
+    const relativePart = decodedPath.slice('/downloads/'.length);
+    if (
+      !relativePart ||
+      relativePart.includes('/') ||
+      relativePart.includes('\\') ||
+      relativePart.startsWith('.')
+    ) {
+      sendJson(res, 403, {
+        ok: false,
+        error: 'Forbidden',
+        message: 'Invalid download filename',
+      });
+      return;
+    }
+
+    const resolved = getRealFileInsideDir(config.downloadsDir, relativePart);
+    if (resolved?.forbidden) {
+      sendJson(res, 403, {
+        ok: false,
+        error: 'Forbidden',
+        message: 'Path traversal blocked',
+      });
+      return;
+    }
+
+    if (!resolved || !resolved.stat.isFile()) {
+      sendJson(res, 404, {
+        ok: false,
+        error: 'Not Found',
+        message: 'Download file not found',
+      });
+      return;
+    }
+
+    const extraHeaders = {};
+    if (path.extname(relativePart).toLowerCase() === '.apk') {
+      const safeHeaderName = relativePart.replace(/["\\\r\n]/g, '_');
+      extraHeaders['Content-Disposition'] = `attachment; filename="${safeHeaderName}"`;
+    }
+
+    streamStaticFile(req, res, resolved.filePath, resolved.stat, extraHeaders);
+  }
+
+  function handleWebStatic(req, res, decodedPath) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, ['GET', 'HEAD', 'OPTIONS']);
+      return;
+    }
+
+    const relPath = decodedPath.replace(/^\/+/, '');
+    if (relPath) {
+      const directFile = getRealFileInsideDir(config.webDir, relPath);
+      if (directFile?.forbidden) {
+        sendJson(res, 403, {
+          ok: false,
+          error: 'Forbidden',
+          message: 'Path traversal blocked',
+        });
+        return;
+      }
+      if (directFile && directFile.stat.isFile()) {
+        const isHtml = path.extname(directFile.filePath).toLowerCase() === '.html';
+        streamStaticFile(req, res, directFile.filePath, directFile.stat, {
+          'Cache-Control': isHtml ? 'no-cache' : 'public, max-age=3600',
+        });
+        return;
+      }
+      if (directFile && directFile.stat.isDirectory()) {
+        const nestedIndex = getRealFileInsideDir(config.webDir, path.join(relPath, 'index.html'));
+        if (nestedIndex && !nestedIndex.forbidden && nestedIndex.stat.isFile()) {
+          streamStaticFile(req, res, nestedIndex.filePath, nestedIndex.stat, {
+            'Cache-Control': 'no-cache',
+          });
+          return;
+        }
+      }
+    }
+
+    const indexFile = getRealFileInsideDir(config.webDir, 'index.html');
+    if (indexFile && !indexFile.forbidden && indexFile.stat.isFile()) {
+      // Do not serve SPA HTML for missing static asset files (e.g. .js, .css, .png)
+      if (relPath && path.extname(relPath)) {
+        sendJson(res, 404, {
+          ok: false,
+          error: 'Not Found',
+          message: 'Static asset not found',
+        });
+        return;
+      }
+      streamStaticFile(req, res, indexFile.filePath, indexFile.stat, {
+        'Cache-Control': 'no-cache',
+      });
+      return;
+    }
+
+    // WEB_DIR has no built SPA yet — return clean status JSON
+    const latest = selectLatestMetaStmt.get();
+    sendJson(res, 200, {
+      ok: true,
+      service: SERVICE_NAME,
+      version: SERVICE_VERSION,
+      hasWeb: false,
+      revision: latest ? Number(latest.revision) : 0,
+      message:
+        'openRunner Hub is running. Export the Expo web build into WEB_DIR to serve the web app here.',
+      endpoints: {
+        health: '/health',
+        syncStatus: '/api/sync/status',
+        syncSnapshot: '/api/sync/snapshot',
+        syncHistory: '/api/sync/history',
+        llmProxy: '/v1/*',
+        downloads: '/downloads/',
+      },
+    });
+  }
+
+  const server = http.createServer(async (req, res) => {
+    try {
+      if (req.method === 'OPTIONS') {
+        res.writeHead(204, {
+          ...CORS_HEADERS,
+          'Access-Control-Max-Age': '86400',
+        });
+        res.end();
+        return;
+      }
+
+      const { rawPath, rawSearch } = splitRawUrl(req.url);
+      const inspected = inspectRawPath(rawPath);
+      if (!inspected.ok) {
+        sendJson(res, inspected.status, {
+          ok: false,
+          error: inspected.status === 400 ? 'Bad Request' : 'Forbidden',
+          message: inspected.reason,
+        });
+        return;
+      }
+
+      const { decodedPath } = inspected;
+
+      if (decodedPath === '/health') {
+        handleHealth(req, res);
+        return;
+      }
+
+      if (decodedPath === '/api/sync/status') {
+        handleSyncStatus(req, res);
+        return;
+      }
+
+      if (decodedPath === '/api/sync/snapshot') {
+        await handleSyncSnapshot(req, res, rawSearch);
+        return;
+      }
+
+      if (decodedPath === '/api/sync/history') {
+        handleSyncHistory(req, res);
+        return;
+      }
+
+      if (decodedPath.startsWith('/api/')) {
+        sendJson(res, 404, {
+          ok: false,
+          error: 'Not Found',
+          message: 'Unknown API endpoint',
+        });
+        return;
+      }
+
+      if (decodedPath === '/v1' || decodedPath.startsWith('/v1/')) {
+        handleLlmProxy(req, res, decodedPath, rawSearch);
+        return;
+      }
+
+      if (decodedPath === '/downloads' || decodedPath.startsWith('/downloads/')) {
+        await handleDownloads(req, res, decodedPath);
+        return;
+      }
+
+      handleWebStatic(req, res, decodedPath);
+    } catch (err) {
+      if (!res.headersSent) {
+        sendJson(res, 500, {
+          ok: false,
+          error: 'Internal Server Error',
+          message: err instanceof Error ? err.message : 'Unexpected error',
+        });
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    }
+  });
+
+  let dbClosed = false;
+  const closeDb = () => {
+    if (dbClosed) return;
+    dbClosed = true;
+    try {
+      db.close();
+    } catch {
+      // Ignore already-closed database errors
+    }
+  };
+
+  server.on('close', closeDb);
+
+  function listen(listenPort = config.port, listenHost = config.host) {
+    return new Promise((resolve, reject) => {
+      const onError = (err) => {
+        server.off('listening', onListening);
+        reject(err);
+      };
+      const onListening = () => {
+        server.off('error', onError);
+        const addr = server.address();
+        const boundPort = typeof addr === 'object' && addr ? addr.port : listenPort;
+        const boundHost = typeof addr === 'object' && addr ? addr.address : listenHost;
+        const displayHost =
+          boundHost === '0.0.0.0' || boundHost === '::' ? '127.0.0.1' : boundHost;
+        resolve({
+          host: boundHost,
+          port: boundPort,
+          url: `http://${displayHost}:${boundPort}`,
+        });
+      };
+
+      server.once('error', onError);
+      server.once('listening', onListening);
+      server.listen(listenPort, listenHost);
+    });
+  }
+
+  function close() {
+    return new Promise((resolve, reject) => {
+      if (!server.listening) {
+        closeDb();
+        resolve();
+        return;
+      }
+      server.closeIdleConnections?.();
+      server.close((err) => {
+        closeDb();
+        if (err) {
+          reject(err);
+        } else {
+          resolve();
+        }
+      });
+    });
+  }
+
+  return {
+    server,
+    db,
+    dbPath,
+    config,
+    listen,
+    close,
+  };
+}
+
+function isExecutedDirectly() {
+  if (!process.argv[1]) {
+    return false;
+  }
+  return pathToFileURL(path.resolve(process.argv[1])).href === import.meta.url;
+}
+
+if (isExecutedDirectly()) {
+  const hub = createOpenRunnerHubServer();
+  hub
+    .listen()
+    .then(({ host, port }) => {
+      console.log(
+        `[${SERVICE_NAME}] listening on http://${host}:${port} (db=${hub.dbPath}, web=${hub.config.webDir}, downloads=${hub.config.downloadsDir})`,
+      );
+    })
+    .catch((err) => {
+      console.error(`[${SERVICE_NAME}] failed to start:`, err);
+      process.exit(1);
+    });
+
+  const shutdown = (signal) => {
+    console.log(`[${SERVICE_NAME}] received ${signal}, shutting down...`);
+    hub
+      .close()
+      .then(() => process.exit(0))
+      .catch(() => process.exit(1));
+  };
+
+  process.once('SIGINT', () => shutdown('SIGINT'));
+  process.once('SIGTERM', () => shutdown('SIGTERM'));
+}

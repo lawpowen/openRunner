@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<AppFunctionAppMetadata
+    xmlns:appfn="http://schemas.android.com/apk/androidx.appfunctions"
+    appfn:instructions="openRunner is a local-first running training plan and GPS pacing app. Call getAthleteProfileAndPRs first to inspect the runner's VDOT fitness anchor, E/M/T/I/R pace zones, 5K/10K/HM/FM PRs, CTL/ATL/TSB form, and active shoes before giving workout advice. Call getTodayWorkout or getWeekSchedule to inspect scheduled workouts, workout IDs, and Plan A/B options, and getRecentActivities to inspect recent mileage, pace, HR, RPE, and load. Use importTrainingPlanJson with a valid OpenRunnerPlanV1 JSON (schemaVersion 1.0.0, meta.title, weeks) to stage a new training plan in openRunner's Inbox. Use applyPlanAdjustment with a valid OpenRunnerPatchV1 JSON (schemaVersion 1.0.0, planId, rationale, operations such as swap_variant, reschedule, set_status, scale_week_volume) to adjust the active plan safely." />

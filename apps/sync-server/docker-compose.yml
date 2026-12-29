@@ -1,0 +1,18 @@
+services:
+  openrunner-hub:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: openrunner-hub
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:18792:8792"
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    env_file:
+      - path: .env
+        required: false
+    volumes:
+      - ./data:/data
+      - ./downloads:/downloads:ro
+      - ./public:/app/public:ro

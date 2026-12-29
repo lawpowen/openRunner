@@ -1,0 +1,52 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!--
+  openRunner Android Network Security Configuration
+  - Enforces HTTPS for all public internet endpoints (cleartextTrafficPermitted="false").
+  - Trusts both system CAs and user-installed homelab / Tailscale / internal CAs.
+  - Permits cleartext HTTP ONLY for loopback, local LAN mDNS/homelab domains, Tailscale
+    MagicDNS (*.ts.net), and common RFC1918 / Tailscale preset addresses.
+  Note: Android Network Security Config does not support CIDR subnet wildcards inside
+  <domain>; for arbitrary LAN/Tailscale hosts, use *.ts.net, *.local, *.lan, or HTTPS
+  (with your self-hosted/Tailscale CA installed as a user certificate).
+-->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </base-config>
+
+    <domain-config cleartextTrafficPermitted="true">
+        <!-- Loopback & Android Emulator hosts -->
+        <domain includeSubdomains="true">localhost</domain>
+        <domain includeSubdomains="false">ip6-localhost</domain>
+        <domain includeSubdomains="false">127.0.0.1</domain>
+        <domain includeSubdomains="false">10.0.2.2</domain>
+        <domain includeSubdomains="false">10.0.3.2</domain>
+
+        <!-- Tailscale MagicDNS (covers *.ts.net nodes over encrypted WireGuard tunnel) -->
+        <domain includeSubdomains="true">ts.net</domain>
+
+        <!-- Local mDNS & private LAN DNS suffixes -->
+        <domain includeSubdomains="true">local</domain>
+        <domain includeSubdomains="true">lan</domain>
+        <domain includeSubdomains="true">home.arpa</domain>
+        <domain includeSubdomains="true">home</domain>
+        <domain includeSubdomains="true">internal</domain>
+        <domain includeSubdomains="true">localdomain</domain>
+
+        <!-- Common RFC1918 LAN & Tailscale CGNAT (100.64.0.0/10) preset literals -->
+        <domain includeSubdomains="false">192.168.1.50</domain>
+        <domain includeSubdomains="false">192.168.1.1</domain>
+        <domain includeSubdomains="false">192.168.0.1</domain>
+        <domain includeSubdomains="false">10.0.0.1</domain>
+        <domain includeSubdomains="false">172.16.0.1</domain>
+        <domain includeSubdomains="false">100.64.0.1</domain>
+
+        <trust-anchors>
+            <certificates src="system" />
+            <certificates src="user" />
+        </trust-anchors>
+    </domain-config>
+</network-security-config>

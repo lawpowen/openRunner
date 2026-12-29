@@ -1,0 +1,703 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { createOpenRunnerHubServer } from '../src/server.mjs';
+
+function makeTempDirs() {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openrunner-hub-test-'));
+  const dataDir = path.join(root, 'data');
+  const webDir = path.join(root, 'public');
+  const downloadsDir = path.join(root, 'downloads');
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.mkdirSync(webDir, { recursive: true });
+  fs.mkdirSync(downloadsDir, { recursive: true });
+  return { root, dataDir, webDir, downloadsDir };
+}
+
+function cleanupTempDir(dirPath) {
+  fs.rmSync(dirPath, { recursive: true, force: true });
+}
+
+function rawHttpRequest({ port, method = 'GET', path: reqPath, headers = {}, body = null }) {
+  return new Promise((resolve, reject) => {
+    const req = http.request(
+      {
+        hostname: '127.0.0.1',
+        port,
+        method,
+        path: reqPath,
+        headers,
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          resolve({
+            statusCode: res.statusCode,
+            headers: res.headers,
+            body: Buffer.concat(chunks),
+          });
+        });
+      },
+    );
+    req.on('error', reject);
+    if (body !== null) {
+      req.write(body);
+    }
+    req.end();
+  });
+}
+
+function createMockLlmUpstream() {
+  const receivedRequests = [];
+  const server = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      receivedRequests.push({
+        method: req.method,
+        url: req.url,
+        headers: { ...req.headers },
+        body: rawBody,
+      });
+
+      if (req.method === 'GET' && req.url === '/v1/models') {
+        const payload = JSON.stringify({
+          object: 'list',
+          data: [
+            { id: 'qwen2.5:14b', object: 'model', owned_by: 'ollama' },
+            { id: 'llama3.3:70b', object: 'model', owned_by: 'ollama' },
+          ],
+        });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(payload),
+        });
+        res.end(payload);
+        return;
+      }
+
+      if (req.method === 'POST' && req.url === '/v1/chat/completions') {
+        const parsed = rawBody ? JSON.parse(rawBody) : {};
+        if (parsed.stream) {
+          res.writeHead(200, {
+            'Content-Type': 'text/event-stream',
+            'Cache-Control': 'no-cache',
+            Connection: 'keep-alive',
+          });
+          res.write('data: {"id":"cmpl-1","choices":[{"delta":{"content":"Keep "}}]}\n\n');
+          setTimeout(() => {
+            res.write('data: {"id":"cmpl-1","choices":[{"delta":{"content":"running!"}}]}\n\n');
+            setTimeout(() => {
+              res.write('data: [DONE]\n\n');
+              res.end();
+            }, 15);
+          }, 15);
+          return;
+        }
+
+        const reply = JSON.stringify({
+          id: 'chatcmpl-mock-1',
+          object: 'chat.completion',
+          model: parsed.model ?? 'qwen2.5:14b',
+          choices: [
+            {
+              index: 0,
+              message: {
+                role: 'assistant',
+                content: 'Threshold pace looks locked in at 4:15/km.',
+              },
+              finish_reason: 'stop',
+            },
+          ],
+        });
+        res.writeHead(200, {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(reply),
+        });
+        res.end(reply);
+        return;
+      }
+
+      res.writeHead(404, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ error: 'Not found in mock upstream' }));
+    });
+  });
+
+  return {
+    server,
+    receivedRequests,
+    async listen() {
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const addr = server.address();
+      return { port: addr.port, url: `http://127.0.0.1:${addr.port}` };
+    },
+    async close() {
+      await new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+test('GET /health reports hub metadata, SQLite WAL mode, web status, and APK list', async () => {
+  const dirs = makeTempDirs();
+  fs.writeFileSync(path.join(dirs.webDir, 'index.html'), '<html><body>openRunner Web</body></html>');
+  fs.writeFileSync(path.join(dirs.downloadsDir, 'openrunner-v0.1.0.apk'), 'APK-BINARY-DATA');
+
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'secret-sync-token',
+    llmUpstream: 'http://127.0.0.1:11434',
+  });
+
+  try {
+    const { url } = await hub.listen();
+    const res = await fetch(`${url}/health`);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get('access-control-allow-origin'), '*');
+
+    const body = await res.json();
+    assert.deepEqual(body, {
+      ok: true,
+      service: 'openrunner-hub',
+      version: '0.1.0',
+      revision: 0,
+      hasSyncToken: true,
+      llmUpstreamConfigured: true,
+      hasWeb: true,
+      apkFiles: ['openrunner-v0.1.0.apk'],
+    });
+
+    const walRow = hub.db.prepare('PRAGMA journal_mode').get();
+    assert.equal(String(walRow.journal_mode).toLowerCase(), 'wal');
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('CORS preflight OPTIONS * returns 204 with required headers', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+  });
+
+  try {
+    const { url } = await hub.listen();
+    for (const route of ['/api/sync/snapshot', '/v1/chat/completions', '/health']) {
+      const res = await fetch(`${url}${route}`, { method: 'OPTIONS' });
+      assert.equal(res.status, 204);
+      assert.equal(res.headers.get('access-control-allow-origin'), '*');
+      assert.ok(res.headers.get('access-control-allow-headers')?.includes('Authorization'));
+      assert.ok(res.headers.get('access-control-allow-headers')?.includes('Content-Type'));
+      const methods = res.headers.get('access-control-allow-methods') ?? '';
+      for (const m of ['GET', 'POST', 'PUT', 'OPTIONS']) {
+        assert.ok(methods.includes(m), `Expected ${m} in Access-Control-Allow-Methods`);
+      }
+    }
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync endpoints enforce Bearer token auth when OPENRUNNER_SYNC_TOKEN is set', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'super-secret-token-123',
+  });
+
+  try {
+    const { url } = await hub.listen();
+
+    // Missing token -> 401
+    for (const [method, route] of [
+      ['GET', '/api/sync/status'],
+      ['GET', '/api/sync/snapshot'],
+      ['PUT', '/api/sync/snapshot'],
+      ['GET', '/api/sync/history'],
+    ]) {
+      const res = await fetch(`${url}${route}`, {
+        method,
+        body: method === 'PUT' ? JSON.stringify({ backupVersion: 1 }) : undefined,
+        headers: method === 'PUT' ? { 'Content-Type': 'application/json' } : undefined,
+      });
+      assert.equal(res.status, 401, `${method} ${route} should reject missing token`);
+      assert.equal(res.headers.get('www-authenticate')?.startsWith('Bearer'), true);
+    }
+
+    // Wrong token -> 401
+    const wrongRes = await fetch(`${url}/api/sync/status`, {
+      headers: { Authorization: 'Bearer wrong-token' },
+    });
+    assert.equal(wrongRes.status, 401);
+
+    // Valid token -> 200
+    const okRes = await fetch(`${url}/api/sync/status`, {
+      headers: { Authorization: 'Bearer super-secret-token-123' },
+    });
+    assert.equal(okRes.status, 200);
+    const status = await okRes.json();
+    assert.equal(status.revision, 0);
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync PUT/GET snapshot round-trip, validation, revision increment, and 15-revision history trimming', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'sync-key',
+    maxSnapshotBytes: 4096,
+  });
+
+  const authHeaders = {
+    Authorization: 'Bearer sync-key',
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const { url } = await hub.listen();
+
+    // Empty DB -> GET snapshot returns 404
+    const emptyGet = await fetch(`${url}/api/sync/snapshot`, {
+      headers: { Authorization: 'Bearer sync-key' },
+    });
+    assert.equal(emptyGet.status, 404);
+
+    // Invalid JSON -> 400
+    const badJson = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: '{not-valid-json',
+    });
+    assert.equal(badJson.status, 400);
+
+    // Missing backupVersion and data -> 400
+    const missingSchema = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ hello: 'world' }),
+    });
+    assert.equal(missingSchema.status, 400);
+
+    // Exceeds MAX_SNAPSHOT_BYTES -> 413
+    const oversized = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({ backupVersion: 1, pad: 'x'.repeat(5000) }),
+    });
+    assert.equal(oversized.status, 413);
+
+    // Valid openrunner-backup payload (has `data`)
+    const backup1 = {
+      format: 'openrunner-backup',
+      schemaVersion: '1.0.0',
+      exportedAt: '2026-12-29T07:00:00.000Z',
+      data: {
+        plans: [{ id: 'plan-1', title: 'Half Marathon Build' }],
+        activities: [],
+        personalRecords: [],
+        shoes: [],
+      },
+    };
+    const backup1Raw = JSON.stringify(backup1);
+    const expectedSha1 = crypto.createHash('sha256').update(backup1Raw, 'utf8').digest('hex');
+
+    const put1 = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'X-OpenRunner-Device': 'pixel-9-pro' },
+      body: backup1Raw,
+    });
+    assert.equal(put1.status, 200);
+    const put1Json = await put1.json();
+    assert.equal(put1Json.ok, true);
+    assert.equal(put1Json.revision, 1);
+    assert.equal(put1Json.sizeBytes, Buffer.byteLength(backup1Raw, 'utf8'));
+    assert.equal(put1Json.sha256, expectedSha1);
+    assert.ok(put1Json.updatedAt);
+
+    // GET /api/sync/status reflects revision 1 and deviceId
+    const status1 = await (
+      await fetch(`${url}/api/sync/status`, {
+        headers: { Authorization: 'Bearer sync-key' },
+      })
+    ).json();
+    assert.equal(status1.revision, 1);
+    assert.equal(status1.deviceId, 'pixel-9-pro');
+    assert.equal(status1.sha256, expectedSha1);
+    assert.equal(status1.sizeBytes, Buffer.byteLength(backup1Raw, 'utf8'));
+
+    // GET /api/sync/snapshot returns stored JSON with X-OpenRunner-Revision header
+    const get1 = await fetch(`${url}/api/sync/snapshot`, {
+      headers: { Authorization: 'Bearer sync-key' },
+    });
+    assert.equal(get1.status, 200);
+    assert.equal(get1.headers.get('x-openrunner-revision'), '1');
+    assert.ok(get1.headers.get('content-type')?.includes('application/json'));
+    assert.deepEqual(await get1.json(), backup1);
+
+    // Upload 17 more revisions (total 18) using `backupVersion`
+    for (let rev = 2; rev <= 18; rev++) {
+      const payload = JSON.stringify({
+        backupVersion: 1,
+        deviceId: `device-${rev}`,
+        note: `snapshot-${rev}`,
+      });
+      const res = await fetch(`${url}/api/sync/snapshot`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: payload,
+      });
+      assert.equal(res.status, 200);
+      const body = await res.json();
+      assert.equal(body.revision, rev);
+    }
+
+    // History keeps only latest 15 revisions (18 down to 4)
+    const historyRes = await fetch(`${url}/api/sync/history`, {
+      headers: { Authorization: 'Bearer sync-key' },
+    });
+    assert.equal(historyRes.status, 200);
+    const historyJson = await historyRes.json();
+    assert.equal(historyJson.ok, true);
+    assert.equal(historyJson.revisions.length, 15);
+    assert.equal(historyJson.revisions[0].revision, 18);
+    assert.equal(historyJson.revisions[0].deviceId, 'device-18');
+    assert.equal(historyJson.revisions[14].revision, 4);
+
+    // Health reflects latest revision 18
+    const health = await (await fetch(`${url}/health`)).json();
+    assert.equal(health.revision, 18);
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('LLM proxy forwards /v1/models and /v1/chat/completions (JSON + SSE), enforces & strips API key, and returns 502 when unreachable', async () => {
+  const dirs = makeTempDirs();
+  const upstream = createMockLlmUpstream();
+  const { url: upstreamUrl } = await upstream.listen();
+
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    llmUpstream: upstreamUrl,
+    llmApiKey: 'hub-llm-secret',
+  });
+
+  try {
+    const { url } = await hub.listen();
+
+    // Missing LLM API key -> 401
+    const unauth = await fetch(`${url}/v1/models`);
+    assert.equal(unauth.status, 401);
+
+    // GET /v1/models with valid key -> 200 & Authorization header stripped upstream
+    const modelsRes = await fetch(`${url}/v1/models`, {
+      headers: { Authorization: 'Bearer hub-llm-secret' },
+    });
+    assert.equal(modelsRes.status, 200);
+    assert.equal(modelsRes.headers.get('access-control-allow-origin'), '*');
+    const modelsJson = await modelsRes.json();
+    assert.equal(modelsJson.data.length, 2);
+    assert.equal(modelsJson.data[0].id, 'qwen2.5:14b');
+    assert.equal(upstream.receivedRequests[0].headers.authorization, undefined);
+
+    // POST /v1/chat/completions (JSON)
+    const chatRes = await fetch(`${url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer hub-llm-secret',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'qwen2.5:14b',
+        messages: [{ role: 'user', content: 'How is my threshold pace?' }],
+      }),
+    });
+    assert.equal(chatRes.status, 200);
+    assert.equal(chatRes.headers.get('access-control-allow-origin'), '*');
+    const chatJson = await chatRes.json();
+    assert.equal(chatJson.choices[0].message.content, 'Threshold pace looks locked in at 4:15/km.');
+    assert.equal(upstream.receivedRequests[1].headers.authorization, undefined);
+
+    // POST /v1/chat/completions (streaming SSE)
+    const sseRes = await fetch(`${url}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer hub-llm-secret',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: 'qwen2.5:14b',
+        stream: true,
+        messages: [{ role: 'user', content: 'Stream encouragement' }],
+      }),
+    });
+    assert.equal(sseRes.status, 200);
+    assert.equal(sseRes.headers.get('access-control-allow-origin'), '*');
+    assert.ok(sseRes.headers.get('content-type')?.includes('text/event-stream'));
+    const sseText = await sseRes.text();
+    assert.ok(sseText.includes('"Keep "'));
+    assert.ok(sseText.includes('"running!"'));
+    assert.ok(sseText.includes('data: [DONE]'));
+
+    // Shut down upstream -> proxy returns clean JSON 502
+    await upstream.close();
+    const downRes = await fetch(`${url}/v1/models`, {
+      headers: { Authorization: 'Bearer hub-llm-secret' },
+    });
+    assert.equal(downRes.status, 502);
+    assert.equal(downRes.headers.get('access-control-allow-origin'), '*');
+    const downJson = await downRes.json();
+    assert.equal(downJson.ok, false);
+    assert.equal(downJson.error, 'Bad Gateway');
+  } finally {
+    await hub.close();
+    try {
+      await upstream.close();
+    } catch {
+      // Already closed in unreachable test
+    }
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Downloads listing, APK serving, SHA256SUMS.txt, and path-traversal blocking', async () => {
+  const dirs = makeTempDirs();
+  const apkContent = Buffer.from('PK\x03\x04mock-openrunner-android-apk-bytes', 'binary');
+  const apkSha = crypto.createHash('sha256').update(apkContent).digest('hex');
+  fs.writeFileSync(path.join(dirs.downloadsDir, 'openrunner-v0.1.0.apk'), apkContent);
+  fs.writeFileSync(
+    path.join(dirs.downloadsDir, 'SHA256SUMS.txt'),
+    `${apkSha}  openrunner-v0.1.0.apk\n`,
+  );
+  // Secret file outside downloads dir that traversal attacks attempt to reach
+  fs.writeFileSync(path.join(dirs.root, 'secret.txt'), 'TOP-SECRET-OUTSIDE-DOWNLOADS');
+
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+  });
+
+  try {
+    const { url, port } = await hub.listen();
+
+    // GET /downloads/ HTML listing
+    const listRes = await fetch(`${url}/downloads/`);
+    assert.equal(listRes.status, 200);
+    assert.ok(listRes.headers.get('content-type')?.includes('text/html'));
+    const html = await listRes.text();
+    assert.ok(html.includes('openrunner-v0.1.0.apk'));
+    assert.ok(html.includes(apkSha));
+    assert.ok(html.includes('/downloads/openrunner-v0.1.0.apk'));
+    assert.ok(html.includes('SHA256SUMS.txt'));
+
+    // GET /downloads/openrunner-v0.1.0.apk
+    const apkRes = await fetch(`${url}/downloads/openrunner-v0.1.0.apk`);
+    assert.equal(apkRes.status, 200);
+    assert.equal(
+      apkRes.headers.get('content-type'),
+      'application/vnd.android.package-archive',
+    );
+    const downloadedBuf = Buffer.from(await apkRes.arrayBuffer());
+    assert.deepEqual(downloadedBuf, apkContent);
+
+    // GET /downloads/SHA256SUMS.txt
+    const sumsRes = await fetch(`${url}/downloads/SHA256SUMS.txt`);
+    assert.equal(sumsRes.status, 200);
+    assert.ok((await sumsRes.text()).includes(apkSha));
+
+    // Path-traversal attempts MUST all be rejected (never 200 and never leaking secret.txt)
+    const traversalPaths = [
+      '/downloads/../secret.txt',
+      '/downloads/../../secret.txt',
+      '/downloads/%2e%2e/secret.txt',
+      '/downloads/..%2Fsecret.txt',
+      '/downloads/..%5Csecret.txt',
+      '/downloads/%252e%252e%252fsecret.txt',
+      '/downloads/.hidden',
+    ];
+    for (const attackPath of traversalPaths) {
+      const resp = await rawHttpRequest({ port, path: attackPath });
+      assert.equal(
+        resp.statusCode,
+        403,
+        `Expected 403 for traversal path "${attackPath}", got ${resp.statusCode}`,
+      );
+      assert.equal(resp.body.toString('utf8').includes('TOP-SECRET'), false);
+    }
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Static web server serves assets, SPA fallback, empty-dir status JSON, and blocks traversal', async () => {
+  const dirs = makeTempDirs();
+  fs.writeFileSync(path.join(dirs.root, 'outside.txt'), 'DO-NOT-LEAK');
+
+  // First test empty WEB_DIR -> returns clean status JSON
+  const emptyHub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+  });
+
+  try {
+    const { url } = await emptyHub.listen();
+    const res = await fetch(`${url}/`);
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.ok, true);
+    assert.equal(json.service, 'openrunner-hub');
+    assert.equal(json.hasWeb, false);
+  } finally {
+    await emptyHub.close();
+  }
+
+  // Now populate WEB_DIR with SPA index.html + JS asset
+  fs.mkdirSync(path.join(dirs.webDir, 'assets'), { recursive: true });
+  fs.writeFileSync(path.join(dirs.webDir, 'index.html'), '<!doctype html><h1>openRunner SPA</h1>');
+  fs.writeFileSync(path.join(dirs.webDir, 'assets', 'main.js'), 'console.log("openRunner");');
+
+  const webHub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+  });
+
+  try {
+    const { url, port } = await webHub.listen();
+
+    // Root serves index.html
+    const rootRes = await fetch(`${url}/`);
+    assert.equal(rootRes.status, 200);
+    assert.ok(rootRes.headers.get('content-type')?.includes('text/html'));
+    assert.ok((await rootRes.text()).includes('openRunner SPA'));
+
+    // Asset serves JS with correct MIME type
+    const jsRes = await fetch(`${url}/assets/main.js`);
+    assert.equal(jsRes.status, 200);
+    assert.ok(jsRes.headers.get('content-type')?.includes('application/javascript'));
+    assert.equal(await jsRes.text(), 'console.log("openRunner");');
+
+    // SPA route falls back to index.html
+    const spaRes = await fetch(`${url}/plan/week-3`);
+    assert.equal(spaRes.status, 200);
+    assert.ok((await spaRes.text()).includes('openRunner SPA'));
+
+    // Unknown /api/* route returns 404 JSON (not SPA HTML)
+    const unknownApi = await fetch(`${url}/api/does-not-exist`);
+    assert.equal(unknownApi.status, 404);
+    assert.ok(unknownApi.headers.get('content-type')?.includes('application/json'));
+
+    // Traversal on static server blocked with 403
+    const traversal = await rawHttpRequest({ port, path: '/../outside.txt' });
+    assert.equal(traversal.statusCode, 403);
+    assert.equal(traversal.body.toString('utf8').includes('DO-NOT-LEAK'), false);
+  } finally {
+    await webHub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Open-access mode (no tokens), upstream /v1 suffix dedup, historical revision fetch, and APK byte ranges', async () => {
+  const dirs = makeTempDirs();
+  const apkContent = Buffer.from('0123456789abcdefghijklmnopqrstuvwxyz', 'utf8');
+  fs.writeFileSync(path.join(dirs.downloadsDir, 'openrunner-range.apk'), apkContent);
+
+  const upstream = createMockLlmUpstream();
+  const { url: upstreamUrl } = await upstream.listen();
+
+  // Pass upstream WITH trailing /v1 and leave syncToken + llmApiKey empty (tailnet open access)
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: '',
+    llmUpstream: `${upstreamUrl}/v1`,
+    llmApiKey: '',
+  });
+
+  try {
+    const { url } = await hub.listen();
+
+    // Sync works without Authorization header when OPENRUNNER_SYNC_TOKEN is unset
+    const put1 = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backupVersion: 1, tag: 'v1' }),
+    });
+    assert.equal(put1.status, 200);
+    const put2 = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ backupVersion: 1, tag: 'v2' }),
+    });
+    assert.equal(put2.status, 200);
+
+    // Fetch specific historical revision 1
+    const rev1 = await fetch(`${url}/api/sync/snapshot?revision=1`);
+    assert.equal(rev1.status, 200);
+    assert.equal(rev1.headers.get('x-openrunner-revision'), '1');
+    assert.deepEqual(await rev1.json(), { backupVersion: 1, tag: 'v1' });
+
+    // LLM proxy works without API key and deduplicates /v1 suffix
+    const modelsRes = await fetch(`${url}/v1/models`);
+    assert.equal(modelsRes.status, 200);
+    const modelsJson = await modelsRes.json();
+    assert.equal(modelsJson.data[0].id, 'qwen2.5:14b');
+    assert.equal(upstream.receivedRequests[0].url, '/v1/models');
+
+    // APK Range request returns 206 Partial Content
+    const rangeRes = await fetch(`${url}/downloads/openrunner-range.apk`, {
+      headers: { Range: 'bytes=0-9' },
+    });
+    assert.equal(rangeRes.status, 206);
+    assert.equal(rangeRes.headers.get('content-range'), `bytes 0-9/${apkContent.length}`);
+    assert.equal(await rangeRes.text(), '0123456789');
+  } finally {
+    await hub.close();
+    await upstream.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+

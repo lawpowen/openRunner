@@ -60,7 +60,8 @@
           "isAndroidForegroundServiceEnabled": true
         }
       ],
-      "./plugins/withAndroidReleaseSigning"
+      "./plugins/withAndroidReleaseSigning",
+      "./plugins/withAndroidAppFunctions"
     ]
   }
 }

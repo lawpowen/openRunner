@@ -1,0 +1,15 @@
+{
+  "name": "@openrunner/sync-server",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Lightweight self-hosted Docker Hub for openRunner (SQLite Sync/Backup API, OpenAI-compatible Local LLM Proxy, Static Web App & APK Downloads)",
+  "license": "AGPL-3.0-only",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "start": "node src/server.mjs",
+    "test": "node --test test/server.test.mjs"
+  }
+}

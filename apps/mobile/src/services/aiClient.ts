@@ -217,12 +217,22 @@ export function isLocalNetworkUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     const host = parsed.hostname.toLowerCase();
-    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.local')) {
+    if (
+      host === 'localhost' ||
+      host === '127.0.0.1' ||
+      host === '::1' ||
+      host.endsWith('.local') ||
+      host.endsWith('.lan') ||
+      host.endsWith('.home.arpa') ||
+      host.endsWith('.ts.net')
+    ) {
       return true;
     }
     if (/^10\.\d+\.\d+\.\d+$/.test(host)) return true;
     if (/^192\.168\.\d+\.\d+$/.test(host)) return true;
     if (/^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(host)) return true;
+    // Tailscale / RFC 6598 CGNAT private range (100.64.0.0/10 -> 100.64.0.0 – 100.127.255.255)
+    if (/^100\.(6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.\d+\.\d+$/.test(host)) return true;
     return false;
   } catch {
     return false;
@@ -749,10 +759,11 @@ async function callOpenAiCompat(
     body.response_format = { type: 'json_object' };
   }
 
+  const defaultTimeoutMs = isLocalNetworkUrl(provider.baseUrl) ? 180000 : 45000;
   const res = await fetchWithTimeout(
     url,
     { method: 'POST', headers, body: JSON.stringify(body) },
-    options.timeoutMs ?? 45000,
+    options.timeoutMs ?? defaultTimeoutMs,
   );
 
   if (!res.ok) {
@@ -824,10 +835,11 @@ async function callAnthropic(
     body.system = systemText;
   }
 
+  const defaultTimeoutMs = isLocalNetworkUrl(provider.baseUrl) ? 180000 : 45000;
   const res = await fetchWithTimeout(
     url,
     { method: 'POST', headers, body: JSON.stringify(body) },
-    options.timeoutMs ?? 45000,
+    options.timeoutMs ?? defaultTimeoutMs,
   );
 
   if (!res.ok) {
@@ -907,10 +919,11 @@ async function callGemini(
     ...(provider.customHeaders ?? {}),
   };
 
+  const defaultTimeoutMs = isLocalNetworkUrl(provider.baseUrl) ? 180000 : 45000;
   const res = await fetchWithTimeout(
     url,
     { method: 'POST', headers, body: JSON.stringify(body) },
-    options.timeoutMs ?? 45000,
+    options.timeoutMs ?? defaultTimeoutMs,
   );
 
   if (!res.ok) {
@@ -1025,7 +1038,7 @@ export async function testProviderConnection(
     const res = await sendChatCompletion(
       { ...provider, apiKey: resolvedKey ?? undefined },
       [{ role: 'user', content: 'Reply with OK' }],
-      { maxTokens: 12, temperature: 0, timeoutMs: 12000 },
+      { maxTokens: 12, temperature: 0, timeoutMs: isLocal ? 45000 : 12000 },
     );
     return {
       ok: true,
