@@ -1,7 +1,6 @@
 import React from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
-import type { OpenRunnerPatchV1, PatchOperation, PlanDiffItem } from '@openrunner/core';
+import type { OpenRunnerPatchV1, PlanDiffItem } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
 
 export interface PlanDiffCardProps {
@@ -17,31 +16,60 @@ export interface PlanDiffCardProps {
   applyLabel?: string;
 }
 
-function getOpBadgeStyle(
-  op: PatchOperation['op'],
-  colors: ReturnType<typeof useApp>['theme']['colors'],
-  isZine: boolean,
-): { label: string; fg: string; bg: string } {
-  switch (op) {
-    case 'swap_variant':
-      return { label: 'PLAN A/B', fg: colors.sky, bg: colors.skySoft };
-    case 'scale_week_volume':
-      return {
-        label: 'VOLUME',
-        fg: isZine ? colors.textPrimary : colors.amber,
-        bg: colors.amberSoft,
-      };
-    case 'reschedule':
-      return { label: 'RESCHEDULE', fg: colors.purple, bg: colors.purpleSoft };
-    case 'replace_workout':
-      return {
-        label: 'REPLACE',
-        fg: isZine ? colors.textPrimary : colors.accent,
-        bg: colors.accentSoft,
-      };
-    case 'set_status':
-      return { label: 'STATUS', fg: colors.danger, bg: colors.dangerSoft };
+interface CompactDiffDisplay {
+  label: string;
+  before: string;
+  after: string;
+}
+
+function formatCompactDiff(diff: PlanDiffItem, isZh: boolean): CompactDiffDisplay {
+  if (diff.op === 'scale_week_volume') {
+    const wkMatch = /week-(\d+)/i.exec(diff.targetId);
+    const wkNum = wkMatch?.[1] ?? '';
+    const label = wkNum
+      ? isZh
+        ? `第 ${wkNum} 周跑量`
+        : `Week ${wkNum} Vol`
+      : isZh
+        ? '周跑量调整'
+        : 'Weekly Vol';
+
+    const beforeKm = /(\d+(?:\.\d+)?\s*km)/i.exec(diff.beforeSummary)?.[1];
+    const afterKm = /(\d+(?:\.\d+)?\s*km)/i.exec(diff.afterSummary)?.[1];
+    if (beforeKm && afterKm) {
+      return { label, before: beforeKm, after: afterKm };
+    }
+    return { label, before: diff.beforeSummary, after: diff.afterSummary };
   }
+
+  if (diff.op === 'swap_variant') {
+    const quoted = /"([^"]+)"/.exec(diff.description)?.[1];
+    const label = quoted ?? (isZh ? '课表方案' : 'Session');
+
+    const beforePlan = /^(Plan\s+[AB])\b/i.exec(diff.beforeSummary)?.[1];
+    const afterPlan = /^(Plan\s+[AB])\b/i.exec(diff.afterSummary)?.[1];
+    if (beforePlan && afterPlan) {
+      return { label, before: beforePlan, after: afterPlan };
+    }
+    return { label, before: diff.beforeSummary, after: diff.afterSummary };
+  }
+
+  if (diff.op === 'reschedule') {
+    const quoted = /"([^"]+)"/.exec(diff.description)?.[1];
+    const label = quoted ?? (isZh ? '调整日期' : 'Reschedule');
+    const beforeDate = /(\d{4}-\d{2}-\d{2})/.exec(diff.beforeSummary)?.[1];
+    const afterDate = /(\d{4}-\d{2}-\d{2})/.exec(diff.afterSummary)?.[1];
+    if (beforeDate && afterDate) {
+      return { label, before: beforeDate.slice(5), after: afterDate.slice(5) };
+    }
+    return { label, before: diff.beforeSummary, after: diff.afterSummary };
+  }
+
+  return {
+    label: diff.description,
+    before: diff.beforeSummary,
+    after: diff.afterSummary,
+  };
 }
 
 export function PlanDiffCard({
@@ -57,276 +85,212 @@ export function PlanDiffCard({
   applyLabel,
 }: PlanDiffCardProps): React.ReactElement {
   const { theme, locale, t } = useApp();
-  const { colors, surface, spacing, typography, skinId } = theme;
+  const { colors, surface, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
-  const amberSoftFg = isZine ? colors.textPrimary : colors.amber;
+  const isChrono = skinId === 'chrono';
 
-  const statusMeta =
+  const blockRadius = isZine || isChrono ? 6 : 12;
+
+  const statusText =
     status === 'applied'
-      ? {
-          icon: 'checkmark-circle' as const,
-          label: isZh ? '已应用至计划' : 'Applied to Plan',
-          color: colors.emerald,
-          bg: colors.emeraldSoft,
-        }
+      ? isZh
+        ? '已生效'
+        : 'APPLIED'
       : status === 'rejected'
-        ? {
-            icon: 'close-circle' as const,
-            label: isZh ? '已拒绝' : 'Rejected',
-            color: colors.textMuted,
-            bg: colors.surfaceMuted,
-          }
+        ? isZh
+          ? '已忽略'
+          : 'REJECTED'
         : status === 'reverted'
-          ? {
-              icon: 'arrow-undo-circle' as const,
-              label: isZh ? '已撤销' : 'Reverted',
-              color: amberSoftFg,
-              bg: colors.amberSoft,
-            }
-          : null;
+          ? isZh
+            ? '已撤销'
+            : 'REVERTED'
+          : isZh
+            ? '待确认'
+            : 'PENDING';
+
+  const statusColor =
+    status === 'applied'
+      ? colors.success
+      : status === 'rejected'
+        ? colors.textMuted
+        : colors.warning;
+
+  const headline =
+    patch.rationale?.trim() || title?.trim() || t('coach.diffPreviewTitle');
 
   return (
-    <View style={[surface.cardStyle, { padding: spacing.md }]}>
-      {/* Header */}
-      <View style={styles.headerRow}>
-        <View style={styles.titleGroup}>
-          <Ionicons name="git-compare-outline" size={16} color={colors.accent} />
-          <Text style={[typography.h3, { color: colors.textPrimary, marginLeft: 6, flexShrink: 1 }]}>
-            {title ?? t('coach.diffPreviewTitle')}
-          </Text>
-        </View>
-        {originLabel ? (
-          <View
-            style={[
-              styles.originPill,
-              {
-                backgroundColor: colors.purpleSoft,
-                borderRadius: surface.pillRadius,
-              },
-            ]}
-          >
-            <Text style={[typography.micro, { color: colors.purple }]}>{originLabel}</Text>
-          </View>
-        ) : null}
+    <View style={[surface.cardStyle, styles.card]}>
+      {/* Top Row: Origin (accent uppercase) + Status */}
+      <View style={styles.topRow}>
+        <Text
+          numberOfLines={1}
+          style={[styles.originText, { color: colors.accent }]}
+        >
+          {originLabel ?? (isZh ? 'AI 课表调整建议' : 'AI Coach Proposal')}
+        </Text>
+        <Text style={[styles.statusText, { color: statusColor }]}>
+          {statusText}
+        </Text>
       </View>
 
-      {/* Rationale Callout */}
-      {patch.rationale ? (
-        <View
-          style={[
-            styles.rationaleBox,
-            {
-              borderLeftColor: colors.accent,
-              marginTop: spacing.sm,
-            },
-          ]}
-        >
-          <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 3 }]}>
-            {t('coach.diffRationale')}
-          </Text>
-          <Text style={[typography.body, { color: colors.textPrimary }]}>{patch.rationale}</Text>
-        </View>
-      ) : null}
+      {/* Bold Rationale Statement */}
+      <Text style={[styles.rationale, { color: colors.textPrimary }]}>
+        {headline}
+      </Text>
 
-      {/* Unified Before -> After Diff Block inside a SINGLE subtleWellStyle */}
-      <View style={[surface.subtleWellStyle, styles.diffWell, { marginTop: spacing.md }]}>
+      {/* Single Recessed Diff Block */}
+      <View
+        style={[
+          styles.diffBlock,
+          {
+            backgroundColor: colors.surfaceMuted,
+            borderRadius: blockRadius,
+          },
+        ]}
+      >
         {diffs.length > 0 ? (
           diffs.map((diff, idx) => {
-            const badge = getOpBadgeStyle(diff.op, colors, isZine);
+            const compact = formatCompactDiff(diff, isZh);
             return (
-              <View
-                key={`${diff.targetId}-${idx}`}
-                style={[
-                  styles.diffRow,
-                  idx < diffs.length - 1
-                    ? {
-                        borderBottomWidth: StyleSheet.hairlineWidth,
-                        borderBottomColor: colors.border,
-                      }
-                    : null,
-                ]}
-              >
-                <View style={styles.diffTopRow}>
-                  <View
-                    style={[
-                      styles.opBadge,
-                      { backgroundColor: badge.bg, borderRadius: surface.pillRadius },
-                    ]}
-                  >
-                    <Text style={[typography.micro, { color: badge.fg, fontSize: 9 }]}>
-                      {badge.label}
-                    </Text>
-                  </View>
+              <View key={`${diff.targetId}-${idx}`} style={styles.diffRow}>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.diffLabel, { color: colors.textSecondary }]}
+                >
+                  {compact.label}
+                </Text>
+                <Text
+                  style={[
+                    styles.diffValues,
+                    {
+                      color: colors.textPrimary,
+                      fontFamily: surface.numericFontFamily,
+                    },
+                  ]}
+                >
                   <Text
                     style={[
-                      typography.captionStrong,
-                      { color: colors.textPrimary, flex: 1, marginLeft: 8 },
+                      styles.beforeVal,
+                      { color: colors.textSecondary },
                     ]}
                   >
-                    {diff.description}
+                    {compact.before}
                   </Text>
-                </View>
-
-                {/* Crisp Monospace Before -> After lines */}
-                <View style={styles.diffLinesWrap}>
-                  <View
-                    style={[
-                      styles.diffLine,
-                      {
-                        backgroundColor: colors.dangerSoft,
-                        borderRadius: Math.max(4, surface.buttonRadius - 4),
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.monoStrong, { color: colors.danger, fontSize: 11, width: 52 }]}>
-                      − {t('coach.diffBefore')}
-                    </Text>
-                    <Text
-                      style={[
-                        typography.mono,
-                        { color: colors.textSecondary, fontSize: 11.5, flex: 1 },
-                      ]}
-                    >
-                      {diff.beforeSummary}
-                    </Text>
-                  </View>
-
-                  <View
-                    style={[
-                      styles.diffLine,
-                      {
-                        backgroundColor: colors.emeraldSoft,
-                        borderRadius: Math.max(4, surface.buttonRadius - 4),
-                      },
-                    ]}
-                  >
-                    <Text style={[typography.monoStrong, { color: colors.emerald, fontSize: 11, width: 52 }]}>
-                      + {t('coach.diffAfter')}
-                    </Text>
-                    <Text
-                      style={[
-                        typography.monoStrong,
-                        { color: colors.textPrimary, fontSize: 11.5, flex: 1 },
-                      ]}
-                    >
-                      {diff.afterSummary}
-                    </Text>
-                  </View>
-                </View>
+                  <Text style={{ color: colors.textMuted }}>{' → '}</Text>
+                  <Text style={[styles.afterVal, { color: colors.accent }]}>
+                    {compact.after}
+                  </Text>
+                </Text>
               </View>
             );
           })
         ) : (
-          <View style={styles.emptyBox}>
-            <Text style={[typography.caption, { color: colors.textSecondary }]}>
-              {isZh
-                ? '没有可匹配当前活跃计划的课表变更。'
-                : 'No applicable changes matched workouts in the active plan.'}
-            </Text>
-          </View>
+          <Text style={[styles.emptyDiffText, { color: colors.textSecondary }]}>
+            {isZh
+              ? '没有可匹配当前活跃计划的课表变更。'
+              : 'No applicable changes matched workouts in the active plan.'}
+          </Text>
         )}
       </View>
 
-      {/* Non-fatal patch preview errors/warnings */}
+      {/* Non-fatal warnings (if any) */}
       {errors.length > 0 ? (
-        <View
-          style={[
-            styles.warningBox,
-            {
-              backgroundColor: colors.amberSoft,
-              borderRadius: surface.buttonRadius,
-              marginTop: spacing.sm,
-            },
-          ]}
-        >
-          <Ionicons name="warning-outline" size={15} color={amberSoftFg} />
-          <View style={{ flex: 1, marginLeft: 8, gap: 2 }}>
-            {errors.map((err, i) => (
-              <Text key={i} style={[typography.caption, { color: amberSoftFg }]}>
-                • {err}
-              </Text>
-            ))}
-          </View>
+        <View style={styles.warningsWrap}>
+          {errors.map((err, idx) => (
+            <Text key={idx} style={[styles.warningText, { color: colors.warning }]}>
+              • {err}
+            </Text>
+          ))}
         </View>
       ) : null}
 
-      {/* Status Banner OR Clean Primary/Secondary Action Buttons */}
-      {statusMeta ? (
+      {/* Action / Status Footer */}
+      {status === 'applied' ? (
         <View
           style={[
-            styles.statusBanner,
+            styles.appliedBar,
             {
-              backgroundColor: statusMeta.bg,
-              borderRadius: surface.buttonRadius,
-              marginTop: spacing.md,
+              backgroundColor: colors.surfaceMuted,
+              borderRadius: blockRadius,
             },
           ]}
         >
-          <Ionicons name={statusMeta.icon} size={16} color={statusMeta.color} />
-          <Text style={[typography.captionStrong, { color: statusMeta.color, marginLeft: 6 }]}>
-            {statusMeta.label}
+          <Text style={[styles.appliedText, { color: colors.success }]}>
+            {isZh ? '✓ 已写入训练日历' : '✓ Applied to Calendar'}
           </Text>
         </View>
-      ) : onApply || onReject ? (
-        <View style={[styles.actionsRow, { marginTop: spacing.md }]}>
+      ) : status === 'rejected' || status === 'reverted' ? (
+        <View
+          style={[
+            styles.appliedBar,
+            {
+              backgroundColor: colors.surfaceMuted,
+              borderRadius: blockRadius,
+            },
+          ]}
+        >
+          <Text style={[styles.appliedText, { color: colors.textMuted }]}>
+            {status === 'rejected'
+              ? isZh
+                ? '已忽略该建议'
+                : 'Proposal Dismissed'
+              : isZh
+                ? '已撤销该变更'
+                : 'Proposal Reverted'}
+          </Text>
+        </View>
+      ) : onApply ? (
+        <View style={styles.ctaGroup}>
+          <Pressable
+            onPress={onApply}
+            disabled={isApplying || diffs.length === 0}
+            style={({ pressed }) => [
+              styles.applyBtn,
+              {
+                backgroundColor:
+                  diffs.length === 0
+                    ? colors.surfaceMuted
+                    : pressed
+                      ? colors.accentPressed
+                      : colors.accent,
+                borderRadius: blockRadius,
+                borderWidth: isZine ? 1.5 : 0,
+                borderColor: '#0D0D0D',
+                opacity: isApplying ? 0.8 : 1,
+              },
+            ]}
+          >
+            {isApplying ? (
+              <ActivityIndicator size="small" color={colors.accentText} />
+            ) : (
+              <Text
+                style={[
+                  styles.applyBtnText,
+                  {
+                    color:
+                      diffs.length === 0 ? colors.textMuted : colors.accentText,
+                  },
+                ]}
+              >
+                {applyLabel ??
+                  (isZh ? '确认并写入训练日历' : 'Approve & Apply Diff')}
+              </Text>
+            )}
+          </Pressable>
+
           {onReject ? (
             <Pressable
               onPress={onReject}
               disabled={isApplying}
+              hitSlop={6}
               style={({ pressed }) => [
-                styles.rejectBtn,
-                surface.subtleWellStyle,
-                {
-                  borderRadius: surface.buttonRadius,
-                  opacity: isApplying ? 0.5 : pressed ? 0.72 : 1,
-                },
+                styles.dismissLink,
+                { opacity: pressed ? 0.6 : 1 },
               ]}
             >
-              <Ionicons name="close" size={15} color={colors.textSecondary} />
-              <Text style={[typography.captionStrong, { color: colors.textSecondary, marginLeft: 4 }]}>
-                {t('common.reject')}
-              </Text>
-            </Pressable>
-          ) : null}
-
-          {onApply ? (
-            <Pressable
-              onPress={onApply}
-              disabled={isApplying || diffs.length === 0}
-              style={({ pressed }) => [
-                styles.applyBtn,
-                {
-                  backgroundColor:
-                    diffs.length === 0
-                      ? colors.surfaceMuted
-                      : pressed
-                        ? colors.accentPressed
-                        : colors.accent,
-                  borderRadius: surface.buttonRadius,
-                  opacity: isApplying ? 0.8 : 1,
-                },
-              ]}
-            >
-              {isApplying ? (
-                <ActivityIndicator size="small" color={colors.accentText} />
-              ) : (
-                <Ionicons
-                  name="checkmark-done"
-                  size={16}
-                  color={diffs.length === 0 ? colors.textMuted : colors.accentText}
-                />
-              )}
-              <Text
-                style={[
-                  typography.bodyStrong,
-                  {
-                    color: diffs.length === 0 ? colors.textMuted : colors.accentText,
-                    marginLeft: 6,
-                  },
-                ]}
-              >
-                {applyLabel ?? t('coach.applyPatch')}
+              <Text style={[styles.dismissText, { color: colors.textMuted }]}>
+                {isZh ? '忽略此提案' : 'Dismiss Proposal'}
               </Text>
             </Pressable>
           ) : null}
@@ -337,85 +301,109 @@ export function PlanDiffCard({
 }
 
 const styles = StyleSheet.create({
-  headerRow: {
+  card: {
+    padding: 14,
+    gap: 11,
+  },
+  topRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
   },
-  titleGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flex: 1,
+  originText: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    textTransform: 'uppercase',
+    flexShrink: 1,
   },
-  originPill: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+  statusText: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+    textTransform: 'uppercase',
   },
-  rationaleBox: {
-    borderLeftWidth: 2,
-    paddingLeft: 10,
-    paddingVertical: 2,
+  rationale: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '700',
   },
-  diffWell: {
-    paddingHorizontal: 12,
-  },
-  diffRow: {
-    paddingVertical: 10,
-    gap: 8,
-  },
-  diffTopRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  opBadge: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
-  diffLinesWrap: {
-    gap: 4,
-  },
-  diffLine: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    paddingHorizontal: 8,
-    paddingVertical: 5,
+  diffBlock: {
+    padding: 10,
     gap: 6,
   },
-  emptyBox: {
-    paddingVertical: 14,
-    alignItems: 'center',
-  },
-  warningBox: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    padding: 10,
-  },
-  statusBanner: {
+  diffRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 9,
-    paddingHorizontal: 12,
+    justifyContent: 'space-between',
+    gap: 10,
   },
-  actionsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
+  diffLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+    flexShrink: 1,
   },
-  rejectBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+  diffValues: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontVariant: ['tabular-nums'],
+    flexShrink: 0,
+  },
+  beforeVal: {
+    textDecorationLine: 'line-through',
+    opacity: 0.55,
+  },
+  afterVal: {
+    fontWeight: '700',
+  },
+  emptyDiffText: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  warningsWrap: {
+    gap: 2,
+  },
+  warningText: {
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  ctaGroup: {
+    gap: 6,
   },
   applyBtn: {
-    flex: 1,
-    flexDirection: 'row',
+    width: '100%',
+    paddingVertical: 10,
+    paddingHorizontal: 14,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+  },
+  applyBtnText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  dismissLink: {
+    alignSelf: 'center',
+    paddingVertical: 2,
+    paddingHorizontal: 8,
+  },
+  dismissText: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
+  },
+  appliedBar: {
+    width: '100%',
+    paddingVertical: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  appliedText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
   },
 });

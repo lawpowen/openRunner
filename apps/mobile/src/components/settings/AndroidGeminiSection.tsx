@@ -3,11 +3,9 @@ import {
   ActivityIndicator,
   Pressable,
   StyleSheet,
-  Switch,
   Text,
   View,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
 import {
   previewPlanPatch,
   type AiProposal,
@@ -62,7 +60,15 @@ const ANDROID_APPFUNCTIONS: readonly AppFunctionSpec[] = [
   },
 ];
 
-export function AndroidGeminiSection(): React.ReactElement {
+export interface AndroidGeminiSectionProps {
+  embedded?: boolean;
+  hairlineColor?: string;
+}
+
+export function AndroidGeminiSection({
+  embedded = true,
+  hairlineColor: hairlineProp,
+}: AndroidGeminiSectionProps): React.ReactElement {
   const {
     profile,
     activePlan,
@@ -72,17 +78,18 @@ export function AndroidGeminiSection(): React.ReactElement {
     savePlan,
     theme,
     locale,
-    t,
   } = useApp();
-  const { colors, surface, spacing, typography, skinId } = theme;
+  const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
+  const lineColor = hairlineProp ?? (isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border);
 
+  const [expanded, setExpanded] = useState(false);
   const [isSimulating, setIsSimulating] = useState(false);
   const [simFeedback, setSimFeedback] = useState<string | null>(null);
 
-  const handleToggleDirectWrite = async (next: boolean): Promise<void> => {
-    await updateProfile({ allowOsAiDirectWrite: next });
+  const handleToggleDirectWrite = async (): Promise<void> => {
+    await updateProfile({ allowOsAiDirectWrite: !profile.allowOsAiDirectWrite });
   };
 
   const handleSimulateGeminiCall = async (): Promise<void> => {
@@ -141,7 +148,7 @@ export function AndroidGeminiSection(): React.ReactElement {
         planId: activePlan.id,
         rationale: isZh
           ? `Android Gemini 通过 getAthleteProfileAndPRs() 检测到近期负荷偏高，建议将第 ${targetWeek} 周跑量调整为 85%${candidateAlt ? `，并将「${candidateAlt.workout.primary.title}」切换为备选方案` : ''}。`
-          : `Android Gemini called getAthleteProfileAndPRs() and detected elevated short-term fatigue. Proposing a 15% volume trim for Week ${targetWeek}${candidateAlt ? ` plus toggling "${candidateAlt.workout.primary.title}" to its alternate variant` : ''}.`,
+          : `Android Gemini called getAthleteProfileAndPRs() and detected elevated fatigue. Proposing -15% volume for Week ${targetWeek}${candidateAlt ? ` & swapping "${candidateAlt.workout.primary.title}" to alternate` : ''}.`,
         operations,
       };
 
@@ -179,8 +186,8 @@ export function AndroidGeminiSection(): React.ReactElement {
         await saveProposal(appliedProposal);
         setSimFeedback(
           isZh
-            ? '由于已开启「允许 Gemini 直接生效」，该调整已直接应用至活跃训练计划并记入提案日志。'
-            : 'Direct Apply is ON — Gemini patch was applied straight to your active plan and logged in Proposals.',
+            ? '已直接生效至活跃训练计划并记入提案历史。'
+            : 'Applied directly to active plan and logged in Inbox.',
         );
       } else {
         const pendingProposal: AiProposal = {
@@ -196,8 +203,8 @@ export function AndroidGeminiSection(): React.ReactElement {
         await saveProposal(pendingProposal);
         setSimFeedback(
           isZh
-            ? '已模拟收到 Android Gemini AppFunction 提案！请前往「AI 教练 → 待审提案」查看 Diff 对比并审批。'
-            : 'Queued a live pending proposal! Open AI Coach → Proposals to inspect the visual Diff and Approve/Reject.',
+            ? '已模拟接收 Gemini 提案！前往「教练 → 提案」即可审批 Diff。'
+            : 'Queued live proposal! Open AI Coach → Inbox to review Diff.',
         );
       }
     } finally {
@@ -205,266 +212,301 @@ export function AndroidGeminiSection(): React.ReactElement {
     }
   };
 
-  const switchThumbColor =
-    theme.mode === 'dark'
-      ? profile.allowOsAiDirectWrite
-        ? '#09090B'
-        : '#E4E4E7'
-      : '#FFFFFF';
+  const rightSummary = `6 Tools · ${
+    profile.allowOsAiDirectWrite ? 'Direct' : 'Confirm'
+  }`;
 
-  return (
-    <View style={[surface.cardStyle, { padding: spacing.lg }]}>
-      {/* Header */}
-      <View style={styles.headerRow}>
-        <View
-          style={[
-            styles.iconBox,
-            { backgroundColor: colors.purpleSoft, borderRadius: surface.buttonRadius },
-          ]}
-        >
-          <Ionicons name="sparkles" size={18} color={colors.purple} />
-        </View>
-        <View style={{ flex: 1, marginLeft: 10 }}>
-          <Text style={[typography.h2, { color: colors.textPrimary }]}>
-            {t('settings.androidAppFunctionsTitle')}
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-            {t('settings.androidAppFunctionsDesc')}
-          </Text>
-        </View>
-      </View>
-
-      {/* Deep Link & WAL Metadata Pills */}
-      <View style={[styles.metaBar, { marginTop: spacing.md }]}>
-        <View
-          style={[
-            styles.metaPill,
-            surface.subtleWellStyle,
-            { borderRadius: surface.pillRadius },
-          ]}
-        >
-          <Ionicons name="link-outline" size={13} color={colors.sky} />
-          <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 11, marginLeft: 5 }]}>
-            openrunner://import
-          </Text>
-        </View>
-        <View
-          style={[
-            styles.metaPill,
-            surface.subtleWellStyle,
-            { borderRadius: surface.pillRadius },
-          ]}
-        >
-          <Ionicons name="server-outline" size={13} color={colors.emerald} />
-          <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 11, marginLeft: 5 }]}>
-            SQLite WAL · {pendingProposals.length} pending
-          </Text>
-        </View>
-      </View>
-
-      {/* Direct Write Safety Toggle (clean hairline-separated row) */}
-      <View
-        style={[
-          styles.toggleRow,
-          {
-            borderTopColor: colors.border,
-            borderBottomColor: colors.border,
-            marginTop: spacing.md,
-          },
-        ]}
-      >
-        <View style={{ flex: 1, marginRight: 12 }}>
-          <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
-            {isZh
-              ? '允许 Gemini 跳过确认直接写入计划'
-              : 'Allow Gemini Direct Apply without confirmation'}
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-            {t('settings.allowOsAiDirectWriteDesc')}
-          </Text>
-        </View>
-        <Switch
-          value={profile.allowOsAiDirectWrite}
-          onValueChange={(val) => {
-            void handleToggleDirectWrite(val);
-          }}
-          trackColor={{ false: colors.borderStrong, true: colors.amber }}
-          thumbColor={switchThumbColor}
-        />
-      </View>
-
-      {/* 6 Exposed androidx.appfunctions Tools inside ONE clean subtleWellStyle container */}
-      <View style={{ marginTop: spacing.md }}>
-        <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 8 }]}>
-          {isZh
-            ? '已暴露的 6 项 ANDROIDX.APPFUNCTIONS 工具'
-            : 'EXPOSED ANDROIDX.APPFUNCTIONS TOOLS (6)'}
-        </Text>
-        <View style={[surface.subtleWellStyle, styles.catalogWell]}>
-          {ANDROID_APPFUNCTIONS.map((fn, idx) => {
-            const isRead = fn.mode === 'read';
-            const badgeColor = isRead
-              ? colors.sky
-              : profile.allowOsAiDirectWrite
-                ? isZine
-                  ? colors.textPrimary
-                  : colors.amber
-                : colors.purple;
-            const badgeBg = isRead
-              ? colors.skySoft
-              : profile.allowOsAiDirectWrite
-                ? colors.amberSoft
-                : colors.purpleSoft;
-            const badgeLabel = isRead
-              ? 'READ'
-              : profile.allowOsAiDirectWrite
-                ? 'DIRECT'
-                : 'PROPOSAL';
-
-            return (
-              <View
-                key={fn.name}
-                style={[
-                  styles.fnRow,
-                  idx < ANDROID_APPFUNCTIONS.length - 1
-                    ? {
-                        borderBottomWidth: StyleSheet.hairlineWidth,
-                        borderBottomColor: colors.border,
-                      }
-                    : null,
-                ]}
-              >
-                <View style={styles.fnTop}>
-                  <Text
-                    style={[
-                      typography.monoStrong,
-                      { color: colors.textPrimary, fontSize: 12, flex: 1 },
-                    ]}
-                  >
-                    {fn.name}()
-                  </Text>
-                  <View
-                    style={[
-                      styles.fnBadge,
-                      { backgroundColor: badgeBg, borderRadius: surface.pillRadius },
-                    ]}
-                  >
-                    <Text style={[typography.micro, { color: badgeColor, fontSize: 10 }]}>
-                      {badgeLabel}
-                    </Text>
-                  </View>
-                </View>
-                <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 3 }]}>
-                  {isZh ? fn.descZh : fn.descEn}
-                </Text>
-              </View>
-            );
-          })}
-        </View>
-      </View>
-
-      {/* Interactive Simulator Button */}
+  const content = (
+    <View>
+      {/* Crisp 12px Hairline Trigger Row */}
       <Pressable
-        onPress={() => {
-          void handleSimulateGeminiCall();
-        }}
-        disabled={isSimulating}
+        onPress={() => setExpanded((v) => !v)}
         style={({ pressed }) => [
-          styles.simBtn,
-          {
-            backgroundColor: pressed ? colors.accentPressed : colors.purple,
-            borderRadius: surface.buttonRadius,
-            marginTop: spacing.md,
-          },
+          styles.triggerRow,
+          embedded
+            ? {
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: lineColor,
+              }
+            : null,
+          { opacity: pressed ? 0.72 : 1 },
         ]}
       >
-        {isSimulating ? (
-          <ActivityIndicator size="small" color={colors.textInverse} />
-        ) : (
-          <Ionicons name="flash-outline" size={16} color={colors.textInverse} />
-        )}
-        <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 8 }]}>
-          {isZh
-            ? '模拟接收 Gemini AppFunction 提案调用'
-            : 'Simulate Incoming Gemini AppFunction Call'}
+        <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>
+          {isZh ? 'Android Gemini 接入' : 'Gemini AppFunctions'}
+        </Text>
+        <Text
+          style={[
+            styles.rowValue,
+            { color: expanded ? colors.accent : colors.textSecondary },
+          ]}
+        >
+          {rightSummary} {expanded ? '▾' : '▸'}
         </Text>
       </Pressable>
 
-      {simFeedback ? (
+      {/* Clean Minimal Expanded Drawer */}
+      {expanded ? (
         <View
           style={[
-            styles.feedbackBanner,
+            styles.drawer,
             {
-              backgroundColor: colors.emeraldSoft,
-              borderRadius: surface.buttonRadius,
-              marginTop: spacing.sm,
+              backgroundColor: colors.surfaceMuted,
+              borderTopColor: lineColor,
             },
           ]}
         >
-          <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
-          <Text style={[typography.captionStrong, { color: colors.emerald, marginLeft: 8, flex: 1 }]}>
-            {simFeedback}
+          {/* Metadata Line */}
+          <Text
+            style={[
+              styles.metaLine,
+              {
+                color: colors.textMuted,
+                fontFamily: typography.mono.fontFamily,
+              },
+            ]}
+          >
+            openrunner://import · SQLite WAL · {pendingProposals.length} pending
           </Text>
+
+          {/* Direct Write Safety Toggle (typographic row, no chunky switch) */}
+          <Pressable
+            onPress={() => {
+              void handleToggleDirectWrite();
+            }}
+            style={({ pressed }) => [
+              styles.subToggleRow,
+              {
+                borderTopColor: lineColor,
+                borderBottomColor: lineColor,
+                opacity: pressed ? 0.72 : 1,
+              },
+            ]}
+          >
+            <Text style={[styles.subLabel, { color: colors.textPrimary }]}>
+              {isZh
+                ? '允许跳过确认直接写入'
+                : 'Direct Apply (skip confirm)'}
+            </Text>
+            <Text
+              style={[
+                styles.subValue,
+                {
+                  color: profile.allowOsAiDirectWrite
+                    ? colors.warning
+                    : colors.textMuted,
+                },
+              ]}
+            >
+              {profile.allowOsAiDirectWrite ? 'ON' : 'OFF'}
+            </Text>
+          </Pressable>
+
+          {/* 6 Exposed androidx.appfunctions Tools */}
+          <View style={styles.toolsList}>
+            {ANDROID_APPFUNCTIONS.map((fn, idx) => {
+              const isRead = fn.mode === 'read';
+              const tagLabel = isRead
+                ? 'READ'
+                : profile.allowOsAiDirectWrite
+                  ? 'DIRECT'
+                  : 'PROPOSAL';
+              const tagColor = isRead
+                ? colors.textSecondary
+                : profile.allowOsAiDirectWrite
+                  ? colors.warning
+                  : colors.accent;
+
+              return (
+                <View
+                  key={fn.name}
+                  style={[
+                    styles.toolRow,
+                    idx > 0
+                      ? {
+                          borderTopWidth: StyleSheet.hairlineWidth,
+                          borderTopColor: lineColor,
+                        }
+                      : null,
+                  ]}
+                >
+                  <View style={styles.toolTop}>
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        styles.toolName,
+                        {
+                          color: colors.textPrimary,
+                          fontFamily: typography.mono.fontFamily,
+                        },
+                      ]}
+                    >
+                      {fn.name}()
+                    </Text>
+                    <Text style={[styles.toolTag, { color: tagColor }]}>
+                      {tagLabel}
+                    </Text>
+                  </View>
+                  <Text style={[styles.toolDesc, { color: colors.textSecondary }]}>
+                    {isZh ? fn.descZh : fn.descEn}
+                  </Text>
+                </View>
+              );
+            })}
+          </View>
+
+          {/* Subtle Text-Style Simulate Action (NO giant loud purple button) */}
+          <Pressable
+            onPress={() => {
+              void handleSimulateGeminiCall();
+            }}
+            disabled={isSimulating}
+            style={({ pressed }) => [
+              styles.simRow,
+              {
+                borderTopColor: lineColor,
+                opacity: pressed || isSimulating ? 0.65 : 1,
+              },
+            ]}
+          >
+            <Text style={[styles.simLinkText, { color: colors.accent }]}>
+              {isZh
+                ? '模拟接收 Gemini AppFunction 提案 →'
+                : 'Simulate Incoming Call →'}
+            </Text>
+            {isSimulating ? (
+              <ActivityIndicator size="small" color={colors.accent} />
+            ) : (
+              <Text style={[styles.simHint, { color: colors.textMuted }]}>
+                {isZh ? '生成测试 Diff' : 'Test Diff'}
+              </Text>
+            )}
+          </Pressable>
+
+          {simFeedback ? (
+            <Text style={[styles.feedbackText, { color: colors.success }]}>
+              ✓ {simFeedback}
+            </Text>
+          ) : null}
         </View>
       ) : null}
     </View>
   );
+
+  if (!embedded) {
+    return (
+      <View style={surface.cardStyle}>
+        <View
+          style={{
+            borderRadius: Math.max(0, surface.cardRadius - surface.cardBorderWidth),
+            overflow: 'hidden',
+          }}
+        >
+          {content}
+        </View>
+      </View>
+    );
+  }
+
+  return content;
 }
 
 const styles = StyleSheet.create({
-  headerRow: {
+  triggerRow: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
-  },
-  iconBox: {
-    width: 36,
-    height: 36,
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    gap: 10,
   },
-  metaBar: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
+  rowLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+  },
+  rowValue: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+  },
+  drawer: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
     gap: 8,
   },
-  metaPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+  metaLine: {
+    fontSize: 10,
+    lineHeight: 14,
   },
-  toggleRow: {
+  subToggleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingVertical: 12,
+    justifyContent: 'space-between',
+    paddingVertical: 8,
     borderTopWidth: StyleSheet.hairlineWidth,
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  catalogWell: {
-    paddingHorizontal: 12,
+  subLabel: {
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: '500',
   },
-  fnRow: {
-    paddingVertical: 10,
+  subValue: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
   },
-  fnTop: {
+  toolsList: {
+    gap: 0,
+  },
+  toolRow: {
+    paddingVertical: 6,
+  },
+  toolTop: {
     flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
     gap: 8,
   },
-  fnBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 2,
+  toolName: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '700',
+    flex: 1,
   },
-  simBtn: {
+  toolTag: {
+    fontSize: 9.5,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+  },
+  toolDesc: {
+    fontSize: 10.5,
+    lineHeight: 14,
+    marginTop: 1,
+  },
+  simRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 14,
+    justifyContent: 'space-between',
+    paddingTop: 9,
+    paddingBottom: 2,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
-  feedbackBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 10,
+  simLinkText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  simHint: {
+    fontSize: 10,
+    lineHeight: 14,
+  },
+  feedbackText: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
   },
 });

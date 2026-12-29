@@ -9,7 +9,6 @@ import {
   View,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
-import { Ionicons } from '@expo/vector-icons';
 import {
   buildAutoRepairPrompt,
   buildConversationalPatchPrompt,
@@ -205,11 +204,13 @@ export function PromptExportImportPane({
     locale,
     t,
   } = useApp();
-  const { colors, surface, spacing, typography, skinId } = theme;
+  const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
-  const accentSoftFg = isZine ? colors.textPrimary : colors.accent;
-  const amberSoftFg = isZine ? colors.textPrimary : colors.amber;
+  const isChrono = skinId === 'chrono';
+  const blockRadius = isZine || isChrono ? 6 : 12;
+  const innerRadius = isZine || isChrono ? 6 : 10;
+  const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
 
   const defaultGoalDate = useMemo(() => addDaysIso(formatIsoDate(new Date()), 84), []);
   const [raceName, setRaceName] = useState('Autumn Waterfront Half Marathon');
@@ -218,7 +219,8 @@ export function PromptExportImportPane({
   const [targetTimeStr, setTargetTimeStr] = useState('1:34:00');
   const [daysPerWeek, setDaysPerWeek] = useState<number>(5);
   const [notes, setNotes] = useState('Tuesday track intervals, Sunday long run, treadmill Plan B');
-  const [showPromptPreview, setShowPromptPreview] = useState(false);
+  const [showGoalEditor, setShowGoalEditor] = useState(false);
+  const [showFullPrompt, setShowFullPrompt] = useState(false);
   const [copiedBanner, setCopiedBanner] = useState<string | null>(null);
 
   const [rawJsonInput, setRawJsonInput] = useState('');
@@ -260,6 +262,13 @@ export function PromptExportImportPane({
     [athleteContext, goalInput],
   );
 
+  const latestFit = athleteContext.latestFitness;
+  const compactPromptSnippet = `System: Elite running coach. VDOT=${profile.fitnessVdot.toFixed(1)}${
+    latestFit
+      ? `, CTL=${latestFit.ctl.toFixed(1)}, TSB=${latestFit.tsb >= 0 ? '+' : ''}${latestFit.tsb.toFixed(1)}`
+      : ''
+  }. Goal: ${selectedDistance.key} (${targetTimeStr}, ${daysPerWeek}d/wk). Return valid OpenRunnerPlanV1 JSON with Plan A/B...`;
+
   const flashCopied = (label: string) => {
     setCopiedBanner(label);
     setTimeout(() => {
@@ -269,7 +278,11 @@ export function PromptExportImportPane({
 
   const handleCopyPrompt = async (): Promise<void> => {
     await Clipboard.setStringAsync(generatedPrompt);
-    flashCopied(isZh ? '已复制完整训练计划提示词' : 'Copied full plan prompt to clipboard');
+    flashCopied(
+      isZh
+        ? `已复制完整提示词（${generatedPrompt.length} 字符）`
+        : `Copied full Prompt + Schema (${generatedPrompt.length} chars)`,
+    );
   };
 
   const handleCopyPatchPrompt = async (): Promise<void> => {
@@ -282,12 +295,12 @@ export function PromptExportImportPane({
       notes.trim() || 'Reduce this week volume by 20% and switch next quality workout to Plan B.',
     );
     await Clipboard.setStringAsync(patchPrompt);
-    flashCopied(isZh ? '已复制微调补丁提示词' : 'Copied plan patch prompt to clipboard');
+    flashCopied(isZh ? '已复制微调补丁 Prompt' : 'Copied Plan Patch Prompt');
   };
 
   const handleCopyContextJson = async (): Promise<void> => {
     await Clipboard.setStringAsync(JSON.stringify(athleteContext, null, 2));
-    flashCopied(isZh ? '已复制跑者上下文 JSON' : 'Copied Athlete Context JSON');
+    flashCopied(isZh ? '已复制档案 JSON' : 'Copied Athlete Context JSON');
   };
 
   const handlePasteFromClipboard = async (): Promise<void> => {
@@ -389,7 +402,7 @@ export function PromptExportImportPane({
       );
       setImportSuccessText(
         isZh
-          ? '已成功应用 JSON 调整补丁到当前训练计划'
+          ? '已应用 JSON 调整补丁到当前训练计划'
           : 'Applied JSON patch to active training plan',
       );
       setPreviewState({ kind: 'idle' });
@@ -403,211 +416,271 @@ export function PromptExportImportPane({
     await Clipboard.setStringAsync(repairPrompt);
     flashCopied(
       isZh
-        ? '已复制自动修复提示词，粘贴给任意 AI 即可修正'
-        : 'Copied repair prompt — paste back to your LLM to auto-fix',
+        ? '已复制自动修复 Prompt，发回任意 AI 即可修正'
+        : 'Copied Repair Prompt — paste back to your LLM to fix',
     );
   };
 
   return (
     <ScrollView
       style={styles.root}
-      contentContainerStyle={{ padding: spacing.lg, gap: spacing.lg, paddingBottom: 48 }}
+      contentContainerStyle={styles.content}
       keyboardShouldPersistTaps="handled"
+      showsVerticalScrollIndicator={false}
     >
-      {/* Floating Copy Confirmation Banner */}
       {copiedBanner ? (
         <View
           style={[
-            styles.toastBanner,
+            styles.toastBar,
             {
               backgroundColor: colors.emeraldSoft,
-              borderRadius: surface.buttonRadius,
+              borderRadius: blockRadius,
             },
           ]}
         >
-          <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
-          <Text style={[typography.captionStrong, { color: colors.emerald, marginLeft: 8, flex: 1 }]}>
-            {copiedBanner}
+          <Text style={[styles.toastText, { color: colors.success }]}>
+            ✓ {copiedBanner}
           </Text>
         </View>
       ) : null}
 
-      {/* SECTION 1: ZERO-CONFIG PROMPT EXPORT */}
-      <View style={[surface.cardStyle, { padding: spacing.lg }]}>
-        <View style={styles.sectionHeader}>
-          <View
+      {/* Card 1: Zero-Config External AI Flow (exact preview density) */}
+      <View style={[surface.cardStyle, styles.card]}>
+        <View style={styles.cardHeader}>
+          <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
+            {isZh ? '零配置外部 AI 协作流' : 'Zero-Config External AI Flow'}
+          </Text>
+          <Pressable
+            onPress={() => setShowGoalEditor((v) => !v)}
+            hitSlop={6}
+          >
+            <Text style={[styles.actionLink, { color: colors.accent }]}>
+              {showGoalEditor
+                ? isZh
+                  ? '收起目标'
+                  : 'Hide Goal'
+                : isZh
+                  ? '自定义目标'
+                  : 'Edit Goal'}
+            </Text>
+          </Pressable>
+        </View>
+
+        {/* Monospace Live Prompt Snippet (tap to toggle full view) */}
+        <Pressable
+          onPress={() => setShowFullPrompt((v) => !v)}
+          style={[
+            styles.snippetBox,
+            {
+              backgroundColor: colors.surfaceMuted,
+              borderRadius: innerRadius,
+            },
+          ]}
+        >
+          <Text
+            selectable={showFullPrompt}
             style={[
-              styles.iconBadge,
-              { backgroundColor: colors.accentSoft, borderRadius: surface.buttonRadius },
+              styles.snippetText,
+              {
+                color: colors.textSecondary,
+                fontFamily: typography.mono.fontFamily,
+              },
             ]}
           >
-            <Ionicons name="copy-outline" size={18} color={accentSoftFg} />
-          </View>
-          <View style={{ flex: 1, marginLeft: 10 }}>
-            <Text style={[typography.h2, { color: colors.textPrimary }]}>
-              {t('coach.promptExportTitle')}
-            </Text>
-            <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-              {t('coach.promptExportDesc')}
-            </Text>
-          </View>
-        </View>
+            {showFullPrompt ? generatedPrompt : compactPromptSnippet}
+          </Text>
+          <Text style={[styles.snippetHint, { color: colors.textMuted }]}>
+            {showFullPrompt
+              ? isZh
+                ? '点击收起全文'
+                : 'Tap to collapse'
+              : isZh
+                ? `点击预览全文（${generatedPrompt.length} 字符）`
+                : `Tap to expand full prompt (${generatedPrompt.length} chars)`}
+          </Text>
+        </Pressable>
 
-        {/* Goal Race Inputs */}
-        <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-          <View>
-            <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
-              {isZh ? '目标赛事名称' : 'RACE NAME'}
-            </Text>
-            <TextInput
-              value={raceName}
-              onChangeText={setRaceName}
-              placeholder="e.g. City Half Marathon"
-              placeholderTextColor={colors.textMuted}
-              style={[
-                styles.textInput,
-                surface.subtleWellStyle,
-                typography.body,
-                { color: colors.textPrimary },
-              ]}
-            />
-          </View>
-
-          {/* Distance Chips */}
-          <View>
-            <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 6 }]}>
-              {isZh ? '比赛距离' : 'DISTANCE'}
-            </Text>
-            <View style={[styles.segmentTrack, surface.subtleWellStyle]}>
-              {DISTANCE_PRESETS.map((preset) => {
-                const active = preset.key === distanceKey;
-                return (
-                  <Pressable
-                    key={preset.key}
-                    onPress={() => {
-                      setDistanceKey(preset.key);
-                      setTargetTimeStr(preset.defaultTime);
-                    }}
-                    style={[
-                      styles.segmentBtn,
-                      {
-                        backgroundColor: active ? colors.accent : 'transparent',
-                        borderRadius: Math.max(4, surface.buttonRadius - 3),
-                      },
-                    ]}
-                  >
-                    <Text
-                      style={[
-                        typography.captionStrong,
-                        { color: active ? colors.accentText : colors.textPrimary },
-                      ]}
-                    >
-                      {preset.key}
-                    </Text>
-                  </Pressable>
-                );
-              })}
-            </View>
-          </View>
-
-          {/* Date + Target Time Row */}
-          <View style={styles.twoCol}>
-            <View style={{ flex: 1 }}>
-              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
-                {isZh ? '比赛日期' : 'RACE DATE'}
+        {/* Collapsible Goal Parameters */}
+        {showGoalEditor ? (
+          <View
+            style={[
+              styles.goalEditor,
+              { borderTopColor: hairlineColor },
+            ]}
+          >
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+                {isZh ? '目标赛事' : 'RACE NAME'}
               </Text>
               <TextInput
-                value={raceDate}
-                onChangeText={setRaceDate}
-                placeholder="YYYY-MM-DD"
+                value={raceName}
+                onChangeText={setRaceName}
+                placeholder="City Half Marathon"
                 placeholderTextColor={colors.textMuted}
                 style={[
                   styles.textInput,
-                  surface.subtleWellStyle,
-                  typography.mono,
-                  { color: colors.textPrimary },
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    color: colors.textPrimary,
+                    borderRadius: innerRadius,
+                  },
                 ]}
               />
             </View>
-            <View style={{ flex: 1 }}>
-              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
-                {isZh ? '目标完赛时间' : 'TARGET TIME'}
-              </Text>
-              <TextInput
-                value={targetTimeStr}
-                onChangeText={setTargetTimeStr}
-                placeholder="1:34:00"
-                placeholderTextColor={colors.textMuted}
-                style={[
-                  styles.textInput,
-                  surface.subtleWellStyle,
-                  typography.mono,
-                  { color: colors.textPrimary },
-                ]}
-              />
-            </View>
-          </View>
 
-          {/* Days / Week */}
-          <View>
-            <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 6 }]}>
-              {isZh ? '每周可训练天数' : 'DAYS / WEEK'}
-            </Text>
-            <View style={[styles.segmentTrack, surface.subtleWellStyle]}>
-              {DAYS_OPTIONS.map((d) => {
-                const active = daysPerWeek === d;
-                return (
-                  <Pressable
-                    key={d}
-                    onPress={() => setDaysPerWeek(d)}
-                    style={[
-                      styles.segmentBtn,
-                      {
-                        backgroundColor: active ? colors.accent : 'transparent',
-                        borderRadius: Math.max(4, surface.buttonRadius - 3),
-                      },
-                    ]}
-                  >
-                    <Text
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+                {isZh ? '比赛距离' : 'DISTANCE'}
+              </Text>
+              <View
+                style={[
+                  styles.segTrack,
+                  { backgroundColor: colors.surfaceMuted, borderRadius: innerRadius },
+                ]}
+              >
+                {DISTANCE_PRESETS.map((preset) => {
+                  const active = preset.key === distanceKey;
+                  return (
+                    <Pressable
+                      key={preset.key}
+                      onPress={() => {
+                        setDistanceKey(preset.key);
+                        setTargetTimeStr(preset.defaultTime);
+                      }}
                       style={[
-                        typography.monoStrong,
-                        { color: active ? colors.accentText : colors.textSecondary },
+                        styles.segBtn,
+                        {
+                          backgroundColor: active ? colors.surface : 'transparent',
+                          borderRadius: Math.max(4, innerRadius - 2),
+                        },
                       ]}
                     >
-                      {d}d
-                    </Text>
-                  </Pressable>
-                );
-              })}
+                      <Text
+                        style={[
+                          styles.segText,
+                          {
+                            color: active ? colors.textPrimary : colors.textSecondary,
+                          },
+                        ]}
+                      >
+                        {preset.key}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.twoCol}>
+              <View style={[styles.fieldGroup, { flex: 1 }]}>
+                <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+                  {isZh ? '比赛日期' : 'RACE DATE'}
+                </Text>
+                <TextInput
+                  value={raceDate}
+                  onChangeText={setRaceDate}
+                  placeholder="YYYY-MM-DD"
+                  placeholderTextColor={colors.textMuted}
+                  style={[
+                    styles.textInput,
+                    {
+                      backgroundColor: colors.surfaceMuted,
+                      color: colors.textPrimary,
+                      borderRadius: innerRadius,
+                      fontFamily: typography.mono.fontFamily,
+                    },
+                  ]}
+                />
+              </View>
+              <View style={[styles.fieldGroup, { flex: 1 }]}>
+                <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+                  {isZh ? '目标时间' : 'TARGET TIME'}
+                </Text>
+                <TextInput
+                  value={targetTimeStr}
+                  onChangeText={setTargetTimeStr}
+                  placeholder="1:34:00"
+                  placeholderTextColor={colors.textMuted}
+                  style={[
+                    styles.textInput,
+                    {
+                      backgroundColor: colors.surfaceMuted,
+                      color: colors.textPrimary,
+                      borderRadius: innerRadius,
+                      fontFamily: typography.mono.fontFamily,
+                    },
+                  ]}
+                />
+              </View>
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+                {isZh ? '每周训练天数' : 'DAYS / WEEK'}
+              </Text>
+              <View
+                style={[
+                  styles.segTrack,
+                  { backgroundColor: colors.surfaceMuted, borderRadius: innerRadius },
+                ]}
+              >
+                {DAYS_OPTIONS.map((d) => {
+                  const active = daysPerWeek === d;
+                  return (
+                    <Pressable
+                      key={d}
+                      onPress={() => setDaysPerWeek(d)}
+                      style={[
+                        styles.segBtn,
+                        {
+                          backgroundColor: active ? colors.surface : 'transparent',
+                          borderRadius: Math.max(4, innerRadius - 2),
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          styles.segText,
+                          {
+                            color: active ? colors.textPrimary : colors.textSecondary,
+                            fontFamily: surface.numericFontFamily,
+                          },
+                        ]}
+                      >
+                        {d}d
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+                {isZh ? '偏好与备注' : 'NOTES'}
+              </Text>
+              <TextInput
+                value={notes}
+                onChangeText={setNotes}
+                placeholder="Schedule preferences, surfaces..."
+                placeholderTextColor={colors.textMuted}
+                multiline
+                style={[
+                  styles.textInput,
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    color: colors.textPrimary,
+                    borderRadius: innerRadius,
+                    minHeight: 48,
+                    textAlignVertical: 'top',
+                  },
+                ]}
+              />
             </View>
           </View>
+        ) : null}
 
-          {/* Notes */}
-          <View>
-            <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
-              {isZh ? '偏好与伤病备注' : 'CONSTRAINTS / NOTES'}
-            </Text>
-            <TextInput
-              value={notes}
-              onChangeText={setNotes}
-              placeholder="Schedule preferences, injury history, surface..."
-              placeholderTextColor={colors.textMuted}
-              multiline
-              style={[
-                styles.textInput,
-                surface.subtleWellStyle,
-                typography.body,
-                {
-                  color: colors.textPrimary,
-                  minHeight: 56,
-                  textAlignVertical: 'top',
-                },
-              ]}
-            />
-          </View>
-        </View>
-
-        {/* Primary Copy Prompt Action */}
+        {/* Full-Width Primary Copy CTA */}
         <Pressable
           onPress={() => {
             void handleCopyPrompt();
@@ -616,34 +689,36 @@ export function PromptExportImportPane({
             styles.primaryBtn,
             {
               backgroundColor: pressed ? colors.accentPressed : colors.accent,
-              borderRadius: surface.buttonRadius,
-              marginTop: spacing.md,
+              borderRadius: blockRadius,
+              borderWidth: isZine ? 1.5 : 0,
+              borderColor: '#0D0D0D',
             },
           ]}
         >
-          <Ionicons name="clipboard-outline" size={17} color={colors.accentText} />
-          <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 8 }]}>
-            {isZh ? '一键复制提示词（含 PR / VDOT / Schema）' : 'Copy Prompt (PRs + VDOT + Schema)'}
+          <Text style={[styles.primaryBtnText, { color: colors.accentText }]}>
+            {isZh
+              ? '一键复制完整 Prompt + Schema'
+              : 'Copy Full Prompt + Schema'}
           </Text>
         </Pressable>
 
-        {/* Secondary Copy Actions */}
-        <View style={[styles.secondaryRow, { marginTop: spacing.sm }]}>
+        {/* Quiet Secondary Copy Row */}
+        <View style={styles.secondaryRow}>
           <Pressable
             onPress={() => {
               void handleCopyPatchPrompt();
             }}
             style={({ pressed }) => [
               styles.secondaryBtn,
-              surface.subtleWellStyle,
               {
-                borderRadius: surface.buttonRadius,
+                backgroundColor: colors.surfaceMuted,
+                borderRadius: blockRadius,
                 opacity: pressed ? 0.72 : 1,
               },
             ]}
           >
-            <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
-              {t('coach.copyPatchPrompt')}
+            <Text style={[styles.secondaryBtnText, { color: colors.textPrimary }]}>
+              {isZh ? '复制微调 Prompt' : 'Copy Patch Prompt'}
             </Text>
           </Pressable>
           <Pressable
@@ -652,142 +727,70 @@ export function PromptExportImportPane({
             }}
             style={({ pressed }) => [
               styles.secondaryBtn,
-              surface.subtleWellStyle,
               {
-                borderRadius: surface.buttonRadius,
+                backgroundColor: colors.surfaceMuted,
+                borderRadius: blockRadius,
                 opacity: pressed ? 0.72 : 1,
               },
             ]}
           >
-            <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
+            <Text style={[styles.secondaryBtnText, { color: colors.textPrimary }]}>
               {isZh ? '复制档案 JSON' : 'Copy Context JSON'}
             </Text>
           </Pressable>
         </View>
-
-        {/* Collapsible Live Prompt Preview */}
-        <Pressable
-          onPress={() => setShowPromptPreview((v) => !v)}
-          style={[styles.previewToggle, { marginTop: spacing.sm }]}
-        >
-          <Ionicons
-            name={showPromptPreview ? 'chevron-up' : 'chevron-down'}
-            size={15}
-            color={colors.textSecondary}
-          />
-          <Text style={[typography.caption, { color: colors.textSecondary, marginLeft: 4 }]}>
-            {showPromptPreview
-              ? isZh
-                ? '收起实时生成的英文提示词预览'
-                : 'Hide Live English-First Prompt Preview'
-              : isZh
-                ? `预览实时提示词（约 ${generatedPrompt.length} 字符）`
-                : `Preview Live Prompt (~${generatedPrompt.length} chars)`}
-          </Text>
-        </Pressable>
-
-        {showPromptPreview ? (
-          <View
-            style={[
-              styles.promptPreviewBox,
-              surface.subtleWellStyle,
-              { marginTop: spacing.sm },
-            ]}
-          >
-            <Text
-              selectable
-              style={[typography.mono, { color: colors.textSecondary, fontSize: 11 }]}
-            >
-              {generatedPrompt}
-            </Text>
-          </View>
-        ) : null}
       </View>
 
-      {/* SECTION 2: BULK JSON PASTE & IMPORT VALIDATOR */}
-      <View style={[surface.cardStyle, { padding: spacing.lg }]}>
-        <View style={styles.sectionHeader}>
-          <View
-            style={[
-              styles.iconBadge,
-              { backgroundColor: colors.skySoft, borderRadius: surface.buttonRadius },
-            ]}
-          >
-            <Ionicons name="code-slash-outline" size={18} color={colors.sky} />
-          </View>
-          <View style={{ flex: 1, marginLeft: 10 }}>
-            <Text style={[typography.h2, { color: colors.textPrimary }]}>
-              {t('coach.jsonImportTitle')}
-            </Text>
-            <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-              {t('coach.jsonImportDesc')}
-            </Text>
-          </View>
-        </View>
-
-        {/* Utility Toolbar */}
-        <View style={[styles.toolbarRow, { marginTop: spacing.md }]}>
-          <Pressable
-            onPress={() => {
-              void handlePasteFromClipboard();
-            }}
-            style={({ pressed }) => [
-              styles.toolChip,
-              surface.subtleWellStyle,
-              {
-                borderRadius: surface.pillRadius,
-                opacity: pressed ? 0.72 : 1,
-              },
-            ]}
-          >
-            <Ionicons name="clipboard-outline" size={13} color={colors.accent} />
-            <Text style={[typography.captionStrong, { color: colors.textPrimary, marginLeft: 5 }]}>
-              {isZh ? '粘贴剪贴板' : 'Paste'}
-            </Text>
-          </Pressable>
-
-          <Pressable
-            onPress={() => {
-              const sample = buildSampleFencedPlanJson();
-              setRawJsonInput(sample);
-              runValidation(sample);
-            }}
-            style={({ pressed }) => [
-              styles.toolChip,
-              surface.subtleWellStyle,
-              {
-                borderRadius: surface.pillRadius,
-                opacity: pressed ? 0.72 : 1,
-              },
-            ]}
-          >
-            <Ionicons name="flask-outline" size={13} color={colors.sky} />
-            <Text style={[typography.captionStrong, { color: colors.textPrimary, marginLeft: 5 }]}>
-              {isZh ? '载入示例（含 mm:ss 修复）' : 'Load Sample (mm:ss repair)'}
-            </Text>
-          </Pressable>
-
-          {rawJsonInput.length > 0 ? (
+      {/* Card 2: Bulk JSON Paste, Validate & Auto-Repair */}
+      <View style={[surface.cardStyle, styles.card]}>
+        <View style={styles.cardHeader}>
+          <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
+            {isZh ? '粘贴 JSON 批量校验并导入' : 'Paste & Repair Bulk JSON'}
+          </Text>
+          <View style={styles.inlineTools}>
             <Pressable
               onPress={() => {
-                setRawJsonInput('');
-                setPreviewState({ kind: 'idle' });
-                setImportSuccessText(null);
+                void handlePasteFromClipboard();
               }}
-              style={[
-                styles.toolChip,
-                surface.subtleWellStyle,
-                { borderRadius: surface.pillRadius },
-              ]}
+              hitSlop={6}
             >
-              <Text style={[typography.caption, { color: colors.textMuted }]}>
-                {isZh ? '清空' : 'Clear'}
+              <Text style={[styles.actionLink, { color: colors.accent }]}>
+                {isZh ? '粘贴' : 'Paste'}
               </Text>
             </Pressable>
-          ) : null}
+            <Text style={{ color: colors.textMuted, fontSize: 11 }}>·</Text>
+            <Pressable
+              onPress={() => {
+                const sample = buildSampleFencedPlanJson();
+                setRawJsonInput(sample);
+                runValidation(sample);
+              }}
+              hitSlop={6}
+            >
+              <Text style={[styles.actionLink, { color: colors.textSecondary }]}>
+                {isZh ? '示例' : 'Sample'}
+              </Text>
+            </Pressable>
+            {rawJsonInput.length > 0 ? (
+              <>
+                <Text style={{ color: colors.textMuted, fontSize: 11 }}>·</Text>
+                <Pressable
+                  onPress={() => {
+                    setRawJsonInput('');
+                    setPreviewState({ kind: 'idle' });
+                    setImportSuccessText(null);
+                  }}
+                  hitSlop={6}
+                >
+                  <Text style={[styles.actionLink, { color: colors.textMuted }]}>
+                    {isZh ? '清空' : 'Clear'}
+                  </Text>
+                </Pressable>
+              </>
+            ) : null}
+          </View>
         </View>
 
-        {/* Monospace JSON Input */}
         <TextInput
           value={rawJsonInput}
           onChangeText={(val) => {
@@ -803,21 +806,20 @@ export function PromptExportImportPane({
           autoCorrect={false}
           style={[
             styles.jsonInput,
-            surface.subtleWellStyle,
-            typography.mono,
             {
+              backgroundColor: colors.surfaceMuted,
               color: colors.textPrimary,
-              marginTop: spacing.sm,
+              borderRadius: innerRadius,
+              fontFamily: typography.mono.fontFamily,
             },
           ]}
         />
 
-        {/* Validate Button */}
         <Pressable
           onPress={() => runValidation(rawJsonInput)}
           disabled={rawJsonInput.trim().length === 0}
           style={({ pressed }) => [
-            styles.validateBtn,
+            styles.secondaryFullBtn,
             {
               backgroundColor:
                 rawJsonInput.trim().length === 0
@@ -825,22 +827,20 @@ export function PromptExportImportPane({
                   : pressed
                     ? colors.accentPressed
                     : colors.accent,
-              borderRadius: surface.buttonRadius,
-              marginTop: spacing.sm,
+              borderRadius: blockRadius,
+              borderWidth: isZine && rawJsonInput.trim().length > 0 ? 1.5 : 0,
+              borderColor: '#0D0D0D',
             },
           ]}
         >
-          <Ionicons
-            name="shield-checkmark-outline"
-            size={16}
-            color={rawJsonInput.trim().length === 0 ? colors.textMuted : colors.accentText}
-          />
           <Text
             style={[
-              typography.bodyStrong,
+              styles.primaryBtnText,
               {
-                color: rawJsonInput.trim().length === 0 ? colors.textMuted : colors.accentText,
-                marginLeft: 6,
+                color:
+                  rawJsonInput.trim().length === 0
+                    ? colors.textMuted
+                    : colors.accentText,
               },
             ]}
           >
@@ -848,203 +848,123 @@ export function PromptExportImportPane({
           </Text>
         </Pressable>
 
-        {/* Success Message */}
         {importSuccessText ? (
           <View
             style={[
-              styles.toastBanner,
-              {
-                backgroundColor: colors.emeraldSoft,
-                borderRadius: surface.buttonRadius,
-                marginTop: spacing.md,
-              },
+              styles.toastBar,
+              { backgroundColor: colors.emeraldSoft, borderRadius: innerRadius },
             ]}
           >
-            <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
-            <Text style={[typography.captionStrong, { color: colors.emerald, marginLeft: 8, flex: 1 }]}>
-              {importSuccessText}
+            <Text style={[styles.toastText, { color: colors.success }]}>
+              ✓ {importSuccessText}
             </Text>
           </View>
         ) : null}
 
-        {/* INVALID RESULT + AUTO-REPAIR PROMPT COPY */}
+        {/* Invalid JSON Feedback + Auto-Repair Prompt */}
         {previewState.kind === 'invalid' ? (
           <View
             style={[
-              styles.resultBox,
+              styles.resultBlock,
               {
                 backgroundColor: colors.dangerSoft,
-                borderRadius: surface.buttonRadius,
-                marginTop: spacing.md,
+                borderRadius: innerRadius,
               },
             ]}
           >
-            <View style={styles.resultHeaderRow}>
-              <Ionicons name="alert-circle" size={18} color={colors.danger} />
-              <Text style={[typography.bodyStrong, { color: colors.danger, marginLeft: 6, flex: 1 }]}>
-                {t('coach.validationFailed', { count: previewState.errors.length })}
-              </Text>
-            </View>
-
-            <View style={[surface.subtleWellStyle, styles.errorsWell, { marginTop: spacing.sm }]}>
-              {previewState.errors.slice(0, 12).map((err, idx) => (
-                <View
+            <Text style={[styles.resultTitle, { color: colors.danger }]}>
+              {t('coach.validationFailed', { count: previewState.errors.length })}
+            </Text>
+            <View style={styles.errorsList}>
+              {previewState.errors.slice(0, 8).map((err, idx) => (
+                <Text
                   key={`${err.path}-${idx}`}
                   style={[
-                    styles.errorRow,
-                    idx < Math.min(previewState.errors.length, 12) - 1
-                      ? {
-                          borderBottomWidth: StyleSheet.hairlineWidth,
-                          borderBottomColor: colors.border,
-                        }
-                      : null,
+                    styles.errorLine,
+                    {
+                      color: colors.textPrimary,
+                      fontFamily: typography.mono.fontFamily,
+                    },
                   ]}
                 >
-                  <Text style={[typography.monoStrong, { color: colors.danger, fontSize: 11 }]}>
-                    {err.path}
-                  </Text>
-                  <Text style={[typography.caption, { color: colors.textPrimary, marginTop: 2 }]}>
-                    {err.message}
-                  </Text>
-                </View>
+                  {err.path}: {err.message}
+                </Text>
               ))}
             </View>
-
             <Pressable
               onPress={() => {
                 void handleCopyRepairPrompt(previewState.repairPrompt);
               }}
               style={({ pressed }) => [
-                styles.repairCopyBtn,
+                styles.primaryBtn,
                 {
                   backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                  borderRadius: surface.buttonRadius,
-                  marginTop: spacing.md,
+                  borderRadius: blockRadius,
                 },
               ]}
             >
-              <Ionicons name="construct-outline" size={16} color={colors.accentText} />
-              <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}>
-                {isZh ? '复制自动修复提示词（发回 AI 修正）' : 'Copy Repair Prompt'}
+              <Text style={[styles.primaryBtnText, { color: colors.accentText }]}>
+                {isZh ? '复制自动修复 Prompt' : 'Copy Repair Prompt'}
               </Text>
             </Pressable>
           </View>
         ) : null}
 
-        {/* VALID PLAN PREVIEW + IMPORT */}
+        {/* Valid Plan Preview */}
         {previewState.kind === 'valid_plan'
           ? (() => {
               const stats = estimatePlanStats(previewState.plan);
               return (
                 <View
                   style={[
-                    surface.subtleWellStyle,
-                    styles.resultBox,
-                    { marginTop: spacing.md },
+                    styles.resultBlock,
+                    {
+                      backgroundColor: colors.surfaceMuted,
+                      borderRadius: innerRadius,
+                    },
                   ]}
                 >
-                  <View style={styles.resultHeaderRow}>
-                    <Ionicons name="checkmark-circle" size={18} color={colors.emerald} />
+                  <View style={styles.cardHeader}>
+                    <Text style={[styles.eyebrow, { color: colors.success }]}>
+                      {isZh ? 'SCHEMA 校验通过' : 'VALID PLAN V1'}
+                    </Text>
                     <Text
                       style={[
-                        typography.bodyStrong,
-                        { color: colors.emerald, marginLeft: 6, flex: 1 },
-                      ]}
-                    >
-                      {isZh
-                        ? '计划校验通过，可立即激活！'
-                        : 'Valid OpenRunnerPlanV1 — Ready to Import'}
-                    </Text>
-                  </View>
-
-                  <Text style={[typography.h3, { color: colors.textPrimary, marginTop: 8 }]}>
-                    {previewState.plan.meta.title}
-                  </Text>
-                  {previewState.plan.meta.description ? (
-                    <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                      {previewState.plan.meta.description}
-                    </Text>
-                  ) : null}
-
-                  <View
-                    style={[
-                      styles.summaryStrip,
-                      {
-                        backgroundColor: colors.surface,
-                        borderRadius: surface.buttonRadius,
-                        marginTop: spacing.sm,
-                      },
-                    ]}
-                  >
-                    <View style={styles.summaryCell}>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>
-                        {isZh ? '开始日期' : 'START'}
-                      </Text>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12, marginTop: 2 }]}>
-                        {previewState.plan.meta.startDate}
-                      </Text>
-                    </View>
-                    <View style={[styles.summaryDivider, { backgroundColor: colors.border }]} />
-                    <View style={styles.summaryCell}>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>
-                        {isZh ? '周数 / 课表' : 'WEEKS / RUNS'}
-                      </Text>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12, marginTop: 2 }]}>
-                        {stats.totalWeeks}w · {stats.totalWorkouts}
-                      </Text>
-                    </View>
-                    <View style={[styles.summaryDivider, { backgroundColor: colors.border }]} />
-                    <View style={styles.summaryCell}>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>
-                        {isZh ? '总跑量' : 'TOTAL VOL'}
-                      </Text>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12, marginTop: 2 }]}>
-                        {formatDistance(stats.totalDistanceMeters, unitSystem, 0)}
-                      </Text>
-                    </View>
-                  </View>
-
-                  {/* Phases */}
-                  <View style={[styles.chipRow, { marginTop: spacing.sm }]}>
-                    {previewState.plan.phases.map((p) => {
-                      const tok = colors.phases[p.type];
-                      return (
-                        <View
-                          key={p.id}
-                          style={[
-                            styles.phaseTag,
-                            { backgroundColor: tok.bg, borderRadius: surface.pillRadius },
-                          ]}
-                        >
-                          <Text style={[typography.micro, { color: tok.fg }]}>
-                            {p.name} · W{p.startWeek}–W{p.endWeek}
-                          </Text>
-                        </View>
-                      );
-                    })}
-                  </View>
-
-                  {/* Deterministic Repair Warnings */}
-                  {previewState.warnings.length > 0 ? (
-                    <View
-                      style={[
-                        styles.repairNotesBox,
+                        styles.metaMono,
                         {
-                          backgroundColor: colors.amberSoft,
-                          borderRadius: surface.buttonRadius,
-                          marginTop: spacing.sm,
+                          color: colors.textSecondary,
+                          fontFamily: surface.numericFontFamily,
                         },
                       ]}
                     >
-                      <Text style={[typography.captionStrong, { color: amberSoftFg, marginBottom: 3 }]}>
-                        {t('coach.repairApplied')}
-                      </Text>
-                      {previewState.warnings.slice(0, 5).map((w, idx) => (
-                        <Text key={idx} style={[typography.micro, { color: colors.textPrimary }]}>
-                          • {w}
-                        </Text>
-                      ))}
-                    </View>
+                      {previewState.plan.meta.startDate}
+                    </Text>
+                  </View>
+
+                  <Text style={[styles.validTitle, { color: colors.textPrimary }]}>
+                    {previewState.plan.meta.title}
+                  </Text>
+
+                  <Text
+                    style={[
+                      styles.validMeta,
+                      {
+                        color: colors.textSecondary,
+                        fontFamily: surface.numericFontFamily,
+                      },
+                    ]}
+                  >
+                    {stats.totalWeeks}w · {stats.totalWorkouts}{' '}
+                    {isZh ? '节训练' : 'runs'} ·{' '}
+                    {formatDistance(stats.totalDistanceMeters, unitSystem, 0)}
+                  </Text>
+
+                  {previewState.warnings.length > 0 ? (
+                    <Text style={[styles.repairNote, { color: colors.warning }]}>
+                      {isZh
+                        ? `自动修复 ${previewState.warnings.length} 处格式细节`
+                        : `Auto-repaired ${previewState.warnings.length} format detail(s)`}
+                    </Text>
                   ) : null}
 
                   <Pressable
@@ -1053,43 +973,39 @@ export function PromptExportImportPane({
                     }}
                     disabled={isImporting}
                     style={({ pressed }) => [
-                      styles.importActivateBtn,
+                      styles.primaryBtn,
                       {
-                        backgroundColor: pressed ? colors.accentPressed : colors.emerald,
-                        borderRadius: surface.buttonRadius,
-                        marginTop: spacing.md,
+                        backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                        borderRadius: blockRadius,
                       },
                     ]}
                   >
                     {isImporting ? (
-                      <ActivityIndicator size="small" color={colors.textInverse} />
+                      <ActivityIndicator size="small" color={colors.accentText} />
                     ) : (
-                      <Ionicons name="download-outline" size={17} color={colors.textInverse} />
+                      <Text style={[styles.primaryBtnText, { color: colors.accentText }]}>
+                        {isZh ? '导入并激活该训练计划' : 'Import & Activate Plan'}
+                      </Text>
                     )}
-                    <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 8 }]}>
-                      {isZh ? '导入并激活该训练计划' : 'Import & Activate Plan'}
-                    </Text>
                   </Pressable>
                 </View>
               );
             })()
           : null}
 
-        {/* VALID PATCH PREVIEW */}
+        {/* Valid Patch Preview */}
         {previewState.kind === 'valid_patch' ? (
-          <View style={{ marginTop: spacing.md }}>
-            <PlanDiffCard
-              patch={previewState.patch}
-              diffs={previewState.diffs}
-              errors={previewState.errors}
-              originLabel={t('coach.origin.manual_import')}
-              isApplying={isImporting}
-              onApply={() => {
-                void handleApplyPastedPatch(previewState.updatedPlan);
-              }}
-              onReject={() => setPreviewState({ kind: 'idle' })}
-            />
-          </View>
+          <PlanDiffCard
+            patch={previewState.patch}
+            diffs={previewState.diffs}
+            errors={previewState.errors}
+            originLabel={t('coach.origin.manual_import')}
+            isApplying={isImporting}
+            onApply={() => {
+              void handleApplyPastedPatch(previewState.updatedPlan);
+            }}
+            onReject={() => setPreviewState({ kind: 'idle' })}
+          />
         ) : null}
       </View>
     </ScrollView>
@@ -1100,51 +1016,108 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
-  toastBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  content: {
+    paddingHorizontal: 16,
+    paddingTop: 4,
+    paddingBottom: 32,
+    gap: 14,
+  },
+  toastBar: {
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: 8,
   },
-  sectionHeader: {
+  toastText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  card: {
+    padding: 14,
+    gap: 10,
+  },
+  cardHeader: {
     flexDirection: 'row',
-    alignItems: 'flex-start',
-  },
-  iconBadge: {
-    width: 36,
-    height: 36,
     alignItems: 'center',
-    justifyContent: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  cardTitle: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  actionLink: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '700',
+  },
+  inlineTools: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  snippetBox: {
+    padding: 10,
+    gap: 6,
+  },
+  snippetText: {
+    fontSize: 11,
+    lineHeight: 16,
+  },
+  snippetHint: {
+    fontSize: 10,
+    lineHeight: 13,
+  },
+  goalEditor: {
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  fieldGroup: {
+    gap: 4,
+  },
+  fieldLabel: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    textTransform: 'uppercase',
   },
   textInput: {
-    paddingHorizontal: 11,
-    paddingVertical: 9,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 12,
+    lineHeight: 16,
   },
   twoCol: {
     flexDirection: 'row',
-    gap: 10,
+    gap: 8,
   },
-  segmentTrack: {
+  segTrack: {
     flexDirection: 'row',
-    padding: 3,
-    gap: 3,
+    padding: 2,
   },
-  segmentBtn: {
+  segBtn: {
     flex: 1,
-    paddingVertical: 8,
     alignItems: 'center',
+    paddingVertical: 6,
   },
-  chipRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
+  segText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
   },
   primaryBtn: {
-    flexDirection: 'row',
+    width: '100%',
+    paddingVertical: 10,
+    paddingHorizontal: 14,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 12,
-    paddingHorizontal: 14,
+  },
+  primaryBtnText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
   },
   secondaryRow: {
     flexDirection: 'row',
@@ -1152,88 +1125,71 @@ const styles = StyleSheet.create({
   },
   secondaryBtn: {
     flex: 1,
+    paddingVertical: 8,
+    paddingHorizontal: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  secondaryBtnText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
+  },
+  secondaryFullBtn: {
+    width: '100%',
     paddingVertical: 10,
-    paddingHorizontal: 10,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  previewToggle: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 4,
-  },
-  promptPreviewBox: {
-    padding: 10,
-    maxHeight: 240,
-  },
-  toolbarRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  toolChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 11,
-    paddingVertical: 6,
   },
   jsonInput: {
     padding: 10,
-    minHeight: 150,
-    maxHeight: 260,
+    minHeight: 112,
+    maxHeight: 220,
+    fontSize: 11,
+    lineHeight: 16,
     textAlignVertical: 'top',
+  },
+  resultBlock: {
+    padding: 10,
+    gap: 8,
+  },
+  resultTitle: {
     fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
   },
-  validateBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 11,
+  errorsList: {
+    gap: 4,
   },
-  resultBox: {
-    padding: 12,
+  errorLine: {
+    fontSize: 10.5,
+    lineHeight: 15,
   },
-  resultHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  eyebrow: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    textTransform: 'uppercase',
   },
-  errorsWell: {
-    paddingHorizontal: 10,
+  metaMono: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontVariant: ['tabular-nums'],
   },
-  errorRow: {
-    paddingVertical: 8,
+  validTitle: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '700',
   },
-  repairCopyBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 10,
+  validMeta: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontVariant: ['tabular-nums'],
   },
-  summaryStrip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 10,
-  },
-  summaryCell: {
-    flex: 1,
-    alignItems: 'center',
-  },
-  summaryDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: 24,
-  },
-  phaseTag: {
-    paddingHorizontal: 9,
-    paddingVertical: 3,
-  },
-  repairNotesBox: {
-    padding: 9,
-  },
-  importActivateBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 12,
+  repairNote: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
   },
 });

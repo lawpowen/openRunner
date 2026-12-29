@@ -5,7 +5,6 @@ import {
   Pressable,
   ScrollView,
   StyleSheet,
-  Switch,
   Text,
   TextInput,
   View,
@@ -46,12 +45,24 @@ export function ProviderManagerModal({
   onClose,
   onSaved,
 }: ProviderManagerModalProps): React.ReactElement {
-  const { saveAiProvider, theme, locale, t } = useApp();
-  const { colors, surface, spacing, typography, skinId } = theme;
+  const {
+    aiProviders,
+    activeAiProvider,
+    saveAiProvider,
+    deleteAiProvider,
+    theme,
+    locale,
+    t,
+  } = useApp();
+  const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
-  const accentSoftFg = isZine ? colors.textPrimary : colors.accent;
+  const isChrono = skinId === 'chrono';
+  const blockRadius = isZine || isChrono ? 6 : 12;
+  const innerRadius = isZine || isChrono ? 6 : 10;
+  const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
 
+  const [selectedExistingId, setSelectedExistingId] = useState<string | null>(null);
   const [name, setName] = useState('');
   const [providerType, setProviderType] =
     useState<AiProviderConfig['providerType']>('openai_compat');
@@ -68,25 +79,26 @@ export function ProviderManagerModal({
   const [isSaving, setIsSaving] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
 
-  useEffect(() => {
-    if (!visible) return;
+  const loadProviderIntoForm = (provider: AiProviderConfig | null) => {
     setTestResult(null);
     setFormError(null);
     setShowKey(false);
     setApiKey('');
 
-    if (editingProvider) {
-      setName(editingProvider.name);
-      setProviderType(editingProvider.providerType);
-      setBaseUrl(editingProvider.baseUrl);
-      setModelId(editingProvider.modelId);
-      setIsDefault(editingProvider.isDefault);
+    if (provider) {
+      setSelectedExistingId(provider.id);
+      setName(provider.name);
+      setProviderType(provider.providerType);
+      setBaseUrl(provider.baseUrl);
+      setModelId(provider.modelId);
+      setIsDefault(provider.isDefault);
       setActivePresetId(null);
-      void hasProviderApiKey(editingProvider.id).then((exists) => {
+      void hasProviderApiKey(provider.id).then((exists) => {
         setHasExistingKey(exists);
       });
     } else {
       const defaultPreset = AI_PROVIDER_PRESETS[3] ?? AI_PROVIDER_PRESETS[0]!;
+      setSelectedExistingId(null);
       setName(defaultPreset.label);
       setProviderType(defaultPreset.providerType);
       setBaseUrl(defaultPreset.baseUrl);
@@ -95,7 +107,12 @@ export function ProviderManagerModal({
       setHasExistingKey(false);
       setActivePresetId(defaultPreset.id);
     }
-  }, [visible, editingProvider]);
+  };
+
+  useEffect(() => {
+    if (!visible) return;
+    loadProviderIntoForm(editingProvider ?? activeAiProvider ?? null);
+  }, [visible, editingProvider, activeAiProvider]);
 
   const applyPreset = (preset: AiProviderPreset): void => {
     setActivePresetId(preset.id);
@@ -143,7 +160,7 @@ export function ProviderManagerModal({
     setIsTesting(true);
     setTestResult(null);
     try {
-      const candidateId = editingProvider?.id ?? `provider-test-${Date.now()}`;
+      const candidateId = selectedExistingId ?? `provider-test-${Date.now()}`;
       const result = await testProviderConnection(buildDraftConfig(candidateId));
       setTestResult(result);
     } finally {
@@ -152,17 +169,25 @@ export function ProviderManagerModal({
   };
 
   const handleClearSavedKey = async (): Promise<void> => {
-    if (!editingProvider) return;
-    await deleteProviderApiKey(editingProvider.id);
+    if (!selectedExistingId) return;
+    await deleteProviderApiKey(selectedExistingId);
     setHasExistingKey(false);
     setApiKey('');
+  };
+
+  const handleDeleteSelected = async (): Promise<void> => {
+    if (!selectedExistingId || aiProviders.length <= 1) return;
+    await deleteProviderApiKey(selectedExistingId);
+    await deleteAiProvider(selectedExistingId);
+    const remaining = aiProviders.find((p) => p.id !== selectedExistingId) ?? null;
+    loadProviderIntoForm(remaining);
   };
 
   const handleSave = async (): Promise<void> => {
     if (!validateFields()) return;
     setIsSaving(true);
     try {
-      const providerId = editingProvider?.id ?? `provider-${Date.now()}`;
+      const providerId = selectedExistingId ?? `provider-${Date.now()}`;
       if (apiKey.trim().length > 0) {
         await saveProviderApiKey(providerId, apiKey.trim());
       }
@@ -182,8 +207,6 @@ export function ProviderManagerModal({
   };
 
   const isLanEndpoint = providerType === 'openai_compat' && isLocalNetworkUrl(baseUrl);
-  const switchThumbColor =
-    theme.mode === 'dark' ? (isDefault ? '#09090B' : '#E4E4E7') : '#FFFFFF';
 
   return (
     <Modal
@@ -193,108 +216,163 @@ export function ProviderManagerModal({
       onRequestClose={onClose}
     >
       <View style={[styles.overlay, { backgroundColor: colors.overlay }]}>
-        <View
-          style={[
-            surface.cardStyle,
-            styles.sheet,
-            theme.shadows.elevated,
-          ]}
-        >
-          {/* Header */}
-          <View
-            style={[
-              styles.header,
-              {
-                borderBottomColor: colors.border,
-                paddingHorizontal: spacing.lg,
-                paddingVertical: spacing.md,
-              },
-            ]}
-          >
+        <View style={[surface.cardStyle, styles.sheet, theme.shadows.elevated]}>
+          {/* Compact Header */}
+          <View style={[styles.header, { borderBottomColor: hairlineColor }]}>
             <View style={{ flex: 1, marginRight: 10 }}>
-              <Text style={[typography.h2, { color: colors.textPrimary }]}>
-                {editingProvider
-                  ? isZh
-                    ? '编辑 AI 模型配置'
-                    : 'Edit AI Provider'
-                  : t('coach.addProvider')}
+              <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
+                BYO AI / LOCAL LLM
               </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                {isZh
-                  ? 'API Key 仅加密保存在本地设备安全存储，绝不上传云端。'
-                  : 'API keys stay encrypted in OS SecureStore on your device.'}
+              <Text
+                style={[
+                  styles.modalTitle,
+                  {
+                    color: colors.textPrimary,
+                    fontFamily: surface.displayFontFamily,
+                  },
+                ]}
+              >
+                {selectedExistingId
+                  ? isZh
+                    ? '管理 AI 模型网关'
+                    : 'Manage AI Providers'
+                  : t('coach.addProvider')}
               </Text>
             </View>
             <Pressable onPress={onClose} hitSlop={10}>
-              <Ionicons name="close" size={22} color={colors.textSecondary} />
+              <Ionicons name="close" size={20} color={colors.textSecondary} />
             </Pressable>
           </View>
 
           <ScrollView
             style={styles.scrollBody}
-            contentContainerStyle={{ padding: spacing.lg, gap: spacing.md }}
+            contentContainerStyle={styles.scrollContent}
             keyboardShouldPersistTaps="handled"
           >
-            {/* 1-Tap Presets */}
-            <View>
-              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 8 }]}>
-                {isZh ? '一键预设模板' : '1-TAP PROVIDER PRESETS'}
+            {/* Saved Providers Switcher Strip */}
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+                {isZh ? '已保存的网关（点击切换编辑）' : 'SAVED PROVIDERS'}
               </Text>
-              <View style={styles.presetGrid}>
+              <ScrollView
+                horizontal
+                showsHorizontalScrollIndicator={false}
+                contentContainerStyle={styles.pillRow}
+              >
+                {aiProviders.map((provider) => {
+                  const selected = selectedExistingId === provider.id;
+                  const isActive = activeAiProvider?.id === provider.id;
+                  return (
+                    <Pressable
+                      key={provider.id}
+                      onPress={() => loadProviderIntoForm(provider)}
+                      style={[
+                        styles.savedPill,
+                        {
+                          backgroundColor: selected
+                            ? colors.accent
+                            : colors.surfaceMuted,
+                          borderRadius: isZine || isChrono ? 6 : 999,
+                          borderWidth: isZine ? 1.5 : 0,
+                          borderColor: '#0D0D0D',
+                        },
+                      ]}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.savedPillText,
+                          {
+                            color: selected
+                              ? colors.accentText
+                              : colors.textPrimary,
+                          },
+                        ]}
+                      >
+                        {isActive ? '● ' : ''}
+                        {provider.name}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+                <Pressable
+                  onPress={() => loadProviderIntoForm(null)}
+                  style={[
+                    styles.savedPill,
+                    {
+                      backgroundColor:
+                        selectedExistingId === null
+                          ? colors.accent
+                          : colors.surfaceMuted,
+                      borderRadius: isZine || isChrono ? 6 : 999,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.savedPillText,
+                      {
+                        color:
+                          selectedExistingId === null
+                            ? colors.accentText
+                            : colors.accent,
+                      },
+                    ]}
+                  >
+                    + {isZh ? '新增' : 'New'}
+                  </Text>
+                </Pressable>
+              </ScrollView>
+            </View>
+
+            {/* 1-Tap Presets */}
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
+                {isZh ? '一键预设' : '1-TAP PRESETS'}
+              </Text>
+              <View style={styles.presetWrap}>
                 {AI_PROVIDER_PRESETS.map((preset) => {
                   const selected = activePresetId === preset.id;
                   return (
                     <Pressable
                       key={preset.id}
                       onPress={() => applyPreset(preset)}
-                      style={({ pressed }) => [
+                      style={[
                         styles.presetChip,
-                        surface.subtleWellStyle,
                         {
                           backgroundColor: selected
                             ? colors.accentSoft
-                            : pressed
-                              ? colors.surfaceElevated
-                              : surface.subtleWellStyle.backgroundColor,
-                          borderColor: selected
-                            ? isZine
-                              ? colors.textPrimary
-                              : colors.accent
-                            : surface.subtleWellStyle.borderColor ?? 'transparent',
-                          borderWidth: selected ? 1.5 : surface.subtleWellStyle.borderWidth ?? 0,
-                          borderRadius: surface.buttonRadius,
+                            : colors.surfaceMuted,
+                          borderRadius: innerRadius,
+                          borderWidth: selected ? 1.5 : 0,
+                          borderColor: isZine ? '#0D0D0D' : colors.accent,
                         },
                       ]}
                     >
-                      <View style={styles.presetTop}>
-                        <Text
-                          numberOfLines={1}
-                          style={[
-                            typography.captionStrong,
-                            { color: selected ? accentSoftFg : colors.textPrimary, flex: 1 },
-                          ]}
-                        >
-                          {preset.label}
-                        </Text>
-                        {!preset.requiresApiKey ? (
-                          <View
-                            style={[
-                              styles.lanPill,
-                              {
-                                backgroundColor: colors.emeraldSoft,
-                                borderRadius: surface.pillRadius,
-                              },
-                            ]}
-                          >
-                            <Text style={[typography.micro, { color: colors.emerald, fontSize: 9 }]}>
-                              LAN
-                            </Text>
-                          </View>
-                        ) : null}
-                      </View>
                       <Text
                         numberOfLines={1}
-                        style={[typography.micro, { color: colors.textMuted, marginTop: 2 }]}
+                        style={[
+                          styles.presetTitle,
+                          {
+                            color: selected
+                              ? isZine
+                                ? colors.textPrimary
+                                : colors.accent
+                              : colors.textPrimary,
+                          },
+                        ]}
+                      >
+                        {preset.label}
+                      </Text>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.presetSub,
+                          {
+                            color: colors.textMuted,
+                            fontFamily: typography.mono.fontFamily,
+                          },
+                        ]}
                       >
                         {preset.modelId}
                       </Text>
@@ -304,31 +382,38 @@ export function ProviderManagerModal({
               </View>
             </View>
 
-            {/* Display Name */}
-            <View>
-              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
+            {/* Name */}
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
                 {t('coach.providerName')}
               </Text>
               <TextInput
                 value={name}
                 onChangeText={setName}
-                placeholder="e.g. Home Ollama / Claude"
+                placeholder="Home Ollama / Claude"
                 placeholderTextColor={colors.textMuted}
                 style={[
                   styles.input,
-                  surface.subtleWellStyle,
-                  typography.body,
-                  { color: colors.textPrimary },
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    color: colors.textPrimary,
+                    borderRadius: innerRadius,
+                  },
                 ]}
               />
             </View>
 
             {/* Protocol */}
-            <View>
-              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 6 }]}>
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
                 {t('coach.providerType')}
               </Text>
-              <View style={[styles.protocolTrack, surface.subtleWellStyle]}>
+              <View
+                style={[
+                  styles.segTrack,
+                  { backgroundColor: colors.surfaceMuted, borderRadius: innerRadius },
+                ]}
+              >
                 {PROTOCOL_OPTIONS.map((opt) => {
                   const active = providerType === opt.key;
                   return (
@@ -336,17 +421,19 @@ export function ProviderManagerModal({
                       key={opt.key}
                       onPress={() => setProviderType(opt.key)}
                       style={[
-                        styles.protocolBtn,
+                        styles.segBtn,
                         {
-                          backgroundColor: active ? colors.accent : 'transparent',
-                          borderRadius: Math.max(4, surface.buttonRadius - 3),
+                          backgroundColor: active ? colors.surface : 'transparent',
+                          borderRadius: Math.max(4, innerRadius - 2),
                         },
                       ]}
                     >
                       <Text
                         style={[
-                          typography.captionStrong,
-                          { color: active ? colors.accentText : colors.textPrimary },
+                          styles.segText,
+                          {
+                            color: active ? colors.textPrimary : colors.textSecondary,
+                          },
                         ]}
                       >
                         {opt.label}
@@ -358,8 +445,8 @@ export function ProviderManagerModal({
             </View>
 
             {/* Base URL */}
-            <View>
-              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
                 {t('coach.baseUrl')}
               </Text>
               <TextInput
@@ -371,74 +458,68 @@ export function ProviderManagerModal({
                 autoCorrect={false}
                 style={[
                   styles.input,
-                  surface.subtleWellStyle,
-                  typography.mono,
-                  { color: colors.textPrimary },
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    color: colors.textPrimary,
+                    borderRadius: innerRadius,
+                    fontFamily: typography.mono.fontFamily,
+                  },
                 ]}
               />
               {isLanEndpoint ? (
-                <View
-                  style={[
-                    styles.hintRow,
-                    {
-                      backgroundColor: colors.emeraldSoft,
-                      borderRadius: surface.buttonRadius,
-                      marginTop: 6,
-                    },
-                  ]}
-                >
-                  <Ionicons name="wifi-outline" size={14} color={colors.emerald} />
-                  <Text style={[typography.micro, { color: colors.emerald, marginLeft: 6, flex: 1 }]}>
-                    {t('coach.lanHint')}
-                  </Text>
-                </View>
+                <Text style={[styles.hintText, { color: colors.success }]}>
+                  ● {t('coach.lanHint')}
+                </Text>
               ) : null}
             </View>
 
             {/* Model ID */}
-            <View>
-              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
+            <View style={styles.fieldGroup}>
+              <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
                 {t('coach.modelId')}
               </Text>
               <TextInput
                 value={modelId}
                 onChangeText={setModelId}
-                placeholder="gpt-4o-mini / qwen2.5:14b / claude-3-5-sonnet-latest"
+                placeholder="gpt-4o-mini / qwen2.5:14b"
                 placeholderTextColor={colors.textMuted}
                 autoCapitalize="none"
                 autoCorrect={false}
                 style={[
                   styles.input,
-                  surface.subtleWellStyle,
-                  typography.mono,
-                  { color: colors.textPrimary },
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    color: colors.textPrimary,
+                    borderRadius: innerRadius,
+                    fontFamily: typography.mono.fontFamily,
+                  },
                 ]}
               />
             </View>
 
             {/* API Key */}
-            <View>
+            <View style={styles.fieldGroup}>
               <View style={styles.keyLabelRow}>
-                <Text style={[typography.label, { color: colors.textSecondary }]}>
+                <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
                   {t('coach.apiKey')}
                 </Text>
                 {hasExistingKey ? (
                   <Pressable onPress={() => { void handleClearSavedKey(); }}>
-                    <Text style={[typography.micro, { color: colors.danger }]}>
-                      {isZh ? '清除已存 Key' : 'Clear Saved Key'}
+                    <Text style={[styles.inlineDanger, { color: colors.danger }]}>
+                      {isZh ? '清除已存 Key' : 'Clear Key'}
                     </Text>
                   </Pressable>
                 ) : null}
               </View>
-              <View style={styles.keyInputWrap}>
+              <View style={styles.keyWrap}>
                 <TextInput
                   value={apiKey}
                   onChangeText={setApiKey}
                   placeholder={
                     hasExistingKey
                       ? isZh
-                        ? '已保存于安全存储（留空保持不变）'
-                        : 'Saved in SecureStore (leave blank to keep)'
+                        ? '已保存于设备安全存储（留空不变）'
+                        : 'Saved in SecureStore (blank to keep)'
                       : t('coach.apiKeyPlaceholder')
                   }
                   placeholderTextColor={colors.textMuted}
@@ -447,12 +528,13 @@ export function ProviderManagerModal({
                   autoCorrect={false}
                   style={[
                     styles.input,
-                    surface.subtleWellStyle,
-                    typography.mono,
                     {
                       flex: 1,
+                      backgroundColor: colors.surfaceMuted,
                       color: colors.textPrimary,
-                      paddingRight: 40,
+                      borderRadius: innerRadius,
+                      fontFamily: typography.mono.fontFamily,
+                      paddingRight: 36,
                     },
                   ]}
                 />
@@ -463,100 +545,73 @@ export function ProviderManagerModal({
                 >
                   <Ionicons
                     name={showKey ? 'eye-off-outline' : 'eye-outline'}
-                    size={18}
+                    size={16}
                     color={colors.textSecondary}
                   />
                 </Pressable>
               </View>
             </View>
 
-            {/* Default Provider Switch */}
+            {/* Set Default & Delete Row */}
             <View
               style={[
-                styles.switchRow,
-                { borderTopColor: colors.border },
+                styles.bottomMetaRow,
+                { borderTopColor: hairlineColor },
               ]}
             >
-              <View style={{ flex: 1, marginRight: 12 }}>
-                <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
+              <Pressable
+                onPress={() => setIsDefault((v) => !v)}
+                style={styles.defaultToggle}
+              >
+                <Text style={[styles.defaultLabel, { color: colors.textPrimary }]}>
                   {t('coach.setDefault')}
                 </Text>
-                <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                  {isZh
-                    ? '在 AI 教练对话中优先使用此模型接口'
-                    : 'Use this provider as the active coach endpoint'}
+                <Text
+                  style={[
+                    styles.defaultState,
+                    { color: isDefault ? colors.accent : colors.textMuted },
+                  ]}
+                >
+                  {isDefault ? 'ON' : 'OFF'}
                 </Text>
-              </View>
-              <Switch
-                value={isDefault}
-                onValueChange={setIsDefault}
-                trackColor={{ false: colors.borderStrong, true: colors.accent }}
-                thumbColor={switchThumbColor}
-              />
+              </Pressable>
+
+              {selectedExistingId && aiProviders.length > 1 ? (
+                <Pressable
+                  onPress={() => {
+                    void handleDeleteSelected();
+                  }}
+                  hitSlop={8}
+                >
+                  <Text style={[styles.inlineDanger, { color: colors.danger }]}>
+                    {isZh ? '删除此网关' : 'Delete'}
+                  </Text>
+                </Pressable>
+              ) : null}
             </View>
 
-            {/* Validation Error / Test Result Feedback */}
             {formError ? (
-              <View
-                style={[
-                  styles.feedbackBox,
-                  {
-                    backgroundColor: colors.dangerSoft,
-                    borderRadius: surface.buttonRadius,
-                  },
-                ]}
-              >
-                <Ionicons name="alert-circle" size={16} color={colors.danger} />
-                <Text style={[typography.caption, { color: colors.danger, marginLeft: 8, flex: 1 }]}>
-                  {formError}
-                </Text>
-              </View>
+              <Text style={[styles.feedbackText, { color: colors.danger }]}>
+                ! {formError}
+              </Text>
             ) : null}
 
             {testResult ? (
-              <View
+              <Text
                 style={[
-                  styles.feedbackBox,
-                  {
-                    backgroundColor: testResult.ok ? colors.emeraldSoft : colors.dangerSoft,
-                    borderRadius: surface.buttonRadius,
-                  },
+                  styles.feedbackText,
+                  { color: testResult.ok ? colors.success : colors.danger },
                 ]}
               >
-                <Ionicons
-                  name={testResult.ok ? 'checkmark-circle' : 'close-circle'}
-                  size={16}
-                  color={testResult.ok ? colors.emerald : colors.danger}
-                />
-                <Text
-                  style={[
-                    typography.caption,
-                    {
-                      color: testResult.ok ? colors.emerald : colors.danger,
-                      marginLeft: 8,
-                      flex: 1,
-                    },
-                  ]}
-                >
-                  {testResult.ok
-                    ? `${testResult.message} (${testResult.latencyMs}ms)`
-                    : t('coach.connectionFail', { error: testResult.message })}
-                </Text>
-              </View>
+                {testResult.ok
+                  ? `✓ ${testResult.message} (${testResult.latencyMs}ms)`
+                  : `! ${t('coach.connectionFail', { error: testResult.message })}`}
+              </Text>
             ) : null}
           </ScrollView>
 
           {/* Footer Actions */}
-          <View
-            style={[
-              styles.footer,
-              {
-                borderTopColor: colors.border,
-                paddingHorizontal: spacing.lg,
-                paddingVertical: spacing.md,
-              },
-            ]}
-          >
+          <View style={[styles.footer, { borderTopColor: hairlineColor }]}>
             <Pressable
               onPress={() => {
                 void handleTest();
@@ -564,21 +619,20 @@ export function ProviderManagerModal({
               disabled={isTesting || isSaving}
               style={({ pressed }) => [
                 styles.testBtn,
-                surface.subtleWellStyle,
                 {
-                  borderRadius: surface.buttonRadius,
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: blockRadius,
                   opacity: pressed ? 0.72 : 1,
                 },
               ]}
             >
               {isTesting ? (
-                <ActivityIndicator size="small" color={colors.sky} />
+                <ActivityIndicator size="small" color={colors.accent} />
               ) : (
-                <Ionicons name="pulse-outline" size={15} color={colors.sky} />
+                <Text style={[styles.testBtnText, { color: colors.textPrimary }]}>
+                  {t('coach.testConnection')}
+                </Text>
               )}
-              <Text style={[typography.captionStrong, { color: colors.sky, marginLeft: 6 }]}>
-                {isTesting ? t('coach.testing') : t('coach.testConnection')}
-              </Text>
             </Pressable>
 
             <Pressable
@@ -590,18 +644,19 @@ export function ProviderManagerModal({
                 styles.saveBtn,
                 {
                   backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                  borderRadius: surface.buttonRadius,
+                  borderRadius: blockRadius,
+                  borderWidth: isZine ? 1.5 : 0,
+                  borderColor: '#0D0D0D',
                 },
               ]}
             >
               {isSaving ? (
                 <ActivityIndicator size="small" color={colors.accentText} />
               ) : (
-                <Ionicons name="save-outline" size={15} color={colors.accentText} />
+                <Text style={[styles.saveBtnText, { color: colors.accentText }]}>
+                  {t('common.save')}
+                </Text>
               )}
-              <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}>
-                {t('common.save')}
-              </Text>
             </Pressable>
           </View>
         </View>
@@ -618,7 +673,7 @@ const styles = StyleSheet.create({
   },
   sheet: {
     maxHeight: '90%',
-    maxWidth: 540,
+    maxWidth: 480,
     width: '100%',
     alignSelf: 'center',
     overflow: 'hidden',
@@ -627,58 +682,105 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
     borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  eyebrow: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.9,
+    textTransform: 'uppercase',
+  },
+  modalTitle: {
+    fontSize: 16,
+    lineHeight: 20,
+    fontWeight: '800',
+    marginTop: 1,
   },
   scrollBody: {
     flexShrink: 1,
   },
-  presetGrid: {
+  scrollContent: {
+    padding: 16,
+    gap: 12,
+  },
+  fieldGroup: {
+    gap: 5,
+  },
+  fieldLabel: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    textTransform: 'uppercase',
+  },
+  pillRow: {
+    gap: 6,
+  },
+  savedPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    maxWidth: 165,
+  },
+  savedPillText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
+  },
+  presetWrap: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
+    gap: 6,
   },
   presetChip: {
     width: '48%',
     flexGrow: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 9,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
   },
-  presetTop: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
+  presetTitle: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
   },
-  lanPill: {
-    paddingHorizontal: 6,
-    paddingVertical: 1,
+  presetSub: {
+    fontSize: 10,
+    lineHeight: 13,
+    marginTop: 1,
   },
   input: {
-    paddingHorizontal: 11,
-    paddingVertical: 10,
-  },
-  protocolTrack: {
-    flexDirection: 'row',
-    padding: 3,
-    gap: 3,
-  },
-  protocolBtn: {
-    flex: 1,
-    paddingVertical: 8,
-    alignItems: 'center',
-  },
-  hintRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
     paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingVertical: 8,
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  segTrack: {
+    flexDirection: 'row',
+    padding: 2,
+  },
+  segBtn: {
+    flex: 1,
+    paddingVertical: 6,
+    alignItems: 'center',
+  },
+  segText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
+  },
+  hintText: {
+    fontSize: 10.5,
+    lineHeight: 14,
+    fontWeight: '600',
   },
   keyLabelRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 5,
   },
-  keyInputWrap: {
+  keyWrap: {
     position: 'relative',
     flexDirection: 'row',
     alignItems: 'center',
@@ -688,35 +790,66 @@ const styles = StyleSheet.create({
     right: 10,
     padding: 4,
   },
-  switchRow: {
+  bottomMetaRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingTop: 12,
+    justifyContent: 'space-between',
+    paddingTop: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
-  feedbackBox: {
+  defaultToggle: {
     flexDirection: 'row',
     alignItems: 'center',
-    padding: 10,
+    gap: 8,
+  },
+  defaultLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+  },
+  defaultState: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '700',
+  },
+  inlineDanger: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '700',
+  },
+  feedbackText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+    fontWeight: '600',
   },
   footer: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   testBtn: {
-    flexDirection: 'row',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 11,
+  },
+  testBtnText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
   },
   saveBtn: {
     flex: 1,
-    flexDirection: 'row',
+    paddingVertical: 10,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 11,
+  },
+  saveBtnText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
   },
 });

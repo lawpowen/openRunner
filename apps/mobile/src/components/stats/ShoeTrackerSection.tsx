@@ -36,8 +36,9 @@ export function ShoeTrackerSection(): React.ReactElement {
   const { shoes, unitSystem, locale, theme, t, saveShoe, retireShoe } = useApp();
   const { colors, surface, typography } = theme;
   const isZine = theme.skinId === 'zine';
-  const softAccentFg = isZine ? colors.textPrimary : colors.accent;
+  const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.16)' : colors.border;
 
+  const [expandedShoeId, setExpandedShoeId] = useState<string | null>(null);
   const [showRetired, setShowRetired] = useState(false);
   const [addModalVisible, setAddModalVisible] = useState(false);
   const [nameInput, setNameInput] = useState('');
@@ -110,14 +111,15 @@ export function ShoeTrackerSection(): React.ReactElement {
     return t(key);
   };
 
-  const renderShoeRow = (shoe: ShoeRecord, index: number, total: number) => {
+  const renderShoeRow = (shoe: ShoeRecord) => {
     const totalMeters = shoe.initialDistanceMeters + shoe.loggedDistanceMeters;
     const maxMeters = Math.max(1000, shoe.maxDistanceMeters);
     const ratio = totalMeters / maxMeters;
-    const pct = Math.round(ratio * 100);
-    const barPct = Math.min(100, Math.max(2, pct));
-    const isNearLimit = ratio >= 0.85;
+    const barPct = Math.min(100, Math.max(3, Math.round(ratio * 100)));
+    const isOverLimit = ratio >= 1.0;
+    const isNearLimit = ratio >= 0.8;
     const remainingMeters = maxMeters - totalMeters;
+    const isExpanded = expandedShoeId === shoe.id;
 
     const usedDisplay =
       unitSystem === 'imperial'
@@ -130,99 +132,49 @@ export function ShoeTrackerSection(): React.ReactElement {
 
     const barColor = shoe.isRetired
       ? colors.textMuted
-      : ratio >= 0.85
+      : isOverLimit
         ? colors.danger
-        : ratio >= 0.7
-          ? colors.amber
-          : colors.emerald;
+        : isNearLimit
+          ? colors.warning
+          : colors.success;
 
-    const isLast = index === total - 1;
+    const distColor = shoe.isRetired
+      ? colors.textMuted
+      : isOverLimit
+        ? colors.danger
+        : isNearLimit
+          ? colors.warning
+          : colors.textSecondary;
 
     return (
-      <View
+      <Pressable
         key={shoe.id}
-        style={[
+        onPress={() => setExpandedShoeId((prev) => (prev === shoe.id ? null : shoe.id))}
+        style={({ pressed }) => [
           styles.shoeRow,
-          !isLast && {
-            borderBottomWidth: StyleSheet.hairlineWidth,
-            borderBottomColor: colors.border,
-          },
-          { opacity: shoe.isRetired ? 0.72 : 1 },
+          { opacity: shoe.isRetired ? 0.65 : pressed ? 0.78 : 1 },
         ]}
       >
-        {/* Top Row: Name + Brand + Retire Action */}
-        <View style={styles.shoeTopRow}>
-          <View style={styles.shoeNameCol}>
-            <View style={styles.shoeTitleRow}>
-              <Text style={[typography.h3, { color: colors.textPrimary }]}>
-                {shoe.name}
-              </Text>
-              {shoe.brand && (
-                <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  · {shoe.brand}
-                </Text>
-              )}
-            </View>
-          </View>
-
-          <Pressable
-            onPress={() => void retireShoe(shoe.id, !shoe.isRetired)}
-            style={({ pressed }) => [
-              surface.subtleWellStyle,
-              styles.retireBtn,
+        <View style={styles.shoeTopLine}>
+          <Text
+            numberOfLines={1}
+            style={[styles.shoeName, { color: colors.textPrimary }]}
+          >
+            {shoe.name}
+          </Text>
+          <Text
+            style={[
+              styles.shoeDist,
               {
-                borderRadius: surface.pillRadius,
-                opacity: pressed ? 0.72 : 1,
+                color: distColor,
+                fontWeight: isNearLimit && !shoe.isRetired ? '700' : '500',
               },
             ]}
           >
-            <Ionicons
-              name={shoe.isRetired ? 'refresh-outline' : 'archive-outline'}
-              size={12}
-              color={colors.textSecondary}
-            />
-            <Text style={[typography.micro, { color: colors.textSecondary }]}>
-              {shoe.isRetired ? t('stats.unretireShoe') : t('stats.retireShoe')}
-            </Text>
-          </Pressable>
+            {usedDisplay} / {maxDisplay} {unitLabel}
+          </Text>
         </View>
 
-        {/* Typographic Mileage + Percentage + Remaining/Warning */}
-        <View style={styles.shoeStatsLine}>
-          <View style={styles.mileagePair}>
-            <Text style={[typography.monoStrong, { color: colors.textPrimary }]}>
-              {t('stats.shoeLoggedOf', {
-                used: usedDisplay,
-                max: maxDisplay,
-                unit: unitLabel,
-              })}
-            </Text>
-            <Text style={[typography.mono, { color: barColor }]}>
-              {pct}%
-            </Text>
-          </View>
-
-          {isNearLimit && !shoe.isRetired ? (
-            <View style={styles.warningInline}>
-              <Ionicons name="alert-circle" size={12} color={colors.danger} />
-              <Text style={[typography.micro, { color: colors.danger }]}>
-                {t('stats.shoeNearLimit')}
-              </Text>
-            </View>
-          ) : (
-            <Text style={[typography.caption, { color: colors.textMuted }]}>
-              {remainingMeters >= 0
-                ? locale === 'zh-CN'
-                  ? `剩余 ${formatDistance(remainingMeters, unitSystem, 0)}`
-                  : `${formatDistance(remainingMeters, unitSystem, 0)} left`
-                : locale === 'zh-CN'
-                  ? `超出 ${formatDistance(Math.abs(remainingMeters), unitSystem, 0)}`
-                  : `+${formatDistance(Math.abs(remainingMeters), unitSystem, 0)} over`}
-            </Text>
-          )}
-        </View>
-
-        {/* Slim 6px Progress Bar */}
         <View style={[styles.progressTrack, { backgroundColor: colors.surfaceMuted }]}>
           <View
             style={[
@@ -235,100 +187,81 @@ export function ShoeTrackerSection(): React.ReactElement {
           />
         </View>
 
-        {/* Quiet Default Workout Type Tags */}
-        {shoe.defaultForTypes.length > 0 && (
-          <View style={styles.tagsWrap}>
-            {shoe.defaultForTypes.map((wt) => (
-              <View
-                key={`${shoe.id}-${wt}`}
-                style={[
-                  styles.typeTag,
-                  {
-                    backgroundColor: colors.surfaceMuted,
-                    borderRadius: surface.pillRadius,
-                  },
-                ]}
-              >
-                <Text style={[typography.micro, { color: colors.textSecondary }]}>
-                  {getWorkoutTypeLabel(wt)}
-                </Text>
-              </View>
-            ))}
+        {isExpanded && (
+          <View style={styles.expandedRow}>
+            <Text
+              numberOfLines={1}
+              style={[styles.expandedMeta, { color: colors.textMuted }]}
+            >
+              {shoe.defaultForTypes.length > 0
+                ? shoe.defaultForTypes.map(getWorkoutTypeLabel).join(' · ')
+                : remainingMeters >= 0
+                  ? locale === 'zh-CN'
+                    ? `剩余 ${formatDistance(remainingMeters, unitSystem, 0)}`
+                    : `${formatDistance(remainingMeters, unitSystem, 0)} left`
+                  : locale === 'zh-CN'
+                    ? `超出 ${formatDistance(Math.abs(remainingMeters), unitSystem, 0)}`
+                    : `+${formatDistance(Math.abs(remainingMeters), unitSystem, 0)} over`}
+            </Text>
+            <Pressable
+              hitSlop={6}
+              onPress={() => void retireShoe(shoe.id, !shoe.isRetired)}
+            >
+              <Text style={[styles.retireActionText, { color: colors.accent }]}>
+                {shoe.isRetired ? t('stats.unretireShoe') : t('stats.retireShoe')}
+              </Text>
+            </Pressable>
           </View>
         )}
-      </View>
+      </Pressable>
     );
   };
 
   return (
-    <View style={styles.container}>
-      {/* Section Header */}
-      <View style={styles.sectionHeader}>
-        <View style={{ flex: 1, gap: 2 }}>
-          <Text style={[typography.h2, { color: colors.textPrimary }]}>
-            {t('stats.shoesTitle')}
+    <>
+      {/* Single Minimalist Shoe Rotation Card */}
+      <View style={[surface.cardStyle, styles.card]}>
+        <View style={styles.headerRow}>
+          <Text style={[styles.headerTitle, { color: colors.textSecondary }]}>
+            {locale === 'zh-CN' ? '跑鞋里程' : 'SHOE ROTATION'}
           </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary }]}>
-            {locale === 'zh-CN'
-              ? `${activeShoes.length} 双在役跑鞋 · 自动按课表类型匹配`
-              : `${activeShoes.length} active · Auto-assigned by workout type`}
-          </Text>
-        </View>
-
-        <Pressable
-          onPress={openAddModal}
-          style={({ pressed }) => [
-            styles.addShoeBtn,
-            {
-              backgroundColor: colors.accentSoft,
-              borderRadius: surface.pillRadius,
-              opacity: pressed ? 0.78 : 1,
-            },
-          ]}
-        >
-          <Ionicons name="add" size={15} color={softAccentFg} />
-          <Text style={[typography.captionStrong, { color: softAccentFg }]}>
-            {t('stats.addShoe')}
-          </Text>
-        </Pressable>
-      </View>
-
-      {/* Single Cohesive Card for Active Shoes */}
-      {activeShoes.length === 0 ? (
-        <View style={[surface.cardStyle, styles.emptyBox]}>
-          <Text style={[typography.body, { color: colors.textSecondary }]}>
-            {t('common.noData')}
-          </Text>
-        </View>
-      ) : (
-        <View style={[surface.cardStyle, styles.ledgerCard]}>
-          {activeShoes.map((shoe, idx) => renderShoeRow(shoe, idx, activeShoes.length))}
-        </View>
-      )}
-
-      {/* Collapsible Retired Shoes Ledger */}
-      {retiredShoes.length > 0 && (
-        <View style={styles.retiredWrap}>
           <Pressable
-            onPress={() => setShowRetired((prev) => !prev)}
-            style={styles.retiredToggleRow}
+            onPress={openAddModal}
+            hitSlop={8}
+            style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
           >
-            <Ionicons
-              name={showRetired ? 'chevron-down' : 'chevron-forward'}
-              size={15}
-              color={colors.textMuted}
-            />
-            <Text style={[typography.captionStrong, { color: colors.textMuted }]}>
-              {t('common.retired')} ({retiredShoes.length})
+            <Text style={[styles.addActionText, { color: colors.accent }]}>
+              {locale === 'zh-CN' ? '+ 添加' : '+ Add'}
             </Text>
           </Pressable>
-          {showRetired && (
-            <View style={[surface.cardStyle, styles.ledgerCard]}>
-              {retiredShoes.map((shoe, idx) => renderShoeRow(shoe, idx, retiredShoes.length))}
-            </View>
-          )}
         </View>
-      )}
+
+        {activeShoes.length === 0 ? (
+          <Text style={[styles.emptyText, { color: colors.textMuted }]}>
+            {t('common.noData')}
+          </Text>
+        ) : (
+          <View style={styles.rowsList}>{activeShoes.map(renderShoeRow)}</View>
+        )}
+
+        {retiredShoes.length > 0 && (
+          <View style={[styles.retiredSection, { borderTopColor: hairlineColor }]}>
+            <Pressable
+              onPress={() => setShowRetired((prev) => !prev)}
+              style={styles.retiredToggleRow}
+            >
+              <Text style={[styles.retiredToggleText, { color: colors.textMuted }]}>
+                {t('common.retired')} ({retiredShoes.length}) {showRetired ? '▴' : '▾'}
+              </Text>
+            </Pressable>
+            {showRetired && (
+              <View style={[styles.rowsList, { marginTop: 8 }]}>
+                {retiredShoes.map(renderShoeRow)}
+              </View>
+            )}
+          </View>
+        )}
+      </View>
 
       {/* Add Shoe Modal */}
       <Modal
@@ -356,7 +289,10 @@ export function ShoeTrackerSection(): React.ReactElement {
               </Pressable>
             </View>
 
-            <ScrollView contentContainerStyle={styles.modalBody} keyboardShouldPersistTaps="handled">
+            <ScrollView
+              contentContainerStyle={styles.modalBody}
+              keyboardShouldPersistTaps="handled"
+            >
               <Text style={[typography.label, { color: colors.textMuted }]}>
                 {t('stats.shoeName')}
               </Text>
@@ -516,77 +452,53 @@ export function ShoeTrackerSection(): React.ReactElement {
           </View>
         </View>
       </Modal>
-    </View>
+    </>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    gap: 10,
+  card: {
+    padding: 14,
   },
-  sectionHeader: {
+  headerRow: {
     flexDirection: 'row',
+    alignItems: 'center',
     justifyContent: 'space-between',
-    alignItems: 'center',
+    marginBottom: 10,
+    gap: 8,
+  },
+  headerTitle: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    textTransform: 'uppercase',
+  },
+  addActionText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  rowsList: {
     gap: 10,
-  },
-  addShoeBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    gap: 4,
-  },
-  emptyBox: {
-    padding: 18,
-    alignItems: 'center',
-  },
-  ledgerCard: {
-    overflow: 'hidden',
   },
   shoeRow: {
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    gap: 8,
+    gap: 5,
   },
-  shoeTopRow: {
+  shoeTopLine: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    gap: 10,
+    gap: 8,
   },
-  shoeNameCol: {
+  shoeName: {
     flex: 1,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
   },
-  shoeTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  retireBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-    gap: 4,
-  },
-  shoeStatsLine: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  mileagePair: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  warningInline: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
+  shoeDist: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontVariant: ['tabular-nums'],
   },
   progressTrack: {
     height: 6,
@@ -597,24 +509,36 @@ const styles = StyleSheet.create({
     height: '100%',
     borderRadius: 9999,
   },
-  tagsWrap: {
+  expandedRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
     marginTop: 2,
   },
-  typeTag: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+  expandedMeta: {
+    flex: 1,
+    fontSize: 10,
   },
-  retiredWrap: {
-    gap: 8,
+  retireActionText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  emptyText: {
+    fontSize: 12,
+  },
+  retiredSection: {
+    marginTop: 10,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   retiredToggleRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingVertical: 4,
+  },
+  retiredToggleText: {
+    fontSize: 11,
+    fontWeight: '600',
   },
   modalBackdrop: {
     flex: 1,

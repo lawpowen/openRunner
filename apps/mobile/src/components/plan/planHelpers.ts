@@ -1,11 +1,15 @@
 import type {
   ActivityRecord,
   AiProposal,
+  AtomicStep,
   ExpandedStep,
   Locale,
   OpenRunnerPlanV1,
+  PaceRangeSecPerKm,
   PaceZone,
+  PaceZoneTable,
   PhaseType,
+  PlannedWorkout,
   PlanWeek,
   StepDuration,
   StepRole,
@@ -284,6 +288,106 @@ export function getSurfaceLabel(surface: SurfaceType | undefined, locale: Locale
     default:
       return null;
   }
+}
+
+export interface WeekCalendarDay {
+  dayOfWeek: number; // 1 (Mon) .. 7 (Sun)
+  dateIso: string;
+  dayNumber: number;
+  shortLabel: string;
+  workout?: PlannedWorkout;
+}
+
+const SHORT_WEEKDAYS_EN = ['M', 'T', 'W', 'T', 'F', 'S', 'S'] as const;
+const SHORT_WEEKDAYS_ZH = ['一', '二', '三', '四', '五', '六', '日'] as const;
+
+/** Build the 7 Monday–Sunday cells for the horizontal calendar strip with real week dates. */
+export function getWeekCalendarDays(
+  planStartIso: string,
+  week: PlanWeek,
+  locale: Locale,
+): WeekCalendarDay[] {
+  // Derive the exact Monday for this week from either a dated workout or plan startDate
+  let weekMondayIso: string | null = null;
+  for (const w of week.workouts) {
+    if (w.date) {
+      weekMondayIso = addDaysIsoLocal(w.date, -(w.dayOfWeek - 1));
+      break;
+    }
+  }
+  if (!weekMondayIso) {
+    const startLocal = parseIsoDateLocal(planStartIso);
+    if (startLocal) {
+      const jsDay = startLocal.getDay(); // 0=Sun..6=Sat
+      const isoDay = jsDay === 0 ? 7 : jsDay;
+      const week1Monday = addDaysIsoLocal(planStartIso, -(isoDay - 1));
+      weekMondayIso = addDaysIsoLocal(week1Monday, (week.weekNumber - 1) * 7);
+    } else {
+      weekMondayIso = addDaysIsoLocal(planStartIso, (week.weekNumber - 1) * 7);
+    }
+  }
+
+  const workoutByDay = new Map<number, PlannedWorkout>();
+  for (const w of week.workouts) {
+    if (!workoutByDay.has(w.dayOfWeek)) {
+      workoutByDay.set(w.dayOfWeek, w);
+    }
+  }
+
+  const labels = locale === 'zh-CN' ? SHORT_WEEKDAYS_ZH : SHORT_WEEKDAYS_EN;
+  const days: WeekCalendarDay[] = [];
+
+  for (let dow = 1; dow <= 7; dow++) {
+    const workout = workoutByDay.get(dow);
+    const dateIso = workout?.date ?? addDaysIsoLocal(weekMondayIso, dow - 1);
+    const parsed = parseIsoDateLocal(dateIso);
+    const dayNumber = parsed ? parsed.getDate() : dow;
+    days.push({
+      dayOfWeek: dow,
+      dateIso,
+      dayNumber,
+      shortLabel: labels[dow - 1] ?? String(dow),
+      workout,
+    });
+  }
+
+  return days;
+}
+
+/** Whether a workout counts as a key quality session for calendar strip dot accents. */
+export function isKeyQualityWorkout(type: WorkoutType): boolean {
+  return (
+    type === 'interval' ||
+    type === 'threshold' ||
+    type === 'tempo' ||
+    type === 'repetition' ||
+    type === 'fartlek' ||
+    type === 'progression' ||
+    type === 'marathon_pace' ||
+    type === 'long' ||
+    type === 'race'
+  );
+}
+
+/** Resolve target pace range for an atomic step (explicit override takes precedence over zone). */
+export function resolveAtomicStepPaceRange(
+  step: AtomicStep,
+  paceZones: PaceZoneTable | null,
+): PaceRangeSecPerKm | undefined {
+  const override = step.target?.paceRangeSecPerKm;
+  if (override && override[0] > 0 && override[1] > 0) {
+    return override[0] <= override[1] ? [override[0], override[1]] : [override[1], override[0]];
+  }
+  const zone = step.target?.paceZone;
+  if (paceZones && zone && zone !== 'FREE') {
+    return paceZones.zones[zone];
+  }
+  return undefined;
+}
+
+/** Midpoint pace (sec/km) of a PaceZone range for crisp single-value hero strips. */
+export function getZoneMidpointPace(range: PaceRangeSecPerKm): number {
+  return Math.round((range[0] + range[1]) / 2);
 }
 
 /** Valid built-in sample template JSON for Quick Import Modal (passes parseAndRepairPlanJson). */

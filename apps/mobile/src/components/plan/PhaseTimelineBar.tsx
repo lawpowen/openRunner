@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useState } from 'react';
 import { Pressable, ScrollView, StyleSheet, Text, View } from 'react-native';
 import Svg, { Circle, G } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
@@ -10,8 +10,6 @@ import type {
   WeeklyTrainingSummary,
 } from '@openrunner/core';
 import {
-  formatDistance,
-  formatDuration,
   formatPace,
   METERS_PER_KM,
   METERS_PER_MILE,
@@ -20,16 +18,15 @@ import {
 import { useApp, useTheme, type StoredTrainingPlan } from '../../store/AppContext';
 import {
   daysBetweenIso,
-  formatCompactDistance,
   formatShortDate,
   getPhaseTypeLabel,
   getTodayIso,
   getWeekDateRange,
+  getZoneMidpointPace,
   pl,
 } from './planHelpers';
 
 export interface PhaseTimelineBarProps {
-  plans: StoredTrainingPlan[];
   activePlan: StoredTrainingPlan;
   selectedWeekNumber: number;
   selectedWeek: PlanWeek;
@@ -37,14 +34,14 @@ export interface PhaseTimelineBarProps {
   scheduledExpandedDistanceMeters: number;
   scheduledExpandedTss: number;
   paceZones?: PaceZoneTable | null;
-  onSelectPlan: (planId: string) => void;
   onSelectWeek: (weekNumber: number) => void;
+  zonesExpanded: boolean;
+  onToggleZones: () => void;
 }
 
 const CHRONO_SEGMENTS = 16;
 
 export function PhaseTimelineBar({
-  plans,
   activePlan,
   selectedWeekNumber,
   selectedWeek,
@@ -52,11 +49,15 @@ export function PhaseTimelineBar({
   scheduledExpandedDistanceMeters,
   scheduledExpandedTss,
   paceZones: paceZonesProp,
-  onSelectPlan,
   onSelectWeek,
+  zonesExpanded,
+  onToggleZones,
 }: PhaseTimelineBarProps): React.ReactElement {
   const { profile, unitSystem, locale, t } = useApp();
   const { theme } = useTheme();
+  const { colors, surface, skinId } = theme;
+  const [weekPickerOpen, setWeekPickerOpen] = useState(false);
+
   const plan: OpenRunnerPlanV1 = activePlan.plan;
   const todayIso = getTodayIso();
 
@@ -73,1011 +74,485 @@ export function PhaseTimelineBar({
     paceZonesProp ??
     resolvePlanPaceZones(plan, profile.fitnessVdot, profile.thresholdPaceSecPerKm);
   const vdotStr = resolvedZones.vdot.toFixed(1);
-  const tPaceStr = formatPace(resolvedZones.thresholdPaceSecPerKm, unitSystem);
+  const ePaceStr = formatPace(getZoneMidpointPace(resolvedZones.zones.E), unitSystem, false);
+  const tPaceStr = formatPace(resolvedZones.thresholdPaceSecPerKm, unitSystem, false);
+  const iPaceStr = formatPace(getZoneMidpointPace(resolvedZones.zones.I), unitSystem, false);
+  const bibNumber = String(Math.round(resolvedZones.vdot * 10)).padStart(4, '0');
 
   const goalRace = plan.meta.goalRace;
   const daysToRace = goalRace?.date ? daysBetweenIso(todayIso, goalRace.date) : null;
+  const raceCountdownShort =
+    daysToRace !== null && daysToRace >= 0
+      ? daysToRace === 0
+        ? t('workoutType.race')
+        : pl(locale, `${daysToRace}d to race`, `距比赛 ${daysToRace} 天`)
+      : null;
+  const raceCountdownUpper =
+    daysToRace !== null && daysToRace >= 0
+      ? daysToRace === 0
+        ? pl(locale, 'RACE DAY', '比赛日')
+        : pl(locale, `${daysToRace}D TO RACE`, `距赛 ${daysToRace} 天`)
+      : null;
 
-  // Volume progress math
+  // Volume math
   const plannedDistance =
     weeklySummary.plannedDistanceMeters > 0
       ? weeklySummary.plannedDistanceMeters
       : scheduledExpandedDistanceMeters;
   const actualDistance = weeklySummary.actualDistanceMeters;
   const maxCap = weeklySummary.maxDistanceMeters;
-  const scaleCeiling = Math.max(plannedDistance, actualDistance, maxCap ?? 0, 1000);
-
-  const actualPct = Math.min(100, (actualDistance / scaleCeiling) * 100);
-  const plannedPct = Math.min(100, (plannedDistance / scaleCeiling) * 100);
-  const capPct = maxCap !== undefined ? Math.min(100, (maxCap / scaleCeiling) * 100) : null;
   const exceedsCap = weeklySummary.exceedsVolumeCap;
+
+  const divisor = unitSystem === 'imperial' ? METERS_PER_MILE : METERS_PER_KM;
+  const unitLabel = unitSystem === 'imperial' ? 'mi' : 'km';
+  const actualDistValue = (actualDistance / divisor).toFixed(1);
+  const plannedDistNum = plannedDistance / divisor;
+  const plannedDistCompact =
+    plannedDistNum >= 10
+      ? Math.round(plannedDistNum).toString()
+      : plannedDistNum.toFixed(1);
 
   const completionRatio =
     plannedDistance > 0 ? Math.max(0, Math.min(1, actualDistance / plannedDistance)) : 0;
   const volumePctInt = Math.round(weeklySummary.volumeCompletionPct);
-
-  const actualDistValue = (
-    unitSystem === 'metric'
-      ? actualDistance / METERS_PER_KM
-      : actualDistance / METERS_PER_MILE
-  ).toFixed(1);
-  const plannedDistFormatted = formatDistance(plannedDistance, unitSystem, 1);
+  const barPct = Math.min(100, Math.max(0, Math.round(completionRatio * 100)));
 
   const effectivePlannedTss =
     weeklySummary.plannedTss > 0 ? weeklySummary.plannedTss : scheduledExpandedTss;
   const actualTss = Math.round(weeklySummary.actualLoad);
   const plannedTssRounded = Math.round(effectivePlannedTss);
 
+  const weekPadded = String(selectedWeek.weekNumber).padStart(2, '0');
   const { startIso: weekStartIso, endIso: weekEndIso } = getWeekDateRange(
     plan.meta.startDate,
     selectedWeek,
   );
-  const weekDateRangeStr = `${formatShortDate(weekStartIso, locale)} – ${formatShortDate(weekEndIso, locale)}`;
-  const sessionsRatioStr = t('plan.completedOf', {
-    completed: weeklySummary.completedWorkoutsCount,
-    target: weeklySummary.plannedWorkoutsCount,
-  });
+  const weekDateRangeShort = `${formatShortDate(weekStartIso, locale)}–${formatShortDate(weekEndIso, locale)}`;
 
-  const raceCountdownShort =
-    daysToRace !== null && daysToRace >= 0
-      ? daysToRace === 0
-        ? t('workoutType.race')
-        : t('plan.daysToRace', { days: daysToRace })
-      : goalRace?.date
-        ? formatShortDate(goalRace.date, locale)
-        : null;
+  const weekNumbers = plan.weeks.map((w) => w.weekNumber);
+  const currentWeekIdx = Math.max(0, weekNumbers.indexOf(selectedWeekNumber));
+  const totalWeeks = plan.weeks.length;
+  const canGoPrev = currentWeekIdx > 0;
+  const canGoNext = currentWeekIdx < totalWeeks - 1;
 
-  const handlePhaseTap = (phase: PlanPhase) => {
-    const firstWeekInPhase = plan.weeks.find(
-      (w) =>
-        w.phaseId === phase.id ||
-        (w.weekNumber >= phase.startWeek && w.weekNumber <= phase.endWeek),
-    );
-    if (firstWeekInPhase) {
-      onSelectWeek(firstWeekInPhase.weekNumber);
-    }
-  };
+  const isZine = skinId === 'zine';
+  const isChrono = skinId === 'chrono';
+  const numericFont = surface.numericFontFamily;
 
   // =========================================================================
-  // 1. EKIDEN — Asymmetric 2-Column Bento Grid (Left 7/12 + Right 5/12)
+  // 1. EKIDEN — Asymmetric 7/12 + 5/12 Bento Grid (Exact HTML Blueprint)
   // =========================================================================
   const renderEkidenHero = () => (
-    <View style={styles.ekidenWrap}>
-      {/* Clean editorial header sitting directly on daylight canvas */}
-      <View style={styles.ekidenTitleRow}>
-        <Text
-          numberOfLines={1}
-          style={[theme.typography.h2, { color: theme.colors.textPrimary, flex: 1 }]}
-        >
-          {plan.meta.title}
-        </Text>
-        {goalRace && (goalRace.name || raceCountdownShort) && (
-          <View style={styles.ekidenRaceInline}>
-            <Ionicons name="trophy" size={12} color={theme.colors.accent} />
-            {goalRace.targetTimeSec !== undefined && (
-              <Text
-                style={[
-                  theme.typography.monoStrong,
-                  { color: theme.colors.textPrimary, fontSize: 11 },
-                ]}
-              >
-                {formatDuration(goalRace.targetTimeSec)}
-              </Text>
-            )}
-            {raceCountdownShort && (
-              <Text
-                style={[
-                  theme.typography.micro,
-                  { color: theme.colors.textSecondary },
-                ]}
-              >
-                · {raceCountdownShort}
-              </Text>
-            )}
-          </View>
-        )}
-      </View>
-
-      {/* Asymmetric 7/12 + 5/12 Bento Grid */}
-      <View style={styles.ekidenBentoRow}>
-        {/* Left 7/12: W3 · PEAK crimson bar + huge tabular volume + slim progress bar */}
-        <View style={[styles.ekidenLeftTile, theme.surface.heroCardStyle]}>
-          <View style={styles.ekidenPhaseHead}>
-            <View style={styles.ekidenCrimsonBarRow}>
-              <View
-                style={[
-                  styles.ekidenCrimsonBar,
-                  { backgroundColor: theme.colors.heroAccent },
-                ]}
-              />
-              <Text
-                numberOfLines={1}
-                style={[
-                  theme.typography.label,
-                  { color: theme.colors.heroAccent, letterSpacing: 1.1 },
-                ]}
-              >
-                W{selectedWeek.weekNumber} · {activePhaseLabel.toUpperCase()}
-              </Text>
-            </View>
-            <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-              {weekDateRangeStr}
-            </Text>
-          </View>
-
-          <View style={styles.ekidenVolumeBlock}>
-            <View style={styles.volumeNumberRow}>
-              <Text
-                style={[
-                  styles.ekidenBigNum,
-                  {
-                    fontFamily: theme.surface.numericFontFamily,
-                    color: exceedsCap ? theme.colors.danger : theme.colors.textPrimary,
-                  },
-                ]}
-              >
-                {actualDistValue}
-              </Text>
-              <Text
-                style={[
-                  theme.typography.mono,
-                  { color: theme.colors.textSecondary, fontSize: 13 },
-                ]}
-              >
-                / {plannedDistFormatted}
-              </Text>
-            </View>
-
-            <View style={styles.ekidenSubMetaRow}>
-              <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                {volumePctInt}% {pl(locale, 'LOGGED', '已完成')}
-              </Text>
-              {exceedsCap ? (
-                <Text style={[theme.typography.micro, { color: theme.colors.danger }]}>
-                  {t('plan.capExceeded')}
-                </Text>
-              ) : maxCap !== undefined ? (
-                <Text
-                  style={[
-                    theme.typography.micro,
-                    { color: theme.colors.textMuted, fontVariant: ['tabular-nums'] },
-                  ]}
-                >
-                  {t('plan.weeklyCap', { cap: formatCompactDistance(maxCap, unitSystem) })}
-                </Text>
-              ) : null}
-            </View>
-          </View>
-
-          {/* Slim crimson progress bar */}
-          <View style={styles.slimTrackWrap}>
-            <View
-              style={[
-                styles.slimTrack,
-                { backgroundColor: theme.colors.surfaceMuted },
-              ]}
-            >
-              <View
-                style={[
-                  styles.slimGhostFill,
-                  {
-                    width: `${plannedPct}%`,
-                    backgroundColor: 'rgba(17, 19, 24, 0.08)',
-                  },
-                ]}
-              />
-              <View
-                style={[
-                  styles.slimSolidFill,
-                  {
-                    width: `${actualPct}%`,
-                    backgroundColor: exceedsCap
-                      ? theme.colors.danger
-                      : actualDistance >= plannedDistance && plannedDistance > 0
-                        ? theme.colors.emerald
-                        : theme.colors.heroAccent,
-                  },
-                ]}
-              />
-            </View>
-            {capPct !== null && (
-              <View
-                pointerEvents="none"
-                style={[
-                  styles.slimCapTick,
-                  {
-                    left: `${Math.min(99, Math.max(2, capPct))}%`,
-                    backgroundColor: exceedsCap ? theme.colors.danger : theme.colors.textSecondary,
-                  },
-                ]}
-              />
-            )}
-          </View>
+    <View style={styles.ekidenGrid}>
+      {/* Left 7/12 Tile */}
+      <View style={[styles.ekidenLeftTile, surface.heroCardStyle]}>
+        <View style={styles.ekidenPhaseRow}>
+          <View style={[styles.ekidenAccentBar, { backgroundColor: colors.accent }]} />
+          <Text
+            numberOfLines={1}
+            style={[styles.ekidenPhaseText, { color: colors.textSecondary }]}
+          >
+            W{weekPadded} · {activePhaseLabel.toUpperCase()}
+          </Text>
         </View>
 
-        {/* Right 5/12: Two crisp stacked white bento tiles */}
-        <View style={styles.ekidenRightCol}>
-          {/* Top Tile: VDOT / T-Pace */}
-          <View style={[styles.ekidenSmallTile, theme.surface.cardStyle]}>
-            <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
-              VDOT · T-PACE
-            </Text>
-            <View style={styles.ekidenTileValGroup}>
-              <Text
-                style={[
-                  styles.ekidenTileBigVal,
-                  {
-                    fontFamily: theme.surface.numericFontFamily,
-                    color: theme.colors.textPrimary,
-                  },
-                ]}
-              >
-                {vdotStr}
-              </Text>
-              <Text
-                numberOfLines={1}
-                style={[
-                  theme.typography.monoStrong,
-                  { color: theme.colors.emerald, fontSize: 12 },
-                ]}
-              >
-                {tPaceStr}
-              </Text>
-            </View>
-          </View>
+        <View style={styles.ekidenVolumeWrap}>
+          <Text
+            style={[
+              styles.ekidenBigNum,
+              {
+                fontFamily: numericFont,
+                color: exceedsCap ? colors.danger : colors.textPrimary,
+              },
+            ]}
+          >
+            {actualDistValue}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.ekidenSubNum,
+              { fontFamily: numericFont, color: colors.textSecondary },
+            ]}
+          >
+            / {plannedDistCompact} {unitLabel} ({volumePctInt}%)
+          </Text>
+        </View>
 
-          {/* Bottom Tile: Weekly TSS */}
-          <View style={[styles.ekidenSmallTile, theme.surface.cardStyle]}>
-            <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
-              {pl(locale, 'WEEKLY TSS', '本周负荷 TSS')}
+        <View style={[styles.slimTrack, { backgroundColor: colors.surfaceMuted }]}>
+          <View
+            style={[
+              styles.slimFill,
+              {
+                width: `${barPct}%`,
+                backgroundColor: exceedsCap ? colors.danger : colors.accent,
+              },
+            ]}
+          />
+        </View>
+      </View>
+
+      {/* Right 5/12 Stacked Tiles */}
+      <View style={styles.ekidenRightCol}>
+        <View style={[styles.ekidenSmallTile, surface.cardStyle]}>
+          <Text style={[styles.ekidenSmallLabel, { color: colors.textMuted }]}>
+            VDOT / T-PACE
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.ekidenSmallVal,
+              { fontFamily: numericFont, color: colors.textPrimary },
+            ]}
+          >
+            {vdotStr}{' '}
+            <Text style={[styles.ekidenSmallAccent, { color: colors.success }]}>
+              {tPaceStr}
             </Text>
-            <View style={styles.ekidenTileValGroup}>
-              <View style={styles.volumeNumberRow}>
-                <Text
-                  style={[
-                    styles.ekidenTileBigVal,
-                    {
-                      fontFamily: theme.surface.numericFontFamily,
-                      color: theme.colors.textPrimary,
-                    },
-                  ]}
-                >
-                  {actualTss}
-                </Text>
-                <Text style={[theme.typography.mono, { color: theme.colors.textMuted, fontSize: 11 }]}>
-                  /{plannedTssRounded}
-                </Text>
-              </View>
-              <Text
-                numberOfLines={1}
-                style={[
-                  theme.typography.micro,
-                  { color: theme.colors.textSecondary, fontVariant: ['tabular-nums'] },
-                ]}
-              >
-                {sessionsRatioStr} {pl(locale, 'runs', '次课表')}
-              </Text>
-            </View>
-          </View>
+          </Text>
+        </View>
+
+        <View style={[styles.ekidenSmallTile, surface.cardStyle]}>
+          <Text style={[styles.ekidenSmallLabel, { color: colors.textMuted }]}>
+            {pl(locale, 'WEEKLY TSS', '周负荷 TSS')}
+          </Text>
+          <Text
+            numberOfLines={1}
+            style={[
+              styles.ekidenSmallVal,
+              { fontFamily: numericFont, color: colors.textPrimary },
+            ]}
+          >
+            {actualTss}
+            <Text style={[styles.ekidenSmallMuted, { color: colors.textMuted }]}>
+              {' '}/ {plannedTssRounded}
+            </Text>
+          </Text>
         </View>
       </View>
     </View>
   );
 
   // =========================================================================
-  // 2. VOLT — Borderless #141417 OLED + SVG Progress Ring + Italic Kinetics
+  // 2. VOLT — Matte #141417 + 66x66 SVG Ring + Bottom Hairline Row
   // =========================================================================
   const renderVoltHero = () => {
-    const ringSize = 96;
-    const strokeWidth = 9;
-    const half = ringSize / 2;
-    const radius = half - strokeWidth / 2 - 1;
+    const ringSize = 66;
+    const radius = 26;
     const circumference = 2 * Math.PI * radius;
     const dashOffset = circumference * (1 - completionRatio);
 
     return (
-      <View style={[styles.voltCard, theme.surface.heroCardStyle]}>
-        {/* Top Plan + Phase Meta */}
+      <View style={[styles.voltCard, surface.heroCardStyle]}>
         <View style={styles.voltTopRow}>
-          <Text
-            numberOfLines={1}
-            style={[theme.typography.h3, { color: theme.colors.heroText, flex: 1 }]}
-          >
-            {plan.meta.title}
-          </Text>
-          <View style={styles.voltPhaseBadge}>
-            <Text
-              style={[
-                theme.typography.micro,
-                { color: theme.colors.heroAccent, letterSpacing: 0.7 },
-              ]}
-            >
-              W{selectedWeek.weekNumber} · {activePhaseLabel.toUpperCase()}
+          <View style={styles.voltTextCol}>
+            <Text style={[styles.voltEyebrow, { color: colors.accent }]}>
+              {pl(
+                locale,
+                `WEEK ${selectedWeek.weekNumber} · ${activePhaseLabel.toUpperCase()}`,
+                `第 ${selectedWeek.weekNumber} 周 · ${activePhaseLabel}`,
+              )}
+            </Text>
+            <Text numberOfLines={1} style={[styles.voltTitle, { color: colors.heroText }]}>
+              {plan.meta.title}
+            </Text>
+            <Text numberOfLines={1} style={[styles.voltSub, { color: colors.heroSubtext }]}>
+              {raceCountdownShort ? `${raceCountdownShort} · ` : ''}VDOT {vdotStr}
             </Text>
           </View>
-        </View>
 
-        {/* SVG Circular Volume Ring + Italic Kinetic Volume Readout */}
-        <View style={styles.voltCenterRow}>
-          <View style={{ width: ringSize, height: ringSize, position: 'relative' }}>
-            <Svg width={ringSize} height={ringSize} viewBox={`0 0 ${ringSize} ${ringSize}`}>
+          <View style={styles.voltRingWrap}>
+            <Svg width={ringSize} height={ringSize} viewBox="0 0 64 64">
               <Circle
-                cx={half}
-                cy={half}
+                cx={32}
+                cy={32}
                 r={radius}
-                stroke="rgba(255, 255, 255, 0.09)"
-                strokeWidth={strokeWidth}
+                stroke="rgba(255, 255, 255, 0.10)"
+                strokeWidth={6}
                 fill="none"
               />
-              <G transform={`rotate(-90 ${half} ${half})`}>
+              <G transform="rotate(-90 32 32)">
                 <Circle
-                  cx={half}
-                  cy={half}
+                  cx={32}
+                  cy={32}
                   r={radius}
-                  stroke={exceedsCap ? theme.colors.danger : theme.colors.heroAccent}
-                  strokeWidth={strokeWidth}
+                  stroke={exceedsCap ? colors.danger : '#CCFF00'}
+                  strokeWidth={6}
+                  strokeLinecap="round"
                   strokeDasharray={`${circumference} ${circumference}`}
                   strokeDashoffset={dashOffset}
-                  strokeLinecap="round"
                   fill="none"
                 />
               </G>
             </Svg>
-            <View style={styles.voltRingCenter} pointerEvents="none">
-              <Text
-                style={[
-                  styles.voltRingPct,
-                  { color: exceedsCap ? theme.colors.danger : theme.colors.heroAccent },
-                ]}
-              >
-                {volumePctInt}%
-              </Text>
-              <Text style={[theme.typography.micro, { color: theme.colors.heroSubtext, fontSize: 9 }]}>
-                {pl(locale, 'VOL', '跑量')}
-              </Text>
+            <View style={styles.voltRingLabelWrap} pointerEvents="none">
+              <Text style={styles.voltRingPct}>{volumePctInt}%</Text>
             </View>
-          </View>
-
-          <View style={styles.voltRightMetrics}>
-            <Text style={[theme.typography.label, { color: theme.colors.heroSubtext }]}>
-              {weekDateRangeStr}
-            </Text>
-
-            <View style={styles.volumeNumberRow}>
-              <Text
-                style={[
-                  styles.voltBigNum,
-                  { color: exceedsCap ? theme.colors.danger : theme.colors.heroText },
-                ]}
-              >
-                {actualDistValue}
-              </Text>
-              <Text style={[styles.voltTargetNum, { color: theme.colors.heroSubtext }]}>
-                / {plannedDistFormatted}
-              </Text>
-            </View>
-
-            {exceedsCap ? (
-              <Text style={[theme.typography.micro, { color: theme.colors.danger }]}>
-                {t('plan.capExceeded')}
-              </Text>
-            ) : goalRace && (goalRace.name || raceCountdownShort) ? (
-              <View style={styles.voltRaceLine}>
-                <Ionicons name="trophy" size={11} color={theme.colors.heroAccent} />
-                <Text
-                  numberOfLines={1}
-                  style={[theme.typography.caption, { color: theme.colors.heroSubtext, flex: 1 }]}
-                >
-                  {goalRace.name ?? t('plan.goalRace')}
-                  {raceCountdownShort ? ` · ${raceCountdownShort}` : ''}
-                </Text>
-              </View>
-            ) : maxCap !== undefined ? (
-              <Text style={[theme.typography.micro, { color: theme.colors.heroSubtext }]}>
-                {t('plan.weeklyCap', { cap: formatCompactDistance(maxCap, unitSystem) })}
-              </Text>
-            ) : null}
           </View>
         </View>
 
-        {/* Clean Bottom Telemetry Divider Row */}
-        <View style={styles.voltDividerRow}>
-          <View style={styles.voltTelCol}>
-            <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>VDOT</Text>
-            <Text style={[styles.voltTelVal, { color: theme.colors.heroAccent }]}>
-              {vdotStr}
+        <View style={styles.voltFooterRow}>
+          <Text style={[styles.voltFooterText, { color: colors.heroText }]}>
+            <Text style={styles.voltFooterBold}>
+              {actualDistValue} {unitLabel}
             </Text>
-          </View>
-          <View style={styles.voltTelCol}>
-            <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>T-PACE</Text>
-            <Text style={[styles.voltTelVal, { color: theme.colors.heroText }]}>
-              {tPaceStr}
+            <Text style={{ color: colors.heroSubtext }}>
+              {' '}/ {plannedDistCompact} {unitLabel}
             </Text>
-          </View>
-          <View style={[styles.voltTelCol, { alignItems: 'flex-end' }]}>
-            <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-              {t('common.tss')} · {sessionsRatioStr}
-            </Text>
-            <Text style={[styles.voltTelVal, { color: theme.colors.heroText }]}>
-              {actualTss}
-              <Text style={{ color: theme.colors.heroSubtext, fontSize: 13 }}>
-                /{plannedTssRounded}
-              </Text>
-            </Text>
-          </View>
+          </Text>
+          <Text style={[styles.voltFooterText, { color: colors.heroSubtext }]}>
+            TSS {actualTss}/{plannedTssRounded}
+          </Text>
+          <Text style={[styles.voltFooterRight, { color: '#CCFF00' }]}>
+            I {iPaceStr}
+          </Text>
         </View>
       </View>
     );
   };
 
   // =========================================================================
-  // 3. CHRONO — Recessed Dark LCD Bezel (#181A1C) + 16-Segment LED Bar
+  // 3. CHRONO — Recessed #181A1C LCD Bezel + 16-Segment LED Bar
   // =========================================================================
   const renderChronoHero = () => {
     const litSegments =
       actualDistance <= 0
         ? 0
         : Math.max(1, Math.min(CHRONO_SEGMENTS, Math.round(completionRatio * CHRONO_SEGMENTS)));
-    const weekPadded = String(selectedWeek.weekNumber).padStart(2, '0');
+    const capIdx =
+      maxCap && plannedDistance > 0
+        ? Math.min(CHRONO_SEGMENTS - 1, Math.max(1, Math.round((plannedDistance / maxCap) * CHRONO_SEGMENTS) - 1))
+        : 14;
 
     return (
-      <View style={[styles.chronoCard, theme.surface.heroCardStyle]}>
-        {/* Hardware LCD Top Readout Bar */}
-        <View style={styles.chronoTopBar}>
-          <View style={styles.chronoLedStatusRow}>
-            <View
-              style={[
-                styles.chronoStatusLed,
-                { backgroundColor: exceedsCap ? '#FF4F00' : '#008F7A' },
-              ]}
-            />
-            <Text style={[theme.typography.monoStrong, { color: '#9EA3AB', fontSize: 11 }]}>
-              WK{weekPadded} // {activePhaseLabel.toUpperCase()}
-            </Text>
-          </View>
-
-          <Text style={[theme.typography.monoStrong, { color: '#FF4F00', fontSize: 11 }]}>
-            {daysToRace !== null && daysToRace >= 0
-              ? `T-${daysToRace}D`
-              : weekDateRangeStr}
+      <View style={styles.chronoCard}>
+        <View style={styles.chronoTopRow}>
+          <Text style={[styles.chronoMeta, { fontFamily: numericFont }]}>
+            WK {weekPadded} · {activePhaseLabel.toUpperCase()}
+            {locale === 'en' ? ' PHASE' : ''}
+          </Text>
+          <Text style={[styles.chronoMeta, { fontFamily: numericFont }]}>
+            VDOT {vdotStr} · T {tPaceStr}
           </Text>
         </View>
 
-        {/* Plan Title & Goal */}
-        <View style={styles.chronoTitleBlock}>
-          <Text
-            numberOfLines={1}
-            style={[theme.typography.h3, { color: theme.colors.heroText }]}
-          >
-            {plan.meta.title}
-          </Text>
-          {goalRace && (goalRace.name || goalRace.targetTimeSec) && (
-            <Text
-              numberOfLines={1}
-              style={[theme.typography.mono, { color: theme.colors.heroSubtext, fontSize: 11 }]}
-            >
-              {goalRace.name ?? t('plan.goalRace')}
-              {goalRace.targetTimeSec !== undefined
-                ? ` · ${formatDuration(goalRace.targetTimeSec)}`
-                : ''}
-            </Text>
-          )}
-        </View>
-
-        {/* Primary Monospace Volume Telemetry */}
         <View style={styles.chronoMainRow}>
-          <View style={styles.volumeNumberRow}>
-            <Text
-              style={[
-                styles.chronoBigNum,
-                {
-                  fontFamily: theme.surface.numericFontFamily,
-                  color: exceedsCap ? '#FF4F00' : theme.colors.heroText,
-                },
-              ]}
-            >
+          <View style={styles.chronoLeftCol}>
+            <Text style={[styles.chronoBigNum, { fontFamily: numericFont }]}>
               {actualDistValue}
-            </Text>
-            <Text style={[theme.typography.mono, { color: theme.colors.heroSubtext, fontSize: 13 }]}>
-              / {plannedDistFormatted}
-            </Text>
-          </View>
-
-          <View style={styles.chronoRightPct}>
-            <Text
-              style={[
-                theme.typography.monoStrong,
-                { color: exceedsCap ? '#FF4F00' : '#008F7A', fontSize: 14 },
-              ]}
-            >
-              {volumePctInt}%
-            </Text>
-            {maxCap !== undefined && (
-              <Text style={[theme.typography.mono, { color: '#9EA3AB', fontSize: 10 }]}>
-                CAP {formatCompactDistance(maxCap, unitSystem)}
+              <Text style={styles.chronoUnitSub}>
+                {' '}/ {plannedDistCompact} {unitLabel}
               </Text>
-            )}
+            </Text>
+            <Text numberOfLines={1} style={styles.chronoSubtitle}>
+              {plan.meta.title}
+              {raceCountdownShort ? ` · ${raceCountdownShort}` : ''}
+            </Text>
+          </View>
+
+          <View style={styles.chronoTssCol}>
+            <Text style={[styles.chronoTssLabel, { fontFamily: numericFont }]}>TSS</Text>
+            <Text style={[styles.chronoTssVal, { fontFamily: numericFont }]}>
+              {actualTss}
+              <Text style={styles.chronoTssTarget}>/{plannedTssRounded}</Text>
+            </Text>
           </View>
         </View>
 
-        {/* 16-Segment Hardware LED Progress Bar (#008F7A / #FF4F00) */}
-        <View style={styles.chronoLedTrough}>
-          {Array.from({ length: CHRONO_SEGMENTS }).map((_, idx) => {
-            const isLit = idx < litSegments;
-            const isPeakZone = idx >= 12;
-            const segColor = !isLit
-              ? '#24282E'
-              : exceedsCap && idx >= 10
+        <View style={styles.chronoLedRow}>
+          {Array.from({ length: CHRONO_SEGMENTS }).map((_, i) => {
+            const bg =
+              i < litSegments
                 ? '#FF4F00'
-                : isPeakZone
-                  ? '#FF4F00'
-                  : '#008F7A';
-            return (
-              <View
-                key={idx}
-                style={[styles.chronoLedSegment, { backgroundColor: segColor }]}
-              />
-            );
+                : i === capIdx
+                  ? '#008F7A'
+                  : 'rgba(255, 255, 255, 0.12)';
+            return <View key={i} style={[styles.chronoLedSeg, { backgroundColor: bg }]} />;
           })}
-        </View>
-
-        {/* Monospace Bottom Telemetry Strip */}
-        <View style={styles.chronoFooterRow}>
-          <Text style={[theme.typography.monoStrong, { color: '#008F7A', fontSize: 11 }]}>
-            VDOT {vdotStr}
-          </Text>
-          <Text style={[theme.typography.mono, { color: '#F2F4EF', fontSize: 11 }]}>
-            T {tPaceStr}
-          </Text>
-          <Text style={[theme.typography.monoStrong, { color: '#FF4F00', fontSize: 11 }]}>
-            TSS {actualTss}/{plannedTssRounded}
-          </Text>
-          <Text style={[theme.typography.mono, { color: '#9EA3AB', fontSize: 11 }]}>
-            {sessionsRatioStr}
-          </Text>
         </View>
       </View>
     );
   };
 
   // =========================================================================
-  // 4. ZINE — Newsprint Card (2px #0D0D0D + Shadow) + #FFE600 Stamp + #FF3B1D Bar
+  // 4. ZINE — 2px #0D0D0D + Offset Shadow + #FFE600 Stamp + #FF3B1D Bar
   // =========================================================================
   const renderZineHero = () => (
-    <View style={[styles.zineCard, theme.surface.heroCardStyle]}>
-      {/* Highlighter Phase Stamp & Masthead */}
+    <View style={[styles.zineCard, surface.heroCardStyle]}>
       <View style={styles.zineTopRow}>
-        <View style={styles.zinePhaseStamp}>
-          <Text style={[theme.typography.monoStrong, { color: '#0D0D0D', fontSize: 11 }]}>
-            W{selectedWeek.weekNumber} · {activePhaseLabel.toUpperCase()}
+        <View style={styles.zineStamp}>
+          <Text style={styles.zineStampText}>
+            WEEK {weekPadded} · {activePhaseLabel.toUpperCase()}
+          </Text>
+        </View>
+        <Text style={[styles.zineRightMeta, { fontFamily: numericFont }]}>
+          {raceCountdownUpper ?? weekDateRangeShort}
+        </Text>
+      </View>
+
+      <View style={styles.zineMainRow}>
+        <Text
+          style={[
+            styles.zineBigNum,
+            {
+              fontFamily: numericFont,
+              color: exceedsCap ? colors.danger : '#0D0D0D',
+            },
+          ]}
+        >
+          {actualDistValue}
+          <Text style={styles.zineTargetInline}>
+            /{plannedDistCompact}
+            {unitLabel}
+          </Text>
+        </Text>
+
+        <View style={styles.zineRightStats}>
+          <Text style={[styles.zineStatLine, { fontFamily: numericFont }]}>
+            VDOT {vdotStr}
+          </Text>
+          <Text style={[styles.zineStatLine, { fontFamily: numericFont, color: '#FF3B1D' }]}>
+            I {iPaceStr}
+          </Text>
+        </View>
+      </View>
+
+      <View style={styles.zineBarTrack}>
+        <View style={[styles.zineBarFill, { width: `${barPct}%` }]} />
+      </View>
+    </View>
+  );
+
+  // =========================================================================
+  // 5. HERITAGE — #123B2A Racing Green + NO. 0495 Gold Bib + Georgia Serif
+  // =========================================================================
+  const renderHeritageHero = () => (
+    <View style={styles.heritageCard}>
+      <View style={styles.heritageTopRow}>
+        <Text style={styles.heritageMetaText}>
+          WEEK {weekPadded} · {activePhaseLabel.toUpperCase()}
+          {locale === 'en' ? ' PHASE' : ''}
+        </Text>
+        <Text style={styles.heritageBibText}>NO. {bibNumber}</Text>
+      </View>
+
+      <Text
+        numberOfLines={1}
+        style={[
+          styles.heritageTitle,
+          { fontFamily: surface.displayFontFamily },
+        ]}
+      >
+        {plan.meta.title}
+      </Text>
+
+      <View style={styles.heritageMetricsRow}>
+        <View>
+          <Text style={styles.heritageLabel}>
+            {pl(locale, 'WEEKLY VOLUME', '本周跑量')}
+          </Text>
+          <Text style={styles.heritageBigNum}>
+            {actualDistValue}
+            <Text style={styles.heritageTargetSub}>
+              {' '}/ {plannedDistCompact} {unitLabel}
+            </Text>
           </Text>
         </View>
 
-        <Text style={[theme.typography.monoStrong, { color: '#0D0D0D', fontSize: 11 }]}>
-          {raceCountdownShort ? raceCountdownShort.toUpperCase() : weekDateRangeStr}
+        <View style={styles.heritageRightCol}>
+          <Text style={styles.heritageLabel}>VDOT · TSS</Text>
+          <Text style={styles.heritageGoldVal}>
+            {vdotStr} · {actualTss}/{plannedTssRounded}
+          </Text>
+        </View>
+      </View>
+
+      <View style={styles.heritageBarTrack}>
+        <View style={[styles.heritageBarFill, { width: `${barPct}%` }]} />
+      </View>
+    </View>
+  );
+
+  // =========================================================================
+  // 6. DEFAULT EDITORIAL (Swiss, Aero, Alpine, Nordic, Titanium)
+  // =========================================================================
+  const renderEditorialHero = () => (
+    <View style={[styles.editorialCard, surface.heroCardStyle]}>
+      <View style={styles.editorialTopRow}>
+        <Text style={[styles.editorialPhase, { color: colors.accent }]}>
+          {pl(
+            locale,
+            `WEEK ${selectedWeek.weekNumber} · ${activePhaseLabel.toUpperCase()}`,
+            `第 ${selectedWeek.weekNumber} 周 · ${activePhaseLabel}`,
+          )}
+        </Text>
+        <Text style={[styles.editorialCountdown, { color: colors.textSecondary }]}>
+          {raceCountdownShort ?? weekDateRangeShort}
         </Text>
       </View>
 
-      {/* Editorial Title */}
-      <View style={styles.zineTitleBlock}>
-        <Text
-          numberOfLines={2}
-          style={[
-            theme.typography.h2,
-            { color: '#0D0D0D', fontWeight: '900', letterSpacing: -0.4 },
-          ]}
-        >
-          {plan.meta.title}
-        </Text>
-        {goalRace && (goalRace.name || goalRace.targetTimeSec) && (
-          <View style={styles.zineRaceRow}>
-            <Ionicons name="trophy-sharp" size={12} color="#FF3B1D" />
-            <Text
-              numberOfLines={1}
-              style={[theme.typography.mono, { color: '#4E4D47', fontSize: 11, flex: 1 }]}
-            >
-              {goalRace.name ?? t('plan.goalRace')}
-              {goalRace.targetTimeSec !== undefined
-                ? ` · ${formatDuration(goalRace.targetTimeSec)}`
-                : ''}
-            </Text>
-          </View>
-        )}
-      </View>
-
-      {/* Hard Ink Rule */}
-      <View style={styles.zineRule} />
-
-      {/* Bold Monospace Volume + VDOT/TSS */}
-      <View style={styles.zineMetricsRow}>
-        <View style={styles.volumeNumberRow}>
+      <View style={styles.editorialMainRow}>
+        <View style={styles.editorialVolRow}>
           <Text
             style={[
-              styles.zineBigNum,
+              styles.editorialBigNum,
               {
-                fontFamily: theme.surface.numericFontFamily,
-                color: exceedsCap ? '#E11D48' : '#0D0D0D',
+                fontFamily: numericFont,
+                color: exceedsCap ? colors.danger : colors.textPrimary,
               },
             ]}
           >
             {actualDistValue}
           </Text>
-          <Text style={[theme.typography.monoStrong, { color: '#4E4D47', fontSize: 13 }]}>
-            / {plannedDistFormatted}
+          <Text style={[styles.editorialTarget, { color: colors.textSecondary }]}>
+            / {plannedDistCompact} {unitLabel}
           </Text>
         </View>
 
-        <View style={styles.zineRightStats}>
-          <Text style={[theme.typography.monoStrong, { color: '#0D0D0D', fontSize: 11 }]}>
-            VDOT {vdotStr} · {tPaceStr}
-          </Text>
-          <Text style={[theme.typography.mono, { color: '#4E4D47', fontSize: 11 }]}>
-            TSS {actualTss}/{plannedTssRounded} · {sessionsRatioStr}
-          </Text>
-        </View>
-      </View>
-
-      {/* Hard-Framed #FF3B1D Progress Bar */}
-      <View style={styles.zineBarWrap}>
-        <View style={styles.zineBarTrack}>
-          <View
-            style={[
-              styles.zineBarFill,
-              {
-                width: `${actualPct}%`,
-                borderRightWidth: actualPct > 0 && actualPct < 100 ? 2 : 0,
-              },
-            ]}
-          />
-          {capPct !== null && (
-            <View
-              pointerEvents="none"
-              style={[
-                styles.zineCapMark,
-                { left: `${Math.min(98, Math.max(2, capPct))}%` },
-              ]}
-            />
-          )}
-        </View>
-
-        <View style={styles.zineBarFooter}>
-          <Text style={[theme.typography.monoStrong, { color: '#0D0D0D', fontSize: 10 }]}>
-            {volumePctInt}% {pl(locale, 'LOGGED', '已完成')} · {weekDateRangeStr}
-          </Text>
-          {exceedsCap ? (
-            <Text style={[theme.typography.monoStrong, { color: '#FF3B1D', fontSize: 10 }]}>
-              {t('plan.capExceeded').toUpperCase()}
-            </Text>
-          ) : maxCap !== undefined ? (
-            <Text style={[theme.typography.mono, { color: '#4E4D47', fontSize: 10 }]}>
-              {t('plan.weeklyCap', { cap: formatCompactDistance(maxCap, unitSystem) })}
-            </Text>
-          ) : null}
-        </View>
-      </View>
-    </View>
-  );
-
-  // =========================================================================
-  // 5. HERITAGE — Forest Racing Green (#123B2A) Club Card + NO. 0495 Bib + Gold
-  // =========================================================================
-  const renderHeritageHero = () => (
-    <View style={[styles.heritageCard, theme.surface.heroCardStyle]}>
-      {/* Club Bib Top Row */}
-      <View style={styles.heritageTopRow}>
-        <View style={styles.heritageBibGroup}>
-          <View style={styles.heritageBibTag}>
-            <Text style={[theme.typography.monoStrong, { color: '#E3BD6B', fontSize: 10, letterSpacing: 1.2 }]}>
-              NO. 0495
-            </Text>
-          </View>
-          <Text style={[theme.typography.label, { color: 'rgba(247, 243, 234, 0.80)' }]}>
-            W{selectedWeek.weekNumber} · {activePhaseLabel.toUpperCase()}
-          </Text>
-        </View>
-
-        <Text style={[theme.typography.micro, { color: 'rgba(247, 243, 234, 0.72)' }]}>
-          {weekDateRangeStr}
-        </Text>
-      </View>
-
-      {/* Georgia Serif Plan Title + Race Subtitle */}
-      <View style={styles.heritageTitleBlock}>
-        <Text
-          style={[
-            theme.typography.h2,
-            {
-              color: theme.colors.heroText,
-              fontSize: 20,
-              lineHeight: 26,
-            },
-          ]}
-        >
-          {plan.meta.title}
-        </Text>
-
-        {goalRace && (goalRace.name || raceCountdownShort) && (
-          <View style={styles.heritageRaceRow}>
-            <Ionicons name="trophy-outline" size={12} color="#E3BD6B" />
-            <Text
-              numberOfLines={1}
-              style={[theme.typography.caption, { color: 'rgba(247, 243, 234, 0.76)', flex: 1 }]}
-            >
-              {goalRace.name ?? t('plan.goalRace')}
-              {goalRace.targetTimeSec !== undefined
-                ? ` · ${formatDuration(goalRace.targetTimeSec)}`
-                : ''}
-              {raceCountdownShort ? ` · ${raceCountdownShort}` : ''}
-            </Text>
-          </View>
-        )}
-      </View>
-
-      {/* Volume Readout & Warm Gold (#E3BD6B) Progress Bar */}
-      <View style={styles.heritageVolumeSection}>
-        <View style={styles.heritageVolumeRow}>
-          <View style={styles.volumeNumberRow}>
-            <Text style={[styles.heritageBigNum, { color: theme.colors.heroText }]}>
-              {actualDistValue}
-            </Text>
-            <Text style={[theme.typography.mono, { color: theme.colors.heroSubtext, fontSize: 13 }]}>
-              / {plannedDistFormatted}
-            </Text>
-          </View>
-          <Text style={[theme.typography.monoStrong, { color: '#E3BD6B', fontSize: 13 }]}>
-            {exceedsCap ? t('plan.capExceeded') : `${volumePctInt}%`}
-          </Text>
-        </View>
-
-        <View style={styles.slimTrackWrap}>
-          <View style={styles.heritageTrack}>
-            <View
-              style={[
-                styles.slimSolidFill,
-                {
-                  width: `${actualPct}%`,
-                  backgroundColor: exceedsCap ? '#F87171' : '#E3BD6B',
-                },
-              ]}
-            />
-          </View>
-          {capPct !== null && (
-            <View
-              pointerEvents="none"
-              style={[
-                styles.slimCapTick,
-                {
-                  left: `${Math.min(99, Math.max(2, capPct))}%`,
-                  backgroundColor: 'rgba(247, 243, 234, 0.75)',
-                },
-              ]}
-            />
-          )}
-        </View>
-      </View>
-
-      {/* Warm Gold Telemetry Footer Row */}
-      <View style={styles.heritageFooterRow}>
-        <View style={styles.heritageTelCol}>
-          <Text style={[theme.typography.micro, { color: theme.colors.heroSubtext }]}>VDOT</Text>
-          <Text style={[theme.typography.monoStrong, { color: '#E3BD6B', fontSize: 14 }]}>
-            {vdotStr}
-          </Text>
-        </View>
-        <View style={styles.heritageTelCol}>
-          <Text style={[theme.typography.micro, { color: theme.colors.heroSubtext }]}>T-PACE</Text>
-          <Text style={[theme.typography.monoStrong, { color: theme.colors.heroText, fontSize: 14 }]}>
-            {tPaceStr}
-          </Text>
-        </View>
-        <View style={[styles.heritageTelCol, { alignItems: 'flex-end' }]}>
-          <Text style={[theme.typography.micro, { color: theme.colors.heroSubtext }]}>
-            {t('common.tss')} · {sessionsRatioStr}
-          </Text>
-          <Text style={[theme.typography.monoStrong, { color: '#E3BD6B', fontSize: 14 }]}>
+        <Text style={[styles.editorialTss, { color: colors.textSecondary }]}>
+          TSS{' '}
+          <Text style={[styles.editorialTssBold, { color: colors.textPrimary }]}>
             {actualTss}
-            <Text style={{ color: theme.colors.heroSubtext, fontSize: 12 }}>
-              /{plannedTssRounded}
-            </Text>
           </Text>
-        </View>
+          <Text style={{ color: colors.textMuted }}>/{plannedTssRounded}</Text>
+        </Text>
       </View>
-    </View>
-  );
 
-  // =========================================================================
-  // 6. DEFAULT EDITORIAL HERO (Swiss 01, Aero 04, Alpine 05, Nordic 07, Titanium 09)
-  // =========================================================================
-  const renderEditorialHero = () => (
-    <View style={[styles.editorialCard, theme.surface.heroCardStyle]}>
-      {/* Top Row: Phase Pill + Date / Countdown */}
-      <View style={styles.editorialTopRow}>
+      <View style={[styles.slimTrack, { backgroundColor: colors.surfaceMuted, marginTop: 12 }]}>
         <View
           style={[
-            styles.editorialPhaseBadge,
+            styles.slimFill,
             {
-              backgroundColor: theme.colors.accentSoft,
-              borderRadius: theme.surface.pillRadius,
+              width: `${barPct}%`,
+              backgroundColor: exceedsCap ? colors.danger : colors.accent,
             },
           ]}
-        >
-          <View
-            style={[
-              styles.editorialPhaseDot,
-              { backgroundColor: theme.colors.heroAccent },
-            ]}
-          />
-          <Text
-            style={[
-              theme.typography.label,
-              { color: theme.colors.heroAccent, letterSpacing: 0.9 },
-            ]}
-          >
-            W{selectedWeek.weekNumber} · {activePhaseLabel.toUpperCase()}
-          </Text>
-        </View>
-
-        <Text style={[theme.typography.micro, { color: theme.colors.heroSubtext }]}>
-          {weekDateRangeStr}
-        </Text>
+        />
       </View>
 
-      {/* Plan Title + Goal Race */}
-      <View style={styles.editorialTitleBlock}>
-        <Text
-          numberOfLines={2}
-          style={[theme.typography.h2, { color: theme.colors.heroText }]}
-        >
-          {plan.meta.title}
-        </Text>
-
-        {goalRace && (goalRace.name || raceCountdownShort) && (
-          <View style={styles.editorialRaceRow}>
-            <Ionicons name="trophy-outline" size={12} color={theme.colors.heroAccent} />
-            <Text
-              numberOfLines={1}
-              style={[
-                theme.typography.caption,
-                { color: theme.colors.heroSubtext, flex: 1 },
-              ]}
-            >
-              {goalRace.name ?? t('plan.goalRace')}
-              {goalRace.targetTimeSec !== undefined
-                ? ` · ${formatDuration(goalRace.targetTimeSec)}`
-                : ''}
-              {raceCountdownShort ? ` · ${raceCountdownShort}` : ''}
-            </Text>
-          </View>
-        )}
-      </View>
-
-      {/* Volume Readout + Slim Progress Bar */}
-      <View style={styles.editorialVolumeSection}>
-        <View style={styles.editorialVolumeRow}>
-          <View style={styles.volumeNumberRow}>
-            <Text
-              style={[
-                styles.editorialBigNum,
-                {
-                  fontFamily: theme.surface.numericFontFamily,
-                  color: exceedsCap ? theme.colors.danger : theme.colors.heroText,
-                },
-              ]}
-            >
-              {actualDistValue}
-            </Text>
-            <Text
-              style={[
-                theme.typography.mono,
-                { color: theme.colors.heroSubtext, fontSize: 13 },
-              ]}
-            >
-              / {plannedDistFormatted}
-            </Text>
-          </View>
-
-          <Text
-            style={[
-              theme.typography.monoStrong,
-              {
-                color: exceedsCap ? theme.colors.danger : theme.colors.heroAccent,
-                fontSize: 13,
-              },
-            ]}
-          >
-            {exceedsCap ? t('plan.capExceeded') : `${volumePctInt}%`}
-          </Text>
-        </View>
-
-        <View style={styles.slimTrackWrap}>
-          <View
-            style={[
-              styles.slimTrack,
-              { backgroundColor: theme.colors.heroSurface },
-            ]}
-          >
-            <View
-              style={[
-                styles.slimSolidFill,
-                {
-                  width: `${actualPct}%`,
-                  backgroundColor: exceedsCap
-                    ? theme.colors.danger
-                    : actualDistance >= plannedDistance && plannedDistance > 0
-                      ? theme.colors.emerald
-                      : theme.colors.heroAccent,
-                },
-              ]}
-            />
-          </View>
-          {capPct !== null && (
-            <View
-              pointerEvents="none"
-              style={[
-                styles.slimCapTick,
-                {
-                  left: `${Math.min(99, Math.max(2, capPct))}%`,
-                  backgroundColor: exceedsCap
-                    ? theme.colors.danger
-                    : theme.colors.heroSubtext,
-                },
-              ]}
-            />
-          )}
-        </View>
-      </View>
-
-      {/* Hairline Bottom Telemetry Row */}
-      <View
-        style={[
-          styles.editorialFooterRow,
-          { borderTopColor: theme.colors.border },
-        ]}
-      >
-        <View style={styles.editorialTelCol}>
-          <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>VDOT</Text>
-          <Text
-            style={[
-              theme.typography.monoStrong,
-              { color: theme.colors.heroAccent, fontSize: 14 },
-            ]}
-          >
+      {/* 1-Line Compact Pace Zones Footer Strip */}
+      <View style={[styles.editorialZonesStrip, { borderTopColor: colors.border }]}>
+        <Text style={[styles.editorialZoneItem, { color: colors.textSecondary }]}>
+          VDOT{' '}
+          <Text style={[styles.editorialZoneStrong, { color: colors.textPrimary }]}>
             {vdotStr}
           </Text>
-        </View>
-        <View style={styles.editorialTelCol}>
-          <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>T-PACE</Text>
-          <Text
-            style={[
-              theme.typography.monoStrong,
-              { color: theme.colors.heroText, fontSize: 14 },
-            ]}
-          >
-            {tPaceStr}
-          </Text>
-        </View>
-        <View style={[styles.editorialTelCol, { alignItems: 'flex-end' }]}>
-          <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-            {t('common.tss')} · {sessionsRatioStr}
-          </Text>
-          <Text
-            style={[
-              theme.typography.monoStrong,
-              { color: theme.colors.heroText, fontSize: 14 },
-            ]}
-          >
-            {actualTss}
-            <Text style={{ color: theme.colors.heroSubtext, fontSize: 12 }}>
-              /{plannedTssRounded}
-            </Text>
-          </Text>
-        </View>
+        </Text>
+        <Text style={[styles.editorialZoneItem, { color: colors.textSecondary }]}>
+          E {ePaceStr}
+        </Text>
+        <Text style={[styles.editorialZoneItem, { color: colors.textSecondary }]}>
+          T {tPaceStr}
+        </Text>
+        <Text style={[styles.editorialZoneAccent, { color: colors.accent }]}>
+          I {iPaceStr}
+        </Text>
       </View>
     </View>
   );
 
   const renderSkinHero = () => {
-    switch (theme.skinId) {
+    switch (skinId) {
       case 'ekiden':
         return renderEkidenHero();
       case 'volt':
@@ -1093,247 +568,157 @@ export function PhaseTimelineBar({
     }
   };
 
-  const weekPillRadius = theme.surface.buttonRadius;
+  const pillRadius = isZine || isChrono ? 6 : 999;
 
   return (
     <View style={styles.root}>
-      {/* Optional Multi-Plan Switcher (borderless compact pills) */}
-      {plans.length > 1 && (
+      {/* Skin-Specific Hero Card */}
+      {renderSkinHero()}
+
+      {/* Super Compact 1-Line Week Switcher Pill + Collapsible Zones Trigger */}
+      <View style={styles.compactControlRow}>
+        <View
+          style={[
+            styles.weekStepperPill,
+            {
+              backgroundColor: colors.surfaceMuted,
+              borderRadius: pillRadius,
+              borderWidth: isZine ? 1.5 : 0,
+              borderColor: '#0D0D0D',
+            },
+          ]}
+        >
+          <Pressable
+            onPress={() => {
+              if (canGoPrev) {
+                onSelectWeek(weekNumbers[currentWeekIdx - 1]!);
+              }
+            }}
+            disabled={!canGoPrev}
+            hitSlop={6}
+            style={[styles.stepArrowBtn, !canGoPrev && styles.stepArrowDisabled]}
+            accessibilityRole="button"
+            accessibilityLabel={pl(locale, 'Previous week', '上一周')}
+          >
+            <Ionicons name="chevron-back" size={13} color={colors.textPrimary} />
+          </Pressable>
+
+          <Pressable
+            onPress={() => {
+              if (totalWeeks > 1) {
+                setWeekPickerOpen((v) => !v);
+              }
+            }}
+            style={styles.weekCenterBtn}
+            accessibilityRole="button"
+            accessibilityLabel={pl(locale, 'Switch week', '切换训练周')}
+          >
+            <Text
+              style={[
+                styles.weekCenterText,
+                { color: colors.textPrimary, fontFamily: numericFont },
+              ]}
+            >
+              {pl(
+                locale,
+                `W${selectedWeek.weekNumber} / ${totalWeeks} · ${activePhaseLabel}`,
+                `第 ${selectedWeek.weekNumber}/${totalWeeks} 周 · ${activePhaseLabel}`,
+              )}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => {
+              if (canGoNext) {
+                onSelectWeek(weekNumbers[currentWeekIdx + 1]!);
+              }
+            }}
+            disabled={!canGoNext}
+            hitSlop={6}
+            style={[styles.stepArrowBtn, !canGoNext && styles.stepArrowDisabled]}
+            accessibilityRole="button"
+            accessibilityLabel={pl(locale, 'Next week', '下一周')}
+          >
+            <Ionicons name="chevron-forward" size={13} color={colors.textPrimary} />
+          </Pressable>
+        </View>
+
+        <Pressable
+          onPress={onToggleZones}
+          style={({ pressed }) => [
+            styles.zonesTriggerPill,
+            {
+              backgroundColor: zonesExpanded ? colors.accent : colors.surfaceMuted,
+              borderRadius: pillRadius,
+              borderWidth: isZine ? 1.5 : 0,
+              borderColor: '#0D0D0D',
+              opacity: pressed ? 0.8 : 1,
+            },
+          ]}
+          accessibilityRole="button"
+          accessibilityLabel={t('plan.paceZones')}
+        >
+          <Text
+            style={[
+              styles.zonesTriggerText,
+              { color: zonesExpanded ? colors.accentText : colors.textSecondary },
+            ]}
+          >
+            {pl(locale, 'Zones', '配速')}
+          </Text>
+          <Ionicons
+            name={zonesExpanded ? 'chevron-up' : 'chevron-down'}
+            size={11}
+            color={zonesExpanded ? colors.accentText : colors.textSecondary}
+          />
+        </Pressable>
+      </View>
+
+      {/* Optional On-Demand Week Jump Strip (ONLY shown when user taps center week pill) */}
+      {weekPickerOpen && totalWeeks > 1 && (
         <ScrollView
           horizontal
           showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.planSwitcherRow}
+          contentContainerStyle={styles.weekJumpScroll}
         >
-          {plans.map((p) => {
-            const isCurrent = p.id === activePlan.id;
+          {plan.weeks.map((week) => {
+            const active = week.weekNumber === selectedWeekNumber;
+            const phase = phaseById.get(week.phaseId);
+            const pLabel = phase ? getPhaseTypeLabel(phase.type, t) : '';
             return (
               <Pressable
-                key={p.id}
-                onPress={() => onSelectPlan(p.id)}
+                key={week.weekNumber}
+                onPress={() => {
+                  onSelectWeek(week.weekNumber);
+                  setWeekPickerOpen(false);
+                }}
                 style={[
-                  styles.planSwitchChip,
-                  !isCurrent && theme.surface.subtleWellStyle,
+                  styles.weekJumpChip,
                   {
-                    borderRadius: theme.surface.pillRadius,
-                    backgroundColor: isCurrent
-                      ? theme.colors.accent
-                      : theme.colors.surfaceMuted,
+                    borderRadius: pillRadius,
+                    backgroundColor: active ? colors.accent : colors.surfaceMuted,
+                    borderWidth: isZine ? 1.5 : 0,
+                    borderColor: '#0D0D0D',
                   },
                 ]}
               >
                 <Text
-                  numberOfLines={1}
                   style={[
-                    theme.typography.captionStrong,
+                    styles.weekJumpText,
                     {
-                      color: isCurrent
-                        ? theme.colors.accentText
-                        : theme.colors.textSecondary,
-                      maxWidth: 180,
+                      color: active ? colors.accentText : colors.textSecondary,
+                      fontFamily: numericFont,
                     },
                   ]}
                 >
-                  {p.plan.meta.title}
+                  W{week.weekNumber}
+                  {pLabel ? ` · ${pLabel}` : ''}
                 </Text>
               </Pressable>
             );
           })}
         </ScrollView>
       )}
-
-      {/* Skin-Distinct Hero Module */}
-      {renderSkinHero()}
-
-      {/* Compact Phase & Week Switcher (Zero Outer Border Clutter) */}
-      <View style={styles.selectorWrap}>
-        {/* Minimal Phase Strip */}
-        {plan.phases.length > 0 && (
-          <ScrollView
-            horizontal
-            showsHorizontalScrollIndicator={false}
-            contentContainerStyle={styles.phaseRow}
-          >
-            {plan.phases.map((phase) => {
-              const token = theme.colors.phases[phase.type];
-              const isSelected = activePhase?.id === phase.id;
-              return (
-                <Pressable
-                  key={phase.id}
-                  onPress={() => handlePhaseTap(phase)}
-                  style={({ pressed }) => [
-                    styles.phaseChip,
-                    {
-                      borderRadius: theme.surface.pillRadius,
-                      backgroundColor: isSelected
-                        ? theme.skinId === 'zine'
-                          ? '#FFE600'
-                          : theme.colors.surface
-                        : 'transparent',
-                      opacity: pressed ? 0.78 : 1,
-                    },
-                  ]}
-                >
-                  <View
-                    style={[
-                      styles.phaseDot,
-                      {
-                        backgroundColor: token.solid,
-                        opacity: isSelected ? 1 : 0.45,
-                      },
-                    ]}
-                  />
-                  <Text
-                    style={[
-                      isSelected ? theme.typography.captionStrong : theme.typography.caption,
-                      {
-                        color: isSelected
-                          ? theme.colors.textPrimary
-                          : theme.colors.textSecondary,
-                      },
-                    ]}
-                  >
-                    {getPhaseTypeLabel(phase.type, t)}
-                  </Text>
-                  <Text
-                    style={[
-                      theme.typography.micro,
-                      {
-                        color: isSelected
-                          ? theme.colors.textSecondary
-                          : theme.colors.textMuted,
-                      },
-                    ]}
-                  >
-                    {phase.startWeek === phase.endWeek
-                      ? `W${phase.startWeek}`
-                      : `W${phase.startWeek}–${phase.endWeek}`}
-                  </Text>
-                </Pressable>
-              );
-            })}
-          </ScrollView>
-        )}
-
-        {/* Compact Week Pill Selector (W1..W4) */}
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={styles.weekRow}
-        >
-          {plan.weeks.map((week) => {
-            const isSelected = week.weekNumber === selectedWeekNumber;
-            const phase = phaseById.get(week.phaseId);
-            const phaseColor = phase
-              ? theme.colors.phases[phase.type]
-              : theme.colors.phases.base;
-            const range = getWeekDateRange(plan.meta.startDate, week);
-            const isCurrentWeek = todayIso >= range.startIso && todayIso <= range.endIso;
-            const runWorkouts = week.workouts.filter((w) => w.type !== 'rest');
-            const allDone =
-              runWorkouts.length > 0 &&
-              runWorkouts.every(
-                (w) => w.status === 'completed' || Boolean(w.linkedActivityId),
-              );
-
-            return (
-              <Pressable
-                key={week.weekNumber}
-                onPress={() => onSelectWeek(week.weekNumber)}
-                style={({ pressed }) => [
-                  styles.weekPill,
-                  {
-                    borderRadius: weekPillRadius,
-                    backgroundColor: isSelected
-                      ? theme.colors.accent
-                      : theme.colors.surfaceMuted,
-                    opacity: pressed ? 0.82 : 1,
-                  },
-                ]}
-              >
-                <View style={styles.weekPillTop}>
-                  {!isSelected && (
-                    <View
-                      style={[
-                        styles.weekPhaseDot,
-                        { backgroundColor: phaseColor.solid },
-                      ]}
-                    />
-                  )}
-                  <Text
-                    style={[
-                      theme.typography.monoStrong,
-                      {
-                        color: isSelected
-                          ? theme.colors.accentText
-                          : theme.colors.textPrimary,
-                        fontSize: 12,
-                      },
-                    ]}
-                  >
-                    W{week.weekNumber}
-                  </Text>
-                  {allDone ? (
-                    <Ionicons
-                      name="checkmark-circle"
-                      size={11}
-                      color={isSelected ? theme.colors.accentText : theme.colors.emerald}
-                    />
-                  ) : isCurrentWeek ? (
-                    <View
-                      style={[
-                        styles.nowDot,
-                        {
-                          backgroundColor: isSelected
-                            ? theme.colors.accentText
-                            : theme.colors.accent,
-                        },
-                      ]}
-                    />
-                  ) : null}
-                </View>
-
-                <Text
-                  style={[
-                    theme.typography.micro,
-                    {
-                      color: isSelected
-                        ? theme.colors.accentText
-                        : theme.colors.textMuted,
-                      opacity: isSelected ? 0.85 : 1,
-                      fontVariant: ['tabular-nums'],
-                    },
-                  ]}
-                >
-                  {week.targetDistanceMeters
-                    ? formatCompactDistance(week.targetDistanceMeters, unitSystem)
-                    : `${runWorkouts.length}d`}
-                </Text>
-              </Pressable>
-            );
-          })}
-        </ScrollView>
-
-        {/* Quiet Coach Weekly Note (if present) */}
-        {selectedWeek.notes ? (
-          <View style={styles.weekNoteLine}>
-            <Ionicons
-              name="chatbox-ellipses-outline"
-              size={12}
-              color={theme.colors.textMuted}
-              style={{ marginTop: 2 }}
-            />
-            <Text
-              numberOfLines={2}
-              style={[
-                theme.typography.caption,
-                { color: theme.colors.textSecondary, flex: 1 },
-              ]}
-            >
-              {selectedWeek.notes}
-            </Text>
-          </View>
-        ) : null}
-      </View>
     </View>
   );
 }
@@ -1342,39 +727,21 @@ const styles = StyleSheet.create({
   root: {
     gap: 10,
   },
-  planSwitcherRow: {
-    flexDirection: 'row',
-    gap: 6,
+
+  // --- Shared Slim Progress Bar ---
+  slimTrack: {
+    width: '100%',
+    height: 6,
+    borderRadius: 3,
+    overflow: 'hidden',
   },
-  planSwitchChip: {
-    paddingHorizontal: 11,
-    paddingVertical: 6,
-  },
-  volumeNumberRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    gap: 4,
-    flexWrap: 'wrap',
+  slimFill: {
+    height: '100%',
+    borderRadius: 3,
   },
 
-  // --- EKIDEN ---
-  ekidenWrap: {
-    gap: 8,
-  },
-  ekidenTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    paddingHorizontal: 2,
-  },
-  ekidenRaceInline: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-    flexShrink: 0,
-  },
-  ekidenBentoRow: {
+  // --- 1. EKIDEN ---
+  ekidenGrid: {
     flexDirection: 'row',
     gap: 10,
     alignItems: 'stretch',
@@ -1383,115 +750,110 @@ const styles = StyleSheet.create({
     flex: 7,
     padding: 14,
     justifyContent: 'space-between',
-    gap: 12,
   },
-  ekidenPhaseHead: {
-    gap: 3,
-  },
-  ekidenCrimsonBarRow: {
+  ekidenPhaseRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 7,
+    gap: 6,
   },
-  ekidenCrimsonBar: {
-    width: 3.5,
+  ekidenAccentBar: {
+    width: 5,
     height: 14,
-    borderRadius: 2,
+    borderRadius: 3,
   },
-  ekidenVolumeBlock: {
-    gap: 4,
+  ekidenPhaseText: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.6,
+  },
+  ekidenVolumeWrap: {
+    marginTop: 8,
+    marginBottom: 10,
   },
   ekidenBigNum: {
-    fontSize: 34,
-    lineHeight: 38,
-    fontWeight: '800',
-    letterSpacing: -1.2,
+    fontSize: 30,
+    lineHeight: 32,
+    fontWeight: '900',
+    letterSpacing: -0.8,
     fontVariant: ['tabular-nums'],
   },
-  ekidenSubMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 6,
-    flexWrap: 'wrap',
+  ekidenSubNum: {
+    fontSize: 11,
+    marginTop: 4,
+    fontVariant: ['tabular-nums'],
   },
   ekidenRightCol: {
     flex: 5,
     gap: 10,
-    justifyContent: 'space-between',
   },
   ekidenSmallTile: {
     flex: 1,
-    padding: 12,
-    justifyContent: 'space-between',
-    gap: 6,
-  },
-  ekidenTileValGroup: {
-    gap: 2,
-  },
-  ekidenTileBigVal: {
-    fontSize: 22,
-    lineHeight: 26,
-    fontWeight: '800',
-    letterSpacing: -0.6,
-    fontVariant: ['tabular-nums'],
-  },
-  slimTrackWrap: {
-    position: 'relative',
-    height: 10,
+    paddingVertical: 11,
+    paddingHorizontal: 12,
     justifyContent: 'center',
   },
-  slimTrack: {
-    height: 6,
-    borderRadius: 3,
-    overflow: 'hidden',
-    position: 'relative',
+  ekidenSmallLabel: {
+    fontSize: 9,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    textTransform: 'uppercase',
   },
-  slimGhostFill: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
-    borderRadius: 3,
+  ekidenSmallVal: {
+    fontSize: 16,
+    lineHeight: 20,
+    fontWeight: '900',
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
   },
-  slimSolidFill: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
-    borderRadius: 3,
+  ekidenSmallAccent: {
+    fontSize: 12,
+    fontWeight: '700',
   },
-  slimCapTick: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    width: 2,
-    borderRadius: 1,
+  ekidenSmallMuted: {
+    fontSize: 12,
+    fontWeight: '400',
   },
 
-  // --- VOLT ---
+  // --- 2. VOLT ---
   voltCard: {
     padding: 16,
-    gap: 14,
   },
   voltTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 10,
+    gap: 12,
   },
-  voltPhaseBadge: {
-    backgroundColor: 'rgba(204, 255, 0, 0.14)',
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
+  voltTextCol: {
+    flex: 1,
+    minWidth: 0,
   },
-  voltCenterRow: {
-    flexDirection: 'row',
+  voltEyebrow: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.0,
+    textTransform: 'uppercase',
+  },
+  voltTitle: {
+    fontSize: 16,
+    lineHeight: 21,
+    fontWeight: '800',
+    letterSpacing: -0.3,
+    marginTop: 2,
+  },
+  voltSub: {
+    fontSize: 12,
+    marginTop: 4,
+  },
+  voltRingWrap: {
+    width: 66,
+    height: 66,
+    position: 'relative',
     alignItems: 'center',
-    gap: 16,
+    justifyContent: 'center',
+    flexShrink: 0,
   },
-  voltRingCenter: {
+  voltRingLabelWrap: {
     position: 'absolute',
     top: 0,
     left: 0,
@@ -1501,389 +863,392 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   voltRingPct: {
-    fontSize: 21,
-    lineHeight: 24,
-    fontWeight: '900',
-    fontStyle: 'italic',
-    letterSpacing: -0.8,
-    fontVariant: ['tabular-nums'],
-  },
-  voltRightMetrics: {
-    flex: 1,
-    gap: 4,
-  },
-  voltBigNum: {
-    fontSize: 34,
-    lineHeight: 38,
-    fontWeight: '900',
-    fontStyle: 'italic',
-    letterSpacing: -1.3,
-    fontVariant: ['tabular-nums'],
-  },
-  voltTargetNum: {
     fontSize: 14,
-    fontWeight: '700',
+    fontWeight: '900',
     fontStyle: 'italic',
+    color: '#FFFFFF',
     fontVariant: ['tabular-nums'],
   },
-  voltRaceLine: {
+  voltFooterRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    marginTop: 2,
-  },
-  voltDividerRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    justifyContent: 'space-between',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(255, 255, 255, 0.09)',
+    gap: 14,
+    marginTop: 14,
     paddingTop: 12,
-    gap: 8,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(255, 255, 255, 0.06)',
   },
-  voltTelCol: {
-    flex: 1,
-    gap: 2,
+  voltFooterText: {
+    fontSize: 12,
+    fontVariant: ['tabular-nums'],
   },
-  voltTelVal: {
-    fontSize: 16,
-    lineHeight: 20,
+  voltFooterBold: {
     fontWeight: '800',
     fontStyle: 'italic',
+  },
+  voltFooterRight: {
+    marginLeft: 'auto',
+    fontSize: 12,
+    fontWeight: '900',
     fontVariant: ['tabular-nums'],
   },
 
-  // --- CHRONO ---
+  // --- 3. CHRONO ---
   chronoCard: {
+    backgroundColor: '#181A1C',
+    borderRadius: 10,
     padding: 14,
-    gap: 10,
+    borderWidth: 1,
+    borderColor: '#2B2E33',
   },
-  chronoTopBar: {
+  chronoTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
   },
-  chronoLedStatusRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  chronoStatusLed: {
-    width: 7,
-    height: 7,
-    borderRadius: 1.5,
-  },
-  chronoTitleBlock: {
-    gap: 2,
+  chronoMeta: {
+    fontSize: 10,
+    letterSpacing: 0.8,
+    color: 'rgba(242, 244, 239, 0.6)',
+    fontVariant: ['tabular-nums'],
   },
   chronoMainRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',
     justifyContent: 'space-between',
     gap: 10,
+    marginTop: 10,
+  },
+  chronoLeftCol: {
+    flex: 1,
+    minWidth: 0,
   },
   chronoBigNum: {
-    fontSize: 30,
+    fontSize: 32,
     lineHeight: 34,
-    fontWeight: '800',
-    letterSpacing: -1.0,
+    fontWeight: '700',
+    color: '#F2F4EF',
     fontVariant: ['tabular-nums'],
   },
-  chronoRightPct: {
+  chronoUnitSub: {
+    fontSize: 14,
+    fontWeight: '400',
+    color: 'rgba(242, 244, 239, 0.5)',
+  },
+  chronoSubtitle: {
+    fontSize: 11,
+    marginTop: 4,
+    color: 'rgba(242, 244, 239, 0.6)',
+  },
+  chronoTssCol: {
     alignItems: 'flex-end',
-    gap: 1,
+    flexShrink: 0,
   },
-  chronoLedTrough: {
+  chronoTssLabel: {
+    fontSize: 10,
+    color: 'rgba(242, 244, 239, 0.55)',
+  },
+  chronoTssVal: {
+    fontSize: 18,
+    lineHeight: 22,
+    fontWeight: '700',
+    color: '#FF4F00',
+    fontVariant: ['tabular-nums'],
+  },
+  chronoTssTarget: {
+    fontSize: 12,
+    fontWeight: '400',
+    color: 'rgba(242, 244, 239, 0.5)',
+  },
+  chronoLedRow: {
     flexDirection: 'row',
-    gap: 3,
-    backgroundColor: '#0E1012',
-    borderWidth: 1,
-    borderColor: '#262A30',
-    borderRadius: 4,
-    padding: 4,
+    gap: 4,
+    marginTop: 12,
   },
-  chronoLedSegment: {
+  chronoLedSeg: {
     flex: 1,
-    height: 11,
-    borderRadius: 1.5,
-  },
-  chronoFooterRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: '#2C3036',
-    paddingTop: 9,
-    gap: 8,
-    flexWrap: 'wrap',
+    height: 6,
+    borderRadius: 1,
   },
 
-  // --- ZINE ---
+  // --- 4. ZINE ---
   zineCard: {
     padding: 14,
-    gap: 10,
   },
   zineTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
-    flexWrap: 'wrap',
   },
-  zinePhaseStamp: {
+  zineStamp: {
     backgroundColor: '#FFE600',
     borderWidth: 1.5,
     borderColor: '#0D0D0D',
-    borderRadius: 2,
     paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingVertical: 2,
   },
-  zineTitleBlock: {
-    gap: 4,
+  zineStampText: {
+    fontSize: 10,
+    fontWeight: '900',
+    letterSpacing: 0.6,
+    color: '#0D0D0D',
   },
-  zineRaceRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
+  zineRightMeta: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: '#0D0D0D',
+    fontVariant: ['tabular-nums'],
   },
-  zineRule: {
-    height: 1.5,
-    backgroundColor: '#0D0D0D',
-  },
-  zineMetricsRow: {
+  zineMainRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',
     justifyContent: 'space-between',
-    gap: 10,
-    flexWrap: 'wrap',
+    marginTop: 12,
   },
   zineBigNum: {
-    fontSize: 32,
-    lineHeight: 36,
+    fontSize: 36,
+    lineHeight: 38,
     fontWeight: '900',
-    letterSpacing: -1.1,
+    letterSpacing: -1.0,
     fontVariant: ['tabular-nums'],
+  },
+  zineTargetInline: {
+    fontSize: 14,
+    fontWeight: '700',
   },
   zineRightStats: {
     alignItems: 'flex-end',
-    gap: 2,
+    gap: 1,
   },
-  zineBarWrap: {
-    gap: 5,
+  zineStatLine: {
+    fontSize: 12,
+    fontWeight: '900',
+    color: '#0D0D0D',
+    fontVariant: ['tabular-nums'],
   },
   zineBarTrack: {
-    height: 14,
-    backgroundColor: '#FAF7F0',
-    borderWidth: 2,
+    width: '100%',
+    height: 10,
+    marginTop: 12,
+    borderWidth: 1.5,
     borderColor: '#0D0D0D',
-    borderRadius: 2,
+    backgroundColor: '#EFECE2',
     overflow: 'hidden',
-    position: 'relative',
   },
   zineBarFill: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
+    height: '100%',
     backgroundColor: '#FF3B1D',
-    borderRightColor: '#0D0D0D',
-  },
-  zineCapMark: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    width: 2,
-    backgroundColor: '#0D0D0D',
-  },
-  zineBarFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-    flexWrap: 'wrap',
   },
 
-  // --- HERITAGE ---
+  // --- 5. HERITAGE ---
   heritageCard: {
+    backgroundColor: '#123B2A',
+    borderRadius: 12,
     padding: 16,
-    gap: 12,
   },
   heritageTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
-    flexWrap: 'wrap',
   },
-  heritageBibGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
+  heritageMetaText: {
+    fontSize: 10,
+    letterSpacing: 1.6,
+    color: 'rgba(247, 243, 234, 0.75)',
   },
-  heritageBibTag: {
-    backgroundColor: 'rgba(247, 243, 234, 0.12)',
-    borderRadius: 4,
-    paddingHorizontal: 7,
-    paddingVertical: 3,
+  heritageBibText: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.5,
+    color: '#E3BD6B',
   },
-  heritageTitleBlock: {
-    gap: 4,
+  heritageTitle: {
+    fontSize: 18,
+    lineHeight: 23,
+    fontWeight: '700',
+    color: '#F7F3EA',
+    marginTop: 6,
   },
-  heritageRaceRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  heritageVolumeSection: {
-    gap: 6,
-  },
-  heritageVolumeRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  heritageBigNum: {
-    fontSize: 29,
-    lineHeight: 33,
-    fontWeight: '800',
-    letterSpacing: -0.9,
-    fontVariant: ['tabular-nums'],
-  },
-  heritageTrack: {
-    height: 6,
-    borderRadius: 3,
-    backgroundColor: 'rgba(247, 243, 234, 0.16)',
-    overflow: 'hidden',
-    position: 'relative',
-  },
-  heritageFooterRow: {
+  heritageMetricsRow: {
     flexDirection: 'row',
     alignItems: 'flex-end',
     justifyContent: 'space-between',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: 'rgba(247, 243, 234, 0.18)',
-    paddingTop: 11,
-    gap: 8,
+    marginTop: 12,
+    paddingTop: 12,
+    borderTopWidth: 1,
+    borderTopColor: 'rgba(247, 243, 234, 0.16)',
   },
-  heritageTelCol: {
-    flex: 1,
-    gap: 2,
+  heritageLabel: {
+    fontSize: 10,
+    letterSpacing: 1.0,
+    color: 'rgba(247, 243, 234, 0.65)',
+  },
+  heritageBigNum: {
+    fontSize: 30,
+    lineHeight: 32,
+    fontWeight: '700',
+    color: '#F7F3EA',
+    marginTop: 4,
+    fontVariant: ['tabular-nums'],
+  },
+  heritageTargetSub: {
+    fontSize: 12,
+    fontWeight: '400',
+    color: 'rgba(247, 243, 234, 0.6)',
+  },
+  heritageRightCol: {
+    alignItems: 'flex-end',
+  },
+  heritageGoldVal: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: '#E3BD6B',
+    marginTop: 4,
+    fontVariant: ['tabular-nums'],
+  },
+  heritageBarTrack: {
+    width: '100%',
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: 'rgba(255, 255, 255, 0.15)',
+    marginTop: 12,
+    overflow: 'hidden',
+  },
+  heritageBarFill: {
+    height: '100%',
+    borderRadius: 2,
+    backgroundColor: '#E3BD6B',
   },
 
-  // --- EDITORIAL FALLBACK (Swiss / Aero / Alpine / Nordic / Titanium) ---
+  // --- 6. EDITORIAL (Swiss / Aero / Alpine / Nordic / Titanium) ---
   editorialCard: {
     padding: 16,
-    gap: 12,
   },
   editorialTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
-    flexWrap: 'wrap',
   },
-  editorialPhaseBadge: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 9,
-    paddingVertical: 4,
+  editorialPhase: {
+    fontSize: 11,
+    fontWeight: '600',
+    letterSpacing: 0.6,
   },
-  editorialPhaseDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
+  editorialCountdown: {
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
   },
-  editorialTitleBlock: {
-    gap: 4,
-  },
-  editorialRaceRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-  },
-  editorialVolumeSection: {
-    gap: 6,
-  },
-  editorialVolumeRow: {
+  editorialMainRow: {
     flexDirection: 'row',
     alignItems: 'baseline',
     justifyContent: 'space-between',
-    gap: 8,
+    marginTop: 8,
+  },
+  editorialVolRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    gap: 6,
   },
   editorialBigNum: {
-    fontSize: 30,
-    lineHeight: 34,
+    fontSize: 34,
+    lineHeight: 36,
     fontWeight: '800',
-    letterSpacing: -1.0,
+    letterSpacing: -0.8,
     fontVariant: ['tabular-nums'],
   },
-  editorialFooterRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-end',
-    justifyContent: 'space-between',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    paddingTop: 11,
-    gap: 8,
+  editorialTarget: {
+    fontSize: 14,
+    fontWeight: '500',
+    fontVariant: ['tabular-nums'],
   },
-  editorialTelCol: {
-    flex: 1,
-    gap: 2,
+  editorialTss: {
+    fontSize: 12,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  editorialTssBold: {
+    fontSize: 14,
+    fontWeight: '700',
+  },
+  editorialZonesStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  editorialZoneItem: {
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  editorialZoneStrong: {
+    fontWeight: '700',
+  },
+  editorialZoneAccent: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
 
-  // --- COMPACT PHASE & WEEK SWITCHER ---
-  selectorWrap: {
-    gap: 7,
-  },
-  phaseRow: {
+  // --- Compact 1-Line Week Switcher + Zones Pill ---
+  compactControlRow: {
     flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  weekStepperPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 4,
+    paddingVertical: 3,
+  },
+  stepArrowBtn: {
+    paddingHorizontal: 5,
+    paddingVertical: 2,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  stepArrowDisabled: {
+    opacity: 0.3,
+  },
+  weekCenterBtn: {
+    paddingHorizontal: 6,
+    paddingVertical: 1,
+  },
+  weekCenterText: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  zonesTriggerPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 4,
-    alignItems: 'center',
-  },
-  phaseChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 9,
-    paddingVertical: 5,
-  },
-  phaseDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-  },
-  weekRow: {
-    flexDirection: 'row',
-    gap: 6,
-  },
-  weekPill: {
-    minWidth: 62,
     paddingHorizontal: 10,
-    paddingVertical: 6,
-    alignItems: 'center',
-    gap: 1,
+    paddingVertical: 4,
   },
-  weekPillTop: {
+  zonesTriggerText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  weekJumpScroll: {
     flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  weekPhaseDot: {
-    width: 5,
-    height: 5,
-    borderRadius: 2.5,
-  },
-  nowDot: {
-    width: 5,
-    height: 5,
-    borderRadius: 2.5,
-  },
-  weekNoteLine: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
     gap: 6,
-    paddingHorizontal: 2,
+    paddingVertical: 2,
+  },
+  weekJumpChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+  },
+  weekJumpText: {
+    fontSize: 11,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
 });

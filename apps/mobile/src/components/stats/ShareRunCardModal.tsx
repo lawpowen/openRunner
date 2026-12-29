@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -33,6 +33,7 @@ import {
 export interface ShareRunCardModalProps {
   visible: boolean;
   activity: ActivityRecord | null;
+  initialVariant?: 'dark_card' | 'transparent_sticker';
   onClose: () => void;
 }
 
@@ -146,7 +147,7 @@ function buildStandaloneSvg(params: {
     .join('\n');
 }
 
-function CheckerboardBackdrop({ width, height }: { width: number; height: number }) {
+export function CheckerboardBackdrop({ width, height }: { width: number; height: number }): React.ReactElement {
   const cell = 14;
   const cols = Math.ceil(width / cell);
   const rows = Math.ceil(height / cell);
@@ -184,14 +185,21 @@ function CheckerboardBackdrop({ width, height }: { width: number; height: number
 export function ShareRunCardModal({
   visible,
   activity,
+  initialVariant = 'dark_card',
   onClose,
 }: ShareRunCardModalProps): React.ReactElement | null {
   const { prs, shoes, unitSystem, locale, theme, t } = useApp();
   const { colors, surface, typography } = theme;
 
-  const [variant, setVariant] = useState<CardVariant>('dark_card');
+  const [variant, setVariant] = useState<CardVariant>(initialVariant);
   const [stickerPalette, setStickerPalette] = useState<StickerPalette>('white_orange');
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (visible) {
+      setVariant(initialVariant);
+    }
+  }, [visible, initialVariant]);
 
   const matchedPr = useMemo(
     () => (activity ? prs.find((p) => p.activityId === activity.id) : undefined),

@@ -145,8 +145,8 @@ function OpenRunnerShell(): React.ReactElement {
     badge?: number;
     isPrimary?: boolean;
   }> = [
-    { key: 'plan', label: t('tabs.plan'), icon: 'calendar-outline', activeIcon: 'calendar' },
-    { key: 'stats', label: t('tabs.stats'), icon: 'stats-chart-outline', activeIcon: 'stats-chart' },
+    { key: 'plan', label: t('tabs.plan'), icon: 'reorder-three-outline', activeIcon: 'reorder-three' },
+    { key: 'stats', label: t('tabs.stats'), icon: 'bar-chart-outline', activeIcon: 'bar-chart' },
     { key: 'run', label: t('tabs.run'), icon: 'play', activeIcon: 'play', isPrimary: true },
     {
       key: 'ai',
@@ -155,14 +155,20 @@ function OpenRunnerShell(): React.ReactElement {
       activeIcon: 'sparkles',
       badge: pendingProposals.length,
     },
-    { key: 'settings', label: t('tabs.settings'), icon: 'options-outline', activeIcon: 'options' },
+    { key: 'settings', label: t('tabs.settings'), icon: 'ellipse-outline', activeIcon: 'settings-outline' },
   ];
 
-  const isDarkStatusBar =
-    theme.mode === 'dark' || (activeTab === 'run' && surface.hudIsDark);
-  const activeSkinMeta = THEME_SKINS.find((s) => s.id === skinId) ?? THEME_SKINS[0]!;
+  const isRunHudDark = activeTab === 'run' && surface.hudIsDark;
+  const isDarkStatusBar = theme.mode === 'dark' || isRunHudDark;
+  const activeSkinMeta = THEME_SKINS.find((s) => s.id === skinId) ?? THEME_SKINS[9]!;
   const isFloatingDock = surface.dockVariant === 'floating';
   const isZine = skinId === 'zine';
+  const isChrono = skinId === 'chrono';
+
+  const topBarBg = activeTab === 'run' ? colors.hudBg : colors.bg;
+  const topBarText = activeTab === 'run' ? colors.hudTextPrimary : colors.textPrimary;
+  const topBarSub = activeTab === 'run' ? colors.hudTextSecondary : colors.textMuted;
+  const topBarChipBg = activeTab === 'run' ? colors.hudSurface : colors.surfaceMuted;
 
   return (
     <View
@@ -183,7 +189,7 @@ function OpenRunnerShell(): React.ReactElement {
         style={[
           styles.appContainer,
           {
-            backgroundColor: activeTab === 'run' ? colors.hudBg : colors.bg,
+            backgroundColor: topBarBg,
             borderColor: colors.border,
           },
           Platform.OS === 'web' ? styles.webMobileShell : null,
@@ -191,28 +197,16 @@ function OpenRunnerShell(): React.ReactElement {
       >
         <StatusBar style={isDarkStatusBar ? 'light' : 'dark'} />
 
-        {/* Subtle 1-Tap Visual Skin Switcher Strip (collapsible) */}
-        <View
-          style={[
-            styles.skinBarHost,
-            {
-              backgroundColor: activeTab === 'run' ? colors.hudBg : colors.bg,
-              borderBottomColor: activeTab === 'run' ? colors.hudBorder : colors.border,
-              borderBottomWidth: skinDrawerOpen ? StyleSheet.hairlineWidth : 0,
-            },
-          ]}
-        >
+        {/* Ultra-slim Top Utility Strip (1-tap skin drawer) */}
+        <View style={[styles.skinBarHost, { backgroundColor: topBarBg }]}>
           <View style={styles.skinBarHeader}>
             <Text
               style={[
                 styles.brandMark,
-                {
-                  color: activeTab === 'run' ? colors.hudTextSecondary : colors.textMuted,
-                  fontFamily: surface.numericFontFamily,
-                },
+                { color: topBarSub, fontFamily: surface.numericFontFamily },
               ]}
             >
-              OPENRUNNER · {activeSkinMeta.code}
+              openRunner
             </Text>
             <Pressable
               onPress={() => setSkinDrawerOpen((v) => !v)}
@@ -221,38 +215,25 @@ function OpenRunnerShell(): React.ReactElement {
               style={({ pressed }) => [
                 styles.skinTrigger,
                 {
-                  backgroundColor:
-                    activeTab === 'run' ? colors.hudSurface : colors.surfaceMuted,
-                  borderRadius: surface.pillRadius,
+                  backgroundColor: topBarChipBg,
+                  borderRadius: isZine || isChrono ? 6 : 999,
                   borderWidth: isZine ? 1.5 : 0,
                   borderColor: colors.border,
-                  opacity: pressed ? 0.8 : 1,
+                  opacity: pressed ? 0.78 : 1,
                 },
               ]}
             >
               <View style={styles.swatchRow}>
-                {activeSkinMeta.swatches.slice(0, 3).map((hex, i) => (
-                  <View
-                    key={`${hex}-${i}`}
-                    style={[styles.miniSwatch, { backgroundColor: hex }]}
-                  />
-                ))}
-                <View
-                  style={[styles.miniSwatch, { backgroundColor: activeSkinMeta.swatches[3] }]}
-                />
+                <View style={[styles.miniSwatch, { backgroundColor: activeSkinMeta.swatches[0] }]} />
+                <View style={[styles.miniSwatch, { backgroundColor: activeSkinMeta.swatches[3] }]} />
               </View>
-              <Text
-                style={[
-                  styles.skinTriggerLabel,
-                  { color: activeTab === 'run' ? colors.hudTextPrimary : colors.textPrimary },
-                ]}
-              >
-                {locale === 'zh-CN' ? activeSkinMeta.shortZh : activeSkinMeta.shortEn}
+              <Text style={[styles.skinTriggerLabel, { color: topBarText }]}>
+                {activeSkinMeta.code} {locale === 'zh-CN' ? activeSkinMeta.shortZh : activeSkinMeta.shortEn}
               </Text>
               <Ionicons
-                name={skinDrawerOpen ? 'chevron-up' : 'color-palette-outline'}
-                size={13}
-                color={activeTab === 'run' ? colors.hudTextSecondary : colors.textSecondary}
+                name={skinDrawerOpen ? 'chevron-up' : 'chevron-down'}
+                size={11}
+                color={topBarSub}
               />
             </Pressable>
           </View>
@@ -280,10 +261,10 @@ function OpenRunnerShell(): React.ReactElement {
                           : activeTab === 'run'
                             ? colors.hudSurface
                             : colors.surface,
-                        borderRadius: surface.pillRadius,
+                        borderRadius: isZine || isChrono ? 6 : 999,
                         borderWidth: isZine ? 1.5 : StyleSheet.hairlineWidth,
                         borderColor: selected ? colors.accent : colors.border,
-                        opacity: pressed ? 0.82 : 1,
+                        opacity: pressed ? 0.8 : 1,
                       },
                     ]}
                   >
@@ -342,18 +323,18 @@ function OpenRunnerShell(): React.ReactElement {
           {activeTab === 'settings' && <SettingsScreen />}
         </View>
 
-        {/* Skin-Adaptive Bottom Navigation Dock */}
+        {/* Exact Preview-Matched Bottom Navigation Dock */}
         <SafeAreaView
           edges={['bottom']}
           style={[
             isFloatingDock
-              ? [styles.floatingDockOuter, { backgroundColor: colors.bg }]
+              ? [styles.floatingDockOuter, { backgroundColor: activeTab === 'run' ? colors.hudBg : colors.bg }]
               : [
                   styles.barDockOuter,
                   {
                     backgroundColor: colors.tabBarBg,
                     borderTopColor: colors.tabBarBorder,
-                    borderTopWidth: isZine ? 2 : StyleSheet.hairlineWidth,
+                    borderTopWidth: isZine ? 2 : 1,
                   },
                 ],
           ]}
@@ -401,16 +382,13 @@ function OpenRunnerShell(): React.ReactElement {
                         styles.primaryTabPill,
                         {
                           backgroundColor: pillBg,
-                          borderRadius: surface.pillRadius,
+                          borderRadius: isZine || isChrono ? 6 : 999,
                           borderWidth: isZine ? 1.5 : 0,
                           borderColor: '#0D0D0D',
                         },
                       ]}
                     >
                       <MaterialCommunityIcons name="run-fast" size={18} color={pillFg} />
-                      <Text numberOfLines={1} style={[styles.primaryTabLabel, { color: pillFg }]}>
-                        {tab.label}
-                      </Text>
                     </View>
                   </Pressable>
                 );
@@ -431,7 +409,7 @@ function OpenRunnerShell(): React.ReactElement {
                   <View style={styles.iconContainer}>
                     <Ionicons
                       name={isActive ? tab.activeIcon : tab.icon}
-                      size={20}
+                      size={18}
                       color={tint}
                     />
                     {tab.badge && tab.badge > 0 ? (
@@ -448,7 +426,7 @@ function OpenRunnerShell(): React.ReactElement {
                       styles.tabLabel,
                       {
                         color: tint,
-                        fontWeight: isActive ? '700' : '500',
+                        fontWeight: isActive ? '700' : '600',
                       },
                     ]}
                   >
@@ -489,14 +467,14 @@ const styles = StyleSheet.create({
     width: '100%',
   },
   webMobileShell: {
-    maxWidth: 460,
+    maxWidth: 420,
     borderLeftWidth: StyleSheet.hairlineWidth,
     borderRightWidth: StyleSheet.hairlineWidth,
   },
   skinBarHost: {
     paddingHorizontal: SPACING.lg,
     paddingTop: 6,
-    paddingBottom: 6,
+    paddingBottom: 2,
   },
   skinBarHeader: {
     flexDirection: 'row',
@@ -505,15 +483,15 @@ const styles = StyleSheet.create({
   },
   brandMark: {
     fontSize: 10,
-    fontWeight: '800',
-    letterSpacing: 1.4,
+    fontWeight: '700',
+    letterSpacing: 0.6,
   },
   skinTrigger: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 4,
+    gap: 5,
+    paddingHorizontal: 8,
+    paddingVertical: 3,
   },
   swatchRow: {
     flexDirection: 'row',
@@ -521,27 +499,27 @@ const styles = StyleSheet.create({
     gap: 2,
   },
   miniSwatch: {
-    width: 8,
-    height: 8,
+    width: 7,
+    height: 7,
     borderRadius: 4,
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: 'rgba(128,128,128,0.4)',
   },
   skinTriggerLabel: {
-    fontSize: 11,
+    fontSize: 10,
     fontWeight: '700',
   },
   skinPillScroll: {
-    paddingTop: 8,
-    paddingBottom: 2,
+    paddingTop: 6,
+    paddingBottom: 4,
     gap: 6,
   },
   skinChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    gap: 5,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
   },
   skinChipText: {
     fontSize: 11,
@@ -552,22 +530,21 @@ const styles = StyleSheet.create({
   },
   barDockOuter: {},
   floatingDockOuter: {
-    paddingHorizontal: SPACING.md,
-    paddingBottom: SPACING.sm,
+    paddingHorizontal: 12,
+    paddingBottom: 10,
     paddingTop: 4,
   },
   floatingDockInner: {
-    borderRadius: 22,
-    borderWidth: StyleSheet.hairlineWidth,
+    borderRadius: 16,
+    borderWidth: 1,
   },
   tabBar: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-around',
-    paddingHorizontal: SPACING.xs,
-    paddingTop: 6,
-    paddingBottom: 6,
-    minHeight: 56,
+    paddingHorizontal: 4,
+    paddingVertical: 6,
+    minHeight: 50,
   },
   tabItem: {
     flex: 1,
@@ -580,16 +557,16 @@ const styles = StyleSheet.create({
     position: 'relative',
     alignItems: 'center',
     justifyContent: 'center',
-    width: 26,
-    height: 22,
+    width: 24,
+    height: 20,
   },
   badgeDot: {
     position: 'absolute',
     top: -3,
-    right: -7,
-    minWidth: 15,
-    height: 15,
-    borderRadius: 8,
+    right: -6,
+    minWidth: 14,
+    height: 14,
+    borderRadius: 7,
     alignItems: 'center',
     justifyContent: 'center',
     paddingHorizontal: 3,
@@ -603,22 +580,14 @@ const styles = StyleSheet.create({
     letterSpacing: 0.1,
   },
   primaryTabSlot: {
-    flex: 1.15,
+    flex: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 4,
   },
   primaryTabPill: {
-    flexDirection: 'row',
+    width: 44,
+    height: 32,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 5,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-  },
-  primaryTabLabel: {
-    fontSize: 12,
-    fontWeight: '800',
-    letterSpacing: 0.2,
   },
 });

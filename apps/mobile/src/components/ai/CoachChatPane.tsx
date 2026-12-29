@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
@@ -21,6 +21,7 @@ import {
   parseAndRepairPatchJson,
   parseAndRepairPlanJson,
   previewPlanPatch,
+  type AiProposal,
   type MacroOutline,
   type OpenRunnerPatchV1,
   type OpenRunnerPlanV1,
@@ -29,7 +30,6 @@ import {
 } from '@openrunner/core';
 import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
 import {
-  isProviderMockFallback,
   sendChatCompletion,
   type AiChatMessage,
 } from '../../services/aiClient';
@@ -57,7 +57,6 @@ interface ChatItem {
   latencyMs?: number;
   isMock?: boolean;
   errorText?: string;
-  // Interactive structured cards
   macroOutline?: MacroOutline;
   macroStatus?: 'pending' | 'expanding' | 'expanded' | 'rejected';
   generatedPlan?: OpenRunnerPlanV1;
@@ -82,13 +81,13 @@ function getNextMondayIso(): string {
 }
 
 function isPlanGenerationIntent(text: string): boolean {
-  return /2-stage|two-stage|generate.*plan|build.*plan|hm build|half marathon build|5k build|10k build|marathon plan|macro|生成.*计划|制定.*计划|两阶段|半马.*计划/i.test(
+  return /2-stage|two-stage|generate.*plan|build.*plan|12-wk|hm plan|hm build|half marathon|5k build|10k build|marathon plan|macro|生成.*计划|制定.*计划|两阶段|半马.*计划/i.test(
     text,
   );
 }
 
 function isPatchIntent(text: string): boolean {
-  return /fatigu|tsb|cut|reduce|scale|swap|plan b|reschedule|skip|cold|sick|tired|sore|injured|deload|taper|调整|减量|B\s*方案|备选|感冒|疲劳|跳过|改期/i.test(
+  return /fatigu|cut|reduce|scale|swap|plan b|reschedule|skip|cold|sick|tired|sore|injured|deload|taper|-30%|-20%|-10%|调整|减量|降量|B\s*方案|备选|感冒|疲劳|跳过|改期/i.test(
     text,
   );
 }
@@ -119,30 +118,52 @@ function tryCombineStage2Output(rawContent: string, outline: MacroOutline): stri
   return rawContent;
 }
 
+function getProposalOriginTitle(
+  origin: AiProposal['origin'],
+  isZh: boolean,
+): string {
+  switch (origin) {
+    case 'android_appfunction':
+      return 'Android Gemini AppFunction';
+    case 'ios_app_intent':
+      return 'iOS App Intent';
+    case 'manual_import':
+      return isZh ? '外部 JSON 提案' : 'External JSON Proposal';
+    default:
+      return isZh ? 'AI 教练建议' : 'AI Coach Proposal';
+  }
+}
+
 export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.ReactElement {
   const {
     profile,
     prs,
     activities,
     dailyFitness,
+    plans,
     activePlan,
     activeAiProvider,
+    pendingProposals,
     savePlan,
+    resolveProposal,
     theme,
     unitSystem,
     locale,
     t,
   } = useApp();
-  const { colors, surface, spacing, typography, skinId } = theme;
+  const { colors, surface, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
-  const amberSoftFg = isZine ? colors.textPrimary : colors.amber;
+  const isChrono = skinId === 'chrono';
+  const blockRadius = isZine || isChrono ? 6 : 12;
+  const chipRadius = isZine || isChrono ? 6 : 999;
+  const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
 
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
   const [inputText, setInputText] = useState('');
   const [isSending, setIsSending] = useState(false);
   const [applyingId, setApplyingId] = useState<string | null>(null);
-  const [isMockMode, setIsMockMode] = useState(true);
+  const [messages, setMessages] = useState<ChatItem[]>([]);
 
   const athleteContext = useMemo(
     () =>
@@ -160,52 +181,50 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
     [activePlan],
   );
 
-  useEffect(() => {
-    let mounted = true;
-    void isProviderMockFallback(activeAiProvider).then((fallback) => {
-      if (mounted) setIsMockMode(fallback);
-    });
-    return () => {
-      mounted = false;
+  // Featured top pending patch proposal (mirrors the HTML showcase cleanly!)
+  const featuredProposalPreview = useMemo(() => {
+    const firstPatch = pendingProposals.find((p) => p.proposalType === 'plan_patch');
+    if (!firstPatch) return null;
+    const parsedPatch = parseAndRepairPatchJson(firstPatch.payloadJson);
+    const targetPlan =
+      (firstPatch.targetPlanId
+        ? plans.find((p) => p.id === firstPatch.targetPlanId)
+        : undefined) ?? activePlan;
+    if (!parsedPatch.ok || !targetPlan) return null;
+    const preview = previewPlanPatch(targetPlan.plan, parsedPatch.data);
+    return {
+      proposal: firstPatch,
+      patch: parsedPatch.data,
+      targetPlan,
+      preview,
     };
-  }, [activeAiProvider]);
-
-  const [messages, setMessages] = useState<ChatItem[]>(() => [
-    {
-      id: 'welcome-msg',
-      role: 'assistant',
-      createdAt: new Date().toISOString(),
-      text: isZh
-        ? '你好！我已自动同步你的跑力锚点（VDOT）、PR 成绩、近期 CTL/ATL/TSB 负荷和当前训练计划。点击下方快捷指令即可体验「两阶段生计划」或「可视化 Diff 调整」。'
-        : 'Ready to coach! I automatically inject your live VDOT pace zones, PR wall, CTL/ATL/TSB form, and active schedule. Try a quick prompt below to test 2-Stage Plan Generation or visual Diff Patches.',
-    },
-  ]);
+  }, [pendingProposals, plans, activePlan]);
 
   const quickPrompts = useMemo(
     () => [
       {
-        id: 'qp-hm-2stage',
-        icon: 'layers-outline' as const,
-        label: isZh
-          ? '生成 4 周半马强化计划（两阶段）'
-          : 'Generate 4-Week HM Build (2-Stage)',
+        id: 'qp-hm-plan',
+        label: isZh ? '生成 12 周半马周期计划' : 'Build 12-wk HM Plan',
+        prompt: isZh
+          ? '为我生成 12 周半程马拉松周期计划（两阶段）'
+          : 'Build a 12-week Half Marathon periodized plan (2-stage)',
         mode: 'stage1' as const,
       },
       {
-        id: 'qp-fatigue-cut',
-        icon: 'battery-half-outline' as const,
-        label: isZh
-          ? '感觉疲劳（TSB 偏低）— 本周跑量减 25%'
-          : 'Feeling fatigued (TSB low) — cut this week 25%',
+        id: 'qp-sick-week',
+        label: isZh ? '感冒降量 30%' : 'Sick week -30%',
+        prompt: isZh
+          ? '这周有点感冒疲劳，建议将本周跑量降低 30% 并切备选 Plan B'
+          : 'Sick week — reduce this week volume by 30% and swap key session to Plan B',
         mode: 'patch' as const,
       },
       {
-        id: 'qp-swap-planb',
-        icon: 'swap-horizontal-outline' as const,
-        label: isZh
-          ? '将周四强度课切换为备选 Plan B'
-          : 'Swap Thursday intervals to Plan B',
-        mode: 'patch' as const,
+        id: 'qp-analyze-tsb',
+        label: isZh ? '分析近两周 TSB' : 'Analyze TSB',
+        prompt: isZh
+          ? '分析我近两周的 CTL / ATL / TSB 状态，给出本周训练强度建议'
+          : 'Analyze my recent 2-week CTL / ATL / TSB form and recommend intensity for this week',
+        mode: 'auto' as const,
       },
     ],
     [isZh],
@@ -215,6 +234,37 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
     setTimeout(() => {
       scrollRef.current?.scrollToEnd({ animated: true });
     }, 80);
+  };
+
+  const handleApproveFeaturedProposal = async (): Promise<void> => {
+    if (!featuredProposalPreview) return;
+    const { proposal, targetPlan, preview } = featuredProposalPreview;
+    setApplyingId(proposal.id);
+    try {
+      await savePlan(
+        {
+          ...targetPlan,
+          plan: preview.updatedPlan,
+          rawSourceJson: JSON.stringify(preview.updatedPlan, null, 2),
+          updatedAt: new Date().toISOString(),
+        },
+        { setActive: true },
+      );
+      await resolveProposal(proposal.id, 'applied');
+      onPlanApplied?.();
+    } finally {
+      setApplyingId(null);
+    }
+  };
+
+  const handleRejectFeaturedProposal = async (): Promise<void> => {
+    if (!featuredProposalPreview) return;
+    setApplyingId(featuredProposalPreview.proposal.id);
+    try {
+      await resolveProposal(featuredProposalPreview.proposal.id, 'rejected');
+    } finally {
+      setApplyingId(null);
+    }
   };
 
   const handleSend = async (
@@ -253,6 +303,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         const is5k = /5k|5公里/i.test(raw);
         const is10k = /10k|10公里/i.test(raw);
         const isFm = /full marathon|marathon(?!.*half)|全马/i.test(raw);
+        const weeksCount = /12/.test(raw) ? 12 : 4;
         const goalInput = {
           goalRaceName: is5k
             ? 'Target 5K Race'
@@ -264,8 +315,8 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           goalDistanceMeters: is5k ? 5000 : is10k ? 10000 : isFm ? 42195 : 21097.5,
           goalDistanceLabel: is5k ? '5K' : is10k ? '10K' : isFm ? 'Marathon' : 'Half Marathon',
           startDate,
-          goalDate: addDaysIso(startDate, 27),
-          totalWeeks: 4,
+          goalDate: addDaysIso(startDate, weeksCount * 7 - 1),
+          totalWeeks: weeksCount,
           daysPerWeek: 4,
           longRunDay: 'Saturday',
           notes: raw,
@@ -301,7 +352,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         ].join(' ');
 
         const recentHistory: AiChatMessage[] = messages
-          .filter((m) => m.id !== 'welcome-msg' && m.text.trim().length > 0)
+          .filter((m) => m.text.trim().length > 0)
           .slice(-6)
           .map((m) => ({ role: m.role, content: m.text }));
 
@@ -336,22 +387,14 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         if (macroRes.ok) {
           assistantItem.macroOutline = macroRes.data;
           assistantItem.macroStatus = 'pending';
-          assistantItem.text =
-            stripJsonFencesForDisplay(completion.content) ||
-            (isZh
-              ? '阶段 1 宏观周期蓝图已生成。确认每周跑量与阶段分布后，点击下方按钮展开每日课表。'
-              : 'Stage 1 macro periodization blueprint is ready. Review the phases and weekly mileage targets below, then approve to expand individual workouts.');
+          assistantItem.text = stripJsonFencesForDisplay(completion.content);
         } else {
           const fullRes = parseAndRepairPlanJson(candidateJson);
           if (fullRes.ok) {
             assistantItem.generatedPlan = fullRes.data;
             assistantItem.generatedPlanWarnings = fullRes.warnings;
             assistantItem.planStatus = 'pending';
-            assistantItem.text =
-              stripJsonFencesForDisplay(completion.content) ||
-              (isZh
-                ? '已直接生成完整结构化训练计划，通过 Schema 校验：'
-                : 'Generated a schema-validated training plan ready to apply:');
+            assistantItem.text = stripJsonFencesForDisplay(completion.content);
           }
         }
       } else if (candidateJson) {
@@ -366,22 +409,14 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
             targetPlanId: activePlan.id,
           };
           assistantItem.patchStatus = 'pending';
-          assistantItem.text =
-            stripJsonFencesForDisplay(completion.content) ||
-            (isZh
-              ? '已生成课表微调补丁，请核对下方变更对比（Diff）后确认应用：'
-              : 'Prepared a surgical plan adjustment patch. Review the before/after diff below before applying:');
+          assistantItem.text = stripJsonFencesForDisplay(completion.content);
         } else {
           const planRes = parseAndRepairPlanJson(candidateJson);
           if (planRes.ok) {
             assistantItem.generatedPlan = planRes.data;
             assistantItem.generatedPlanWarnings = planRes.warnings;
             assistantItem.planStatus = 'pending';
-            assistantItem.text =
-              stripJsonFencesForDisplay(completion.content) ||
-              (isZh
-                ? '已生成完整结构化训练计划，通过 Schema 校验：'
-                : 'Generated a complete schema-validated training plan:');
+            assistantItem.text = stripJsonFencesForDisplay(completion.content);
           }
         }
       }
@@ -396,8 +431,8 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           id: `err-${Date.now()}`,
           role: 'assistant',
           text: isZh
-            ? '请求 AI 服务失败，请检查模型地址、网络连接或 API Key。'
-            : 'AI request failed. Check your provider base URL, network connectivity, or API key.',
+            ? '请求 AI 服务失败，请检查模型地址或 API Key。'
+            : 'AI request failed. Check your provider base URL or API key.',
           errorText: msg,
           createdAt: new Date().toISOString(),
         },
@@ -461,9 +496,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
             providerLabel: res.providerName,
             latencyMs: res.latencyMs,
             isMock: res.isMock,
-            text: isZh
-              ? `阶段 2 展开完成！所有 ${validated.data.weeks.length} 周课表已通过 OpenRunnerPlanV1 Schema 严格校验。`
-              : `Stage 2 complete! All ${validated.data.weeks.length} weeks passed OpenRunnerPlanV1 schema validation.`,
+            text: '',
             generatedPlan: validated.data,
             generatedPlanWarnings: validated.warnings,
             planStatus: 'pending',
@@ -556,85 +589,85 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       keyboardVerticalOffset={96}
     >
-      {/* Live Athlete Context Strip */}
-      <View
-        style={[
-          styles.contextStrip,
-          {
-            backgroundColor: colors.surfaceMuted,
-            borderBottomColor: colors.border,
-            paddingHorizontal: spacing.lg,
-            paddingVertical: spacing.sm,
-          },
-        ]}
-      >
-        <View style={styles.contextItem}>
-          <Ionicons name="pulse-outline" size={13} color={colors.accent} />
-          <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 11, marginLeft: 4 }]}>
-            VDOT {profile.fitnessVdot.toFixed(1)}
-          </Text>
-        </View>
-        {latestFit ? (
-          <View style={styles.contextItem}>
-            <Text style={[typography.mono, { color: colors.sky, fontSize: 11 }]}>
-              CTL {latestFit.ctl.toFixed(0)}
-            </Text>
-            <Text style={[typography.mono, { color: colors.textMuted, fontSize: 11, marginHorizontal: 4 }]}>
-              ·
-            </Text>
-            <Text
-              style={[
-                typography.monoStrong,
-                {
-                  color: latestFit.tsb >= 0 ? colors.emerald : colors.amber,
-                  fontSize: 11,
-                },
-              ]}
-            >
-              TSB {latestFit.tsb >= 0 ? '+' : ''}
-              {latestFit.tsb.toFixed(1)}
-            </Text>
-          </View>
-        ) : null}
-        <View style={styles.contextItem}>
-          <Ionicons name="checkmark-circle-outline" size={13} color={colors.emerald} />
-          <Text style={[typography.micro, { color: colors.textSecondary, marginLeft: 3 }]}>
-            {isZh ? '已注入档案上下文' : 'Context Synced'}
-          </Text>
-        </View>
-      </View>
-
-      {/* Offline Mock Banner */}
-      {isMockMode ? (
-        <View
-          style={[
-            styles.mockBanner,
-            {
-              backgroundColor: colors.amberSoft,
-              borderBottomColor: colors.border,
-              paddingHorizontal: spacing.lg,
-              paddingVertical: 8,
-            },
-          ]}
-        >
-          <Ionicons name="sparkles-outline" size={14} color={amberSoftFg} />
-          <Text style={[typography.caption, { color: colors.textPrimary, flex: 1, marginLeft: 8 }]}>
-            {t('coach.offlineMockBanner')}
-          </Text>
-        </View>
-      ) : null}
-
-      {/* Chat Message Feed */}
       <ScrollView
         ref={scrollRef}
         style={styles.feed}
-        contentContainerStyle={{
-          padding: spacing.lg,
-          gap: spacing.md,
-          paddingBottom: spacing.xl,
-        }}
+        contentContainerStyle={styles.feedContent}
         keyboardShouldPersistTaps="handled"
+        showsVerticalScrollIndicator={false}
       >
+        {/* Pending Proposal Diff Card (matches HTML showcase hero card when pending) */}
+        {featuredProposalPreview ? (
+          <PlanDiffCard
+            patch={featuredProposalPreview.patch}
+            diffs={featuredProposalPreview.preview.diffs}
+            errors={featuredProposalPreview.preview.errors}
+            title={featuredProposalPreview.proposal.summary}
+            originLabel={getProposalOriginTitle(
+              featuredProposalPreview.proposal.origin,
+              isZh,
+            )}
+            status={featuredProposalPreview.proposal.status}
+            isApplying={applyingId === featuredProposalPreview.proposal.id}
+            onApply={() => {
+              void handleApproveFeaturedProposal();
+            }}
+            onReject={() => {
+              void handleRejectFeaturedProposal();
+            }}
+          />
+        ) : null}
+
+        {/* Clean Quick Prompt Chips Card (exact match to ui_styles_showcase.html) */}
+        <View style={[surface.cardStyle, styles.quickCard]}>
+          <View style={styles.quickCardHeader}>
+            <Text style={[styles.quickCardTitle, { color: colors.textPrimary }]}>
+              {isZh ? '两阶段计划生成 · 快捷指令' : 'Quick AI Coach Prompts'}
+            </Text>
+            <Text
+              style={[
+                styles.contextMini,
+                {
+                  color: colors.textMuted,
+                  fontFamily: surface.numericFontFamily,
+                },
+              ]}
+            >
+              VDOT {profile.fitnessVdot.toFixed(1)}
+              {latestFit
+                ? ` · TSB ${latestFit.tsb >= 0 ? '+' : ''}${latestFit.tsb.toFixed(1)}`
+                : ''}
+            </Text>
+          </View>
+
+          <View style={styles.quickChipsWrap}>
+            {quickPrompts.map((chip) => (
+              <Pressable
+                key={chip.id}
+                disabled={isSending}
+                onPress={() => {
+                  void handleSend(chip.prompt, chip.mode);
+                }}
+                style={({ pressed }) => [
+                  styles.quickChip,
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    borderRadius: chipRadius,
+                    borderWidth: isZine ? 1 : 0,
+                    borderColor: colors.border,
+                    opacity: isSending ? 0.5 : pressed ? 0.72 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.quickChipText, { color: colors.textPrimary }]}>
+                  {chip.label}
+                </Text>
+              </Pressable>
+            ))}
+          </View>
+        </View>
+
+        {/* Uncluttered Conversation Feed */}
         {messages.map((item) => {
           const isUser = item.role === 'user';
           const planStats = item.generatedPlan ? estimatePlanStats(item.generatedPlan) : null;
@@ -642,12 +675,8 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           return (
             <View
               key={item.id}
-              style={[
-                styles.msgContainer,
-                isUser ? styles.msgRight : styles.msgLeft,
-              ]}
+              style={[styles.msgContainer, isUser ? styles.msgRight : styles.msgLeft]}
             >
-              {/* Text Bubble */}
               {item.text ? (
                 <View
                   style={[
@@ -655,20 +684,16 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                     isUser
                       ? {
                           backgroundColor: colors.accent,
-                          borderRadius: surface.cardRadius,
-                          borderWidth: isZine ? 2 : 0,
+                          borderRadius: blockRadius,
+                          borderWidth: isZine ? 1.5 : 0,
                           borderColor: '#0D0D0D',
                         }
                       : surface.cardStyle,
-                    {
-                      paddingHorizontal: spacing.md,
-                      paddingVertical: 11,
-                    },
                   ]}
                 >
                   <Text
                     style={[
-                      typography.body,
+                      styles.bubbleText,
                       { color: isUser ? colors.accentText : colors.textPrimary },
                     ]}
                   >
@@ -676,29 +701,13 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                   </Text>
 
                   {item.errorText ? (
-                    <View
-                      style={[
-                        styles.errorInline,
-                        {
-                          backgroundColor: colors.dangerSoft,
-                          borderRadius: surface.buttonRadius,
-                          marginTop: 8,
-                        },
-                      ]}
-                    >
-                      <Text style={[typography.mono, { color: colors.danger, fontSize: 11 }]}>
-                        {item.errorText}
-                      </Text>
-                    </View>
+                    <Text style={[styles.errorText, { color: colors.danger }]}>
+                      {item.errorText}
+                    </Text>
                   ) : null}
 
                   {!isUser && item.providerLabel ? (
-                    <Text
-                      style={[
-                        typography.micro,
-                        { color: colors.textMuted, marginTop: 6 },
-                      ]}
-                    >
+                    <Text style={[styles.metaTiny, { color: colors.textMuted }]}>
                       {item.providerLabel}
                       {item.latencyMs !== undefined ? ` · ${item.latencyMs}ms` : ''}
                     </Text>
@@ -706,7 +715,6 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                 </View>
               ) : null}
 
-              {/* Stage 1 MacroOutlineCard */}
               {item.macroOutline ? (
                 <View style={styles.cardWrap}>
                   <MacroOutlineCard
@@ -735,119 +743,85 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                 </View>
               ) : null}
 
-              {/* Stage 2 / Full Plan Apply Card */}
               {item.generatedPlan && planStats ? (
-                <View
-                  style={[
-                    styles.cardWrap,
-                    surface.cardStyle,
-                    { padding: spacing.md },
-                  ]}
-                >
-                  <View style={styles.planCardHeader}>
-                    <View
+                <View style={[styles.cardWrap, surface.cardStyle, styles.planCard]}>
+                  <View style={styles.planTopRow}>
+                    <Text style={[styles.planEyebrow, { color: colors.accent }]}>
+                      {isZh ? '阶段 2 · 校验通过' : 'STAGE 2 · VALIDATED PLAN'}
+                    </Text>
+                    <Text
                       style={[
-                        styles.stageBadge,
-                        { backgroundColor: colors.emeraldSoft, borderRadius: surface.pillRadius },
+                        styles.planDate,
+                        {
+                          color: colors.textMuted,
+                          fontFamily: surface.numericFontFamily,
+                        },
                       ]}
                     >
-                      <Ionicons name="shield-checkmark-outline" size={12} color={colors.emerald} />
-                      <Text style={[typography.micro, { color: colors.emerald, marginLeft: 4 }]}>
-                        {isZh ? 'SCHEMA 校验通过 · 阶段 2' : 'VALIDATED PLAN V1 · STAGE 2'}
-                      </Text>
-                    </View>
-                    <Text style={[typography.mono, { color: colors.textMuted, fontSize: 11 }]}>
                       {item.generatedPlan.meta.startDate}
                     </Text>
                   </View>
 
-                  <Text style={[typography.h3, { color: colors.textPrimary, marginTop: 8 }]}>
+                  <Text style={[styles.planTitle, { color: colors.textPrimary }]}>
                     {item.generatedPlan.meta.title}
                   </Text>
-                  {item.generatedPlan.meta.description ? (
-                    <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 3 }]}>
-                      {item.generatedPlan.meta.description}
-                    </Text>
-                  ) : null}
 
-                  {/* Single unified subtleWellStyle metrics strip */}
                   <View
                     style={[
-                      surface.subtleWellStyle,
-                      styles.planMetricsWell,
-                      { marginTop: spacing.sm },
+                      styles.planMetricsBlock,
+                      {
+                        backgroundColor: colors.surfaceMuted,
+                        borderRadius: blockRadius,
+                      },
                     ]}
                   >
-                    <View style={styles.metricCell}>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>
-                        {isZh ? '周数' : 'WEEKS'}
+                    <View style={styles.planMetricRow}>
+                      <Text style={[styles.planMetricLabel, { color: colors.textSecondary }]}>
+                        {isZh ? '周期与课表' : 'Schedule'}
                       </Text>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary, marginTop: 2 }]}>
-                        {planStats.totalWeeks}
+                      <Text
+                        style={[
+                          styles.planMetricVal,
+                          {
+                            color: colors.textPrimary,
+                            fontFamily: surface.numericFontFamily,
+                          },
+                        ]}
+                      >
+                        {planStats.totalWeeks}w · {planStats.totalWorkouts}{' '}
+                        {isZh ? '节' : 'runs'}
                       </Text>
                     </View>
-                    <View style={[styles.metricDivider, { backgroundColor: colors.border }]} />
-                    <View style={styles.metricCell}>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>
-                        {isZh ? '课表' : 'WORKOUTS'}
+                    <View style={styles.planMetricRow}>
+                      <Text style={[styles.planMetricLabel, { color: colors.textSecondary }]}>
+                        {isZh ? '计划总跑量' : 'Total Volume'}
                       </Text>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary, marginTop: 2 }]}>
-                        {planStats.totalWorkouts}
-                      </Text>
-                    </View>
-                    <View style={[styles.metricDivider, { backgroundColor: colors.border }]} />
-                    <View style={styles.metricCell}>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>
-                        {isZh ? '总跑量' : 'VOLUME'}
-                      </Text>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary, marginTop: 2 }]}>
+                      <Text
+                        style={[
+                          styles.planMetricVal,
+                          {
+                            color: colors.accent,
+                            fontFamily: surface.numericFontFamily,
+                          },
+                        ]}
+                      >
                         {formatDistance(planStats.totalDistanceMeters, unitSystem, 0)}
                       </Text>
                     </View>
                   </View>
 
-                  {/* Phase pills */}
-                  <View style={styles.phaseRow}>
-                    {item.generatedPlan.phases.map((p) => {
-                      const tok = colors.phases[p.type];
-                      return (
-                        <View
-                          key={p.id}
-                          style={[
-                            styles.miniPhase,
-                            { backgroundColor: tok.bg, borderRadius: surface.pillRadius },
-                          ]}
-                        >
-                          <Text style={[typography.micro, { color: tok.fg }]}>
-                            {p.name} (W{p.startWeek}–W{p.endWeek})
-                          </Text>
-                        </View>
-                      );
-                    })}
-                  </View>
-
-                  {item.generatedPlanWarnings && item.generatedPlanWarnings.length > 0 ? (
-                    <Text style={[typography.micro, { color: colors.amber, marginTop: 6 }]}>
-                      {isZh
-                        ? `自动修复了 ${item.generatedPlanWarnings.length} 处格式细节`
-                        : `Auto-repaired ${item.generatedPlanWarnings.length} formatting detail(s)`}
-                    </Text>
-                  ) : null}
-
                   {item.planStatus === 'applied' ? (
                     <View
                       style={[
-                        styles.appliedPill,
+                        styles.appliedBar,
                         {
-                          backgroundColor: colors.emeraldSoft,
-                          borderRadius: surface.buttonRadius,
-                          marginTop: spacing.md,
+                          backgroundColor: colors.surfaceMuted,
+                          borderRadius: blockRadius,
                         },
                       ]}
                     >
-                      <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
-                      <Text style={[typography.captionStrong, { color: colors.emerald, marginLeft: 6 }]}>
-                        {isZh ? '已设为当前活跃训练计划' : 'Activated on Training Calendar'}
+                      <Text style={[styles.appliedText, { color: colors.success }]}>
+                        {isZh ? '✓ 已激活至训练日历' : '✓ Activated on Calendar'}
                       </Text>
                     </View>
                   ) : (
@@ -860,33 +834,34 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                         styles.applyPlanBtn,
                         {
                           backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                          borderRadius: surface.buttonRadius,
-                          marginTop: spacing.md,
+                          borderRadius: blockRadius,
+                          borderWidth: isZine ? 1.5 : 0,
+                          borderColor: '#0D0D0D',
                         },
                       ]}
                     >
                       {applyingId === item.id ? (
                         <ActivityIndicator size="small" color={colors.accentText} />
                       ) : (
-                        <Ionicons name="calendar-outline" size={16} color={colors.accentText} />
+                        <Text style={[styles.applyPlanBtnText, { color: colors.accentText }]}>
+                          {t('coach.applyGeneratedPlan')}
+                        </Text>
                       )}
-                      <Text
-                        style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}
-                      >
-                        {t('coach.applyGeneratedPlan')}
-                      </Text>
                     </Pressable>
                   )}
                 </View>
               ) : null}
 
-              {/* Conversational Patch Diff Card */}
               {item.patchData ? (
                 <View style={styles.cardWrap}>
                   <PlanDiffCard
                     patch={item.patchData.patch}
                     diffs={item.patchData.diffs}
                     errors={item.patchData.errors}
+                    originLabel={
+                      item.providerLabel ??
+                      (isZh ? 'AI 教练调整建议' : 'AI Coach Proposal')
+                    }
                     status={item.patchStatus ?? 'pending'}
                     isApplying={applyingId === item.id}
                     onApply={
@@ -915,120 +890,75 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         })}
 
         {isSending ? (
-          <View
-            style={[
-              styles.thinkingBubble,
-              surface.cardStyle,
-            ]}
-          >
+          <View style={[surface.cardStyle, styles.thinkingRow]}>
             <ActivityIndicator size="small" color={colors.accent} />
-            <Text style={[typography.caption, { color: colors.textSecondary, marginLeft: 8 }]}>
-              {isZh ? 'AI 教练正在分析你的跑力与负荷...' : 'Coach is analyzing your VDOT & TSB...'}
+            <Text style={[styles.thinkingText, { color: colors.textSecondary }]}>
+              {isZh ? '正在结合 VDOT 与负荷生成建议...' : 'Analyzing VDOT & load...'}
             </Text>
           </View>
         ) : null}
       </ScrollView>
 
-      {/* Quick Prompt Chips & Input Bar */}
+      {/* Compact Uncluttered Input Bar */}
       <View
         style={[
-          styles.quickWrap,
+          styles.composerBar,
           {
-            borderTopColor: colors.border,
             backgroundColor: colors.bg,
+            borderTopColor: hairlineColor,
           },
         ]}
       >
-        <ScrollView
-          horizontal
-          showsHorizontalScrollIndicator={false}
-          contentContainerStyle={{ paddingHorizontal: spacing.lg, paddingVertical: 8, gap: 8 }}
-        >
-          {quickPrompts.map((chip) => (
-            <Pressable
-              key={chip.id}
-              disabled={isSending}
-              onPress={() => {
-                void handleSend(chip.label, chip.mode);
-              }}
-              style={({ pressed }) => [
-                styles.quickChip,
-                surface.subtleWellStyle,
-                {
-                  borderRadius: surface.pillRadius,
-                  opacity: isSending ? 0.55 : pressed ? 0.76 : 1,
-                },
-              ]}
-            >
-              <Ionicons name={chip.icon} size={13} color={colors.accent} />
-              <Text style={[typography.captionStrong, { color: colors.textPrimary, marginLeft: 6 }]}>
-                {chip.label}
-              </Text>
-            </Pressable>
-          ))}
-        </ScrollView>
-
-        {/* Chat Input Bar */}
-        <View
+        <TextInput
+          value={inputText}
+          onChangeText={setInputText}
+          placeholder={t('coach.chatPlaceholder')}
+          placeholderTextColor={colors.textMuted}
+          multiline
+          maxLength={1000}
+          returnKeyType="send"
+          onSubmitEditing={() => {
+            void handleSend();
+          }}
           style={[
-            styles.inputRow,
+            styles.input,
             {
-              paddingHorizontal: spacing.lg,
-              paddingBottom: spacing.md,
-              gap: 8,
+              backgroundColor: colors.surfaceMuted,
+              color: colors.textPrimary,
+              borderRadius: blockRadius,
+            },
+          ]}
+        />
+        <Pressable
+          onPress={() => {
+            void handleSend();
+          }}
+          disabled={isSending || inputText.trim().length === 0}
+          style={({ pressed }) => [
+            styles.sendBtn,
+            {
+              backgroundColor:
+                isSending || inputText.trim().length === 0
+                  ? colors.surfaceMuted
+                  : pressed
+                    ? colors.accentPressed
+                    : colors.accent,
+              borderRadius: blockRadius,
+              borderWidth: isZine && inputText.trim().length > 0 ? 1.5 : 0,
+              borderColor: '#0D0D0D',
             },
           ]}
         >
-          <TextInput
-            value={inputText}
-            onChangeText={setInputText}
-            placeholder={t('coach.chatPlaceholder')}
-            placeholderTextColor={colors.textMuted}
-            multiline
-            maxLength={1000}
-            returnKeyType="send"
-            onSubmitEditing={() => {
-              void handleSend();
-            }}
-            style={[
-              styles.input,
-              surface.subtleWellStyle,
-              typography.body,
-              {
-                color: colors.textPrimary,
-                borderRadius: surface.buttonRadius,
-              },
-            ]}
+          <Ionicons
+            name="arrow-up"
+            size={16}
+            color={
+              isSending || inputText.trim().length === 0
+                ? colors.textMuted
+                : colors.accentText
+            }
           />
-          <Pressable
-            onPress={() => {
-              void handleSend();
-            }}
-            disabled={isSending || inputText.trim().length === 0}
-            style={({ pressed }) => [
-              styles.sendBtn,
-              {
-                backgroundColor:
-                  isSending || inputText.trim().length === 0
-                    ? colors.surfaceMuted
-                    : pressed
-                      ? colors.accentPressed
-                      : colors.accent,
-                borderRadius: surface.buttonRadius,
-              },
-            ]}
-          >
-            <Ionicons
-              name="send"
-              size={17}
-              color={
-                isSending || inputText.trim().length === 0
-                  ? colors.textMuted
-                  : colors.accentText
-              }
-            />
-          </Pressable>
-        </View>
+        </Pressable>
       </View>
     </KeyboardAvoidingView>
   );
@@ -1038,25 +968,48 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
-  contextStrip: {
+  feed: {
+    flex: 1,
+  },
+  feedContent: {
+    paddingHorizontal: 16,
+    paddingTop: 4,
+    paddingBottom: 16,
+    gap: 14,
+  },
+  quickCard: {
+    padding: 14,
+    gap: 9,
+  },
+  quickCardHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    flexWrap: 'wrap',
     gap: 8,
   },
-  contextItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  quickCardTitle: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
   },
-  mockBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderBottomWidth: StyleSheet.hairlineWidth,
+  contextMini: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontVariant: ['tabular-nums'],
   },
-  feed: {
-    flex: 1,
+  quickChipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  quickChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  quickChipText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '500',
   },
   msgContainer: {
     maxWidth: '100%',
@@ -1069,91 +1022,125 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
   },
   bubble: {
-    maxWidth: '92%',
+    maxWidth: '90%',
+    paddingHorizontal: 12,
+    paddingVertical: 9,
   },
-  errorInline: {
-    padding: 8,
+  bubbleText: {
+    fontSize: 13,
+    lineHeight: 18,
+  },
+  errorText: {
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: 6,
+  },
+  metaTiny: {
+    fontSize: 10,
+    lineHeight: 13,
+    marginTop: 4,
   },
   cardWrap: {
     width: '100%',
   },
-  planCardHeader: {
+  planCard: {
+    padding: 14,
+    gap: 10,
+  },
+  planTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 8,
   },
-  stageBadge: {
+  planEyebrow: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    textTransform: 'uppercase',
+  },
+  planDate: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontVariant: ['tabular-nums'],
+  },
+  planTitle: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '700',
+  },
+  planMetricsBlock: {
+    padding: 10,
+    gap: 5,
+  },
+  planMetricRow: {
     flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 9,
-    paddingVertical: 3,
-  },
-  planMetricsWell: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 10,
-  },
-  metricCell: {
-    flex: 1,
+    justifyContent: 'space-between',
     alignItems: 'center',
   },
-  metricDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: 24,
+  planMetricLabel: {
+    fontSize: 12,
+    lineHeight: 16,
   },
-  phaseRow: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-    marginTop: 10,
-  },
-  miniPhase: {
-    paddingHorizontal: 9,
-    paddingVertical: 3,
-  },
-  appliedPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 9,
+  planMetricVal: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   applyPlanBtn: {
-    flexDirection: 'row',
+    width: '100%',
+    paddingVertical: 10,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 11,
   },
-  thinkingBubble: {
+  applyPlanBtnText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  appliedBar: {
+    width: '100%',
+    paddingVertical: 9,
+    alignItems: 'center',
+  },
+  appliedText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  thinkingRow: {
     flexDirection: 'row',
     alignItems: 'center',
     alignSelf: 'flex-start',
     paddingHorizontal: 12,
-    paddingVertical: 9,
+    paddingVertical: 8,
+    gap: 8,
   },
-  quickWrap: {
-    borderTopWidth: StyleSheet.hairlineWidth,
+  thinkingText: {
+    fontSize: 12,
+    lineHeight: 16,
   },
-  quickChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  inputRow: {
+  composerBar: {
     flexDirection: 'row',
     alignItems: 'flex-end',
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    gap: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   input: {
     flex: 1,
     paddingHorizontal: 12,
-    paddingVertical: 9,
-    maxHeight: 96,
-    minHeight: 42,
+    paddingVertical: 8,
+    fontSize: 13,
+    lineHeight: 18,
+    minHeight: 38,
+    maxHeight: 88,
   },
   sendBtn: {
-    width: 42,
-    height: 42,
+    width: 38,
+    height: 38,
     alignItems: 'center',
     justifyContent: 'center',
   },

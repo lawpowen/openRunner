@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -24,10 +24,13 @@ import {
   type PersonalRecord,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
-import { formatIsoDateLocal, formatShortDate, parseRaceTimeString } from './statsHelpers';
+import { formatIsoDateLocal, parseRaceTimeString } from './statsHelpers';
 
 const PR_CATEGORIES: readonly DistanceCategory[] = ['5K', '10K', 'HM', 'FM'];
-const PR_ROWS: readonly [readonly [DistanceCategory, DistanceCategory], readonly [DistanceCategory, DistanceCategory]] = [
+const PR_ROWS: readonly [
+  readonly [DistanceCategory, DistanceCategory],
+  readonly [DistanceCategory, DistanceCategory],
+] = [
   ['5K', '10K'],
   ['HM', 'FM'],
 ];
@@ -35,6 +38,8 @@ const PREVIEW_ZONES = ['E', 'M', 'T', 'I', 'R'] as const;
 
 export interface PrWallSectionProps {
   onSelectActivity?: (activityId: string) => void;
+  anchorEditorOpen?: boolean;
+  onToggleAnchorEditor?: () => void;
 }
 
 interface AnchorUpdatePromptState {
@@ -44,7 +49,11 @@ interface AnchorUpdatePromptState {
   oldVdot: number;
 }
 
-export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.ReactElement {
+export function PrWallSection({
+  onSelectActivity,
+  anchorEditorOpen,
+  onToggleAnchorEditor,
+}: PrWallSectionProps): React.ReactElement {
   const {
     prs,
     profile,
@@ -58,7 +67,9 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
 
   const { colors, surface, typography } = theme;
   const isZine = theme.skinId === 'zine';
+  const isHeritage = theme.skinId === 'heritage';
   const softAccentFg = isZine ? colors.textPrimary : colors.accent;
+  const cellLineColor = isZine ? 'rgba(13, 13, 13, 0.16)' : colors.border;
 
   // Best PR per category
   const bestPrByCategory = useMemo(() => {
@@ -96,9 +107,20 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
   // Fitness Anchor prompt after logging a faster PR
   const [anchorPrompt, setAnchorPrompt] = useState<AnchorUpdatePromptState | null>(null);
 
-  // Inline Fitness Anchor Editor state
-  const [isEditingAnchor, setIsEditingAnchor] = useState(false);
-  const [vdotDraft, setVdotDraft] = useState(String(profile.fitnessVdot));
+  // Inline Fitness Anchor Editor state (supports controlled prop from StatsScreen header)
+  const [internalAnchorOpen, setInternalAnchorOpen] = useState(false);
+  const isEditingAnchor =
+    anchorEditorOpen !== undefined ? anchorEditorOpen : internalAnchorOpen;
+
+  const toggleAnchorEditor = () => {
+    if (onToggleAnchorEditor) {
+      onToggleAnchorEditor();
+    } else {
+      setInternalAnchorOpen((prev) => !prev);
+    }
+  };
+
+  const [vdotDraft, setVdotDraft] = useState(profile.fitnessVdot.toFixed(1));
   const [thresholdDraft, setThresholdDraft] = useState(() =>
     formatPace(
       profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot),
@@ -108,6 +130,17 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
   );
   const [anchorEditError, setAnchorEditError] = useState<string | null>(null);
 
+  // Keep draft inputs fresh whenever the inline editor opens or unit/profile changes
+  useEffect(() => {
+    if (isEditingAnchor) {
+      const thresholdSec =
+        profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot);
+      setVdotDraft(profile.fitnessVdot.toFixed(1));
+      setThresholdDraft(formatPace(thresholdSec, unitSystem, false));
+      setAnchorEditError(null);
+    }
+  }, [isEditingAnchor, profile.fitnessVdot, profile.thresholdPaceSecPerKm, unitSystem]);
+
   const openPrModal = (category: DistanceCategory = '5K') => {
     setSelectedCategory(category);
     setTimeInput('');
@@ -115,15 +148,6 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
     setDateInput(formatIsoDateLocal(new Date()));
     setPrFormError(null);
     setPrModalVisible(true);
-  };
-
-  const openAnchorEditor = () => {
-    const thresholdSec =
-      profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot);
-    setVdotDraft(profile.fitnessVdot.toFixed(1));
-    setThresholdDraft(formatPace(thresholdSec, unitSystem, false));
-    setAnchorEditError(null);
-    setIsEditingAnchor(true);
   };
 
   // Live preview inside the Log Official Race PR modal
@@ -168,7 +192,9 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
         source: 'manual_race',
         raceName:
           raceNameInput.trim() ||
-          (locale === 'zh-CN' ? `${selectedCategory} 正式比赛` : `Official ${selectedCategory} Race`),
+          (locale === 'zh-CN'
+            ? `${selectedCategory} 正式比赛`
+            : `Official ${selectedCategory} Race`),
         isAllTimeBest: !existingBest || prLivePreview.durationSec < existingBest.durationSec,
       };
 
@@ -253,34 +279,29 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
       fitnessVdot: cleanVdot,
       thresholdPaceSecPerKm: cleanThreshold,
     });
-    setIsEditingAnchor(false);
+    if (isEditingAnchor) {
+      toggleAnchorEditor();
+    }
   };
 
-  const getSourceMeta = (source: PersonalRecord['source']) => {
+  const getShortSourceLabel = (source: PersonalRecord['source']): string => {
     if (source === 'manual_race') {
-      return {
-        label: t('stats.verifiedRace'),
-        color: colors.emerald,
-      };
+      return locale === 'zh-CN' ? '认证赛事' : 'Race';
     }
     if (source === 'imported_gpx') {
-      return {
-        label: t('stats.importedGpx'),
-        color: colors.sky,
-      };
+      return locale === 'zh-CN' ? '历史最佳' : 'All-Time';
     }
-    return {
-      label: t('stats.gpsAuto'),
-      color: colors.amber,
-    };
+    return 'GPS Best';
   };
 
   const currentThresholdSec =
     profile.thresholdPaceSecPerKm ?? paceZones.thresholdPaceSecPerKm;
+  const eMidSec = Math.round((paceZones.zones.E[0] + paceZones.zones.E[1]) / 2);
+  const iMidSec = Math.round((paceZones.zones.I[0] + paceZones.zones.I[1]) / 2);
 
-  const renderLedgerCell = (category: DistanceCategory) => {
+  const renderPrCell = (category: DistanceCategory) => {
     const pr = bestPrByCategory[category];
-    const sourceMeta = pr ? getSourceMeta(pr.source) : null;
+    const catColor = isHeritage ? colors.amber : colors.accent;
 
     return (
       <Pressable
@@ -293,252 +314,170 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
           }
         }}
         style={({ pressed }) => [
-          styles.ledgerCell,
-          { opacity: pressed ? 0.72 : 1 },
+          styles.prCell,
+          {
+            borderBottomColor: cellLineColor,
+            opacity: pressed ? 0.72 : 1,
+          },
         ]}
       >
-        <View style={styles.ledgerCellTop}>
+        <View style={styles.prCellTop}>
+          <Text style={[styles.prCategory, { color: catColor }]}>{category}</Text>
           <Text
+            numberOfLines={1}
             style={[
-              typography.label,
-              {
-                color: pr ? colors.accent : colors.textMuted,
-                fontFamily: surface.displayFontFamily,
-              },
+              styles.prSource,
+              { color: pr ? colors.textMuted : colors.accent },
             ]}
           >
-            {category}
+            {pr
+              ? getShortSourceLabel(pr.source)
+              : locale === 'zh-CN'
+                ? '+ 录入'
+                : '+ Log'}
           </Text>
-          {pr && (
-            <Text style={[typography.micro, styles.tabularText, { color: colors.textMuted }]}>
-              VDOT {pr.estimatedVdot.toFixed(1)}
-            </Text>
-          )}
         </View>
 
-        {pr && sourceMeta ? (
-          <>
-            <Text
-              numberOfLines={1}
-              adjustsFontSizeToFit
-              style={[
-                typography.hudSubMetric,
-                styles.ledgerTime,
-                { color: colors.textPrimary },
-              ]}
-            >
-              {formatDuration(pr.durationSec)}
-            </Text>
+        <Text
+          numberOfLines={1}
+          adjustsFontSizeToFit
+          style={[
+            styles.prTime,
+            {
+              color: pr ? colors.textPrimary : colors.textMuted,
+              fontFamily: surface.numericFontFamily,
+              fontStyle: surface.numericFontStyle,
+            },
+          ]}
+        >
+          {pr ? formatDuration(pr.durationSec) : '—:—'}
+        </Text>
 
-            <Text style={[typography.mono, { color: colors.textSecondary }]}>
-              {formatPace(pr.avgPaceSecPerKm, unitSystem)}
-            </Text>
-
-            <View style={styles.ledgerMetaLine}>
-              <View style={[styles.sourceDot, { backgroundColor: sourceMeta.color }]} />
-              <Text
-                numberOfLines={1}
-                style={[typography.micro, { color: colors.textSecondary, flexShrink: 1 }]}
-              >
-                {sourceMeta.label}
-              </Text>
-            </View>
-
-            <Text
-              numberOfLines={1}
-              style={[typography.micro, { color: colors.textMuted }]}
-            >
-              {pr.raceName ? `${pr.raceName} · ` : ''}
-              {formatShortDate(pr.achievedAt, locale)}
-            </Text>
-          </>
-        ) : (
-          <View style={styles.emptyCellBody}>
-            <Text style={[typography.hudSubMetric, { color: colors.textMuted }]}>
-              —:—
-            </Text>
-            <View style={styles.emptyCellAction}>
-              <Ionicons name="add-circle-outline" size={13} color={colors.accent} />
-              <Text style={[typography.captionStrong, { color: colors.accent }]}>
-                {locale === 'zh-CN' ? `录入 ${category}` : `Log ${category}`}
-              </Text>
-            </View>
-            <Text style={[typography.micro, { color: colors.textMuted }]}>
-              {locale === 'zh-CN' ? '添加官方净成绩' : 'Add chip time'}
-            </Text>
-          </View>
-        )}
+        <Text
+          numberOfLines={1}
+          style={[styles.prPace, { color: colors.textSecondary }]}
+        >
+          {pr
+            ? formatPace(pr.avgPaceSecPerKm, unitSystem)
+            : locale === 'zh-CN'
+              ? '点击添加成绩'
+              : 'Tap to add'}
+        </Text>
       </Pressable>
     );
   };
 
   return (
-    <View style={styles.container}>
-      {/* Section Header */}
-      <View style={styles.sectionHeader}>
-        <View style={styles.sectionTitleBlock}>
-          <Text style={[typography.h2, { color: colors.textPrimary }]}>
-            {t('stats.allTimeBests')}
+    <>
+      {/* Single Compact 2x2 Typographic PR Wall Card */}
+      <View style={[surface.cardStyle, styles.card]}>
+        {/* Card Header Row */}
+        <View style={styles.cardHeader}>
+          <Text style={[styles.cardHeaderLabel, { color: colors.textSecondary }]}>
+            {locale === 'zh-CN' ? '个人 PR 墙' : 'PERSONAL RECORDS'}
           </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary }]}>
-            {locale === 'zh-CN'
-              ? '历史最佳独立存档 · 不盲目覆盖训练配速'
-              : 'Verified race & GPS records decoupled from daily paces'}
-          </Text>
-        </View>
-        <Pressable
-          onPress={() => openPrModal('5K')}
-          style={({ pressed }) => [
-            styles.logPrBtn,
-            {
-              backgroundColor: pressed ? colors.accentPressed : colors.accent,
-              borderRadius: surface.pillRadius,
-            },
-          ]}
-        >
-          <Ionicons name="add" size={15} color={colors.accentText} />
-          <Text style={[typography.captionStrong, { color: colors.accentText }]}>
-            {t('stats.addManualPr')}
-          </Text>
-        </Pressable>
-      </View>
-
-      {/* Single Crisp 2x2 Typographic PR Ledger Card */}
-      <View style={[surface.cardStyle, styles.ledgerCard]}>
-        {PR_ROWS.map(([leftCat, rightCat], rowIdx) => (
-          <View
-            key={`${leftCat}-${rightCat}`}
-            style={[
-              styles.ledgerRow,
-              rowIdx === 0 && {
-                borderBottomWidth: StyleSheet.hairlineWidth,
-                borderBottomColor: colors.border,
-              },
-            ]}
-          >
-            {renderLedgerCell(leftCat)}
-            <View
-              style={[
-                styles.ledgerVerticalRule,
-                { backgroundColor: colors.border },
-              ]}
-            />
-            {renderLedgerCell(rightCat)}
-          </View>
-        ))}
-      </View>
-
-      {/* Active Fitness Anchor Card */}
-      <View style={[surface.cardStyle, styles.anchorCard]}>
-        <View style={styles.anchorHeader}>
-          <View style={styles.anchorTitleBlock}>
-            <Text style={[typography.h3, { color: colors.textPrimary }]}>
-              {t('stats.fitnessAnchor')}
-            </Text>
-            <Text style={[typography.caption, { color: colors.textSecondary }]}>
-              {t('stats.fitnessAnchorDesc')}
-            </Text>
-          </View>
-
           <Pressable
-            onPress={() => (isEditingAnchor ? setIsEditingAnchor(false) : openAnchorEditor())}
-            style={({ pressed }) => [
-              surface.subtleWellStyle,
-              styles.editAnchorBtn,
-              {
-                borderRadius: surface.pillRadius,
-                opacity: pressed ? 0.78 : 1,
-              },
-            ]}
+            onPress={() => openPrModal('5K')}
+            hitSlop={8}
+            style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
           >
-            <Ionicons
-              name={isEditingAnchor ? 'close' : 'create-outline'}
-              size={13}
-              color={colors.textPrimary}
-            />
-            <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
-              {isEditingAnchor ? t('common.cancel') : t('common.edit')}
+            <Text style={[styles.cardHeaderAction, { color: colors.accent }]}>
+              {locale === 'zh-CN' ? '+ 录入赛事' : '+ Official Race'}
             </Text>
           </Pressable>
         </View>
 
-        {/* Clean 2-Column Typographic Anchor Strip */}
-        <View
-          style={[
-            styles.anchorStrip,
-            {
-              borderTopColor: colors.border,
-              borderBottomColor: colors.border,
-            },
-          ]}
-        >
-          <View style={styles.anchorCol}>
-            <Text style={[typography.label, { color: colors.textMuted }]}>
-              {t('stats.currentVdot')}
-            </Text>
-            <View style={styles.vdotStepperRow}>
-              <Pressable
-                onPress={() => void handleStepVdot(-0.5)}
-                style={({ pressed }) => [
-                  surface.subtleWellStyle,
-                  styles.stepMiniBtn,
-                  {
-                    borderRadius: surface.buttonRadius,
-                    opacity: pressed ? 0.7 : 1,
-                  },
-                ]}
-              >
-                <Ionicons name="remove" size={14} color={colors.textPrimary} />
-              </Pressable>
-              <Text
-                style={[
-                  typography.hudSubMetric,
-                  styles.anchorHeroValue,
-                  { color: colors.accent },
-                ]}
-              >
-                {profile.fitnessVdot.toFixed(1)}
-              </Text>
-              <Pressable
-                onPress={() => void handleStepVdot(0.5)}
-                style={({ pressed }) => [
-                  surface.subtleWellStyle,
-                  styles.stepMiniBtn,
-                  {
-                    borderRadius: surface.buttonRadius,
-                    opacity: pressed ? 0.7 : 1,
-                  },
-                ]}
-              >
-                <Ionicons name="add" size={14} color={colors.textPrimary} />
-              </Pressable>
+        {/* 2x2 Typographic Grid */}
+        <View style={styles.grid}>
+          {PR_ROWS.map(([leftCat, rightCat]) => (
+            <View key={`${leftCat}-${rightCat}`} style={styles.gridRow}>
+              {renderPrCell(leftCat)}
+              {renderPrCell(rightCat)}
             </View>
-          </View>
-
-          <View style={[styles.anchorVerticalRule, { backgroundColor: colors.border }]} />
-
-          <View style={styles.anchorCol}>
-            <Text style={[typography.label, { color: colors.textMuted }]}>
-              {t('stats.thresholdPace')}
-            </Text>
-            <Text
-              style={[
-                typography.hudSubMetric,
-                styles.anchorHeroValue,
-                { color: colors.textPrimary, marginTop: 4 },
-              ]}
-            >
-              {formatPace(currentThresholdSec, unitSystem)}
-            </Text>
-          </View>
+          ))}
         </View>
 
-        {/* Inline Direct Edit Controls */}
+        {/* Sleek 1-Line Fitness Anchor Toggle */}
+        <Pressable
+          onPress={toggleAnchorEditor}
+          style={({ pressed }) => [
+            styles.anchorToggleRow,
+            { opacity: pressed ? 0.72 : 1 },
+          ]}
+        >
+          <Text
+            numberOfLines={1}
+            style={[styles.anchorSummaryText, { color: colors.textSecondary }]}
+          >
+            {locale === 'zh-CN' ? '训练锚点 · ' : 'Anchor · '}
+            T {formatPace(currentThresholdSec, unitSystem, false)} · E{' '}
+            {formatPace(eMidSec, unitSystem, false)} · I{' '}
+            {formatPace(iMidSec, unitSystem, false)}
+          </Text>
+          <Text style={[styles.anchorToggleAction, { color: colors.accent }]}>
+            {isEditingAnchor
+              ? locale === 'zh-CN'
+                ? '收起'
+                : 'Done'
+              : locale === 'zh-CN'
+                ? '调整 VDOT ›'
+                : 'Edit Anchor ›'}
+          </Text>
+        </Pressable>
+
+        {/* Collapsible Compact Fitness Anchor Inline Editor */}
         {isEditingAnchor && (
           <View style={[surface.subtleWellStyle, styles.anchorEditorBox]}>
+            <View style={styles.stepperHeader}>
+              <Text style={[styles.editorMicroLabel, { color: colors.textSecondary }]}>
+                {locale === 'zh-CN' ? '当前训练跑力 (VDOT)' : 'ACTIVE FITNESS ANCHOR'}
+              </Text>
+              <View style={styles.vdotStepperRow}>
+                <Pressable
+                  onPress={() => void handleStepVdot(-0.5)}
+                  style={({ pressed }) => [
+                    styles.stepMiniBtn,
+                    {
+                      backgroundColor: colors.surface,
+                      borderColor: cellLineColor,
+                      borderRadius: surface.buttonRadius,
+                      opacity: pressed ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Ionicons name="remove" size={13} color={colors.textPrimary} />
+                </Pressable>
+                <Text
+                  style={[
+                    styles.stepperValue,
+                    {
+                      color: colors.accent,
+                      fontFamily: surface.numericFontFamily,
+                    },
+                  ]}
+                >
+                  {profile.fitnessVdot.toFixed(1)}
+                </Text>
+                <Pressable
+                  onPress={() => void handleStepVdot(0.5)}
+                  style={({ pressed }) => [
+                    styles.stepMiniBtn,
+                    {
+                      backgroundColor: colors.surface,
+                      borderColor: cellLineColor,
+                      borderRadius: surface.buttonRadius,
+                      opacity: pressed ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Ionicons name="add" size={13} color={colors.textPrimary} />
+                </Pressable>
+              </View>
+            </View>
+
             <View style={styles.anchorInputRow}>
               <View style={styles.anchorInputCol}>
-                <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
+                <Text style={[styles.editorMicroLabel, { color: colors.textMuted }]}>
                   VDOT
                 </Text>
                 <TextInput
@@ -548,19 +487,20 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                   placeholder="49.5"
                   placeholderTextColor={colors.textMuted}
                   style={[
-                    styles.input,
+                    styles.compactInput,
                     typography.monoStrong,
                     {
                       backgroundColor: colors.surface,
-                      borderColor: colors.border,
+                      borderColor: cellLineColor,
                       borderRadius: surface.buttonRadius,
                       color: colors.textPrimary,
                     },
                   ]}
                 />
               </View>
+
               <View style={styles.anchorInputCol}>
-                <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
+                <Text style={[styles.editorMicroLabel, { color: colors.textMuted }]}>
                   {t('stats.thresholdPace')} ({unitSystem === 'imperial' ? 'min/mi' : 'min/km'})
                 </Text>
                 <TextInput
@@ -569,75 +509,66 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                   placeholder={unitSystem === 'imperial' ? '6:50' : '4:15'}
                   placeholderTextColor={colors.textMuted}
                   style={[
-                    styles.input,
+                    styles.compactInput,
                     typography.monoStrong,
                     {
                       backgroundColor: colors.surface,
-                      borderColor: colors.border,
+                      borderColor: cellLineColor,
                       borderRadius: surface.buttonRadius,
                       color: colors.textPrimary,
                     },
                   ]}
                 />
               </View>
+
+              <Pressable
+                onPress={() => void handleSaveAnchorEdits()}
+                style={({ pressed }) => [
+                  styles.compactSaveBtn,
+                  {
+                    backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                    borderRadius: surface.buttonRadius,
+                  },
+                ]}
+              >
+                <Text style={[styles.compactSaveText, { color: colors.accentText }]}>
+                  {t('common.save')}
+                </Text>
+              </Pressable>
             </View>
 
             {anchorEditError && (
-              <Text style={[typography.caption, { color: colors.danger }]}>
+              <Text style={[typography.micro, { color: colors.danger }]}>
                 {anchorEditError}
               </Text>
             )}
 
-            <Pressable
-              onPress={() => void handleSaveAnchorEdits()}
-              style={({ pressed }) => [
-                styles.primaryBtn,
-                {
-                  backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                  borderRadius: surface.buttonRadius,
-                },
+            {/* Compact 5-Zone Readout */}
+            <View
+              style={[
+                styles.zonesRow,
+                { borderTopColor: cellLineColor },
               ]}
             >
-              <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
-                {t('common.save')}
-              </Text>
-            </Pressable>
+              {PREVIEW_ZONES.map((zone) => {
+                const zToken = colors.paceZones[zone];
+                const range = paceZones.zones[zone];
+                return (
+                  <View key={zone} style={styles.zoneCol}>
+                    <Text style={[styles.zoneCode, { color: zToken.fg }]}>{zone}</Text>
+                    <Text
+                      numberOfLines={1}
+                      adjustsFontSizeToFit
+                      style={[styles.zonePace, { color: colors.textPrimary }]}
+                    >
+                      {formatPaceRange(range, unitSystem, false)}
+                    </Text>
+                  </View>
+                );
+              })}
+            </View>
           </View>
         )}
-
-        {/* Recessed 5-Column E / M / T / I / R Pace Zone Strip (Zero Nested Borders) */}
-        <View style={[surface.subtleWellStyle, styles.zonesStrip]}>
-          {PREVIEW_ZONES.map((zone, idx) => {
-            const zToken = colors.paceZones[zone];
-            const range = paceZones.zones[zone];
-            return (
-              <View
-                key={zone}
-                style={[
-                  styles.zoneCol,
-                  idx > 0 && {
-                    borderLeftWidth: StyleSheet.hairlineWidth,
-                    borderLeftColor: colors.border,
-                  },
-                ]}
-              >
-                <View style={[styles.zoneAccentBar, { backgroundColor: zToken.solid }]} />
-                <Text style={[typography.captionStrong, { color: zToken.fg }]}>{zone}</Text>
-                <Text
-                  numberOfLines={1}
-                  adjustsFontSizeToFit
-                  style={[
-                    typography.micro,
-                    styles.tabularText,
-                    { color: colors.textPrimary },
-                  ]}
-                >
-                  {formatPaceRange(range, unitSystem, false)}
-                </Text>
-              </View>
-            );
-          })}
-        </View>
       </View>
 
       {/* Log Official Race PR Modal */}
@@ -666,8 +597,10 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
               </Pressable>
             </View>
 
-            <ScrollView contentContainerStyle={styles.modalBody} keyboardShouldPersistTaps="handled">
-              {/* Category Selector */}
+            <ScrollView
+              contentContainerStyle={styles.modalBody}
+              keyboardShouldPersistTaps="handled"
+            >
               <Text style={[typography.label, { color: colors.textMuted }]}>
                 {t('common.distance')}
               </Text>
@@ -702,7 +635,6 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                 })}
               </View>
 
-              {/* Chip Time */}
               <Text style={[typography.label, { color: colors.textMuted }]}>
                 {t('common.duration')} (mm:ss / hh:mm:ss)
               </Text>
@@ -734,7 +666,6 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                 ]}
               />
 
-              {/* Live VDOT & Pace Preview */}
               {prLivePreview && (
                 <View
                   style={[
@@ -753,7 +684,6 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                 </View>
               )}
 
-              {/* Race Name */}
               <Text style={[typography.label, { color: colors.textMuted }]}>
                 {locale === 'zh-CN' ? '赛事名称' : 'Race Name'}
               </Text>
@@ -773,7 +703,6 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                 ]}
               />
 
-              {/* Date */}
               <Text style={[typography.label, { color: colors.textMuted }]}>
                 {locale === 'zh-CN' ? '比赛日期 (YYYY-MM-DD)' : 'Race Date (YYYY-MM-DD)'}
               </Text>
@@ -844,13 +773,7 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
         onRequestClose={() => setAnchorPrompt(null)}
       >
         <View style={[styles.modalBackdrop, { backgroundColor: colors.overlay }]}>
-          <View
-            style={[
-              surface.cardStyle,
-              styles.modalSheet,
-              { padding: 20, gap: 14 },
-            ]}
-          >
+          <View style={[surface.cardStyle, styles.modalSheet, { padding: 20, gap: 14 }]}>
             <View style={styles.promptIconRow}>
               <View
                 style={[
@@ -911,164 +834,169 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
           </View>
         </View>
       </Modal>
-    </View>
+    </>
   );
 }
 
 const styles = StyleSheet.create({
-  container: {
-    gap: 12,
+  card: {
+    padding: 14,
   },
-  sectionHeader: {
+  cardHeader: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+    gap: 8,
+  },
+  cardHeaderLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    textTransform: 'uppercase',
+  },
+  cardHeaderAction: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  grid: {
     gap: 10,
   },
-  sectionTitleBlock: {
-    flex: 1,
-    gap: 2,
+  gridRow: {
+    flexDirection: 'row',
+    gap: 16,
   },
-  logPrBtn: {
+  prCell: {
+    flex: 1,
+    paddingBottom: 8,
+    borderBottomWidth: 1,
+  },
+  prCellTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-    gap: 4,
-  },
-  ledgerCard: {
-    overflow: 'hidden',
-  },
-  ledgerRow: {
-    flexDirection: 'row',
-    alignItems: 'stretch',
-  },
-  ledgerCell: {
-    flex: 1,
-    paddingHorizontal: 16,
-    paddingVertical: 14,
-    gap: 4,
-  },
-  ledgerVerticalRule: {
-    width: StyleSheet.hairlineWidth,
-    marginVertical: 12,
-  },
-  ledgerCellTop: {
-    flexDirection: 'row',
     justifyContent: 'space-between',
-    alignItems: 'center',
-    gap: 6,
-  },
-  ledgerTime: {
-    fontSize: 22,
-    lineHeight: 27,
-    marginTop: 2,
-  },
-  ledgerMetaLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    marginTop: 3,
-  },
-  sourceDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 9999,
-  },
-  emptyCellBody: {
-    paddingVertical: 6,
     gap: 4,
   },
-  emptyCellAction: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
+  prCategory: {
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.3,
+  },
+  prSource: {
+    fontSize: 10,
+    fontWeight: '500',
+    flexShrink: 1,
+  },
+  prTime: {
+    fontSize: 18,
+    lineHeight: 22,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
     marginTop: 2,
   },
-  tabularText: {
+  prPace: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontVariant: ['tabular-nums'],
+    marginTop: 1,
+  },
+  anchorToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    marginTop: 10,
+    paddingTop: 2,
+  },
+  anchorSummaryText: {
+    flex: 1,
+    fontSize: 11,
+    fontWeight: '500',
     fontVariant: ['tabular-nums'],
   },
-  anchorCard: {
-    padding: 16,
-    gap: 14,
+  anchorToggleAction: {
+    fontSize: 11,
+    fontWeight: '700',
   },
-  anchorHeader: {
-    flexDirection: 'row',
-    justifyContent: 'space-between',
-    alignItems: 'flex-start',
-    gap: 10,
+  anchorEditorBox: {
+    marginTop: 10,
+    padding: 10,
+    gap: 9,
   },
-  anchorTitleBlock: {
-    flex: 1,
-    gap: 2,
-  },
-  editAnchorBtn: {
+  stepperHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    justifyContent: 'space-between',
+    gap: 8,
   },
-  anchorStrip: {
-    flexDirection: 'row',
-    alignItems: 'stretch',
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    paddingVertical: 12,
-  },
-  anchorCol: {
-    flex: 1,
-    gap: 4,
-  },
-  anchorVerticalRule: {
-    width: StyleSheet.hairlineWidth,
-    marginHorizontal: 14,
-  },
-  anchorHeroValue: {
-    fontSize: 22,
-    lineHeight: 27,
+  editorMicroLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.4,
   },
   vdotStepperRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginTop: 2,
     gap: 8,
   },
   stepMiniBtn: {
-    width: 28,
-    height: 28,
+    width: 26,
+    height: 26,
+    borderWidth: StyleSheet.hairlineWidth,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  anchorEditorBox: {
-    padding: 12,
-    gap: 10,
+  stepperValue: {
+    fontSize: 15,
+    fontWeight: '800',
+    fontVariant: ['tabular-nums'],
+    minWidth: 36,
+    textAlign: 'center',
   },
   anchorInputRow: {
     flexDirection: 'row',
-    gap: 10,
+    alignItems: 'flex-end',
+    gap: 8,
   },
   anchorInputCol: {
     flex: 1,
-    gap: 5,
+    gap: 4,
   },
-  zonesStrip: {
+  compactInput: {
+    borderWidth: StyleSheet.hairlineWidth,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
+    fontSize: 13,
+  },
+  compactSaveBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 8,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  compactSaveText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  zonesRow: {
     flexDirection: 'row',
-    paddingVertical: 10,
-    paddingHorizontal: 4,
+    paddingTop: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 4,
   },
   zoneCol: {
     flex: 1,
     alignItems: 'center',
-    paddingHorizontal: 3,
-    gap: 3,
+    gap: 2,
   },
-  zoneAccentBar: {
-    width: 18,
-    height: 3,
-    borderRadius: 9999,
-    marginBottom: 1,
+  zoneCode: {
+    fontSize: 10,
+    fontWeight: '800',
+  },
+  zonePace: {
+    fontSize: 10,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
   },
   modalBackdrop: {
     flex: 1,

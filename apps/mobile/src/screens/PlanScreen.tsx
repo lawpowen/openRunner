@@ -20,9 +20,10 @@ import { WorkoutCard } from '../components/plan/WorkoutCard';
 import { WorkoutDetailModal } from '../components/plan/WorkoutDetailModal';
 import {
   findInitialWeekNumber,
-  getProposalOriginLabel,
   getTodayIso,
   getWeekActivities,
+  getWeekCalendarDays,
+  isKeyQualityWorkout,
   pl,
 } from '../components/plan/planHelpers';
 
@@ -46,15 +47,21 @@ export function PlanScreen({
     updateWorkoutStatus,
   } = useApp();
   const { theme } = useTheme();
+  const { colors, surface, skinId } = theme;
 
   const todayIso = useMemo(() => getTodayIso(), []);
   const [selectedWeekNumber, setSelectedWeekNumber] = useState<number>(() =>
     activePlan ? findInitialWeekNumber(activePlan.plan, todayIso) : 1,
   );
-  const [selectedWorkoutId, setSelectedWorkoutId] = useState<string | null>(null);
+  const [selectedDayOfWeek, setSelectedDayOfWeek] = useState<number>(2);
+  const [expandedWorkoutId, setExpandedWorkoutId] = useState<string | null>(null);
+  const [detailWorkoutId, setDetailWorkoutId] = useState<string | null>(null);
   const [importModalVisible, setImportModalVisible] = useState(false);
+  const [zonesExpanded, setZonesExpanded] = useState(false);
+  const [planPickerOpen, setPlanPickerOpen] = useState(false);
 
   const prevPlanIdRef = useRef<string | null>(activePlan?.id ?? null);
+  const prevWeekKeyRef = useRef<string | null>(null);
 
   // Sync selected week whenever activePlan switches (e.g. after importing or switching plans)
   useEffect(() => {
@@ -92,7 +99,32 @@ export function PlanScreen({
     );
   }, [activePlan, selectedWeekNumber]);
 
-  // Sorted workouts for selected week + live expanded metadata
+  // 7-day horizontal calendar strip cells for the active week
+  const weekDays = useMemo(() => {
+    if (!activePlan || !selectedWeek) return [];
+    return getWeekCalendarDays(activePlan.plan.meta.startDate, selectedWeek, locale);
+  }, [activePlan, selectedWeek, locale]);
+
+  // Default selected day + auto-expanded featured workout when plan or week changes
+  useEffect(() => {
+    if (!activePlan || !selectedWeek) return;
+    const weekKey = `${activePlan.id}:${selectedWeek.weekNumber}`;
+    if (prevWeekKeyRef.current === weekKey) return;
+    prevWeekKeyRef.current = weekKey;
+
+    const todayCell = weekDays.find((d) => d.dateIso === todayIso);
+    const defaultDay =
+      todayCell?.dayOfWeek ??
+      selectedWeek.workouts.find((w) => isKeyQualityWorkout(w.type))?.dayOfWeek ??
+      selectedWeek.workouts[0]?.dayOfWeek ??
+      1;
+
+    setSelectedDayOfWeek(defaultDay);
+    const defaultWorkout = selectedWeek.workouts.find((w) => w.dayOfWeek === defaultDay);
+    setExpandedWorkoutId(defaultWorkout?.id ?? null);
+  }, [activePlan, selectedWeek, weekDays, todayIso]);
+
+  // Expanded workouts for the selected week
   const expandedWorkouts = useMemo<
     Array<{ workout: PlannedWorkout; expanded: ExpandedWorkout }>
   >(() => {
@@ -103,6 +135,15 @@ export function PlanScreen({
       expanded: expandWorkout(workout, paceZones),
     }));
   }, [selectedWeek, paceZones]);
+
+  // Pin selected day's workout FIRST so Today's (or tapped day's) workout is always immediately above the fold
+  const orderedWorkouts = useMemo(() => {
+    if (expandedWorkouts.length === 0) return [];
+    const selected = expandedWorkouts.filter((w) => w.workout.dayOfWeek === selectedDayOfWeek);
+    const upcoming = expandedWorkouts.filter((w) => w.workout.dayOfWeek > selectedDayOfWeek);
+    const earlier = expandedWorkouts.filter((w) => w.workout.dayOfWeek < selectedDayOfWeek);
+    return [...selected, ...upcoming, ...earlier];
+  }, [expandedWorkouts, selectedDayOfWeek]);
 
   // Live scheduled distance & TSS sums reflecting active A/B variant choices
   const scheduledExpandedTotals = useMemo(() => {
@@ -126,15 +167,15 @@ export function PlanScreen({
     return computeWeeklySummary(selectedWeek, weekActivities);
   }, [activePlan, selectedWeek, activities]);
 
-  // Derive live selected workout for modal so A/B switches and status updates reflect immediately
-  const selectedWorkout = useMemo<PlannedWorkout | null>(() => {
-    if (!activePlan || !selectedWorkoutId) return null;
+  // Live selected workout for WorkoutDetailModal
+  const detailWorkout = useMemo<PlannedWorkout | null>(() => {
+    if (!activePlan || !detailWorkoutId) return null;
     for (const week of activePlan.plan.weeks) {
-      const found = week.workouts.find((w) => w.id === selectedWorkoutId);
+      const found = week.workouts.find((w) => w.id === detailWorkoutId);
       if (found) return found;
     }
     return null;
-  }, [activePlan, selectedWorkoutId]);
+  }, [activePlan, detailWorkoutId]);
 
   const handleToggleVariant = (workoutId: string, choice: VariantChoice) => {
     if (!activePlan) return;
@@ -146,260 +187,359 @@ export function PlanScreen({
     void updateWorkoutStatus(activePlan.id, workoutId, status);
   };
 
+  const handleSelectCalendarDay = (dayOfWeek: number, workout?: PlannedWorkout) => {
+    setSelectedDayOfWeek(dayOfWeek);
+    if (workout) {
+      setExpandedWorkoutId(workout.id);
+    } else {
+      setExpandedWorkoutId(null);
+    }
+  };
+
   const latestProposal = pendingProposals[0];
+  const isZine = skinId === 'zine';
+  const isChrono = skinId === 'chrono';
+  const isHeritage = skinId === 'heritage';
+
+  const selectedDayHasNoWorkout =
+    Boolean(selectedWeek) &&
+    !expandedWorkouts.some((item) => item.workout.dayOfWeek === selectedDayOfWeek);
 
   return (
-    <View style={[styles.root, { backgroundColor: theme.colors.bg }]}>
+    <View style={[styles.root, { backgroundColor: colors.bg }]}>
       <ScrollView
         style={styles.scroll}
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        <View style={styles.innerContainer}>
-          {/* Screen Top Bar */}
-          <View style={styles.topBar}>
-            <Text style={[theme.typography.h1, { color: theme.colors.textPrimary }]}>
-              {t('plan.title')}
+        {/* 1. Compact Clean Header */}
+        <View style={styles.headerRow}>
+          <Pressable
+            disabled={plans.length <= 1}
+            onPress={() => setPlanPickerOpen((v) => !v)}
+            style={styles.headerTitleCol}
+          >
+            <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
+              {pl(locale, 'TRAINING PLAN', '训练计划')}
             </Text>
-
-            <Pressable
-              onPress={() => setImportModalVisible(true)}
-              style={({ pressed }) => [
-                styles.importHeaderBtn,
-                theme.surface.cardStyle,
-                {
-                  borderRadius: theme.surface.buttonRadius,
-                  opacity: pressed ? 0.8 : 1,
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={pl(locale, 'Import JSON', '导入 JSON')}
-            >
-              <Ionicons name="code-slash" size={14} color={theme.colors.accent} />
+            <View style={styles.headerTitleLine}>
               <Text
+                numberOfLines={1}
                 style={[
-                  theme.typography.captionStrong,
-                  { color: theme.colors.textPrimary },
+                  styles.planTitle,
+                  {
+                    color: colors.textPrimary,
+                    fontFamily: isHeritage ? surface.displayFontFamily : undefined,
+                  },
                 ]}
               >
-                {pl(locale, 'Import JSON', '导入 JSON')}
+                {activePlan ? activePlan.plan.meta.title : t('plan.title')}
               </Text>
-            </Pressable>
-          </View>
-
-          {/* Pending AI / Gemini Proposals Interactive Banner (Clean Card, Zero Neon Outline) */}
-          {pendingProposals.length > 0 && (
-            <Pressable
-              onPress={onOpenAiProposals}
-              style={({ pressed }) => [
-                styles.proposalBanner,
-                theme.surface.cardStyle,
-                { opacity: pressed ? 0.86 : 1 },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={t('coach.pendingProposals', {
-                count: pendingProposals.length,
-              })}
-            >
-              <View
-                style={[
-                  styles.proposalIconBox,
-                  {
-                    backgroundColor: theme.colors.accent,
-                    borderRadius: Math.max(6, theme.surface.buttonRadius - 2),
-                  },
-                ]}
-              >
-                <Ionicons name="sparkles" size={15} color={theme.colors.accentText} />
-              </View>
-
-              <View style={styles.proposalBody}>
-                <Text
-                  style={[
-                    theme.typography.bodyStrong,
-                    { color: theme.colors.textPrimary },
-                  ]}
-                >
-                  {pendingProposals.length === 1
-                    ? pl(
-                        locale,
-                        '1 pending AI/Gemini proposal',
-                        '1 条待审核的 AI / Gemini 计划建议',
-                      )
-                    : pl(
-                        locale,
-                        `${pendingProposals.length} pending AI/Gemini proposals`,
-                        `${pendingProposals.length} 条待审核的 AI / Gemini 计划建议`,
-                      )}
-                </Text>
-
-                {latestProposal && (
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      theme.typography.caption,
-                      { color: theme.colors.textSecondary },
-                    ]}
-                  >
-                    {getProposalOriginLabel(latestProposal.origin, t)} · {latestProposal.summary}
-                  </Text>
-                )}
-              </View>
-
-              <View
-                style={[
-                  styles.reviewPill,
-                  {
-                    backgroundColor: theme.colors.accent,
-                    borderRadius: theme.surface.pillRadius,
-                  },
-                ]}
-              >
-                <Text style={[theme.typography.micro, { color: theme.colors.accentText }]}>
-                  {pl(locale, 'Review', '审核')}
-                </Text>
+              {plans.length > 1 && (
                 <Ionicons
-                  name="arrow-forward"
-                  size={11}
-                  color={theme.colors.accentText}
+                  name={planPickerOpen ? 'chevron-up' : 'chevron-down'}
+                  size={15}
+                  color={colors.textSecondary}
                 />
-              </View>
-            </Pressable>
-          )}
+              )}
+            </View>
+          </Pressable>
 
-          {/* Empty State if no Active Plan */}
-          {!activePlan || !selectedWeek || !weeklySummary ? (
-            <View style={[styles.emptyCard, theme.surface.cardStyle]}>
-              <Ionicons name="calendar-outline" size={34} color={theme.colors.textMuted} />
-              <Text style={[theme.typography.h3, { color: theme.colors.textPrimary }]}>
-                {t('plan.noActivePlan')}
-              </Text>
-              <Text
-                style={[
-                  theme.typography.body,
-                  { color: theme.colors.textSecondary, textAlign: 'center' },
-                ]}
-              >
-                {pl(
-                  locale,
-                  'Import an OpenRunnerPlanV1 JSON template or generate a periodized block with AI Coach.',
-                  '导入一份 OpenRunnerPlanV1 JSON 课表模板，或通过 AI 教练生成周期化训练计划。',
-                )}
-              </Text>
-              <View style={styles.emptyActionsRow}>
+          <Pressable
+            onPress={() => setImportModalVisible(true)}
+            style={({ pressed }) => [
+              styles.jsonPill,
+              {
+                backgroundColor: colors.surfaceMuted,
+                borderRadius: isZine || isChrono ? 6 : 999,
+                borderWidth: isZine ? 1.5 : 0,
+                borderColor: '#0D0D0D',
+                opacity: pressed ? 0.78 : 1,
+              },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel={pl(locale, 'Import JSON', '导入 JSON')}
+          >
+            <Text style={[styles.jsonPillText, { color: colors.textPrimary }]}>+ JSON</Text>
+          </Pressable>
+        </View>
+
+        {/* Optional Compact Multi-Plan Switcher (ONLY when >1 plans and user taps title) */}
+        {planPickerOpen && plans.length > 1 && activePlan && (
+          <ScrollView
+            horizontal
+            showsHorizontalScrollIndicator={false}
+            contentContainerStyle={styles.planSwitchScroll}
+          >
+            {plans.map((p) => {
+              const current = p.id === activePlan.id;
+              return (
                 <Pressable
-                  onPress={() => setImportModalVisible(true)}
+                  key={p.id}
+                  onPress={() => {
+                    void setActivePlan(p.id);
+                    setPlanPickerOpen(false);
+                  }}
                   style={[
-                    styles.emptyPrimaryBtn,
+                    styles.planSwitchPill,
                     {
-                      backgroundColor: theme.colors.accent,
-                      borderRadius: theme.surface.buttonRadius,
+                      backgroundColor: current ? colors.accent : colors.surfaceMuted,
+                      borderRadius: isZine || isChrono ? 6 : 999,
+                      borderWidth: isZine ? 1.5 : 0,
+                      borderColor: '#0D0D0D',
                     },
                   ]}
                 >
-                  <Ionicons name="code-slash" size={15} color={theme.colors.accentText} />
                   <Text
+                    numberOfLines={1}
                     style={[
-                      theme.typography.bodyStrong,
-                      { color: theme.colors.accentText },
+                      styles.planSwitchText,
+                      { color: current ? colors.accentText : colors.textSecondary },
                     ]}
                   >
-                    {pl(locale, 'Import JSON', '导入 JSON')}
+                    {p.plan.meta.title}
                   </Text>
                 </Pressable>
-                <Pressable
-                  onPress={onOpenAiProposals}
-                  style={[
-                    styles.emptySecondaryBtn,
-                    theme.surface.subtleWellStyle,
-                    { borderRadius: theme.surface.buttonRadius },
-                  ]}
-                >
-                  <Ionicons name="sparkles-outline" size={15} color={theme.colors.accent} />
-                  <Text
-                    style={[
-                      theme.typography.bodyStrong,
-                      { color: theme.colors.textPrimary },
-                    ]}
-                  >
-                    {t('plan.createWithAi')}
-                  </Text>
-                </Pressable>
-              </View>
-            </View>
-          ) : (
-            <>
-              {/* Skin-Distinct Plan Hero + Compact Phase & Week Selector */}
-              <PhaseTimelineBar
-                plans={plans}
-                activePlan={activePlan}
-                selectedWeekNumber={selectedWeek.weekNumber}
-                selectedWeek={selectedWeek}
-                weeklySummary={weeklySummary}
-                scheduledExpandedDistanceMeters={scheduledExpandedTotals.distanceMeters}
-                scheduledExpandedTss={scheduledExpandedTotals.tss}
-                paceZones={paceZones}
-                onSelectPlan={(planId) => {
-                  void setActivePlan(planId);
-                }}
-                onSelectWeek={(weekNum) => setSelectedWeekNumber(weekNum)}
+              );
+            })}
+          </ScrollView>
+        )}
+
+        {/* 2. Slim 1-Line AI Proposal Banner */}
+        {pendingProposals.length > 0 && (
+          <Pressable
+            onPress={onOpenAiProposals}
+            style={({ pressed }) => [
+              styles.proposalBanner,
+              {
+                backgroundColor: colors.accentSoft,
+                borderRadius: isZine ? 6 : isChrono ? 8 : 14,
+                borderWidth: isZine ? 1.5 : 0,
+                borderColor: '#0D0D0D',
+                opacity: pressed ? 0.85 : 1,
+              },
+            ]}
+            accessibilityRole="button"
+            accessibilityLabel={t('coach.pendingProposals', {
+              count: pendingProposals.length,
+            })}
+          >
+            <View style={styles.proposalLeft}>
+              <View
+                style={[
+                  styles.proposalDot,
+                  { backgroundColor: isZine ? '#FF3B1D' : colors.accent },
+                ]}
               />
+              <Text
+                numberOfLines={1}
+                style={[
+                  styles.proposalText,
+                  { color: isZine ? '#0D0D0D' : colors.textPrimary },
+                ]}
+              >
+                {latestProposal
+                  ? `${pendingProposals.length > 1 ? `(${pendingProposals.length}) ` : ''}${latestProposal.summary}`
+                  : t('coach.pendingProposals', { count: pendingProposals.length })}
+              </Text>
+            </View>
+            <Text
+              style={[
+                styles.proposalLink,
+                { color: isZine ? '#0D0D0D' : colors.accent },
+              ]}
+            >
+              {pl(locale, 'Review →', '查看 →')}
+            </Text>
+          </Pressable>
+        )}
 
-              {/* Collapsible Pace Zones Strip (Borderless Dot + Monospace Chips) */}
-              <PaceZonesBanner plan={activePlan.plan} />
-
-              {/* Weekly Schedule Section Header */}
-              <View style={styles.scheduleHeader}>
-                <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
-                  {t('plan.calendar')} · {t('common.week', { num: selectedWeek.weekNumber })}
+        {/* Empty State if no Active Plan */}
+        {!activePlan || !selectedWeek || !weeklySummary ? (
+          <View style={[styles.emptyCard, surface.cardStyle]}>
+            <Ionicons name="calendar-outline" size={32} color={colors.textMuted} />
+            <Text style={[theme.typography.h3, { color: colors.textPrimary }]}>
+              {t('plan.noActivePlan')}
+            </Text>
+            <Text
+              style={[
+                theme.typography.body,
+                { color: colors.textSecondary, textAlign: 'center' },
+              ]}
+            >
+              {pl(
+                locale,
+                'Import an OpenRunnerPlanV1 JSON template or generate a periodized block with AI Coach.',
+                '导入一份 OpenRunnerPlanV1 JSON 课表模板，或通过 AI 教练生成周期化训练计划。',
+              )}
+            </Text>
+            <View style={styles.emptyActionsRow}>
+              <Pressable
+                onPress={() => setImportModalVisible(true)}
+                style={[
+                  styles.emptyPrimaryBtn,
+                  {
+                    backgroundColor: colors.accent,
+                    borderRadius: surface.buttonRadius,
+                  },
+                ]}
+              >
+                <Text style={[theme.typography.bodyStrong, { color: colors.accentText }]}>
+                  + JSON
                 </Text>
+              </Pressable>
+              <Pressable
+                onPress={onOpenAiProposals}
+                style={[
+                  styles.emptySecondaryBtn,
+                  surface.subtleWellStyle,
+                  { borderRadius: surface.buttonRadius },
+                ]}
+              >
+                <Text style={[theme.typography.bodyStrong, { color: colors.textPrimary }]}>
+                  {t('plan.createWithAi')}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : (
+          <>
+            {/* 3. Skin-Exact Hero Volume Card + 1-Line Week Switcher & Zones Trigger */}
+            <PhaseTimelineBar
+              activePlan={activePlan}
+              selectedWeekNumber={selectedWeek.weekNumber}
+              selectedWeek={selectedWeek}
+              weeklySummary={weeklySummary}
+              scheduledExpandedDistanceMeters={scheduledExpandedTotals.distanceMeters}
+              scheduledExpandedTss={scheduledExpandedTotals.tss}
+              paceZones={paceZones}
+              onSelectWeek={(weekNum) => setSelectedWeekNumber(weekNum)}
+              zonesExpanded={zonesExpanded}
+              onToggleZones={() => setZonesExpanded((v) => !v)}
+            />
 
-                <Text
-                  style={[
-                    theme.typography.mono,
-                    { color: theme.colors.textSecondary, fontSize: 12 },
-                  ]}
-                >
-                  {t('plan.completedOf', {
-                    completed: weeklySummary.completedWorkoutsCount,
-                    target: weeklySummary.plannedWorkoutsCount,
-                  })}{' '}
-                  {pl(locale, 'sessions', '次课表')}
+            {/* Collapsible Full Pace Zones Card (default collapsed) */}
+            {zonesExpanded && (
+              <PaceZonesBanner
+                plan={activePlan.plan}
+                onClose={() => setZonesExpanded(false)}
+              />
+            )}
+
+            {/* 4. 7-Day Horizontal Calendar Strip */}
+            <View style={styles.calendarStrip}>
+              {weekDays.map((day) => {
+                const active = selectedDayOfWeek === day.dayOfWeek;
+                const w = day.workout;
+                const isDone =
+                  Boolean(w) &&
+                  w!.type !== 'rest' &&
+                  (w!.status === 'completed' || Boolean(w!.linkedActivityId));
+                const isKey = Boolean(w) && isKeyQualityWorkout(w!.type);
+
+                const dotColor = active
+                  ? colors.accentText
+                  : isDone
+                    ? colors.success
+                    : isKey
+                      ? colors.accent
+                      : 'transparent';
+
+                return (
+                  <Pressable
+                    key={day.dayOfWeek}
+                    onPress={() => handleSelectCalendarDay(day.dayOfWeek, day.workout)}
+                    style={[
+                      styles.calendarDayCell,
+                      {
+                        borderRadius: isZine || isChrono ? 6 : 12,
+                        backgroundColor: active ? colors.accent : 'transparent',
+                        borderWidth: active && isZine ? 1.5 : 0,
+                        borderColor: '#0D0D0D',
+                      },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityState={{ selected: active }}
+                  >
+                    <Text
+                      style={[
+                        styles.calendarWeekday,
+                        {
+                          color: active ? colors.accentText : colors.textPrimary,
+                          opacity: active ? 0.85 : 0.55,
+                        },
+                      ]}
+                    >
+                      {day.shortLabel}
+                    </Text>
+                    <Text
+                      style={[
+                        styles.calendarDateNum,
+                        { color: active ? colors.accentText : colors.textPrimary },
+                      ]}
+                    >
+                      {day.dayNumber}
+                    </Text>
+                    <View
+                      style={[styles.calendarDot, { backgroundColor: dotColor }]}
+                    />
+                  </Pressable>
+                );
+              })}
+            </View>
+
+            {/* Quiet notice if tapped day has no scheduled workout object */}
+            {selectedDayHasNoWorkout && (
+              <View style={[styles.restNoticeCard, surface.cardStyle]}>
+                <Text style={[styles.restNoticeLabel, { color: colors.textSecondary }]}>
+                  {pl(locale, 'REST / OPEN DAY', '休息日 / 无排期')}
+                </Text>
+                <Text style={[styles.restNoticeText, { color: colors.textMuted }]}>
+                  {t('plan.restDayTip')}
                 </Text>
               </View>
+            )}
 
-              {/* Weekly Workout Day Cards */}
-              <View style={styles.workoutsList}>
-                {expandedWorkouts.map(({ workout, expanded }) => (
-                  <WorkoutCard
-                    key={workout.id}
-                    workout={workout}
-                    expanded={expanded}
-                    isToday={workout.date === todayIso}
-                    onPress={() => setSelectedWorkoutId(workout.id)}
-                    onToggleVariant={(choice) => handleToggleVariant(workout.id, choice)}
-                  />
-                ))}
-              </View>
-            </>
-          )}
-        </View>
+            {/* 5. Clean Inline-Expandable Workout Cards */}
+            <View style={styles.workoutsList}>
+              {orderedWorkouts.map(({ workout, expanded }) => (
+                <WorkoutCard
+                  key={workout.id}
+                  workout={workout}
+                  expanded={expanded}
+                  paceZones={paceZones}
+                  isToday={workout.date === todayIso}
+                  isExpanded={expandedWorkoutId === workout.id}
+                  onToggleExpand={() =>
+                    setExpandedWorkoutId((prev) =>
+                      prev === workout.id ? null : workout.id,
+                    )
+                  }
+                  onOpenDetails={() => setDetailWorkoutId(workout.id)}
+                  onStartWorkout={() => onStartWorkout(workout)}
+                  onToggleVariant={(choice) => handleToggleVariant(workout.id, choice)}
+                  onUpdateStatus={(status) => handleUpdateStatus(workout.id, status)}
+                />
+              ))}
+            </View>
+          </>
+        )}
       </ScrollView>
 
-      {/* Workout Expansion Detail Modal (Vertical Transit-Rail Timeline) */}
+      {/* Full Details Modal (Complete Transit-Rail & Status Controls) */}
       <WorkoutDetailModal
-        visible={selectedWorkout !== null}
-        workout={selectedWorkout}
+        visible={detailWorkout !== null}
+        workout={detailWorkout}
         paceZones={paceZones}
-        onClose={() => setSelectedWorkoutId(null)}
+        onClose={() => setDetailWorkoutId(null)}
         onToggleVariant={(choice) => {
-          if (selectedWorkout) {
-            handleToggleVariant(selectedWorkout.id, choice);
+          if (detailWorkout) {
+            handleToggleVariant(detailWorkout.id, choice);
           }
         }}
         onUpdateStatus={(status) => {
-          if (selectedWorkout) {
-            handleUpdateStatus(selectedWorkout.id, status);
+          if (detailWorkout) {
+            handleUpdateStatus(detailWorkout.id, status);
           }
         }}
         onStartWorkout={onStartWorkout}
@@ -425,55 +565,99 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    paddingHorizontal: 14,
-    paddingTop: 14,
-    paddingBottom: 96,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 28,
+    gap: 14,
   },
-  innerContainer: {
-    width: '100%',
-    maxWidth: 880,
-    alignSelf: 'center',
-    gap: 12,
-  },
-  topBar: {
+
+  // --- 1. Compact Header ---
+  headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 10,
   },
-  importHeaderBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  proposalBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-    padding: 12,
-  },
-  proposalIconBox: {
-    width: 32,
-    height: 32,
-    alignItems: 'center',
-    justifyContent: 'center',
-    flexShrink: 0,
-  },
-  proposalBody: {
+  headerTitleCol: {
     flex: 1,
-    flexShrink: 1,
-    gap: 2,
+    minWidth: 0,
   },
-  reviewPill: {
+  eyebrow: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.0,
+    textTransform: 'uppercase',
+  },
+  headerTitleLine: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 10,
+    marginTop: 1,
+  },
+  planTitle: {
+    fontSize: 20,
+    lineHeight: 25,
+    fontWeight: '800',
+    letterSpacing: -0.4,
+    flexShrink: 1,
+  },
+  jsonPill: {
+    paddingHorizontal: 12,
     paddingVertical: 6,
     flexShrink: 0,
   },
+  jsonPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  planSwitchScroll: {
+    flexDirection: 'row',
+    gap: 6,
+  },
+  planSwitchPill: {
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    maxWidth: 200,
+  },
+  planSwitchText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+
+  // --- 2. Slim 1-Line Proposal Banner ---
+  proposalBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 10,
+  },
+  proposalLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  proposalDot: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+    flexShrink: 0,
+  },
+  proposalText: {
+    fontSize: 12,
+    fontWeight: '700',
+    flex: 1,
+  },
+  proposalLink: {
+    fontSize: 12,
+    fontWeight: '800',
+    marginLeft: 8,
+    flexShrink: 0,
+  },
+
+  // --- Empty State ---
   emptyCard: {
     padding: 24,
     alignItems: 'center',
@@ -487,27 +671,57 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
   },
   emptyPrimaryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
     paddingHorizontal: 16,
     paddingVertical: 10,
   },
   emptySecondaryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
     paddingHorizontal: 16,
     paddingVertical: 10,
   },
-  scheduleHeader: {
+
+  // --- 4. 7-Day Horizontal Calendar Strip ---
+  calendarStrip: {
     flexDirection: 'row',
+    gap: 4,
+    paddingVertical: 2,
+  },
+  calendarDayCell: {
+    flex: 1,
     alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingTop: 4,
-    paddingHorizontal: 2,
+    paddingVertical: 6,
+  },
+  calendarWeekday: {
+    fontSize: 10,
+    fontWeight: '600',
+  },
+  calendarDateNum: {
+    fontSize: 12,
+    fontWeight: '700',
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
+  calendarDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginTop: 4,
+  },
+
+  // --- Rest Notice & Workouts ---
+  restNoticeCard: {
+    padding: 14,
+    gap: 4,
+  },
+  restNoticeLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  restNoticeText: {
+    fontSize: 12,
+    lineHeight: 17,
   },
   workoutsList: {
-    gap: 10,
+    gap: 12,
   },
 });

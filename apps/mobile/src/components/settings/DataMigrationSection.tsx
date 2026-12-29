@@ -96,10 +96,6 @@ function triggerWebDownload(
   }
 }
 
-/**
- * Serializes all runs containing GPS trackpoints into a single standards-compliant
- * GPX 1.1 multi-track document by combining openRunner core GPX tracks.
- */
 function buildMultiTrackGpxExport(runs: ActivityRecord[]): string {
   const validRuns = runs.filter(
     (act) =>
@@ -182,10 +178,12 @@ export function DataMigrationSection(): React.ReactElement {
     locale,
     t,
   } = useApp();
-  const { colors, surface, spacing, typography, skinId } = theme;
+  const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
-  const accentSoftFg = isZine ? colors.textPrimary : colors.accent;
+  const isChrono = skinId === 'chrono';
+  const lineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
+  const blockRadius = isZine || isChrono ? 6 : 12;
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [statusBanner, setStatusBanner] = useState<{
@@ -193,11 +191,8 @@ export function DataMigrationSection(): React.ReactElement {
     text: string;
   } | null>(null);
 
-  // Restore Backup Modal state
   const [restoreModalVisible, setRestoreModalVisible] = useState(false);
   const [restoreJsonText, setRestoreJsonText] = useState('');
-
-  // Two-step Reset Demo confirmation (reliable on Web + iOS + Android)
   const [confirmingReset, setConfirmingReset] = useState(false);
 
   const buildPrMap = (): Partial<Record<DistanceCategory, PersonalRecord>> => {
@@ -277,12 +272,11 @@ export function DataMigrationSection(): React.ReactElement {
       } else {
         throw new Error(
           isZh
-            ? `不支持的文件扩展名 "${asset.name}"，请选择 .gpx / .fit / .tcx 文件。`
-            : `Unsupported file "${asset.name}". Select a .gpx, .fit, or .tcx activity file.`,
+            ? `不支持的文件 "${asset.name}"，请选择 .gpx / .fit / .tcx 文件。`
+            : `Unsupported file "${asset.name}". Select a .gpx, .fit, or .tcx file.`,
         );
       }
 
-      // Auto-match to planned workout in active plan
       let matchedLabel: string | null = null;
       if (activePlan) {
         const allWorkouts = activePlan.plan.weeks.flatMap((w) => w.workouts);
@@ -312,8 +306,8 @@ export function DataMigrationSection(): React.ReactElement {
       setStatusBanner({
         kind: 'success',
         text: isZh
-          ? `已导入运动轨迹（${distStr} @ ${paceStr}${hrStr}）${matchedLabel ? `，已自动匹配课表「${matchedLabel}」` : ''}${newPrCount > 0 ? `，刷新 ${newPrCount} 项 PR！` : '。'}`
-          : `Imported activity (${distStr} @ ${paceStr}${hrStr})${matchedLabel ? ` · Matched "${matchedLabel}"` : ''}${newPrCount > 0 ? ` · ${newPrCount} new PR(s)!` : '.'}`,
+          ? `已导入轨迹（${distStr} @ ${paceStr}${hrStr}）${matchedLabel ? `，匹配「${matchedLabel}」` : ''}${newPrCount > 0 ? `，刷新 ${newPrCount} 项 PR！` : '。'}`
+          : `Imported (${distStr} @ ${paceStr}${hrStr})${matchedLabel ? ` · Matched "${matchedLabel}"` : ''}${newPrCount > 0 ? ` · ${newPrCount} new PR(s)!` : '.'}`,
       });
     } catch (err) {
       setStatusBanner({
@@ -391,8 +385,8 @@ export function DataMigrationSection(): React.ReactElement {
       setStatusBanner({
         kind: 'success',
         text: isZh
-          ? `Strava ZIP 导入完成：新增 ${importedCount} 条跑步记录、${newShoesCount} 双跑鞋、发现 ${newPrCount} 项新 PR（跳过 ${result.skippedNonRunCount} 条非跑步记录）。`
-          : `Strava ZIP imported: ${importedCount} run(s), ${newShoesCount} shoe(s), ${newPrCount} new PR(s) (${result.skippedNonRunCount} non-runs skipped).`,
+          ? `Strava 归档导入完成：${importedCount} 条跑步、${newShoesCount} 双跑鞋、${newPrCount} 项 PR（跳过 ${result.skippedNonRunCount} 条非跑步）。`
+          : `Strava ZIP imported: ${importedCount} run(s), ${newShoesCount} shoe(s), ${newPrCount} PR(s) (${result.skippedNonRunCount} non-runs skipped).`,
       });
     } catch (err) {
       setStatusBanner({
@@ -474,8 +468,8 @@ export function DataMigrationSection(): React.ReactElement {
       setStatusBanner({
         kind: 'success',
         text: isZh
-          ? `已从「${asset.name}」成功恢复本地数据备份！`
-          : `Restored full backup from "${asset.name}".`,
+          ? `已从「${asset.name}」恢复本地备份。`
+          : `Restored backup from "${asset.name}".`,
       });
     } catch (err) {
       setStatusBanner({
@@ -496,7 +490,7 @@ export function DataMigrationSection(): React.ReactElement {
       setRestoreJsonText('');
       setStatusBanner({
         kind: 'success',
-        text: isZh ? '已从粘贴内容成功恢复完整备份！' : 'Restored full backup from pasted JSON.',
+        text: isZh ? '已从剪贴板 JSON 恢复备份。' : 'Restored backup from pasted JSON.',
       });
     } catch (err) {
       setStatusBanner({
@@ -521,8 +515,8 @@ export function DataMigrationSection(): React.ReactElement {
       setStatusBanner({
         kind: 'success',
         text: isZh
-          ? `已复制 ${labelZh} 至剪贴板（${Math.max(1, Math.round(content.length / 1024))} KB）。`
-          : `Copied ${labelEn} to clipboard (${Math.max(1, Math.round(content.length / 1024))} KB).`,
+          ? `已复制 ${labelZh}（${Math.max(1, Math.round(content.length / 1024))} KB）。`
+          : `Copied ${labelEn} (${Math.max(1, Math.round(content.length / 1024))} KB).`,
       });
       return;
     }
@@ -532,15 +526,13 @@ export function DataMigrationSection(): React.ReactElement {
       if (downloaded) {
         setStatusBanner({
           kind: 'success',
-          text: isZh ? `已下载导出文件 ${filename}。` : `Downloaded ${filename}.`,
+          text: isZh ? `已下载 ${filename}。` : `Downloaded ${filename}.`,
         });
       } else {
         await Clipboard.setStringAsync(content);
         setStatusBanner({
           kind: 'success',
-          text: isZh
-            ? `已将 ${labelZh} 复制至剪贴板。`
-            : `Copied ${labelEn} to clipboard.`,
+          text: isZh ? `已复制 ${labelZh} 至剪贴板。` : `Copied ${labelEn} to clipboard.`,
         });
       }
       return;
@@ -563,8 +555,8 @@ export function DataMigrationSection(): React.ReactElement {
       setStatusBanner({
         kind: 'success',
         text: isZh
-          ? `系统分享不可用，已复制 ${labelZh} 至剪贴板。`
-          : `Share sheet unavailable — copied ${labelEn} to clipboard.`,
+          ? `系统分享不可用，已复制 ${labelZh}。`
+          : `Share unavailable — copied ${labelEn} to clipboard.`,
       });
     }
   };
@@ -580,8 +572,8 @@ export function DataMigrationSection(): React.ReactElement {
         jsonStr,
         'application/json;charset=utf-8',
         copyOnly,
-        '完整 JSON 备份（已自动脱敏 API Key）',
-        'full JSON backup (API keys redacted)',
+        '完整开放备份 JSON',
+        'full JSON backup',
       );
     } catch (err) {
       setStatusBanner({
@@ -618,7 +610,7 @@ export function DataMigrationSection(): React.ReactElement {
           'application/gpx+xml;charset=utf-8',
           false,
           `${runsWithGps.length} 条 GPX 1.1 轨迹`,
-          `${runsWithGps.length} run track(s) as GPX 1.1`,
+          `${runsWithGps.length} GPX 1.1 tracks`,
         );
       } else {
         const csv = buildRunsCsvSummary(activities, unitSystem);
@@ -662,15 +654,39 @@ export function DataMigrationSection(): React.ReactElement {
     }
   };
 
-  const gpsRunCount = activities.filter(
-    (a) =>
-      Array.isArray(a.trackpoints) &&
-      a.trackpoints.some((tp) => tp.lat !== undefined && tp.lon !== undefined),
-  ).length;
-
   return (
-    <View style={{ gap: spacing.md }}>
-      {/* PRIMARY DATA OWNERSHIP CARD: EXPLICIT IMPORT vs EXPORT */}
+    <View style={styles.stack}>
+      {/* Status Toast (only rendered on feedback) */}
+      {statusBanner ? (
+        <Pressable
+          onPress={() => setStatusBanner(null)}
+          style={[
+            styles.statusBar,
+            {
+              backgroundColor:
+                statusBanner.kind === 'success'
+                  ? colors.emeraldSoft
+                  : colors.dangerSoft,
+              borderRadius: blockRadius,
+            },
+          ]}
+        >
+          <Text
+            style={[
+              styles.statusText,
+              {
+                color:
+                  statusBanner.kind === 'success' ? colors.success : colors.danger,
+              },
+            ]}
+          >
+            {statusBanner.kind === 'success' ? '✓ ' : '! '}
+            {statusBanner.text}
+          </Text>
+        </Pressable>
+      ) : null}
+
+      {/* EXACT PREVIEW-MATCHED IMPORT / EXPORT CARD */}
       <View style={surface.cardStyle}>
         <View
           style={{
@@ -678,450 +694,306 @@ export function DataMigrationSection(): React.ReactElement {
             overflow: 'hidden',
           }}
         >
-        {/* Card Header */}
-        <View style={{ padding: spacing.lg, paddingBottom: spacing.md }}>
-          <View style={styles.headerRow}>
-            <View style={[styles.iconBox, { backgroundColor: colors.emeraldSoft, borderRadius: surface.buttonRadius }]}>
-              <Ionicons name="shield-checkmark-outline" size={18} color={colors.emerald} />
-            </View>
-            <View style={{ flex: 1, marginLeft: 10 }}>
-              <Text style={[typography.h2, { color: colors.textPrimary }]}>
-                {t('settings.dataSection')}
-              </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                {isZh
-                  ? '开放格式轨迹导入、Strava 归档迁移与 100% 可迁移的本地备份。'
-                  : 'Open-format GPS/HR imports, Strava archive migration & portable local backups.'}
-              </Text>
-            </View>
+          {/* IMPORT Header Strip */}
+          <View style={styles.importHeader}>
+            <Text style={[styles.sectionTag, { color: colors.accent }]}>
+              ↓ IMPORT · 导入
+            </Text>
+            <Text style={[styles.headerHint, { color: colors.textMuted }]}>
+              {isZh ? '通用开放格式' : 'Open formats'}
+            </Text>
           </View>
 
-          {statusBanner ? (
-            <View
-              style={[
-                styles.banner,
-                {
-                  backgroundColor:
-                    statusBanner.kind === 'success' ? colors.emeraldSoft : colors.dangerSoft,
-                  borderRadius: surface.buttonRadius,
-                  marginTop: spacing.md,
-                },
-              ]}
-            >
-              <Ionicons
-                name={statusBanner.kind === 'success' ? 'checkmark-circle' : 'alert-circle'}
-                size={16}
-                color={statusBanner.kind === 'success' ? colors.emerald : colors.danger}
-              />
-              <Text
-                style={[
-                  typography.captionStrong,
-                  {
-                    color: statusBanner.kind === 'success' ? colors.emerald : colors.danger,
-                    marginLeft: 8,
-                    flex: 1,
-                  },
-                ]}
-              >
-                {statusBanner.text}
-              </Text>
-            </View>
-          ) : null}
-        </View>
-
-        {/* ================================================================ */}
-        {/* GROUP 1 BANNER: ↓ IMPORT · 导入                                   */}
-        {/* ================================================================ */}
-        <View
-          style={[
-            styles.directionBand,
-            {
-              backgroundColor: colors.surfaceMuted,
-              borderTopColor: colors.border,
-              borderBottomColor: colors.border,
-              paddingHorizontal: spacing.lg,
-            },
-          ]}
-        >
-          <View style={styles.directionLeft}>
-            <View
-              style={[
-                styles.dirBadge,
-                { backgroundColor: colors.skySoft, borderRadius: surface.pillRadius },
-              ]}
-            >
-              <Text style={[typography.label, { color: colors.sky, letterSpacing: 0.8 }]}>
-                ↓ IMPORT · 导入
-              </Text>
-            </View>
-          </View>
-          <View style={[styles.bandRule, { backgroundColor: colors.borderStrong }]} />
-          <Text style={[typography.micro, { color: colors.textSecondary }]}>
-            {isZh ? '通用开放格式' : 'Open formats'}
-          </Text>
-        </View>
-
-        {/* IMPORT ROWS */}
-        <View style={{ paddingHorizontal: spacing.lg }}>
-          {/* Import 1: Universal Activity File (.gpx / .fit / .tcx) */}
+          {/* Import Row 1: Activity File (.gpx / .fit / .tcx) */}
           <Pressable
             onPress={() => {
               void handleImportActivityFile();
             }}
             disabled={busyAction !== null}
             style={({ pressed }) => [
-              styles.listRow,
-              {
-                borderBottomWidth: StyleSheet.hairlineWidth,
-                borderBottomColor: colors.border,
-                opacity: pressed ? 0.72 : 1,
-              },
+              styles.row,
+              { opacity: pressed ? 0.65 : 1 },
             ]}
           >
-            <View
-              style={[
-                styles.rowIcon,
-                { backgroundColor: colors.skySoft, borderRadius: surface.buttonRadius },
-              ]}
-            >
-              {busyAction === 'activity-file' ? (
-                <ActivityIndicator size="small" color={colors.sky} />
-              ) : (
-                <Ionicons name="navigate-outline" size={18} color={colors.sky} />
-              )}
-            </View>
-            <View style={{ flex: 1, marginLeft: 12 }}>
-              <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
-                {isZh
-                  ? '导入运动轨迹文件 (.gpx / .fit / .tcx)'
-                  : 'Import Activity File (.gpx / .fit / .tcx)'}
+            <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>
+              {isZh ? '导入运动轨迹文件' : 'Import Activity File'}
+            </Text>
+            {busyAction === 'activity-file' ? (
+              <ActivityIndicator size="small" color={colors.accent} />
+            ) : (
+              <Text
+                style={[
+                  styles.rowMono,
+                  {
+                    color: colors.textSecondary,
+                    fontFamily: typography.mono.fontFamily,
+                  },
+                ]}
+              >
+                .gpx / .fit / .tcx
               </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                {isZh
-                  ? '通用开放格式轨迹与心率导入，自动匹配当日训练课表'
-                  : 'Universal open GPS/HR activity import, auto-matched to scheduled workouts'}
-              </Text>
-            </View>
-            <Ionicons name="chevron-forward" size={17} color={colors.textMuted} />
+            )}
           </Pressable>
 
-          {/* Import 2: Strava Archive (.zip) */}
+          {/* Import Row 2: Strava Archive (.zip) */}
           <Pressable
             onPress={() => {
               void handleImportStravaZip();
             }}
             disabled={busyAction !== null}
             style={({ pressed }) => [
-              styles.listRow,
+              styles.row,
               {
-                borderBottomWidth: StyleSheet.hairlineWidth,
-                borderBottomColor: colors.border,
-                opacity: pressed ? 0.72 : 1,
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: lineColor,
+                opacity: pressed ? 0.65 : 1,
               },
             ]}
           >
-            <View
-              style={[
-                styles.rowIcon,
-                { backgroundColor: colors.accentSoft, borderRadius: surface.buttonRadius },
-              ]}
-            >
-              {busyAction === 'strava' ? (
-                <ActivityIndicator size="small" color={accentSoftFg} />
-              ) : (
-                <Ionicons name="archive-outline" size={18} color={accentSoftFg} />
-              )}
-            </View>
-            <View style={{ flex: 1, marginLeft: 12 }}>
-              <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
-                {isZh ? '导入 Strava 完整归档 (.zip)' : 'Import Strava Archive (.zip)'}
+            <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>
+              {isZh ? '导入 Strava 历史归档' : 'Import Strava Archive'}
+            </Text>
+            {busyAction === 'strava' ? (
+              <ActivityIndicator size="small" color={colors.accent} />
+            ) : (
+              <Text
+                style={[
+                  styles.rowMono,
+                  {
+                    color: colors.textSecondary,
+                    fontFamily: typography.mono.fontFamily,
+                  },
+                ]}
+              >
+                .zip (CSV + GPX/FIT)
               </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                {isZh
-                  ? '本地解压导入跑步记录、跑鞋里程并自动识别 5K/10K/HM/FM PR'
-                  : 'Extracts runs, shoes & triggers Best Efforts PR detection on-device'}
-              </Text>
-            </View>
-            <Ionicons name="chevron-forward" size={17} color={colors.textMuted} />
+            )}
           </Pressable>
 
-          {/* Import 3: Restore Local Backup (.json) + Inline Paste Pill */}
+          {/* Import Row 3: Restore Local Backup + Tiny Paste Link */}
           <Pressable
             onPress={() => {
               void handlePickBackupFile();
             }}
             disabled={busyAction !== null}
             style={({ pressed }) => [
-              styles.listRow,
-              { opacity: pressed ? 0.72 : 1 },
+              styles.row,
+              {
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: lineColor,
+                opacity: pressed ? 0.65 : 1,
+              },
             ]}
           >
-            <View
-              style={[
-                styles.rowIcon,
-                { backgroundColor: colors.purpleSoft, borderRadius: surface.buttonRadius },
-              ]}
-            >
+            <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>
+              {isZh ? '从本地备份恢复' : 'Restore Local Backup'}
+            </Text>
+            <View style={styles.rightCluster}>
               {busyAction === 'import-backup' ? (
-                <ActivityIndicator size="small" color={colors.purple} />
+                <ActivityIndicator size="small" color={colors.accent} />
               ) : (
-                <Ionicons name="folder-open-outline" size={18} color={colors.purple} />
+                <Text
+                  style={[
+                    styles.rowMono,
+                    {
+                      color: colors.textSecondary,
+                      fontFamily: typography.mono.fontFamily,
+                    },
+                  ]}
+                >
+                  backup.json
+                </Text>
               )}
+              <Pressable
+                onPress={(e) => {
+                  e.stopPropagation();
+                  setRestoreModalVisible(true);
+                }}
+                disabled={busyAction !== null}
+                hitSlop={8}
+                style={({ pressed }) => [{ opacity: pressed ? 0.6 : 1 }]}
+              >
+                <Text style={[styles.tinyLink, { color: colors.accent }]}>
+                  {isZh ? '粘贴' : 'Paste'}
+                </Text>
+              </Pressable>
             </View>
-            <View style={{ flex: 1, marginLeft: 12, marginRight: 8 }}>
-              <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
-                {isZh ? '恢复本地备份 (.json)' : 'Restore Local Backup (.json)'}
-              </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                {isZh
-                  ? '从文件还原全部计划、跑步记录、PR 与跑鞋'
-                  : 'Restore plans, runs, PRs & shoes from a backup file'}
-              </Text>
-            </View>
-            <Pressable
-              onPress={(e) => {
-                e.stopPropagation();
-                setRestoreModalVisible(true);
-              }}
-              disabled={busyAction !== null}
-              style={({ pressed }) => [
-                styles.inlineActionPill,
-                surface.subtleWellStyle,
-                {
-                  borderRadius: surface.pillRadius,
-                  opacity: pressed ? 0.7 : 1,
-                },
-              ]}
-            >
-              <Ionicons name="clipboard-outline" size={13} color={colors.textPrimary} />
-              <Text style={[typography.micro, { color: colors.textPrimary, marginLeft: 4 }]}>
-                {isZh ? '粘贴' : 'Paste'}
-              </Text>
-            </Pressable>
           </Pressable>
-        </View>
 
-        {/* ================================================================ */}
-        {/* EXPLICIT FULL-WIDTH VISUAL DIVIDER BAND: ↑ EXPORT · 导出          */}
-        {/* ================================================================ */}
-        <View
-          style={[
-            styles.directionBand,
-            styles.exportDividerBand,
-            {
-              backgroundColor: colors.surfaceMuted,
-              borderTopColor: colors.borderStrong,
-              borderBottomColor: colors.border,
-              paddingHorizontal: spacing.lg,
-            },
-          ]}
-        >
-          <View style={styles.directionLeft}>
-            <View
-              style={[
-                styles.dirBadge,
-                { backgroundColor: colors.emeraldSoft, borderRadius: surface.pillRadius },
-              ]}
-            >
-              <Text style={[typography.label, { color: colors.emerald, letterSpacing: 0.8 }]}>
-                ↑ EXPORT · 导出
-              </Text>
-            </View>
+          {/* EXPLICIT FULL-WIDTH VISUAL DIVIDER BAND */}
+          <View
+            style={[
+              styles.dividerBand,
+              {
+                backgroundColor: colors.surfaceMuted,
+                borderTopColor: lineColor,
+                borderBottomColor: lineColor,
+              },
+            ]}
+          >
+            <Text style={[styles.sectionTag, { color: colors.success }]}>
+              ↑ EXPORT · 导出
+            </Text>
+            <View style={[styles.dividerLine, { backgroundColor: lineColor }]} />
+            <Text style={[styles.headerHint, { color: colors.textMuted }]}>
+              {isZh ? '本地数据自主权' : '100% Portable'}
+            </Text>
           </View>
-          <View style={[styles.bandRule, { backgroundColor: colors.borderStrong }]} />
-          <Text style={[typography.micro, { color: colors.textSecondary }]}>
-            {isZh ? '本地自主 · 100% 可迁移' : '100% Portable · Local'}
-          </Text>
-        </View>
 
-        {/* EXPORT ROWS */}
-        <View style={{ paddingHorizontal: spacing.lg }}>
-          {/* Export 1: Full JSON Backup (openrunner.json) + Inline Copy */}
+          {/* Export Row 1: Export Full Backup */}
           <Pressable
             onPress={() => {
               void handleExportBackup(false);
             }}
             disabled={busyAction !== null}
             style={({ pressed }) => [
-              styles.listRow,
-              {
-                borderBottomWidth: StyleSheet.hairlineWidth,
-                borderBottomColor: colors.border,
-                opacity: pressed ? 0.72 : 1,
-              },
+              styles.row,
+              { opacity: pressed ? 0.65 : 1 },
             ]}
           >
-            <View
-              style={[
-                styles.rowIcon,
-                { backgroundColor: colors.emeraldSoft, borderRadius: surface.buttonRadius },
-              ]}
-            >
+            <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>
+              {isZh ? '导出全量开放备份' : 'Export Full Backup'}
+            </Text>
+            <View style={styles.rightCluster}>
               {busyAction === 'export-json' || busyAction === 'copy-backup' ? (
-                <ActivityIndicator size="small" color={colors.emerald} />
+                <ActivityIndicator size="small" color={colors.success} />
               ) : (
-                <Ionicons name="download-outline" size={18} color={colors.emerald} />
+                <Text
+                  style={[
+                    styles.rowMono,
+                    {
+                      color: colors.textSecondary,
+                      fontFamily: typography.mono.fontFamily,
+                    },
+                  ]}
+                >
+                  openrunner.json →
+                </Text>
               )}
+              <Pressable
+                onPress={(e) => {
+                  e.stopPropagation();
+                  void handleExportBackup(true);
+                }}
+                disabled={busyAction !== null}
+                hitSlop={8}
+                style={({ pressed }) => [{ opacity: pressed ? 0.6 : 1 }]}
+              >
+                <Text style={[styles.tinyLink, { color: colors.accent }]}>
+                  {isZh ? '复制' : 'Copy'}
+                </Text>
+              </Pressable>
             </View>
-            <View style={{ flex: 1, marginLeft: 12, marginRight: 8 }}>
-              <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
-                {isZh
-                  ? '导出完整 JSON 备份 (openrunner.json)'
-                  : 'Export Full JSON Backup (openrunner.json)'}
-              </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                {isZh
-                  ? '无损导出全部计划、轨迹、PR 与跑鞋（自动脱敏 API Key）'
-                  : 'Lossless archive of all plans, runs, PRs & gear (keys redacted)'}
-              </Text>
-            </View>
-            <Pressable
-              onPress={(e) => {
-                e.stopPropagation();
-                void handleExportBackup(true);
-              }}
-              disabled={busyAction !== null}
-              style={({ pressed }) => [
-                styles.inlineActionPill,
-                surface.subtleWellStyle,
-                {
-                  borderRadius: surface.pillRadius,
-                  opacity: pressed ? 0.7 : 1,
-                },
-              ]}
-            >
-              <Ionicons name="copy-outline" size={13} color={colors.textPrimary} />
-              <Text style={[typography.micro, { color: colors.textPrimary, marginLeft: 4 }]}>
-                {t('common.copy')}
-              </Text>
-            </Pressable>
           </Pressable>
 
-          {/* Export 2: All Runs as GPX / Summary */}
+          {/* Export Row 2: Export GPX Archive */}
           <Pressable
             onPress={() => {
               void handleExportAllRuns();
             }}
             disabled={busyAction !== null}
             style={({ pressed }) => [
-              styles.listRow,
-              { opacity: pressed ? 0.72 : 1 },
+              styles.row,
+              {
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: lineColor,
+                opacity: pressed ? 0.65 : 1,
+              },
             ]}
           >
-            <View
-              style={[
-                styles.rowIcon,
-                { backgroundColor: colors.emeraldSoft, borderRadius: surface.buttonRadius },
-              ]}
-            >
-              {busyAction === 'export-gpx' ? (
-                <ActivityIndicator size="small" color={colors.emerald} />
-              ) : (
-                <Ionicons name="map-outline" size={18} color={colors.emerald} />
-              )}
-            </View>
-            <View style={{ flex: 1, marginLeft: 12 }}>
-              <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
-                {isZh
-                  ? '导出全部跑步轨迹 (.gpx / 汇总)'
-                  : 'Export All Runs as GPX / Summary'}
+            <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>
+              {isZh ? '导出全部跑步轨迹' : 'Export GPX Archive'}
+            </Text>
+            {busyAction === 'export-gpx' ? (
+              <ActivityIndicator size="small" color={colors.success} />
+            ) : (
+              <Text
+                style={[
+                  styles.rowMono,
+                  {
+                    color: colors.textSecondary,
+                    fontFamily: typography.mono.fontFamily,
+                  },
+                ]}
+              >
+                .gpx (w/ HR) →
               </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                {gpsRunCount > 0
-                  ? isZh
-                    ? `标准 GPX 1.1 多轨迹文件（含 ${gpsRunCount} 条 GPS/心率记录）`
-                    : `Standard GPX 1.1 multi-track export (${gpsRunCount} GPS/HR runs)`
-                  : isZh
-                    ? `导出全部 ${activities.length} 条跑步记录为开放 CSV 汇总表`
-                    : `Export all ${activities.length} logged runs as open CSV summary`}
-              </Text>
-            </View>
-            <Ionicons name="chevron-forward" size={17} color={colors.textMuted} />
+            )}
           </Pressable>
-        </View>
         </View>
       </View>
 
-      {/* SUBTLE SECONDARY CARD: RESET DEMO DATA */}
-      <View style={[surface.cardStyle, { padding: spacing.md }]}>
-        {confirmingReset ? (
-          <View style={{ gap: spacing.sm }}>
-            <View style={styles.resetHeaderRow}>
-              <Ionicons name="warning-outline" size={16} color={colors.danger} />
-              <Text
-                style={[
-                  typography.captionStrong,
-                  { color: colors.danger, marginLeft: 8, flex: 1 },
-                ]}
-              >
+      {/* CLEAN QUIET SINGLE-ROW RESET DEMO DATA CARD */}
+      <View style={surface.cardStyle}>
+        <View
+          style={{
+            borderRadius: Math.max(0, surface.cardRadius - surface.cardBorderWidth),
+            overflow: 'hidden',
+          }}
+        >
+          {confirmingReset ? (
+            <View style={styles.resetConfirmBox}>
+              <Text style={[styles.resetConfirmText, { color: colors.danger }]}>
                 {isZh
-                  ? '确认重置为初始演示数据？当前本地修改将被覆盖。'
-                  : 'Reset all local data back to the seeded demo dataset?'}
+                  ? '确认恢复出厂演示数据？当前本地修改将被覆盖。'
+                  : 'Reset local database back to the seeded demo dataset?'}
               </Text>
-            </View>
-            <View style={styles.backupButtonsRow}>
-              <Pressable
-                onPress={() => setConfirmingReset(false)}
-                style={[
-                  styles.secondaryBtn,
-                  surface.subtleWellStyle,
-                  { borderRadius: surface.buttonRadius, flex: 1 },
-                ]}
-              >
-                <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
-                  {t('common.cancel')}
-                </Text>
-              </Pressable>
-              <Pressable
-                onPress={() => {
-                  void handleResetDemo();
-                }}
-                disabled={busyAction === 'reset'}
-                style={[
-                  styles.halfBtn,
-                  { backgroundColor: colors.danger, borderRadius: surface.buttonRadius },
-                ]}
-              >
-                {busyAction === 'reset' ? (
-                  <ActivityIndicator size="small" color={colors.textInverse} />
-                ) : (
-                  <Text style={[typography.captionStrong, { color: colors.textInverse }]}>
-                    {t('common.confirm')}
+              <View style={styles.resetActions}>
+                <Pressable
+                  onPress={() => setConfirmingReset(false)}
+                  style={[
+                    styles.resetBtn,
+                    {
+                      backgroundColor: colors.surfaceMuted,
+                      borderRadius: blockRadius,
+                    },
+                  ]}
+                >
+                  <Text style={[styles.resetBtnText, { color: colors.textPrimary }]}>
+                    {t('common.cancel')}
                   </Text>
-                )}
-              </Pressable>
+                </Pressable>
+                <Pressable
+                  onPress={() => {
+                    void handleResetDemo();
+                  }}
+                  disabled={busyAction === 'reset'}
+                  style={[
+                    styles.resetBtn,
+                    {
+                      backgroundColor: colors.danger,
+                      borderRadius: blockRadius,
+                    },
+                  ]}
+                >
+                  {busyAction === 'reset' ? (
+                    <ActivityIndicator size="small" color={colors.textInverse} />
+                  ) : (
+                    <Text style={[styles.resetBtnText, { color: colors.textInverse }]}>
+                      {t('common.confirm')}
+                    </Text>
+                  )}
+                </Pressable>
+              </View>
             </View>
-          </View>
-        ) : (
-          <Pressable
-            onPress={() => setConfirmingReset(true)}
-            disabled={busyAction !== null}
-            style={({ pressed }) => [
-              styles.resetRow,
-              { opacity: pressed ? 0.72 : 1 },
-            ]}
-          >
-            <View
-              style={[
-                styles.resetIcon,
-                { backgroundColor: colors.dangerSoft, borderRadius: surface.buttonRadius },
+          ) : (
+            <Pressable
+              onPress={() => setConfirmingReset(true)}
+              disabled={busyAction !== null}
+              style={({ pressed }) => [
+                styles.row,
+                { opacity: pressed ? 0.65 : 1 },
               ]}
             >
-              <Ionicons name="refresh-outline" size={16} color={colors.danger} />
-            </View>
-            <View style={{ flex: 1, marginLeft: 12 }}>
-              <Text style={[typography.bodyStrong, { color: colors.danger }]}>
-                {t('settings.resetDemo')}
+              <Text style={[styles.resetLabel, { color: colors.danger }]}>
+                {isZh ? '重置演示数据' : 'Reset Demo Data'}
               </Text>
-              <Text style={[typography.caption, { color: colors.textMuted, marginTop: 1 }]}>
-                {isZh
-                  ? '恢复出厂示例课表、PR 与体能曲线'
-                  : 'Restore seeded plans, PRs & fitness baseline'}
+              <Text style={[styles.headerHint, { color: colors.textMuted }]}>
+                {isZh ? '恢复初始示例' : 'Restore seed'}
               </Text>
-            </View>
-            <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
-          </Pressable>
-        )}
+            </Pressable>
+          )}
+        </View>
       </View>
 
       {/* Paste Backup Restore Modal */}
@@ -1136,22 +1008,21 @@ export function DataMigrationSection(): React.ReactElement {
             style={[
               surface.cardStyle,
               styles.modalCard,
-              { padding: spacing.lg },
               theme.shadows.elevated,
             ]}
           >
             <View style={styles.modalHeader}>
-              <Text style={[typography.h2, { color: colors.textPrimary }]}>
-                {t('settings.importBackup')}
+              <Text style={[styles.modalTitle, { color: colors.textPrimary }]}>
+                {isZh ? '粘贴 JSON 备份恢复' : 'Restore Pasted Backup'}
               </Text>
               <Pressable onPress={() => setRestoreModalVisible(false)} hitSlop={8}>
-                <Ionicons name="close" size={22} color={colors.textSecondary} />
+                <Ionicons name="close" size={20} color={colors.textSecondary} />
               </Pressable>
             </View>
-            <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 4 }]}>
+            <Text style={[styles.modalDesc, { color: colors.textSecondary }]}>
               {isZh
-                ? '粘贴此前导出的 openRunner JSON 备份内容，点击下方按钮即可无损还原。'
-                : 'Paste a previously exported openRunner backup JSON payload to restore all plans, runs, PRs, and gear.'}
+                ? '粘贴此前导出的 openRunner JSON 备份内容，点击下方即可无损还原。'
+                : 'Paste a previously exported openRunner backup JSON payload to restore all data.'}
             </Text>
 
             <TextInput
@@ -1164,28 +1035,30 @@ export function DataMigrationSection(): React.ReactElement {
               autoCorrect={false}
               style={[
                 styles.restoreInput,
-                surface.subtleWellStyle,
-                typography.mono,
                 {
+                  backgroundColor: colors.surfaceMuted,
                   color: colors.textPrimary,
-                  marginTop: spacing.md,
+                  borderRadius: blockRadius,
+                  fontFamily: typography.mono.fontFamily,
                 },
               ]}
             />
 
-            <View style={[styles.backupButtonsRow, { marginTop: spacing.md }]}>
+            <View style={styles.resetActions}>
               <Pressable
                 onPress={async () => {
                   const clip = await Clipboard.getStringAsync();
                   if (clip) setRestoreJsonText(clip);
                 }}
                 style={[
-                  styles.secondaryBtn,
-                  surface.subtleWellStyle,
-                  { borderRadius: surface.buttonRadius },
+                  styles.resetBtn,
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    borderRadius: blockRadius,
+                  },
                 ]}
               >
-                <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
+                <Text style={[styles.resetBtnText, { color: colors.textPrimary }]}>
                   {isZh ? '粘贴剪贴板' : 'Paste'}
                 </Text>
               </Pressable>
@@ -1196,11 +1069,13 @@ export function DataMigrationSection(): React.ReactElement {
                 }}
                 disabled={busyAction === 'import-backup' || restoreJsonText.trim().length === 0}
                 style={[
-                  styles.halfBtn,
+                  styles.resetBtn,
                   {
                     backgroundColor:
-                      restoreJsonText.trim().length === 0 ? colors.surfaceMuted : colors.accent,
-                    borderRadius: surface.buttonRadius,
+                      restoreJsonText.trim().length === 0
+                        ? colors.surfaceMuted
+                        : colors.accent,
+                    borderRadius: blockRadius,
                   },
                 ]}
               >
@@ -1209,7 +1084,7 @@ export function DataMigrationSection(): React.ReactElement {
                 ) : (
                   <Text
                     style={[
-                      typography.bodyStrong,
+                      styles.resetBtnText,
                       {
                         color:
                           restoreJsonText.trim().length === 0
@@ -1231,94 +1106,110 @@ export function DataMigrationSection(): React.ReactElement {
 }
 
 const styles = StyleSheet.create({
-  headerRow: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
+  stack: {
+    gap: 14,
   },
-  iconBox: {
-    width: 36,
-    height: 36,
-    alignItems: 'center',
-    justifyContent: 'center',
+  statusBar: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
   },
-  banner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 10,
+  statusText: {
+    fontSize: 11.5,
+    lineHeight: 16,
+    fontWeight: '600',
   },
-  directionBand: {
+  importHeader: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 10,
-    paddingVertical: 10,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderBottomWidth: StyleSheet.hairlineWidth,
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 6,
   },
-  exportDividerBand: {
-    borderTopWidth: 1.5,
+  sectionTag: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '800',
+    letterSpacing: 1.0,
+    textTransform: 'uppercase',
+  },
+  headerHint: {
+    fontSize: 10,
+    lineHeight: 13,
+  },
+  row: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
     paddingVertical: 11,
+    gap: 10,
   },
-  directionLeft: {
+  rowLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+    flexShrink: 1,
+  },
+  rowMono: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontVariant: ['tabular-nums'],
+  },
+  rightCluster: {
     flexDirection: 'row',
     alignItems: 'center',
+    gap: 8,
+    flexShrink: 0,
   },
-  dirBadge: {
-    paddingHorizontal: 9,
-    paddingVertical: 3,
+  tinyLink: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '700',
   },
-  bandRule: {
+  dividerBand: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    marginVertical: 2,
+    borderTopWidth: 1.5,
+    borderBottomWidth: 1.5,
+  },
+  dividerLine: {
     flex: 1,
-    height: StyleSheet.hairlineWidth,
+    height: 1,
   },
-  listRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingVertical: 13,
+  resetLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
   },
-  rowIcon: {
-    width: 36,
-    height: 36,
-    alignItems: 'center',
-    justifyContent: 'center',
+  resetConfirmBox: {
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    gap: 10,
   },
-  inlineActionPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+  resetConfirmText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
   },
-  resetRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  resetIcon: {
-    width: 34,
-    height: 34,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  resetHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  backupButtonsRow: {
+  resetActions: {
     flexDirection: 'row',
     gap: 8,
   },
-  halfBtn: {
+  resetBtn: {
     flex: 1,
-    flexDirection: 'row',
+    paddingVertical: 9,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 10,
-    paddingHorizontal: 12,
   },
-  secondaryBtn: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 10,
-    paddingHorizontal: 14,
+  resetBtnText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
   },
   modalOverlay: {
     flex: 1,
@@ -1326,20 +1217,31 @@ const styles = StyleSheet.create({
     padding: 20,
   },
   modalCard: {
-    maxWidth: 500,
+    maxWidth: 460,
     width: '100%',
     alignSelf: 'center',
+    padding: 16,
+    gap: 10,
   },
   modalHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  modalTitle: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '800',
+  },
+  modalDesc: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
   restoreInput: {
     padding: 10,
-    minHeight: 140,
-    maxHeight: 240,
+    minHeight: 130,
+    maxHeight: 220,
     textAlignVertical: 'top',
-    fontSize: 12,
+    fontSize: 11.5,
   },
 });

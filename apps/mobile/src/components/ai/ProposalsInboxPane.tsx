@@ -7,7 +7,6 @@ import {
   Text,
   View,
 } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
 import {
   formatDistance,
   parseAndRepairPatchJson,
@@ -23,31 +22,18 @@ export interface ProposalsInboxPaneProps {
   onPlanApplied?: () => void;
 }
 
-function getOriginMeta(
-  origin: AiProposal['origin'],
-  t: ReturnType<typeof useApp>['t'],
-): { label: string; icon: keyof typeof Ionicons.glyphMap } {
+function getOriginTitle(origin: AiProposal['origin'], isZh: boolean): string {
   switch (origin) {
     case 'android_appfunction':
-      return { label: t('coach.origin.android_appfunction'), icon: 'sparkles' };
+      return 'Android Gemini AppFunction';
     case 'ios_app_intent':
-      return { label: t('coach.origin.ios_app_intent'), icon: 'phone-portrait-outline' };
+      return 'iOS App Intent';
     case 'manual_import':
-      return { label: t('coach.origin.manual_import'), icon: 'code-slash-outline' };
+      return isZh ? '外部 JSON 导入' : 'External JSON Import';
     case 'in_app_chat':
     default:
-      return { label: t('coach.origin.in_app_chat'), icon: 'chatbubble-ellipses-outline' };
+      return isZh ? 'AI 教练建议' : 'AI Coach Proposal';
   }
-}
-
-function formatTimestamp(iso: string): string {
-  const d = new Date(iso);
-  if (Number.isNaN(d.getTime())) return iso.slice(0, 16);
-  const mm = String(d.getMonth() + 1).padStart(2, '0');
-  const dd = String(d.getDate()).padStart(2, '0');
-  const hh = String(d.getHours()).padStart(2, '0');
-  const mi = String(d.getMinutes()).padStart(2, '0');
-  return `${mm}-${dd} ${hh}:${mi}`;
 }
 
 export function ProposalsInboxPane({
@@ -64,8 +50,11 @@ export function ProposalsInboxPane({
     locale,
     t,
   } = useApp();
-  const { colors, surface, spacing, typography } = theme;
+  const { colors, surface, skinId } = theme;
   const isZh = locale === 'zh-CN';
+  const isZine = skinId === 'zine';
+  const isChrono = skinId === 'chrono';
+  const blockRadius = isZine || isChrono ? 6 : 12;
 
   const [busyId, setBusyId] = useState<string | null>(null);
   const [showResolved, setShowResolved] = useState(false);
@@ -137,7 +126,7 @@ export function ProposalsInboxPane({
   };
 
   const renderProposalCard = (proposal: AiProposal): React.ReactElement => {
-    const originMeta = getOriginMeta(proposal.origin, t);
+    const originTitle = getOriginTitle(proposal.origin, isZh);
     const isPending = proposal.status === 'pending';
 
     if (proposal.proposalType === 'plan_patch') {
@@ -150,54 +139,51 @@ export function ProposalsInboxPane({
       if (parsedPatch.ok && targetPlan) {
         const preview = previewPlanPatch(targetPlan.plan, parsedPatch.data);
         return (
-          <View key={proposal.id} style={{ gap: 6 }}>
-            <View style={styles.proposalMetaRow}>
-              <View style={styles.originRow}>
-                <Ionicons name={originMeta.icon} size={14} color={colors.purple} />
-                <Text style={[typography.captionStrong, { color: colors.purple, marginLeft: 5 }]}>
-                  {originMeta.label}
-                </Text>
-              </View>
-              <Text style={[typography.mono, { color: colors.textMuted, fontSize: 11 }]}>
-                {formatTimestamp(proposal.createdAt)}
-              </Text>
-            </View>
-
-            <PlanDiffCard
-              patch={parsedPatch.data}
-              diffs={preview.diffs}
-              errors={preview.errors}
-              title={proposal.summary}
-              status={proposal.status}
-              isApplying={busyId === proposal.id}
-              applyLabel={isZh ? '批准并应用' : 'Approve & Apply'}
-              onApply={
-                isPending
-                  ? () => {
-                      void handleApprovePatchProposal(
-                        proposal,
-                        targetPlan,
-                        preview.updatedPlan,
-                      );
-                    }
-                  : undefined
-              }
-              onReject={
-                isPending
-                  ? () => {
-                      void handleReject(proposal.id);
-                    }
-                  : undefined
-              }
-            />
-          </View>
+          <PlanDiffCard
+            key={proposal.id}
+            patch={parsedPatch.data}
+            diffs={preview.diffs}
+            errors={preview.errors}
+            title={proposal.summary}
+            originLabel={originTitle}
+            status={proposal.status}
+            isApplying={busyId === proposal.id}
+            onApply={
+              isPending
+                ? () => {
+                    void handleApprovePatchProposal(
+                      proposal,
+                      targetPlan,
+                      preview.updatedPlan,
+                    );
+                  }
+                : undefined
+            }
+            onReject={
+              isPending
+                ? () => {
+                    void handleReject(proposal.id);
+                  }
+                : undefined
+            }
+          />
         );
       }
 
       return (
-        <View key={proposal.id} style={[surface.cardStyle, { padding: spacing.md }]}>
-          <Text style={[typography.h3, { color: colors.textPrimary }]}>{proposal.summary}</Text>
-          <Text style={[typography.caption, { color: colors.danger, marginTop: 4 }]}>
+        <View key={proposal.id} style={[surface.cardStyle, styles.card]}>
+          <View style={styles.topRow}>
+            <Text style={[styles.originText, { color: colors.accent }]}>
+              {originTitle}
+            </Text>
+            <Text style={[styles.statusText, { color: colors.danger }]}>
+              ERROR
+            </Text>
+          </View>
+          <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
+            {proposal.summary}
+          </Text>
+          <Text style={[styles.subText, { color: colors.danger }]}>
             {!targetPlan
               ? isZh
                 ? '未找到目标活跃训练计划。'
@@ -211,13 +197,9 @@ export function ProposalsInboxPane({
               onPress={() => {
                 void handleReject(proposal.id);
               }}
-              style={[
-                styles.smallRejectBtn,
-                surface.subtleWellStyle,
-                { borderRadius: surface.buttonRadius, marginTop: 10 },
-              ]}
+              style={styles.dismissLink}
             >
-              <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
+              <Text style={[styles.dismissText, { color: colors.textMuted }]}>
                 {t('common.reject')}
               </Text>
             </Pressable>
@@ -230,83 +212,83 @@ export function ProposalsInboxPane({
     const parsedPlan = parseAndRepairPlanJson(proposal.payloadJson);
     if (parsedPlan.ok) {
       const stats = estimatePlanStats(parsedPlan.data);
+      const statusText =
+        proposal.status === 'applied'
+          ? isZh
+            ? '已生效'
+            : 'APPLIED'
+          : proposal.status === 'rejected'
+            ? isZh
+              ? '已忽略'
+              : 'REJECTED'
+            : isZh
+              ? '待确认'
+              : 'PENDING';
+      const statusColor =
+        proposal.status === 'applied'
+          ? colors.success
+          : proposal.status === 'rejected'
+            ? colors.textMuted
+            : colors.warning;
+
       return (
-        <View key={proposal.id} style={[surface.cardStyle, { padding: spacing.md }]}>
-          <View style={styles.proposalMetaRow}>
-            <View style={styles.originRow}>
-              <Ionicons name={originMeta.icon} size={14} color={colors.purple} />
-              <Text style={[typography.captionStrong, { color: colors.purple, marginLeft: 5 }]}>
-                {originMeta.label}
-              </Text>
-            </View>
-            <Text style={[typography.mono, { color: colors.textMuted, fontSize: 11 }]}>
-              {formatTimestamp(proposal.createdAt)}
+        <View key={proposal.id} style={[surface.cardStyle, styles.card]}>
+          <View style={styles.topRow}>
+            <Text style={[styles.originText, { color: colors.accent }]}>
+              {originTitle}
+            </Text>
+            <Text style={[styles.statusText, { color: statusColor }]}>
+              {statusText}
             </Text>
           </View>
 
-          <Text style={[typography.h3, { color: colors.textPrimary, marginTop: 8 }]}>
+          <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
             {parsedPlan.data.meta.title}
           </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-            {proposal.summary}
-          </Text>
 
-          {/* Unified subtleWellStyle metrics strip */}
           <View
             style={[
-              surface.subtleWellStyle,
-              styles.planStatsWell,
-              { marginTop: spacing.sm },
+              styles.metricsWell,
+              { backgroundColor: colors.surfaceMuted, borderRadius: blockRadius },
             ]}
           >
-            <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
-              {stats.totalWeeks}w · {stats.totalWorkouts} {isZh ? '课表' : 'runs'}
-            </Text>
-            <View style={[styles.statDivider, { backgroundColor: colors.border }]} />
-            <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
-              {formatDistance(stats.totalDistanceMeters, unitSystem, 0)}
-            </Text>
-          </View>
-
-          <View style={styles.phaseWrap}>
-            {parsedPlan.data.phases.map((phase) => {
-              const tok = colors.phases[phase.type];
-              return (
-                <View
-                  key={phase.id}
-                  style={[
-                    styles.phaseChip,
-                    { backgroundColor: tok.bg, borderRadius: surface.pillRadius },
-                  ]}
-                >
-                  <Text style={[typography.micro, { color: tok.fg }]}>
-                    {phase.name} (W{phase.startWeek}–W{phase.endWeek})
-                  </Text>
-                </View>
-              );
-            })}
-          </View>
-
-          {isPending ? (
-            <View style={[styles.actionRow, { marginTop: spacing.md }]}>
-              <Pressable
-                onPress={() => {
-                  void handleReject(proposal.id);
-                }}
-                disabled={busyId === proposal.id}
-                style={({ pressed }) => [
-                  styles.rejectBtn,
-                  surface.subtleWellStyle,
+            <View style={styles.metricRow}>
+              <Text style={[styles.metricLabel, { color: colors.textSecondary }]}>
+                {isZh ? '周期与课表' : 'Schedule'}
+              </Text>
+              <Text
+                style={[
+                  styles.metricVal,
                   {
-                    borderRadius: surface.buttonRadius,
-                    opacity: pressed ? 0.72 : 1,
+                    color: colors.textPrimary,
+                    fontFamily: surface.numericFontFamily,
                   },
                 ]}
               >
-                <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
-                  {t('common.reject')}
-                </Text>
-              </Pressable>
+                {stats.totalWeeks}w · {stats.totalWorkouts}{' '}
+                {isZh ? '节' : 'runs'}
+              </Text>
+            </View>
+            <View style={styles.metricRow}>
+              <Text style={[styles.metricLabel, { color: colors.textSecondary }]}>
+                {isZh ? '总跑量' : 'Volume'}
+              </Text>
+              <Text
+                style={[
+                  styles.metricVal,
+                  {
+                    color: colors.accent,
+                    fontFamily: surface.numericFontFamily,
+                  },
+                ]}
+              >
+                {formatDistance(stats.totalDistanceMeters, unitSystem, 0)}
+              </Text>
+            </View>
+          </View>
+
+          {isPending ? (
+            <View style={styles.ctaGroup}>
               <Pressable
                 onPress={() => {
                   void handleApprovePlanProposal(proposal, parsedPlan.data);
@@ -316,42 +298,58 @@ export function ProposalsInboxPane({
                   styles.approveBtn,
                   {
                     backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                    borderRadius: surface.buttonRadius,
+                    borderRadius: blockRadius,
+                    borderWidth: isZine ? 1.5 : 0,
+                    borderColor: '#0D0D0D',
                   },
                 ]}
               >
                 {busyId === proposal.id ? (
                   <ActivityIndicator size="small" color={colors.accentText} />
                 ) : (
-                  <Ionicons name="checkmark-done" size={16} color={colors.accentText} />
+                  <Text style={[styles.approveBtnText, { color: colors.accentText }]}>
+                    {isZh ? '确认并激活该训练计划' : 'Approve & Activate Plan'}
+                  </Text>
                 )}
-                <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}>
-                  {isZh ? '批准并激活计划' : 'Approve & Apply'}
+              </Pressable>
+              <Pressable
+                onPress={() => {
+                  void handleReject(proposal.id);
+                }}
+                disabled={busyId === proposal.id}
+                hitSlop={6}
+                style={styles.dismissLink}
+              >
+                <Text style={[styles.dismissText, { color: colors.textMuted }]}>
+                  {isZh ? '忽略此提案' : 'Dismiss Proposal'}
                 </Text>
               </Pressable>
             </View>
           ) : (
             <View
               style={[
-                styles.resolvedPill,
-                {
-                  backgroundColor:
-                    proposal.status === 'applied' ? colors.emeraldSoft : colors.surfaceMuted,
-                  borderRadius: surface.buttonRadius,
-                  marginTop: spacing.md,
-                },
+                styles.resolvedBar,
+                { backgroundColor: colors.surfaceMuted, borderRadius: blockRadius },
               ]}
             >
               <Text
                 style={[
-                  typography.captionStrong,
+                  styles.resolvedText,
                   {
                     color:
-                      proposal.status === 'applied' ? colors.emerald : colors.textMuted,
+                      proposal.status === 'applied'
+                        ? colors.success
+                        : colors.textMuted,
                   },
                 ]}
               >
-                {proposal.status.toUpperCase()}
+                {proposal.status === 'applied'
+                  ? isZh
+                    ? '✓ 已写入训练日历'
+                    : '✓ Applied to Calendar'
+                  : isZh
+                    ? '已忽略该建议'
+                    : 'Proposal Dismissed'}
               </Text>
             </View>
           )}
@@ -360,9 +358,11 @@ export function ProposalsInboxPane({
     }
 
     return (
-      <View key={proposal.id} style={[surface.cardStyle, { padding: spacing.md }]}>
-        <Text style={[typography.h3, { color: colors.textPrimary }]}>{proposal.summary}</Text>
-        <Text style={[typography.caption, { color: colors.danger, marginTop: 4 }]}>
+      <View key={proposal.id} style={[surface.cardStyle, styles.card]}>
+        <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
+          {proposal.summary}
+        </Text>
+        <Text style={[styles.subText, { color: colors.danger }]}>
           {isZh ? '无法解析该计划提案 JSON。' : 'Unable to parse proposal plan JSON.'}
         </Text>
       </View>
@@ -372,76 +372,48 @@ export function ProposalsInboxPane({
   return (
     <ScrollView
       style={styles.root}
-      contentContainerStyle={{ padding: spacing.lg, gap: spacing.lg, paddingBottom: 48 }}
+      contentContainerStyle={styles.content}
+      showsVerticalScrollIndicator={false}
     >
-      {/* Pending Section Header */}
-      <View>
-        <Text style={[typography.h2, { color: colors.textPrimary }]}>
-          {t('coach.pendingProposals', { count: pendingList.length })}
-        </Text>
-        <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 3 }]}>
-          {isZh
-            ? '来自 Android Gemini AppFunctions 或外部导入的训练计划变更会先进入此队列，确保安全审阅后再修改日历。'
-            : 'Proposals from Android Gemini AppFunctions and external agents queue here for visual diff review before mutating your schedule.'}
-        </Text>
-      </View>
-
       {pendingList.length === 0 ? (
-        <View
-          style={[
-            surface.cardStyle,
-            styles.emptyCard,
-            { padding: spacing.xxl },
-          ]}
-        >
-          <View style={[styles.emptyIcon, { backgroundColor: colors.emeraldSoft }]}>
-            <Ionicons name="checkmark-done-outline" size={26} color={colors.emerald} />
-          </View>
-          <Text style={[typography.h3, { color: colors.textPrimary, marginTop: 12 }]}>
+        <View style={[surface.cardStyle, styles.emptyCard]}>
+          <Text style={[styles.originText, { color: colors.success }]}>
+            {isZh ? '队列清空' : 'ALL CLEAR'}
+          </Text>
+          <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
             {t('coach.noPendingProposals')}
           </Text>
-          <Text
-            style={[
-              typography.caption,
-              { color: colors.textSecondary, textAlign: 'center', marginTop: 6 },
-            ]}
-          >
+          <Text style={[styles.subText, { color: colors.textSecondary }]}>
             {isZh
-              ? '你可以在「设置 → Android Gemini AppFunctions」中点击模拟调用按钮，立即体验端到端提案审批流。'
-              : 'Try "Simulate Incoming Gemini AppFunction Call" in Settings → Android Gemini AppFunctions to test a live review workflow.'}
+              ? '前往「设置 → Gemini AppFunctions」可模拟接收提案调用，查看可视化 Diff 审批流。'
+              : 'Open Settings → Gemini AppFunctions to simulate an incoming call and preview visual Diff review.'}
           </Text>
         </View>
       ) : (
-        <View style={{ gap: spacing.lg }}>
-          {pendingList.map((proposal) => renderProposalCard(proposal))}
-        </View>
+        pendingList.map((proposal) => renderProposalCard(proposal))
       )}
 
-      {/* Resolved History */}
       {resolvedList.length > 0 ? (
-        <View style={{ marginTop: spacing.sm }}>
+        <View style={styles.historySection}>
           <Pressable
             onPress={() => setShowResolved((v) => !v)}
             style={[
-              styles.historyHeader,
-              surface.subtleWellStyle,
-              { borderRadius: surface.buttonRadius },
+              styles.historyBar,
+              { backgroundColor: colors.surfaceMuted, borderRadius: blockRadius },
             ]}
           >
-            <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
+            <Text style={[styles.historyLabel, { color: colors.textSecondary }]}>
               {isZh
-                ? `已处理的历史提案 (${resolvedList.length})`
+                ? `历史提案 (${resolvedList.length})`
                 : `Resolved History (${resolvedList.length})`}
             </Text>
-            <Ionicons
-              name={showResolved ? 'chevron-up' : 'chevron-down'}
-              size={16}
-              color={colors.textSecondary}
-            />
+            <Text style={[styles.historyToggle, { color: colors.textMuted }]}>
+              {showResolved ? '▾' : '▸'}
+            </Text>
           </Pressable>
 
           {showResolved ? (
-            <View style={{ marginTop: spacing.md, gap: spacing.md }}>
+            <View style={styles.historyList}>
               {resolvedList.map((proposal) => renderProposalCard(proposal))}
             </View>
           ) : null}
@@ -455,77 +427,120 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
-  proposalMetaRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+  content: {
+    paddingHorizontal: 16,
+    paddingTop: 4,
+    paddingBottom: 32,
+    gap: 14,
   },
-  originRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  card: {
+    padding: 14,
+    gap: 10,
   },
   emptyCard: {
-    alignItems: 'center',
-  },
-  emptyIcon: {
-    width: 52,
-    height: 52,
-    borderRadius: 26,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  smallRejectBtn: {
-    alignSelf: 'flex-start',
-    paddingHorizontal: 12,
-    paddingVertical: 7,
-  },
-  planStatsWell: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-around',
-    paddingVertical: 8,
-    paddingHorizontal: 12,
-  },
-  statDivider: {
-    width: StyleSheet.hairlineWidth,
-    height: 16,
-  },
-  phaseWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
+    padding: 14,
     gap: 6,
-    marginTop: 10,
   },
-  phaseChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 3,
-  },
-  actionRow: {
-    flexDirection: 'row',
-    gap: 8,
-  },
-  rejectBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  approveBtn: {
-    flex: 1,
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 10,
-  },
-  resolvedPill: {
-    paddingVertical: 8,
-    alignItems: 'center',
-  },
-  historyHeader: {
+  topRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 12,
+    gap: 8,
+  },
+  originText: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    textTransform: 'uppercase',
+  },
+  statusText: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.5,
+  },
+  cardTitle: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '700',
+  },
+  subText: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  metricsWell: {
+    padding: 10,
+    gap: 5,
+  },
+  metricRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+  },
+  metricLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+  },
+  metricVal: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  ctaGroup: {
+    gap: 6,
+  },
+  approveBtn: {
+    width: '100%',
     paddingVertical: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  approveBtnText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  dismissLink: {
+    alignSelf: 'center',
+    paddingVertical: 2,
+    paddingHorizontal: 8,
+  },
+  dismissText: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
+  },
+  resolvedBar: {
+    width: '100%',
+    paddingVertical: 9,
+    alignItems: 'center',
+  },
+  resolvedText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  historySection: {
+    gap: 10,
+  },
+  historyBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+  },
+  historyLabel: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '700',
+  },
+  historyToggle: {
+    fontSize: 12,
+  },
+  historyList: {
+    gap: 12,
   },
 });

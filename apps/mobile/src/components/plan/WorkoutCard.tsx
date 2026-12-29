@@ -2,414 +2,691 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type {
+  AtomicStep,
   ExpandedWorkout,
+  PaceZoneTable,
   PlannedWorkout,
+  RepeatBlock,
   VariantChoice,
   WorkoutStatus,
+  WorkoutStepNode,
 } from '@openrunner/core';
-import { formatDistance, formatDuration, formatPaceRange } from '@openrunner/core';
-import { useApp, useTheme } from '../../store/AppContext';
-import { getWorkoutTypePaceZone } from '../../theme/tokens';
 import {
-  formatShortDate,
+  formatDistance,
+  formatDuration,
+  formatPace,
+  formatPaceRange,
+} from '@openrunner/core';
+import { useApp, useTheme } from '../../store/AppContext';
+import {
+  formatStepDuration,
+  getStepRoleLabel,
   getSurfaceLabel,
   getWeekdayLabel,
-  getWorkoutStatusLabel,
   getWorkoutTypeLabel,
+  getZoneMidpointPace,
   pl,
+  resolveAtomicStepPaceRange,
 } from './planHelpers';
 import { WorkoutStepBar } from './WorkoutStepBar';
 
 export interface WorkoutCardProps {
   workout: PlannedWorkout;
   expanded: ExpandedWorkout;
+  paceZones: PaceZoneTable | null;
   isToday: boolean;
-  onPress: () => void;
+  isExpanded: boolean;
+  onToggleExpand: () => void;
+  onOpenDetails: () => void;
+  onStartWorkout: () => void;
   onToggleVariant: (choice: VariantChoice) => void;
+  onUpdateStatus: (status: WorkoutStatus) => void;
 }
 
 export function WorkoutCard({
   workout,
   expanded,
+  paceZones,
   isToday,
-  onPress,
+  isExpanded,
+  onToggleExpand,
+  onOpenDetails,
+  onStartWorkout,
   onToggleVariant,
+  onUpdateStatus,
 }: WorkoutCardProps): React.ReactElement {
   const { unitSystem, locale, t } = useApp();
   const { theme } = useTheme();
+  const { colors, surface, skinId } = theme;
 
   const status: WorkoutStatus = workout.status ?? 'planned';
   const isCompleted = status === 'completed';
   const isSkipped = status === 'skipped';
-  const isModified = status === 'modified';
   const isRest = workout.type === 'rest';
 
   const activeChoice: VariantChoice =
     workout.activeVariant === 'B' && workout.alternative ? 'B' : 'A';
   const activeVariantObj =
     activeChoice === 'B' && workout.alternative ? workout.alternative : workout.primary;
-  const surfaceLabel = getSurfaceLabel(activeVariantObj.surface, locale);
 
-  const typeZone = getWorkoutTypePaceZone(workout.type);
-  const typeToken = theme.colors.paceZones[typeZone];
+  const isZine = skinId === 'zine';
+  const isChrono = skinId === 'chrono';
+  const isHeritage = skinId === 'heritage';
+  const isEkiden = skinId === 'ekiden';
+  const isAlpine = skinId === 'alpine';
+
+  const numericFont = surface.numericFontFamily;
 
   const displayedTss = Math.round(
     expanded.estimatedTss > 0 ? expanded.estimatedTss : (workout.estimatedTss ?? 0),
   );
 
-  // Compact primary work pace readout for the distance/pace telemetry line
-  const primaryPaceStep =
+  // Build concise 1-line subtitle matching HTML preview: e.g. "11.0 km · I 3:52-3:59 /km"
+  const primaryWorkStep =
     expanded.steps.find((s) => s.role === 'work' && s.resolvedPaceRangeSecPerKm) ??
+    expanded.steps.find((s) => s.role === 'strides' && s.resolvedPaceRangeSecPerKm) ??
     expanded.steps.find((s) => s.resolvedPaceRangeSecPerKm);
-  const primaryPaceText = primaryPaceStep?.resolvedPaceRangeSecPerKm
-    ? formatPaceRange(primaryPaceStep.resolvedPaceRangeSecPerKm, unitSystem)
+
+  const primaryPaceZoneLabel =
+    primaryWorkStep?.target?.paceZone && primaryWorkStep.target.paceZone !== 'FREE'
+      ? primaryWorkStep.target.paceZone === 'RECOVERY'
+        ? 'REC'
+        : primaryWorkStep.target.paceZone
+      : null;
+
+  const primaryPaceText = primaryWorkStep?.resolvedPaceRangeSecPerKm
+    ? formatPaceRange(primaryWorkStep.resolvedPaceRangeSecPerKm, unitSystem)
     : null;
 
-  const segRadius = Math.max(4, theme.surface.buttonRadius - 2);
-  const showAlpineLeftBar = theme.skinId === 'alpine';
+  const surfaceLabel = getSurfaceLabel(activeVariantObj.surface, locale);
+
+  const conciseSubtitle = (() => {
+    if (isRest) {
+      return activeVariantObj.summary || t('plan.restDayTip');
+    }
+    const parts: string[] = [];
+    if (expanded.totalEstimatedDistanceMeters > 0) {
+      parts.push(formatDistance(expanded.totalEstimatedDistanceMeters, unitSystem, 1));
+    } else if (expanded.totalEstimatedDurationSec > 0) {
+      parts.push(formatDuration(expanded.totalEstimatedDurationSec));
+    }
+    if (primaryPaceText) {
+      parts.push(primaryPaceZoneLabel ? `${primaryPaceZoneLabel} ${primaryPaceText}` : primaryPaceText);
+    } else if (surfaceLabel) {
+      parts.push(surfaceLabel);
+    }
+    return parts.join(' · ') || activeVariantObj.summary || '';
+  })();
+
+  const hasExpandableBody = !isRest || Boolean(activeVariantObj.summary);
+  const showStepsChip = expanded.steps.length > 1 || isExpanded;
+  const showStepBar =
+    expanded.steps.length > 1 || (isExpanded && expanded.steps.length > 0);
+
+  // Alpine left accent color: accent for today/intervals, warning for threshold/tempo, success for done
+  const alpineBarColor = isToday
+    ? colors.accent
+    : workout.type === 'threshold' || workout.type === 'tempo'
+      ? colors.warning
+      : isCompleted
+        ? colors.success
+        : colors.accent;
+
+  const microPrefix = isToday
+    ? `${pl(locale, 'TODAY', '今日')} · ${getWorkoutTypeLabel(workout.type, t).toUpperCase()}`
+    : `${getWeekdayLabel(workout.dayOfWeek, t).toUpperCase()} · ${getWorkoutTypeLabel(workout.type, t).toUpperCase()}`;
+
+  const segOuterRadius = isZine || isChrono ? 6 : 10;
+  const segInnerRadius = isZine || isChrono ? 4 : 8;
+  const ctaRadius = isZine ? 4 : isChrono ? 6 : 12;
+
+  const formatAtomicPaceCompact = (step: AtomicStep, includeUnit = false): string => {
+    const range = resolveAtomicStepPaceRange(step, paceZones);
+    if (!range) return '';
+    return formatPaceRange(range, unitSystem, includeUnit);
+  };
+
+  const formatAtomicPaceSingle = (step: AtomicStep): string => {
+    const range = resolveAtomicStepPaceRange(step, paceZones);
+    if (!range) return '';
+    return formatPace(getZoneMidpointPace(range), unitSystem, false);
+  };
+
+  const formatStepLeftLabel = (step: AtomicStep, stepNum?: number): string => {
+    const roleLabel = getStepRoleLabel(step.role, t);
+    const zone =
+      step.target?.paceZone && step.target.paceZone !== 'FREE'
+        ? step.target.paceZone === 'RECOVERY'
+          ? 'REC'
+          : step.target.paceZone
+        : null;
+    const prefix = stepNum !== undefined ? `${stepNum}. ` : '';
+    if (step.role === 'warmup' || step.role === 'cooldown') {
+      return zone
+        ? `${prefix}${roleLabel} · ${pl(locale, zone, `${zone} 区间`)}`
+        : `${prefix}${step.label ?? roleLabel}`;
+    }
+    return `${prefix}${step.label ?? roleLabel}`;
+  };
+
+  const describeRepeatRecovery = (block: RepeatBlock): { text: string; pace: string } | null => {
+    const rec = block.steps.find(
+      (n): n is AtomicStep => n.kind === 'step' && (n.role === 'recovery' || n.role === 'rest'),
+    );
+    if (!rec) return null;
+    const dur = formatStepDuration(rec.duration, unitSystem, t);
+    const pace = formatAtomicPaceCompact(rec, false);
+    const rawLabel = rec.label ?? (rec.role === 'rest' ? 'Rest' : 'Jog Recovery');
+    const normalizedDur = dur.replace(/\s+/g, '').toLowerCase();
+    const labelAlreadyHasDur = rawLabel.replace(/\s+/g, '').toLowerCase().includes(normalizedDur);
+    const desc =
+      locale === 'zh-CN'
+        ? `${dur} ${rec.role === 'rest' ? '休息' : '慢跑恢复'}`
+        : labelAlreadyHasDur
+          ? rawLabel
+          : `${dur} ${rawLabel}`;
+    return { text: desc, pace };
+  };
+
+  const describeRepeatWork = (block: RepeatBlock): {
+    label: string;
+    paceRange: string;
+    paceWithUnit: string;
+    zoneCode: string | null;
+  } => {
+    const work = block.steps.find(
+      (n): n is AtomicStep => n.kind === 'step' && (n.role === 'work' || n.role === 'strides'),
+    );
+    if (!work) {
+      return {
+        label: block.label ?? `${block.repeats}×`,
+        paceRange: '',
+        paceWithUnit: '',
+        zoneCode: null,
+      };
+    }
+    const dur = formatStepDuration(work.duration, unitSystem, t);
+    const zoneCode =
+      work.target?.paceZone && work.target.paceZone !== 'FREE'
+        ? work.target.paceZone === 'RECOVERY'
+          ? 'REC'
+          : work.target.paceZone
+        : null;
+    return {
+      label: zoneCode ? `${dur} @ ${zoneCode}` : work.label ?? dur,
+      paceRange: formatAtomicPaceCompact(work, false),
+      paceWithUnit: formatAtomicPaceCompact(work, true),
+      zoneCode,
+    };
+  };
+
+  // =========================================================================
+  // Inline Step Breakdown — Ekiden Transit-Rail vs Recessed Repeat Block
+  // =========================================================================
+  const renderEkidenExpandedSteps = (nodes: readonly WorkoutStepNode[]) => (
+    <View style={[styles.ekidenStepsWrap, { borderTopColor: colors.border }]}>
+      {nodes.map((node, idx) => {
+        const isLast = idx === nodes.length - 1;
+
+        if (node.kind === 'repeat') {
+          const workInfo = describeRepeatWork(node);
+          const recInfo = describeRepeatRecovery(node);
+          const workDurStep = node.steps.find(
+            (n): n is AtomicStep => n.kind === 'step' && (n.role === 'work' || n.role === 'strides'),
+          );
+          const workDurText = workDurStep
+            ? formatStepDuration(workDurStep.duration, unitSystem, t)
+            : '';
+
+          return (
+            <View key={`rep-${idx}`} style={styles.railRow}>
+              <View style={styles.railTrackCol}>
+                <View style={[styles.railDotLarge, { backgroundColor: colors.accent }]} />
+                {!isLast && (
+                  <View style={[styles.railLineTall, { backgroundColor: colors.border }]} />
+                )}
+              </View>
+              <View style={[styles.ekidenRepeatBox, { backgroundColor: colors.bg }]}>
+                <View style={styles.stepSpaceRow}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.stepBoldText, { color: colors.textPrimary, flex: 1 }]}
+                  >
+                    {node.repeats} × {workDurText || node.label}
+                    {workInfo.zoneCode ? ` · ${workInfo.zoneCode}` : ''}
+                  </Text>
+                  {workInfo.paceRange ? (
+                    <Text
+                      style={[
+                        styles.stepBoldText,
+                        {
+                          color: colors.accent,
+                          fontFamily: numericFont,
+                          fontVariant: ['tabular-nums'],
+                        },
+                      ]}
+                    >
+                      {workInfo.paceRange}
+                    </Text>
+                  ) : null}
+                </View>
+                {recInfo && (
+                  <Text style={[styles.ekidenRecSub, { color: colors.textSecondary }]}>
+                    {locale === 'zh-CN'
+                      ? `每组间 ${recInfo.text}`
+                      : `${recInfo.text} between reps`}
+                  </Text>
+                )}
+              </View>
+            </View>
+          );
+        }
+
+        // Atomic step on Ekiden transit rail
+        const durStr = formatStepDuration(node.duration, unitSystem, t);
+        const singlePace = formatAtomicPaceSingle(node);
+        const dotColor =
+          node.role === 'work' || node.role === 'strides' ? colors.accent : colors.success;
+
+        return (
+          <View key={`step-${idx}`} style={styles.railRow}>
+            <View style={styles.railTrackCol}>
+              <View style={[styles.railDotSmall, { backgroundColor: dotColor }]} />
+              {!isLast && (
+                <View style={[styles.railLineShort, { backgroundColor: colors.border }]} />
+              )}
+            </View>
+            <View style={styles.railStepBody}>
+              <Text
+                numberOfLines={1}
+                style={[styles.stepMutedLabel, { color: colors.textSecondary, flex: 1 }]}
+              >
+                {formatStepLeftLabel(node)}
+              </Text>
+              <Text
+                style={[
+                  styles.stepBoldText,
+                  {
+                    color: colors.textPrimary,
+                    fontFamily: numericFont,
+                    fontVariant: ['tabular-nums'],
+                  },
+                ]}
+              >
+                {durStr}
+                {singlePace ? ` · ${singlePace}` : ''}
+              </Text>
+            </View>
+          </View>
+        );
+      })}
+    </View>
+  );
+
+  const renderDefaultExpandedSteps = (nodes: readonly WorkoutStepNode[]) => (
+    <View style={[styles.defaultStepsWrap, { borderTopColor: colors.border }]}>
+      {nodes.map((node, idx) => {
+        if (node.kind === 'repeat') {
+          const workInfo = describeRepeatWork(node);
+          const recInfo = describeRepeatRecovery(node);
+
+          return (
+            <View
+              key={`rep-${idx}`}
+              style={[
+                styles.recessedRepeatBox,
+                {
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: isZine ? 4 : 8,
+                },
+              ]}
+            >
+              <Text style={[styles.repeatEyebrow, { color: colors.accent }]}>
+                {pl(
+                  locale,
+                  `REPEAT ${node.repeats}× · MAIN SET`,
+                  `重复 ${node.repeats} 组 · 主课间歇`,
+                )}
+              </Text>
+              <View style={styles.stepSpaceRow}>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.stepSemiText, { color: colors.textPrimary, flex: 1 }]}
+                >
+                  {workInfo.label}
+                </Text>
+                {workInfo.paceWithUnit ? (
+                  <Text
+                    style={[
+                      styles.stepBoldText,
+                      {
+                        color: colors.accent,
+                        fontFamily: numericFont,
+                        fontVariant: ['tabular-nums'],
+                      },
+                    ]}
+                  >
+                    {workInfo.paceWithUnit}
+                  </Text>
+                ) : null}
+              </View>
+              {recInfo && (
+                <View style={[styles.stepSpaceRow, { marginTop: 3 }]}>
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.recSmallText, { color: colors.textSecondary, flex: 1 }]}
+                  >
+                    {recInfo.text}
+                  </Text>
+                  {recInfo.pace ? (
+                    <Text
+                      style={[
+                        styles.recSmallText,
+                        { color: colors.textSecondary, fontVariant: ['tabular-nums'] },
+                      ]}
+                    >
+                      {recInfo.pace}
+                    </Text>
+                  ) : null}
+                </View>
+              )}
+            </View>
+          );
+        }
+
+        const durStr = formatStepDuration(node.duration, unitSystem, t);
+        const paceStr = formatAtomicPaceCompact(node, false);
+
+        return (
+          <View key={`step-${idx}`} style={styles.stepSpaceRow}>
+            <Text
+              numberOfLines={1}
+              style={[styles.stepMutedLabel, { color: colors.textSecondary, flex: 1 }]}
+            >
+              {formatStepLeftLabel(node, idx + 1)}
+            </Text>
+            <Text
+              style={[
+                styles.stepSemiText,
+                {
+                  color: colors.textPrimary,
+                  fontFamily: numericFont,
+                  fontVariant: ['tabular-nums'],
+                },
+              ]}
+            >
+              {durStr}
+              {paceStr ? ` · ${paceStr}` : ''}
+            </Text>
+          </View>
+        );
+      })}
+    </View>
+  );
 
   return (
     <View
       style={[
         styles.card,
-        showAlpineLeftBar && styles.cardWithLeftBar,
-        theme.surface.cardStyle,
+        surface.cardStyle,
+        isAlpine && styles.cardAlpineRow,
         isSkipped && styles.cardSkipped,
       ]}
     >
-      {/* Alpine Topo Slate tactical 3px left accent bar */}
-      {showAlpineLeftBar && (
-        <View
-          style={[
-            styles.alpineLeftBar,
-            {
-              backgroundColor: isToday
-                ? theme.colors.accent
-                : isCompleted
-                  ? theme.colors.emerald
-                  : typeToken.solid,
-            },
-          ]}
-        />
+      {/* Alpine 3px Tactical Left Accent Bar */}
+      {isAlpine && (
+        <View style={[styles.alpineBar, { backgroundColor: alpineBarColor }]} />
       )}
 
-      <View style={styles.cardBody}>
-        {/* Main Tappable Body -> Opens Workout Detail Modal */}
-      <Pressable
-        onPress={onPress}
-        style={({ pressed }) => [
-          styles.mainPressable,
-          { opacity: pressed ? 0.82 : 1 },
-        ]}
-        accessibilityRole="button"
-        accessibilityLabel={expanded.title}
-      >
-        {/* 1. Small Uppercase Day / Type Label + Quiet Status */}
-        <View style={styles.topRow}>
-          <View style={styles.dayTypeCluster}>
-            <Text
-              style={[
-                theme.typography.label,
-                {
-                  color: isToday ? theme.colors.accent : theme.colors.textMuted,
-                },
-              ]}
-            >
-              {getWeekdayLabel(workout.dayOfWeek, t)}
-              {workout.date ? ` · ${formatShortDate(workout.date, locale)}` : ''}
-            </Text>
-
-            {isToday && (
-              <View
-                style={[
-                  styles.todayPill,
-                  {
-                    backgroundColor: theme.colors.accent,
-                    borderRadius: theme.surface.pillRadius,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    theme.typography.micro,
-                    { color: theme.colors.accentText, fontSize: 9, lineHeight: 12 },
-                  ]}
-                >
-                  {t('common.today').toUpperCase()}
-                </Text>
-              </View>
-            )}
-
-            <Text style={[theme.typography.label, { color: theme.colors.borderStrong }]}>
-              /
-            </Text>
-
-            <View style={styles.typeInline}>
-              <View style={[styles.typeDot, { backgroundColor: typeToken.solid }]} />
-              <Text
-                style={[
-                  theme.typography.label,
-                  { color: theme.colors.textSecondary },
-                ]}
-              >
-                {getWorkoutTypeLabel(workout.type, t)}
-              </Text>
-            </View>
-          </View>
-
-          {/* Quiet Status Indicator */}
-          <View style={styles.statusCluster}>
-            {isCompleted ? (
-              <View style={styles.statusInline}>
-                <Ionicons name="checkmark-circle" size={14} color={theme.colors.emerald} />
-                <Text style={[theme.typography.micro, { color: theme.colors.emerald }]}>
-                  {getWorkoutStatusLabel(status, t)}
-                </Text>
-              </View>
-            ) : isSkipped ? (
-              <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                {getWorkoutStatusLabel(status, t)}
-              </Text>
-            ) : isModified ? (
-              <Text style={[theme.typography.micro, { color: theme.colors.amber }]}>
-                {getWorkoutStatusLabel(status, t)}
-              </Text>
-            ) : null}
-
-            <Ionicons
-              name="chevron-forward"
-              size={15}
-              color={theme.colors.textMuted}
-            />
-          </View>
-        </View>
-
-        {/* 2. Bold Workout Title */}
-        <View style={styles.titleBlock}>
-          <Text
-            numberOfLines={2}
-            style={[
-              theme.typography.h3,
-              {
-                color: theme.colors.textPrimary,
-                textDecorationLine: isSkipped ? 'line-through' : 'none',
-              },
-            ]}
-          >
-            {expanded.title}
-          </Text>
-
-          {activeVariantObj.summary ? (
-            <Text
-              numberOfLines={1}
-              style={[
-                theme.typography.caption,
-                { color: theme.colors.textSecondary },
-              ]}
-            >
-              {activeVariantObj.summary}
-            </Text>
-          ) : null}
-        </View>
-
-        {/* 3. Compact Distance / Pace / Duration / TSS Line */}
-        {(!isRest || expanded.totalEstimatedDurationSec > 0) && (
-          <View style={styles.metricsRow}>
-            {expanded.totalEstimatedDistanceMeters > 0 && (
-              <Text
-                style={[
-                  theme.typography.monoStrong,
-                  { color: theme.colors.textPrimary, fontSize: 13 },
-                ]}
-              >
-                {formatDistance(expanded.totalEstimatedDistanceMeters, unitSystem, 1)}
-              </Text>
-            )}
-
-            {primaryPaceText && (
-              <View style={styles.inlineMetric}>
-                <View style={[styles.metricSep, { backgroundColor: theme.colors.borderStrong }]} />
-                <Text
-                  style={[
-                    theme.typography.mono,
-                    { color: theme.colors.textSecondary, fontSize: 12 },
-                  ]}
-                >
-                  {primaryPaceText}
-                </Text>
-              </View>
-            )}
-
-            {expanded.totalEstimatedDurationSec > 0 && (
-              <View style={styles.inlineMetric}>
-                <View style={[styles.metricSep, { backgroundColor: theme.colors.borderStrong }]} />
-                <Text
-                  style={[
-                    theme.typography.mono,
-                    { color: theme.colors.textMuted, fontSize: 12 },
-                  ]}
-                >
-                  {formatDuration(expanded.totalEstimatedDurationSec)}
-                </Text>
-              </View>
-            )}
-
-            {displayedTss > 0 && (
-              <View style={styles.inlineMetric}>
-                <View style={[styles.metricSep, { backgroundColor: theme.colors.borderStrong }]} />
-                <Text
-                  style={[
-                    theme.typography.mono,
-                    { color: theme.colors.textMuted, fontSize: 12 },
-                  ]}
-                >
-                  {displayedTss} {t('common.tss')}
-                </Text>
-              </View>
-            )}
-
-            {surfaceLabel && (
-              <View
-                style={[
-                  styles.quietTag,
-                  {
-                    backgroundColor: theme.colors.surfaceMuted,
-                    borderRadius: Math.max(4, theme.surface.buttonRadius - 4),
-                  },
-                ]}
-              >
-                <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
-                  {surfaceLabel}
-                </Text>
-              </View>
-            )}
-
-            {workout.linkedActivityId && (
-              <View
-                style={[
-                  styles.quietTag,
-                  {
-                    backgroundColor: theme.colors.emeraldSoft,
-                    borderRadius: Math.max(4, theme.surface.buttonRadius - 4),
-                  },
-                ]}
-              >
-                <Ionicons name="link" size={10} color={theme.colors.emerald} />
-                <Text style={[theme.typography.micro, { color: theme.colors.emerald }]}>
-                  {t('plan.linkedActivity')}
-                </Text>
-              </View>
-            )}
-          </View>
-        )}
-
-        {/* 4. Minimalist WorkoutStepBar (or quiet Rest Day line) */}
-        {expanded.steps.length > 0 ? (
-          <View style={styles.stepPreviewWrap}>
-            <WorkoutStepBar steps={expanded.steps} height={13} />
-            {expanded.steps.length > 1 && (
-              <Text
-                style={[
-                  theme.typography.micro,
-                  { color: theme.colors.textMuted, fontVariant: ['tabular-nums'] },
-                ]}
-              >
-                {pl(
-                  locale,
-                  `${expanded.steps.length} structured steps`,
-                  `${expanded.steps.length} 个结构化分段`,
-                )}
-              </Text>
-            )}
-          </View>
-        ) : isRest ? (
-          <View style={styles.restLine}>
-            <Ionicons name="leaf-outline" size={13} color={theme.colors.emerald} />
-            <Text
-              numberOfLines={2}
-              style={[
-                theme.typography.caption,
-                { color: theme.colors.textSecondary, flex: 1 },
-              ]}
-            >
-              {t('plan.restDayTip')}
-            </Text>
-          </View>
-        ) : null}
-      </Pressable>
-
-      {/* Quiet Segmented A | B Hardware Toggle (isolated from card modal press) */}
-      {workout.alternative && (
-        <View
-          style={[
-            styles.variantFooter,
-            { borderTopColor: theme.colors.border },
-          ]}
-        >
-          <View style={styles.variantHintWrap}>
-            <Ionicons name="swap-horizontal" size={13} color={theme.colors.textMuted} />
-            <Text
-              numberOfLines={1}
-              style={[
-                theme.typography.caption,
-                { color: theme.colors.textSecondary, flex: 1, fontSize: 11 },
-              ]}
-            >
-              {activeChoice === 'A'
-                ? `${t('plan.variantB')}: ${workout.alternative.title}`
-                : `${t('plan.variantA')}: ${workout.primary.title}`}
-            </Text>
-          </View>
-
+      <View style={styles.cardInner}>
+        {/* Header + Optional Step Profile Bar (avoid nested <button> on Web) */}
+        <View>
           <View
             style={[
-              styles.segmentedTrack,
-              theme.surface.subtleWellStyle,
-              { borderRadius: segRadius + 2 },
+              styles.headerRow,
+              { alignItems: showStepsChip ? 'flex-start' : 'center' },
             ]}
           >
-            {(['A', 'B'] as const).map((choice) => {
-              const selected = activeChoice === choice;
-              return (
-                <Pressable
-                  key={choice}
-                  onPress={() => {
-                    if (!selected) {
-                      onToggleVariant(choice);
-                    }
-                  }}
+            {/* Left Info Column */}
+            <Pressable
+              onPress={() => {
+                if (hasExpandableBody) {
+                  onToggleExpand();
+                } else {
+                  onOpenDetails();
+                }
+              }}
+              style={({ pressed }) => [styles.headerLeft, { opacity: pressed ? 0.84 : 1 }]}
+              accessibilityRole="button"
+              accessibilityLabel={expanded.title}
+            >
+              <View style={styles.microRow}>
+                <Text
+                  numberOfLines={1}
                   style={[
-                    styles.segmentBtn,
-                    { borderRadius: segRadius },
-                    selected && {
-                      backgroundColor: theme.colors.accent,
+                    styles.microLabel,
+                    { color: isToday ? colors.accent : colors.textSecondary },
+                  ]}
+                >
+                  {microPrefix}
+                </Text>
+
+                {displayedTss > 0 && (
+                  <Text style={[styles.tssMicro, { color: colors.textMuted }]}>
+                    TSS {displayedTss}
+                  </Text>
+                )}
+
+                {isCompleted && (
+                  <Ionicons name="checkmark-circle" size={12} color={colors.success} />
+                )}
+
+                {isSkipped && (
+                  <Text style={[styles.tssMicro, { color: colors.textMuted }]}>
+                    {pl(locale, 'SKIPPED', '已跳过')}
+                  </Text>
+                )}
+              </View>
+
+              <Text
+                numberOfLines={isExpanded ? 2 : 1}
+                style={[
+                  styles.title,
+                  {
+                    color: colors.textPrimary,
+                    fontFamily: isHeritage ? surface.displayFontFamily : undefined,
+                    textDecorationLine: isSkipped ? 'line-through' : 'none',
+                  },
+                ]}
+              >
+                {expanded.title}
+              </Text>
+
+              {conciseSubtitle ? (
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.subtitle,
+                    { color: colors.textSecondary, fontVariant: ['tabular-nums'] },
+                  ]}
+                >
+                  {conciseSubtitle}
+                </Text>
+              ) : null}
+            </Pressable>
+
+            {/* Right Controls: Steps Chip and/or Compact A | B Hardware Toggle */}
+            <View style={styles.headerRight}>
+              {showStepsChip && (
+                <Pressable
+                  onPress={onToggleExpand}
+                  hitSlop={4}
+                  style={[
+                    styles.stepsChip,
+                    {
+                      backgroundColor: colors.surfaceMuted,
+                      borderRadius: 6,
                     },
                   ]}
                   accessibilityRole="button"
-                  accessibilityState={{ selected }}
                   accessibilityLabel={
-                    choice === 'A' ? t('plan.variantA') : t('plan.variantB')
+                    isExpanded ? pl(locale, 'Hide steps', '收起') : pl(locale, 'Show steps', '展开')
                   }
                 >
-                  <Text
-                    style={[
-                      theme.typography.captionStrong,
-                      {
-                        color: selected
-                          ? theme.colors.accentText
-                          : theme.colors.textSecondary,
-                        fontSize: 11,
-                      },
-                    ]}
-                  >
-                    {choice === 'A' ? t('plan.variantA') : t('plan.variantB')}
+                  <Text style={[styles.stepsChipText, { color: colors.textSecondary }]}>
+                    {isExpanded ? pl(locale, 'Hide', '收起') : pl(locale, 'Steps', '展开')}
                   </Text>
                 </Pressable>
-              );
-            })}
+              )}
+
+              {workout.alternative && (
+                <View
+                  style={[
+                    styles.abTrack,
+                    {
+                      backgroundColor: colors.surfaceMuted,
+                      borderRadius: segOuterRadius,
+                      borderWidth: isZine ? 1.5 : 0,
+                      borderColor: '#0D0D0D',
+                    },
+                  ]}
+                >
+                  {(['A', 'B'] as const).map((choice) => {
+                    const active = activeChoice === choice;
+                    const bg =
+                      choice === 'A'
+                        ? active
+                          ? colors.surface
+                          : 'transparent'
+                        : active
+                          ? colors.accent
+                          : 'transparent';
+                    const fg =
+                      choice === 'A'
+                        ? active
+                          ? colors.textPrimary
+                          : colors.textSecondary
+                        : active
+                          ? colors.accentText
+                          : colors.textSecondary;
+
+                    return (
+                      <Pressable
+                        key={choice}
+                        onPress={() => {
+                          if (!active) {
+                            onToggleVariant(choice);
+                          }
+                        }}
+                        style={[
+                          styles.abPill,
+                          {
+                            borderRadius: segInnerRadius,
+                            backgroundColor: bg,
+                          },
+                        ]}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: active }}
+                        accessibilityLabel={
+                          choice === 'A' ? t('plan.variantA') : t('plan.variantB')
+                        }
+                      >
+                        <Text style={[styles.abPillText, { color: fg }]}>{choice}</Text>
+                      </Pressable>
+                    );
+                  })}
+                </View>
+              )}
+            </View>
           </View>
+
+          {/* Minimalist 16px Vertical Bar Profile */}
+          {showStepBar && (
+            <Pressable
+              onPress={() => {
+                if (hasExpandableBody) {
+                  onToggleExpand();
+                } else {
+                  onOpenDetails();
+                }
+              }}
+              style={({ pressed }) => [styles.stepBarWrap, { opacity: pressed ? 0.84 : 1 }]}
+              accessibilityRole="button"
+              accessibilityLabel={expanded.title}
+            >
+              <WorkoutStepBar steps={expanded.steps} height={16} />
+            </Pressable>
+          )}
         </View>
-      )}
+
+        {/* Inline Expandable Step Breakdown + Direct Start CTA + Full Details Link */}
+        {isExpanded && (
+          <View>
+            {activeVariantObj.steps.length > 0 ? (
+              isEkiden ? (
+                renderEkidenExpandedSteps(activeVariantObj.steps)
+              ) : (
+                renderDefaultExpandedSteps(activeVariantObj.steps)
+              )
+            ) : (
+              <View style={[styles.restExpandedBox, { borderTopColor: colors.border }]}>
+                <Text style={[styles.stepMutedLabel, { color: colors.textSecondary }]}>
+                  {activeVariantObj.summary || t('plan.restDayTip')}
+                </Text>
+              </View>
+            )}
+
+            {/* Direct Start Workout CTA (hidden for pure Rest days) */}
+            {!isRest && (
+              <Pressable
+                onPress={onStartWorkout}
+                style={({ pressed }) => [
+                  styles.startCta,
+                  {
+                    backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                    borderRadius: ctaRadius,
+                    borderWidth: isZine ? 2 : 0,
+                    borderColor: '#0D0D0D',
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={pl(locale, 'Start This Workout', '开始这节训练')}
+              >
+                <Text style={[styles.startCtaText, { color: colors.accentText }]}>
+                  {isEkiden
+                    ? pl(locale, 'Start Guided Run →', '进入实跑带跑 →')
+                    : pl(locale, 'Start This Workout →', '开始这节训练 →')}
+                </Text>
+              </Pressable>
+            )}
+
+            {/* Quiet Secondary Links: Full Details + Quick Complete Toggle */}
+            <View style={styles.footerLinksRow}>
+              <Pressable onPress={onOpenDetails} hitSlop={6} accessibilityRole="button">
+                <Text style={[styles.footerLinkText, { color: colors.textSecondary }]}>
+                  {pl(locale, 'Full Details', '完整详情')}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => onUpdateStatus(isCompleted ? 'planned' : 'completed')}
+                hitSlop={6}
+                accessibilityRole="button"
+              >
+                <Text
+                  style={[
+                    styles.footerLinkText,
+                    { color: isCompleted ? colors.success : colors.textMuted },
+                  ]}
+                >
+                  {isCompleted
+                    ? pl(locale, '✓ Completed', '✓ 已完成')
+                    : pl(locale, 'Mark Done', '标记完成')}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        )}
       </View>
     </View>
   );
@@ -419,123 +696,213 @@ const styles = StyleSheet.create({
   card: {
     overflow: 'hidden',
   },
-  cardWithLeftBar: {
+  cardAlpineRow: {
     flexDirection: 'row',
   },
-  alpineLeftBar: {
+  alpineBar: {
     width: 3,
-  },
-  cardBody: {
-    flex: 1,
   },
   cardSkipped: {
     opacity: 0.65,
   },
-  mainPressable: {
+  cardInner: {
+    flex: 1,
     padding: 14,
-    gap: 7,
   },
-  topRow: {
+  headerRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 10,
+  },
+  headerLeft: {
+    flex: 1,
+    minWidth: 0,
+  },
+  microRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  microLabel: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  tssMicro: {
+    fontSize: 10,
+    fontWeight: '500',
+    fontVariant: ['tabular-nums'],
+  },
+  title: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '700',
+    marginTop: 2,
+  },
+  subtitle: {
+    fontSize: 12,
+    lineHeight: 16,
+    marginTop: 3,
+  },
+  headerRight: {
+    alignItems: 'flex-end',
+    gap: 6,
+    flexShrink: 0,
+  },
+  stepsChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+  },
+  stepsChipText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  abTrack: {
+    flexDirection: 'row',
+    padding: 2,
+  },
+  abPill: {
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  abPillText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  stepBarWrap: {
+    marginTop: 12,
+  },
+
+  // --- Ekiden Transit-Rail Inline Steps ---
+  ekidenStepsWrap: {
+    marginTop: 12,
+    paddingTop: 12,
+    paddingLeft: 6,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 2,
+  },
+  railRow: {
+    flexDirection: 'row',
+    alignItems: 'stretch',
+    gap: 10,
+  },
+  railTrackCol: {
+    width: 12,
+    alignItems: 'center',
+    paddingTop: 4,
+  },
+  railDotSmall: {
+    width: 8,
+    height: 8,
+    borderRadius: 4,
+  },
+  railDotLarge: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+  },
+  railLineShort: {
+    width: 2,
+    flex: 1,
+    minHeight: 12,
+    marginTop: 3,
+  },
+  railLineTall: {
+    width: 2,
+    flex: 1,
+    minHeight: 18,
+    marginTop: 3,
+  },
+  railStepBody: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingBottom: 6,
+  },
+  ekidenRepeatBox: {
+    flex: 1,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    borderRadius: 8,
+    marginBottom: 4,
+  },
+  ekidenRecSub: {
+    fontSize: 10,
+    marginTop: 2,
+  },
+
+  // --- Default Inline Steps (9 Other Skins) ---
+  defaultStepsWrap: {
+    marginTop: 12,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  recessedRepeatBox: {
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+  },
+  repeatEyebrow: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    marginBottom: 4,
+  },
+  stepSpaceRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
   },
-  dayTypeCluster: {
-    flexDirection: 'row',
+  stepMutedLabel: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  stepSemiText: {
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '600',
+  },
+  stepBoldText: {
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: '700',
+  },
+  recSmallText: {
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  restExpandedBox: {
+    marginTop: 12,
+    paddingTop: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+
+  // --- CTA + Secondary Links ---
+  startCta: {
+    marginTop: 12,
+    paddingVertical: 10,
     alignItems: 'center',
-    gap: 6,
-    flexWrap: 'wrap',
-    flex: 1,
+    justifyContent: 'center',
   },
-  todayPill: {
-    paddingHorizontal: 6,
-    paddingVertical: 1.5,
+  startCtaText: {
+    fontSize: 12,
+    fontWeight: '700',
   },
-  typeInline: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 4,
-  },
-  typeDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-  },
-  statusCluster: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    flexShrink: 0,
-  },
-  statusInline: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-  },
-  titleBlock: {
-    gap: 2,
-  },
-  metricsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-    flexWrap: 'wrap',
-  },
-  inlineMetric: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-  },
-  metricSep: {
-    width: 3,
-    height: 3,
-    borderRadius: 1.5,
-  },
-  quietTag: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-  },
-  stepPreviewWrap: {
-    gap: 4,
-    paddingTop: 3,
-  },
-  restLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    paddingTop: 2,
-  },
-  variantFooter: {
+  footerLinksRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 10,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    borderTopWidth: StyleSheet.hairlineWidth,
+    marginTop: 9,
+    paddingHorizontal: 2,
   },
-  variantHintWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 5,
-    flex: 1,
-    flexShrink: 1,
-  },
-  segmentedTrack: {
-    flexDirection: 'row',
-    padding: 3,
-    gap: 2,
-    flexShrink: 0,
-  },
-  segmentBtn: {
-    paddingHorizontal: 10,
-    paddingVertical: 4,
-    minWidth: 54,
-    alignItems: 'center',
-    justifyContent: 'center',
+  footerLinkText: {
+    fontSize: 11,
+    fontWeight: '600',
   },
 });

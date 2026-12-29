@@ -1,6 +1,5 @@
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
 import {
   formatPace,
   formatPaceRange,
@@ -10,7 +9,7 @@ import {
   type UnitSystem,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
-import { getHudSemanticPalette, getHudZoneToken } from './hudPalette';
+import { getHudSemanticPalette } from './hudPalette';
 
 export type PaceZoneStatus = 'in_zone' | 'too_fast' | 'too_slow' | 'free' | 'paused' | 'waiting';
 
@@ -53,13 +52,12 @@ export function PaceZoneGauge({
   usingGapMetric = false,
   targetRangeSecPerKm,
   toleranceSecPerKm = 5,
-  paceZone,
   unitSystem,
   isPaused,
   isAutoPaused = false,
   isTreadmill = false,
 }: PaceZoneGaugeProps): React.ReactElement {
-  const { theme, t, locale } = useApp();
+  const { theme, locale } = useApp();
   const { colors, surface, typography } = theme;
   const hud = getHudSemanticPalette(theme);
 
@@ -68,7 +66,7 @@ export function PaceZoneGauge({
     Number.isFinite(activePaceSecPerKm) &&
     activePaceSecPerKm > 0;
 
-  // ALWAYS compute target bounds before checking isPaused so gauge labels stay accurate during Auto-Pause.
+  // Always compute fastBound/slowBound BEFORE pause checks so gauge bounds stay accurate while paused.
   const fastBound = targetRangeSecPerKm
     ? Math.min(targetRangeSecPerKm[0], targetRangeSecPerKm[1])
     : 0;
@@ -77,8 +75,6 @@ export function PaceZoneGauge({
     : 0;
 
   let status: PaceZoneStatus = 'waiting';
-  let deltaSec: number | null = null;
-
   if (isPaused) {
     status = 'paused';
   } else if (!targetRangeSecPerKm) {
@@ -87,13 +83,10 @@ export function PaceZoneGauge({
     status = 'waiting';
   } else if (activePaceSecPerKm < fastBound - toleranceSecPerKm) {
     status = 'too_fast';
-    deltaSec = Math.round(fastBound - activePaceSecPerKm);
   } else if (activePaceSecPerKm > slowBound + toleranceSecPerKm) {
     status = 'too_slow';
-    deltaSec = Math.round(activePaceSecPerKm - slowBound);
   } else {
     status = 'in_zone';
-    deltaSec = 0;
   }
 
   const statusColor =
@@ -104,57 +97,43 @@ export function PaceZoneGauge({
         : status === 'too_slow' || status === 'paused'
           ? hud.warn
           : status === 'free'
-            ? hud.info
+            ? hud.good
             : colors.hudTextSecondary;
-
-  const statusPillFg =
-    status === 'in_zone'
-      ? hud.goodPillFg
-      : status === 'too_fast'
-        ? hud.dangerPillFg
-        : status === 'too_slow' || status === 'paused'
-          ? hud.warnPillFg
-          : status === 'free'
-            ? hud.infoPillFg
-            : colors.hudTextSecondary;
-
-  const statusBg =
-    status === 'in_zone'
-      ? hud.goodBg
-      : status === 'too_fast'
-        ? hud.dangerBg
-        : status === 'too_slow' || status === 'paused'
-          ? hud.warnBg
-          : status === 'free'
-            ? hud.infoBg
-            : hud.neutralBg;
 
   const statusLabel =
     status === 'in_zone'
-      ? t('run.inZone')
+      ? locale === 'zh-CN'
+        ? '精准在目标区间'
+        : 'IN TARGET ZONE'
       : status === 'too_fast'
-        ? t('run.tooFast')
+        ? locale === 'zh-CN'
+          ? '配速偏快 · 稍降速'
+          : 'TOO FAST · EASE UP'
         : status === 'too_slow'
-          ? t('run.tooSlow')
+          ? locale === 'zh-CN'
+            ? '配速偏慢 · 提步频'
+            : 'TOO SLOW · PICK UP'
           : status === 'paused'
             ? isAutoPaused
-              ? t('run.autoPaused')
+              ? locale === 'zh-CN'
+                ? '红绿灯自动暂停'
+                : 'AUTO-PAUSED'
               : locale === 'zh-CN'
                 ? '已暂停'
                 : 'PAUSED'
             : status === 'free'
-              ? t('zone.FREE')
+              ? locale === 'zh-CN'
+                ? '自由跑进行中'
+                : 'FREE PACE'
               : locale === 'zh-CN'
                 ? '等待配速'
                 : 'READY';
 
   // Gauge geometry: Left (0%) = slower pace (larger sec/km), Right (100%) = faster pace (smaller sec/km)
-  let leftEdgePace = 360;
-  let rightEdgePace = 240;
-  let bandLeftPct = 35;
-  let bandWidthPct = 30;
-  let tolLeftPct = 30;
-  let tolWidthPct = 40;
+  let leftEdgePace = 390;
+  let rightEdgePace = 210;
+  let bandLeftPct = 36;
+  let bandWidthPct = 28;
   let needlePct = 50;
 
   if (targetRangeSecPerKm) {
@@ -164,29 +143,26 @@ export function PaceZoneGauge({
     rightEdgePace = Math.max(120, fastBound - margin);
     const totalSpan = Math.max(1, leftEdgePace - rightEdgePace);
 
-    const toPct = (paceSec: number) => clamp(((leftEdgePace - paceSec) / totalSpan) * 100, 2, 98);
+    const toPct = (paceSec: number) => clamp(((leftEdgePace - paceSec) / totalSpan) * 100, 4, 96);
 
     bandLeftPct = toPct(slowBound);
     const bandRightPct = toPct(fastBound);
-    bandWidthPct = Math.max(6, bandRightPct - bandLeftPct);
+    bandWidthPct = Math.max(10, bandRightPct - bandLeftPct);
 
-    tolLeftPct = toPct(slowBound + toleranceSecPerKm);
-    const tolRightPct = toPct(fastBound - toleranceSecPerKm);
-    tolWidthPct = Math.max(bandWidthPct, tolRightPct - tolLeftPct);
-
-    if (hasValidPace) {
+    if (isPaused) {
+      needlePct = (bandLeftPct + bandRightPct) / 2;
+    } else if (hasValidPace) {
       needlePct = toPct(activePaceSecPerKm);
     } else {
       needlePct = (bandLeftPct + bandRightPct) / 2;
     }
-  } else if (hasValidPace) {
-    // Free run visual reference scale: 7:00/km (left) to 3:00/km (right)
+  } else if (hasValidPace && !isPaused) {
     leftEdgePace = 420;
     rightEdgePace = 180;
     needlePct = clamp(
       ((leftEdgePace - activePaceSecPerKm) / (leftEdgePace - rightEdgePace)) * 100,
-      3,
-      97,
+      4,
+      96,
     );
   }
 
@@ -195,269 +171,138 @@ export function PaceZoneGauge({
     : '--:--';
 
   const unitSuffix = paceUnitLabel(unitSystem);
-  const gradeFormatted = `${gradePercent >= 0 ? '+' : ''}${gradePercent.toFixed(1)}%`;
-
-  const heroMetricTitle = isTreadmill
+  const metricPrefix = isTreadmill
     ? locale === 'zh-CN'
-      ? '跑步机配速'
-      : 'TREADMILL PACE'
-    : usingGapMetric && gapSecPerKm
-      ? `${t('run.gapPace').toUpperCase()} (GAP)`
-      : t('run.currentPace').toUpperCase();
+      ? '跑步机'
+      : 'BELT'
+    : usingGapMetric
+      ? 'GAP'
+      : locale === 'zh-CN'
+        ? '配速'
+        : 'PACE';
 
-  const heroColor =
-    status === 'too_fast'
-      ? hud.danger
-      : status === 'too_slow'
-        ? hud.warn
-        : status === 'paused'
-          ? colors.hudTextSecondary
-          : status === 'in_zone' || status === 'free'
-            ? hud.heroActiveColor
-            : colors.hudTextPrimary;
+  const gradeTag =
+    !isTreadmill && Math.abs(gradePercent) >= 0.8
+      ? ` ${gradePercent >= 0 ? '+' : ''}${gradePercent.toFixed(1)}%`
+      : '';
 
-  const secondaryPaceNote =
-    !isTreadmill && usingGapMetric && rawPaceSecPerKm
-      ? `${locale === 'zh-CN' ? '平路' : 'Raw'} ${formatPace(rawPaceSecPerKm, unitSystem, false)}`
+  const subtitleText = targetRangeSecPerKm
+    ? `${metricPrefix}${gradeTag} ${unitSuffix} · ${locale === 'zh-CN' ? '目标' : 'TARGET'} ${formatPaceRange(targetRangeSecPerKm, unitSystem, false)}`
+    : !isTreadmill && usingGapMetric && rawPaceSecPerKm
+      ? `${metricPrefix}${gradeTag} ${unitSuffix} · ${locale === 'zh-CN' ? '平路' : 'RAW'} ${formatPace(rawPaceSecPerKm, unitSystem, false)}`
       : !isTreadmill && !usingGapMetric && gapSecPerKm
-        ? `GAP ${formatPace(gapSecPerKm, unitSystem, false)}`
-        : null;
+        ? `${metricPrefix} ${unitSuffix} · GAP ${formatPace(gapSecPerKm, unitSystem, false)}`
+        : `${metricPrefix} ${unitSuffix}`;
 
-  const zoneToken = paceZone ? getHudZoneToken(theme, paceZone) : undefined;
+  const leftScaleLabel = `${formatPace(leftEdgePace, unitSystem, false)} ${locale === 'zh-CN' ? '慢' : 'SLOW'}`;
+  const centerScaleLabel = targetRangeSecPerKm
+    ? formatPaceRange(targetRangeSecPerKm, unitSystem, false)
+    : locale === 'zh-CN'
+      ? '目标'
+      : 'TARGET';
+  const rightScaleLabel = `${locale === 'zh-CN' ? '快' : 'FAST'} ${formatPace(rightEdgePace, unitSystem, false)}`;
 
   return (
     <View style={styles.container}>
-      {/* Centered Status Pill + Optional Live Grade Badge */}
-      <View style={styles.statusCluster}>
-        <View
-          style={[
-            styles.statusPill,
-            {
-              backgroundColor: statusBg,
-              borderRadius: surface.pillRadius,
-              borderWidth: hud.isZine ? 1.5 : 0,
-              borderColor: hud.isZine ? colors.hudBorder : 'transparent',
-            },
-          ]}
-        >
-          <View style={[styles.statusDot, { backgroundColor: statusPillFg }]} />
-          <Text style={[typography.label, { color: statusPillFg, fontSize: 10 }]}>
-            {statusLabel}
-          </Text>
-        </View>
-
-        {!isTreadmill && Math.abs(gradePercent) >= 0.4 && (
-          <View
-            style={[
-              styles.gradePill,
-              {
-                backgroundColor: gradePercent > 0 ? hud.warnBg : hud.infoBg,
-                borderRadius: surface.pillRadius,
-              },
-            ]}
-          >
-            <Ionicons
-              name={gradePercent > 0 ? 'trending-up' : 'trending-down'}
-              size={11}
-              color={gradePercent > 0 ? hud.warnPillFg : hud.infoPillFg}
-            />
-            <Text
-              style={[
-                typography.micro,
-                {
-                  color: gradePercent > 0 ? hud.warnPillFg : hud.infoPillFg,
-                },
-              ]}
-            >
-              {gradeFormatted}
-            </Text>
-          </View>
-        )}
+      {/* Centered Subtle Status Pill */}
+      <View
+        style={[
+          styles.statusPill,
+          {
+            backgroundColor: hud.pillBg,
+            borderWidth: hud.isZine ? 1.5 : 0,
+            borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+          },
+        ]}
+      >
+        <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
+        <Text style={[styles.statusText, { color: statusColor }]} numberOfLines={1}>
+          {statusLabel}
+        </Text>
       </View>
 
-      {/* Giant Unboxed Hero Pace Directly on hudBg */}
-      <View style={styles.heroValueBlock}>
-        <View style={styles.heroNumberRow}>
+      {/* Massive 72px Bold Tabular Hero Pace Numeral in hudTextPrimary */}
+      <Text
+        style={[
+          styles.heroPace,
+          {
+            color: hud.heroActiveColor,
+            fontFamily: surface.numericFontFamily,
+            fontStyle: surface.numericFontStyle,
+            opacity: isPaused ? 0.65 : 1,
+          },
+        ]}
+        numberOfLines={1}
+        adjustsFontSizeToFit
+      >
+        {heroPaceFormatted}
+      </Text>
+
+      {/* Clean 11px Uppercase Subtitle */}
+      <Text style={[styles.subtitle, { color: colors.hudTextSecondary }]} numberOfLines={1}>
+        {subtitleText}
+      </Text>
+
+      {/* Ultra-Clean Borderless Inline Linear Pace Gauge */}
+      <View style={styles.gaugeWrap}>
+        <View style={[styles.gaugeTrack, { backgroundColor: hud.pillBg }]}>
+          <View
+            style={[
+              styles.targetBand,
+              {
+                left: `${bandLeftPct}%`,
+                width: `${bandWidthPct}%`,
+                backgroundColor: statusColor,
+              },
+            ]}
+          />
+          <View
+            style={[
+              styles.needleDot,
+              {
+                left: `${needlePct}%`,
+                backgroundColor: statusColor,
+                borderColor: colors.hudBg,
+              },
+            ]}
+          />
+        </View>
+
+        <View style={styles.scaleRow}>
           <Text
             style={[
-              typography.hudHero,
-              styles.heroDigits,
-              { color: heroColor },
+              styles.scaleText,
+              {
+                color: colors.hudTextSecondary,
+                fontFamily: typography.mono.fontFamily,
+              },
             ]}
-            numberOfLines={1}
-            adjustsFontSizeToFit
           >
-            {heroPaceFormatted}
+            {leftScaleLabel}
           </Text>
-          <Text style={[typography.h2, styles.unitText, { color: colors.hudTextSecondary }]}>
-            {unitSuffix}
-          </Text>
-        </View>
-
-        <View style={styles.heroMetaLine}>
-          <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
-            {heroMetricTitle}
-          </Text>
-          {secondaryPaceNote && (
-            <>
-              <Text style={[typography.caption, { color: colors.hudTextSecondary }]}>·</Text>
-              <Text style={[typography.monoStrong, { color: colors.hudTextSecondary, fontSize: 12 }]}>
-                {secondaryPaceNote}
-              </Text>
-            </>
-          )}
-        </View>
-      </View>
-
-      {/* Sleek Borderless Linear Pace Gauge Track */}
-      <View style={styles.gaugeWrapper}>
-        <View
-          style={[
-            styles.gaugeTrack,
-            {
-              backgroundColor: hud.trackBg,
-              borderRadius: surface.pillRadius,
-            },
-          ]}
-        >
-          {/* Subtle slow / fast outer zone tints */}
-          <View
+          <Text
             style={[
-              styles.trackSegmentLeft,
+              styles.scaleText,
               {
-                width: `${targetRangeSecPerKm ? tolLeftPct : 33}%`,
-                backgroundColor: hud.warnBg,
-                borderTopLeftRadius: surface.pillRadius,
-                borderBottomLeftRadius: surface.pillRadius,
+                color: colors.hudTextSecondary,
+                fontFamily: typography.mono.fontFamily,
               },
             ]}
-          />
-          <View
+          >
+            {centerScaleLabel}
+          </Text>
+          <Text
             style={[
-              styles.trackSegmentRight,
+              styles.scaleText,
               {
-                left: `${targetRangeSecPerKm ? tolLeftPct + tolWidthPct : 67}%`,
-                backgroundColor: hud.dangerBg,
-                borderTopRightRadius: surface.pillRadius,
-                borderBottomRightRadius: surface.pillRadius,
+                color: colors.hudTextSecondary,
+                fontFamily: typography.mono.fontFamily,
               },
             ]}
-          />
-
-          {/* Soft tolerance cushion around target band */}
-          {targetRangeSecPerKm && (
-            <View
-              style={[
-                styles.toleranceBand,
-                {
-                  left: `${tolLeftPct}%`,
-                  width: `${tolWidthPct}%`,
-                  backgroundColor: hud.goodBg,
-                },
-              ]}
-            />
-          )}
-
-          {/* Crisp Target Pace Band */}
-          {targetRangeSecPerKm ? (
-            <View
-              style={[
-                styles.targetBand,
-                {
-                  left: `${bandLeftPct}%`,
-                  width: `${bandWidthPct}%`,
-                  backgroundColor: hud.goodSolid,
-                  borderRadius: surface.pillRadius,
-                },
-              ]}
-            />
-          ) : (
-            <View
-              style={[
-                styles.targetBand,
-                {
-                  left: '33%',
-                  width: '34%',
-                  backgroundColor: zoneToken?.solid ?? hud.info,
-                  opacity: 0.45,
-                  borderRadius: surface.pillRadius,
-                },
-              ]}
-            />
-          )}
-
-          {/* Precision Live Pace Needle */}
-          {hasValidPace && !isPaused && (
-            <View
-              style={[
-                styles.needleAnchor,
-                {
-                  left: `${needlePct}%`,
-                },
-              ]}
-            >
-              <View
-                style={[
-                  styles.needleRing,
-                  {
-                    borderColor: colors.hudBg,
-                    backgroundColor: statusColor,
-                  },
-                ]}
-              />
-            </View>
-          )}
-        </View>
-
-        {/* Scale Legend */}
-        <View style={styles.scaleRow}>
-          <Text style={[typography.mono, { color: colors.hudTextSecondary, fontSize: 11 }]}>
-            {locale === 'zh-CN' ? '慢' : 'SLOW'} {formatPace(leftEdgePace, unitSystem, false)}
-          </Text>
-
-          <View style={styles.targetCenterLabel}>
-            {targetRangeSecPerKm ? (
-              <Text style={[typography.monoStrong, { color: colors.hudTextPrimary, fontSize: 12 }]}>
-                {formatPaceRange(targetRangeSecPerKm, unitSystem, false)}
-              </Text>
-            ) : (
-              <Text style={[typography.captionStrong, { color: colors.hudTextSecondary }]}>
-                {t('zone.FREE')}
-              </Text>
-            )}
-          </View>
-
-          <Text style={[typography.mono, { color: colors.hudTextSecondary, fontSize: 11 }]}>
-            {formatPace(rightEdgePace, unitSystem, false)} {locale === 'zh-CN' ? '快' : 'FAST'}
+          >
+            {rightScaleLabel}
           </Text>
         </View>
-
-        {/* Delta Guidance Whisper */}
-        {targetRangeSecPerKm && hasValidPace && !isPaused && deltaSec !== null && (
-          <View style={styles.deltaRow}>
-            {(() => {
-              const displayDelta =
-                unitSystem === 'imperial' ? Math.round(deltaSec * 1.609344) : deltaSec;
-              const unitStr = unitSystem === 'imperial' ? 'mi' : 'km';
-              const unitZh = unitSystem === 'imperial' ? '英里' : '公里';
-              return (
-                <Text style={[typography.captionStrong, { color: statusColor }]}>
-                  {status === 'in_zone'
-                    ? locale === 'zh-CN'
-                      ? '配速稳定在目标区间'
-                      : 'Locked inside target pace band'
-                    : status === 'too_fast'
-                      ? locale === 'zh-CN'
-                        ? `快于目标 ${displayDelta}秒/${unitZh} · 适当收力`
-                        : `${displayDelta}s/${unitStr} faster than target · ease back`
-                      : locale === 'zh-CN'
-                        ? `慢于目标 ${displayDelta}秒/${unitZh} · 略微提速`
-                        : `${displayDelta}s/${unitStr} slower than target · pick it up`}
-                </Text>
-              );
-            })()}
-          </View>
-        )}
       </View>
     </View>
   );
@@ -465,118 +310,88 @@ export function PaceZoneGauge({
 
 const styles = StyleSheet.create({
   container: {
-    paddingVertical: 6,
-    paddingHorizontal: 4,
     alignItems: 'center',
-  },
-  statusCluster: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 8,
-    marginBottom: 8,
+    paddingVertical: 12,
+    width: '100%',
   },
   statusPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 11,
-    paddingVertical: 5,
+    justifyContent: 'center',
     gap: 6,
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+    borderRadius: 9999,
   },
   statusDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
+    width: 8,
+    height: 8,
+    borderRadius: 4,
   },
-  gradePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  statusText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
+    letterSpacing: 0.4,
+  },
+  heroPace: {
+    fontSize: 72,
+    lineHeight: 78,
+    fontWeight: '900',
+    letterSpacing: -2.8,
+    fontVariant: ['tabular-nums'],
+    marginTop: 8,
     paddingHorizontal: 8,
-    paddingVertical: 4,
-    gap: 3,
+    textAlign: 'center',
   },
-  heroValueBlock: {
-    alignItems: 'center',
-    gap: 4,
+  subtitle: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
+    letterSpacing: 1.0,
+    textTransform: 'uppercase',
+    marginTop: 4,
+    textAlign: 'center',
   },
-  heroNumberRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  heroDigits: {
-    paddingHorizontal: 6,
-  },
-  unitText: {
-    opacity: 0.9,
-  },
-  heroMetaLine: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    gap: 6,
-  },
-  gaugeWrapper: {
+  gaugeWrap: {
     width: '100%',
-    marginTop: 18,
+    marginTop: 20,
+    paddingHorizontal: 8,
   },
   gaugeTrack: {
+    width: '100%',
     height: 8,
+    borderRadius: 9999,
     position: 'relative',
     justifyContent: 'center',
     overflow: 'visible',
-  },
-  trackSegmentLeft: {
-    position: 'absolute',
-    left: 0,
-    top: 0,
-    bottom: 0,
-  },
-  trackSegmentRight: {
-    position: 'absolute',
-    right: 0,
-    top: 0,
-    bottom: 0,
-  },
-  toleranceBand: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
   },
   targetBand: {
     position: 'absolute',
     top: 0,
     bottom: 0,
+    borderRadius: 9999,
+    opacity: 0.35,
   },
-  needleAnchor: {
+  needleDot: {
     position: 'absolute',
-    top: -6,
-    marginLeft: -10,
-    width: 20,
-    height: 20,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  needleRing: {
-    width: 18,
-    height: 18,
-    borderRadius: 9,
-    borderWidth: 3,
+    top: -4,
+    marginLeft: -8,
+    width: 16,
+    height: 16,
+    borderRadius: 8,
+    borderWidth: 2,
   },
   scaleRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 10,
+    marginTop: 7,
   },
-  targetCenterLabel: {
-    alignItems: 'center',
-    flex: 1,
-    paddingHorizontal: 6,
-  },
-  deltaRow: {
-    alignItems: 'center',
-    marginTop: 6,
+  scaleText: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '500',
+    fontVariant: ['tabular-nums'],
   },
 });

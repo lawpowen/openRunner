@@ -4,13 +4,12 @@ import { Ionicons } from '@expo/vector-icons';
 import {
   formatDistance,
   formatDuration,
-  formatPaceRange,
-  type ExpandedStep,
+  METERS_PER_MILE,
   type UnitSystem,
   type WorkoutRunnerSnapshot,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
-import { getHudSemanticPalette, getHudZoneToken } from './hudPalette';
+import { getHudSemanticPalette } from './hudPalette';
 
 export type RunExecutionMode = 'gps_live' | 'sim_hills' | 'sim_track' | 'treadmill';
 
@@ -26,424 +25,315 @@ export interface StepProgressPanelProps {
   onToggleVoice: () => void;
   onToggleGap: () => void;
   workoutTitle: string;
-}
-
-function formatStepTargetBadge(
-  step: ExpandedStep,
-  unitSystem: UnitSystem,
-  lapButtonLabel: string,
-): string {
-  if (step.duration.kind === 'distance') {
-    if (step.duration.meters < 1000 && unitSystem === 'metric') {
-      return `${Math.round(step.duration.meters)}m`;
-    }
-    return formatDistance(
-      step.duration.meters,
-      unitSystem,
-      step.duration.meters % 1000 === 0 ? 1 : 2,
-    );
-  }
-  if (step.duration.kind === 'time') {
-    return formatDuration(step.duration.seconds);
-  }
-  return lapButtonLabel;
+  speedMultiplier?: 1 | 5;
+  onToggleSpeed5x?: () => void;
 }
 
 export function StepProgressPanel({
   snapshot,
   runMode,
   gpsAccuracyM,
-  isAutoPaused,
-  isManualPaused,
   unitSystem,
   voiceEnabled,
   useGapAlerts,
   onToggleVoice,
   onToggleGap,
   workoutTitle,
+  speedMultiplier = 1,
+  onToggleSpeed5x,
 }: StepProgressPanelProps): React.ReactElement {
   const { theme, t, locale } = useApp();
-  const { colors, surface, typography } = theme;
+  const { colors, surface } = theme;
   const hud = getHudSemanticPalette(theme);
 
   const currentStep = snapshot.currentStep;
-  const nextStep = snapshot.nextStep;
-  const activeZone = currentStep?.target?.paceZone ?? 'FREE';
-  const zoneColors = getHudZoneToken(theme, activeZone);
+  const isSimulatorMode = runMode === 'sim_hills' || runMode === 'sim_track';
+  const is5x = speedMultiplier === 5;
 
-  const modeBadgeLabel =
-    runMode === 'gps_live'
-      ? gpsAccuracyM !== undefined
-        ? t('run.gpsReady', { acc: Math.round(gpsAccuracyM) })
-        : t('run.gpsAcquiring')
-      : runMode === 'sim_track'
-        ? t('run.gpsSimulatedTrack')
-        : runMode === 'sim_hills'
-          ? t('run.gpsSimulatedOutdoor')
-          : t('run.treadmillMode');
-
-  const modeBadgeColor =
-    runMode === 'gps_live'
-      ? hud.good
-      : runMode === 'treadmill'
-        ? colors.hudAccent
-        : hud.info;
-
-  const stepHeaderParts: string[] = [];
+  // Row 1 Left: e.g. "STEP 2/12 · REP 1/5" or "第 2/12 段 · 重复 1/5"
+  let eyebrowText: string;
   if (!snapshot.isFreeRun && snapshot.totalSteps > 0) {
-    stepHeaderParts.push(
-      t('run.stepProgress', {
-        current: Math.min(snapshot.currentStepIndex + 1, snapshot.totalSteps),
-        total: snapshot.totalSteps,
-      }),
-    );
+    const curIdx = Math.min(snapshot.currentStepIndex + 1, snapshot.totalSteps);
+    const stepPart =
+      locale === 'zh-CN'
+        ? `第 ${curIdx}/${snapshot.totalSteps} 段`
+        : `STEP ${curIdx}/${snapshot.totalSteps}`;
     if (currentStep?.repeatContext) {
-      const repLabel =
+      const repPart =
         locale === 'zh-CN'
-          ? `第 ${currentStep.repeatContext.iteration}/${currentStep.repeatContext.totalRepeats} 组`
-          : `Rep ${currentStep.repeatContext.iteration}/${currentStep.repeatContext.totalRepeats}`;
-      stepHeaderParts.push(repLabel);
+          ? `重复 ${currentStep.repeatContext.iteration}/${currentStep.repeatContext.totalRepeats}`
+          : `REP ${currentStep.repeatContext.iteration}/${currentStep.repeatContext.totalRepeats}`;
+      eyebrowText = `${stepPart} · ${repPart}`;
+    } else {
+      eyebrowText = stepPart;
     }
   } else {
-    stepHeaderParts.push(
+    eyebrowText =
       locale === 'zh-CN'
         ? `自由跑 · 第 ${snapshot.laps.length + 1} 圈`
-        : `${t('run.freeRun')} · Lap ${snapshot.laps.length + 1}`,
-    );
+        : `FREE RUN · LAP ${snapshot.laps.length + 1}`;
   }
 
+  // Row 1 Right: compact mode badge ("GPS 4m" / "SIM" / "TM")
+  const modePillLabel =
+    runMode === 'gps_live'
+      ? gpsAccuracyM !== undefined
+        ? `GPS ${Math.round(gpsAccuracyM)}m`
+        : 'GPS ...'
+      : runMode === 'treadmill'
+        ? locale === 'zh-CN'
+          ? '跑步机'
+          : 'TM'
+        : runMode === 'sim_track'
+          ? 'SIM 400m'
+          : 'SIM';
+
+  // Row 2 Left: bold 16px step title (serif on heritage)
   const stepTitle = currentStep ? currentStep.label : workoutTitle || t('run.freeRun');
 
+  // Row 2 Right: bold 14px tabular remaining distance/time (or current split remaining in free run)
   const remainingText = (() => {
-    if (!currentStep) return null;
-    if (snapshot.stepRemainingMeters !== undefined) {
-      if (snapshot.stepRemainingMeters < 1000 && unitSystem === 'metric') {
-        return `${Math.round(snapshot.stepRemainingMeters)} m`;
+    if (currentStep) {
+      if (snapshot.stepRemainingMeters !== undefined) {
+        if (snapshot.stepRemainingMeters < 1000 && unitSystem === 'metric') {
+          return `${Math.round(snapshot.stepRemainingMeters)} m`;
+        }
+        return formatDistance(snapshot.stepRemainingMeters, unitSystem, 2);
       }
-      return formatDistance(snapshot.stepRemainingMeters, unitSystem, 2);
+      if (snapshot.stepRemainingSec !== undefined) {
+        return formatDuration(snapshot.stepRemainingSec);
+      }
+      return locale === 'zh-CN' ? '手动计圈' : 'LAP';
     }
-    if (snapshot.stepRemainingSec !== undefined) {
-      return formatDuration(snapshot.stepRemainingSec);
+    const splitDist = unitSystem === 'imperial' ? METERS_PER_MILE : 1000;
+    const remSplitM = Math.max(0, splitDist - (snapshot.totalDistanceMeters % splitDist));
+    if (unitSystem === 'metric') {
+      return `${Math.round(remSplitM)} m`;
     }
-    return t('plan.lapButton');
+    return formatDistance(remSplitM, unitSystem, 2);
   })();
 
-  const progressPct = Math.round(Math.max(0, Math.min(1, snapshot.stepProgress)) * 100);
+  // Row 3: 4px progress bar fill
+  const progressRatio = (() => {
+    if (!snapshot.isFreeRun && currentStep) {
+      return Math.max(0, Math.min(1, snapshot.stepProgress));
+    }
+    const splitDist = unitSystem === 'imperial' ? METERS_PER_MILE : 1000;
+    return Math.max(0, Math.min(1, (snapshot.totalDistanceMeters % splitDist) / splitDist));
+  })();
+  const progressPct = Math.round(progressRatio * 100);
 
   return (
-    <View style={styles.wrapper}>
-      {/* Top Status Strip: Mode Pill + Pause State + Quick GAP/Voice Toggles */}
-      <View style={styles.topRow}>
-        <View style={styles.statusLeft}>
-          <View
-            style={[
-              styles.modePill,
-              {
-                backgroundColor: colors.hudSurface,
-                borderRadius: surface.pillRadius,
-                borderWidth: hud.isZine ? 1.5 : 0,
-                borderColor: hud.isZine ? colors.hudBorder : 'transparent',
-              },
-            ]}
-          >
-            <View style={[styles.signalDot, { backgroundColor: modeBadgeColor }]} />
-            <Text
-              style={[typography.captionStrong, { color: colors.hudTextPrimary, fontSize: 11 }]}
-              numberOfLines={1}
-            >
-              {modeBadgeLabel}
-            </Text>
-          </View>
+    <View style={styles.container}>
+      {/* Row 1: Eyebrow + Compact Status Pills */}
+      <View style={styles.row1}>
+        <Text
+          style={[
+            styles.eyebrow,
+            {
+              color: colors.hudTextSecondary,
+            },
+          ]}
+          numberOfLines={1}
+        >
+          {eyebrowText}
+        </Text>
 
-          {isAutoPaused && !isManualPaused && (
-            <View
-              style={[
-                styles.pausePill,
-                {
-                  backgroundColor: hud.warnBg,
-                  borderRadius: surface.pillRadius,
-                },
-              ]}
-            >
-              <Ionicons name="pause-circle" size={12} color={hud.warnPillFg} />
-              <Text style={[typography.label, { color: hud.warnPillFg, fontSize: 10 }]}>
-                {t('run.autoPaused')}
-              </Text>
-            </View>
-          )}
-
-          {isManualPaused && (
-            <View
-              style={[
-                styles.pausePill,
-                {
-                  backgroundColor: hud.dangerBg,
-                  borderRadius: surface.pillRadius,
-                },
-              ]}
-            >
-              <Ionicons name="pause" size={11} color={hud.dangerPillFg} />
-              <Text style={[typography.label, { color: hud.dangerPillFg, fontSize: 10 }]}>
-                {locale === 'zh-CN' ? '已暂停' : 'PAUSED'}
-              </Text>
-            </View>
-          )}
-        </View>
-
-        <View style={styles.quickToggles}>
+        <View style={styles.pillsRow}>
           {runMode !== 'treadmill' && (
             <Pressable
               onPress={onToggleGap}
               accessibilityRole="button"
               style={({ pressed }) => [
-                styles.iconToggle,
+                styles.compactPill,
                 {
-                  backgroundColor: useGapAlerts ? colors.hudAccent : colors.hudSurface,
-                  borderRadius: surface.pillRadius,
-                  borderWidth: hud.isZine ? 1.5 : 0,
-                  borderColor: hud.isZine ? colors.hudBorder : 'transparent',
-                  opacity: pressed ? 0.75 : 1,
+                  backgroundColor: useGapAlerts ? hud.softAccentBg : hud.pillBg,
+                  opacity: pressed ? 0.72 : 1,
                 },
               ]}
             >
               <Text
                 style={[
-                  typography.label,
+                  styles.pillText,
                   {
-                    color: useGapAlerts ? colors.hudAccentFg : colors.hudTextSecondary,
-                    fontSize: 10,
+                    color: useGapAlerts ? hud.softAccentFg : colors.hudTextSecondary,
                   },
                 ]}
               >
-                GAP
+                {useGapAlerts ? 'GAP ON' : 'GAP OFF'}
               </Text>
             </Pressable>
           )}
 
+          {isSimulatorMode && onToggleSpeed5x && (
+            <Pressable
+              onPress={onToggleSpeed5x}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.compactPill,
+                {
+                  backgroundColor: is5x ? hud.softAccentBg : hud.pillBg,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+            >
+              <Text
+                style={[
+                  styles.pillText,
+                  {
+                    color: is5x ? hud.softAccentFg : colors.hudTextSecondary,
+                  },
+                ]}
+              >
+                {is5x ? '5x ON' : '5x'}
+              </Text>
+            </Pressable>
+          )}
+
+          <View style={[styles.compactPill, { backgroundColor: hud.pillBg }]}>
+            <Text style={[styles.pillText, { color: colors.hudTextPrimary }]}>
+              {modePillLabel}
+            </Text>
+          </View>
+
           <Pressable
             onPress={onToggleVoice}
             accessibilityRole="button"
+            accessibilityLabel={voiceEnabled ? 'Mute voice coach' : 'Unmute voice coach'}
             style={({ pressed }) => [
-              styles.iconToggle,
+              styles.mutePill,
               {
-                backgroundColor: voiceEnabled ? colors.hudAccent : colors.hudSurface,
-                borderRadius: surface.pillRadius,
-                borderWidth: hud.isZine ? 1.5 : 0,
-                borderColor: hud.isZine ? colors.hudBorder : 'transparent',
-                opacity: pressed ? 0.75 : 1,
+                backgroundColor: hud.pillBg,
+                opacity: pressed ? 0.72 : 1,
               },
             ]}
           >
             <Ionicons
               name={voiceEnabled ? 'volume-high' : 'volume-mute'}
-              size={14}
-              color={voiceEnabled ? colors.hudAccentFg : colors.hudTextSecondary}
+              size={12}
+              color={voiceEnabled ? colors.hudTextPrimary : colors.hudTextSecondary}
             />
           </Pressable>
         </View>
       </View>
 
-      {/* Borderless Active Step Band */}
-      <View
-        style={[
-          styles.stepBand,
-          {
-            borderBottomColor: colors.hudBorder,
-            borderBottomWidth: hud.dividerWidth,
-          },
-        ]}
-      >
-        <View style={styles.stepEyebrowRow}>
-          <View style={styles.stepBadgeCluster}>
-            <View
-              style={[
-                styles.zoneChip,
-                {
-                  backgroundColor: zoneColors.bg,
-                  borderRadius: surface.pillRadius,
-                },
-              ]}
-            >
-              <Text style={[typography.label, { color: zoneColors.fg, fontSize: 9 }]}>
-                {activeZone === 'RECOVERY' ? 'REC' : activeZone}
-              </Text>
-            </View>
-            <Text style={[typography.caption, { color: colors.hudTextSecondary }]} numberOfLines={1}>
-              {stepHeaderParts.join(' · ')}
-            </Text>
-          </View>
+      {/* Row 2: Bold 16px Step Title + Bold 14px Remaining */}
+      <View style={styles.row2}>
+        <Text
+          style={[
+            styles.stepTitle,
+            {
+              color: colors.hudTextPrimary,
+              fontFamily: surface.displayFontFamily,
+            },
+          ]}
+          numberOfLines={1}
+        >
+          {stepTitle}
+        </Text>
 
-          {currentStep?.resolvedPaceRangeSecPerKm && (
-            <Text style={[typography.mono, { color: colors.hudTextSecondary, fontSize: 11 }]}>
-              {formatPaceRange(currentStep.resolvedPaceRangeSecPerKm, unitSystem)}
-            </Text>
-          )}
-        </View>
+        <Text
+          style={[
+            styles.remainingValue,
+            {
+              color: colors.hudAccent,
+              fontFamily: surface.numericFontFamily,
+            },
+          ]}
+          numberOfLines={1}
+        >
+          {remainingText}
+        </Text>
+      </View>
 
-        {/* Step Title + Remaining Distance/Time */}
-        <View style={styles.stepMainRow}>
-          <Text
-            style={[typography.h2, { color: colors.hudTextPrimary, flex: 1 }]}
-            numberOfLines={1}
-          >
-            {stepTitle}
-          </Text>
-          {remainingText && (
-            <Text style={[typography.hudSubMetric, { color: colors.hudAccent }]}>
-              {remainingText}
-            </Text>
-          )}
-        </View>
-
-        {/* Slim 4px Accent Progress Bar */}
-        {!snapshot.isFreeRun && currentStep && (
-          <View
-            style={[
-              styles.progressTrack,
-              {
-                backgroundColor: hud.trackBg,
-                borderRadius: surface.pillRadius,
-              },
-            ]}
-          >
-            <View
-              style={[
-                styles.progressFill,
-                {
-                  width: `${progressPct}%`,
-                  backgroundColor: colors.hudAccent,
-                  borderRadius: surface.pillRadius,
-                },
-              ]}
-            />
-          </View>
-        )}
-
-        {/* Subtle Next-Step Whisper */}
-        {!snapshot.isFreeRun && (
-          <View style={styles.nextWhisperRow}>
-            <Ionicons
-              name="return-down-forward-outline"
-              size={13}
-              color={colors.hudTextSecondary}
-            />
-            {nextStep ? (
-              <Text
-                style={[typography.caption, { color: colors.hudTextSecondary, flex: 1 }]}
-                numberOfLines={1}
-              >
-                {t('run.nextStep', {
-                  label: `${nextStep.label} (${formatStepTargetBadge(
-                    nextStep,
-                    unitSystem,
-                    t('plan.lapButton'),
-                  )})`,
-                })}
-                {nextStep.resolvedPaceRangeSecPerKm
-                  ? ` · ${formatPaceRange(nextStep.resolvedPaceRangeSecPerKm, unitSystem, false)}`
-                  : ''}
-              </Text>
-            ) : (
-              <Text style={[typography.caption, { color: hud.good, flex: 1 }]}>
-                {locale === 'zh-CN'
-                  ? '最后一段课表，保持节奏完赛'
-                  : 'Final step of workout — finish strong'}
-              </Text>
-            )}
-          </View>
-        )}
+      {/* Row 3: Ultra-Slim 4px Full-Width Progress Bar */}
+      <View style={[styles.progressTrack, { backgroundColor: hud.pillBg }]}>
+        <View
+          style={[
+            styles.progressFill,
+            {
+              width: `${progressPct}%`,
+              backgroundColor: colors.hudAccent,
+            },
+          ]}
+        />
       </View>
     </View>
   );
 }
 
 const styles = StyleSheet.create({
-  wrapper: {
-    gap: 10,
-  },
-  topRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  statusLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 6,
-    flex: 1,
-  },
-  modePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 10,
-    paddingVertical: 5,
-    gap: 6,
-  },
-  signalDot: {
-    width: 6,
-    height: 6,
-    borderRadius: 3,
-  },
-  pausePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    gap: 4,
-  },
-  quickToggles: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
-  iconToggle: {
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    minHeight: 28,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  stepBand: {
-    paddingBottom: 12,
-    gap: 6,
-  },
-  stepEyebrowRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    gap: 8,
-  },
-  stepBadgeCluster: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    flex: 1,
-  },
-  zoneChip: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
-  },
-  stepMainRow: {
-    flexDirection: 'row',
-    alignItems: 'baseline',
-    justifyContent: 'space-between',
-    gap: 10,
-  },
-  progressTrack: {
-    height: 4,
+  container: {
     width: '100%',
-    overflow: 'hidden',
-    marginTop: 2,
   },
-  progressFill: {
-    height: '100%',
+  row1: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
   },
-  nextWhisperRow: {
+  eyebrow: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+    textTransform: 'uppercase',
+    flexShrink: 1,
+  },
+  pillsRow: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    marginTop: 1,
+    flexShrink: 0,
+  },
+  compactPill: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 9999,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  mutePill: {
+    paddingHorizontal: 7,
+    paddingVertical: 3,
+    borderRadius: 9999,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  pillText: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.2,
+  },
+  row2: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'space-between',
+    gap: 12,
+    marginTop: 6,
+  },
+  stepTitle: {
+    fontSize: 16,
+    lineHeight: 22,
+    fontWeight: '800',
+    flex: 1,
+  },
+  remainingValue: {
+    fontSize: 14,
+    lineHeight: 18,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  progressTrack: {
+    width: '100%',
+    height: 4,
+    borderRadius: 9999,
+    overflow: 'hidden',
+    marginTop: 8,
+  },
+  progressFill: {
+    height: '100%',
+    borderRadius: 9999,
   },
 });

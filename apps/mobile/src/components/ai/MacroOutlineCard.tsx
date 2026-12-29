@@ -1,6 +1,5 @@
 import React, { useMemo } from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
-import { Ionicons } from '@expo/vector-icons';
 import {
   formatDistance,
   formatDuration,
@@ -25,8 +24,12 @@ export function MacroOutlineCard({
   isExpanded = false,
 }: MacroOutlineCardProps): React.ReactElement {
   const { theme, unitSystem, locale, t } = useApp();
-  const { colors, surface, spacing, typography } = theme;
+  const { colors, surface, skinId } = theme;
   const isZh = locale === 'zh-CN';
+  const isZine = skinId === 'zine';
+  const isChrono = skinId === 'chrono';
+  const blockRadius = isZine || isChrono ? 6 : 12;
+  const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
 
   const phaseById = useMemo(() => {
     const map = new Map<string, PlanPhase>();
@@ -50,170 +53,106 @@ export function MacroOutlineCard({
   );
 
   return (
-    <View style={[surface.cardStyle, { padding: spacing.md }]}>
-      {/* Header badge */}
-      <View style={styles.headerRow}>
-        <View
+    <View style={[surface.cardStyle, styles.card]}>
+      {/* Top Row */}
+      <View style={styles.topRow}>
+        <Text style={[styles.eyebrow, { color: colors.accent }]}>
+          {isZh ? '阶段 1 · 宏观周期蓝图' : 'STAGE 1 · MACRO BLUEPRINT'}
+        </Text>
+        <Text
           style={[
-            styles.stagePill,
+            styles.metaRight,
             {
-              backgroundColor: colors.skySoft,
-              borderRadius: surface.pillRadius,
+              color: colors.textSecondary,
+              fontFamily: surface.numericFontFamily,
             },
           ]}
         >
-          <Ionicons name="layers-outline" size={12} color={colors.sky} />
-          <Text style={[typography.micro, { color: colors.sky, marginLeft: 4 }]}>
-            {isZh ? '阶段 1 · 宏观周期蓝图' : 'STAGE 1 · MACRO BLUEPRINT'}
-          </Text>
-        </View>
-        <Text style={[typography.monoStrong, { color: colors.textSecondary, fontSize: 11 }]}>
           {outline.weekOutlines.length}w · {formatDistance(totalMeters, unitSystem, 0)}
         </Text>
       </View>
 
-      {/* Plan Title & Meta */}
-      <Text style={[typography.h3, { color: colors.textPrimary, marginTop: spacing.sm }]}>
-        {outline.meta.title}
-      </Text>
-      {outline.meta.description ? (
-        <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 3 }]}>
-          {outline.meta.description}
+      {/* Plan Title & Goal */}
+      <View>
+        <Text style={[styles.title, { color: colors.textPrimary }]}>
+          {outline.meta.title}
         </Text>
-      ) : null}
-
-      {/* Goal Race Meta Row */}
-      {outline.meta.goalRace ? (
-        <View
-          style={[
-            styles.metaStrip,
-            surface.subtleWellStyle,
-            { marginTop: spacing.sm },
-          ]}
-        >
-          <Ionicons name="flag-outline" size={14} color={colors.accent} />
+        {outline.meta.goalRace ? (
           <Text
-            style={[typography.captionStrong, { color: colors.textPrimary, flex: 1, marginLeft: 6 }]}
-            numberOfLines={1}
+            style={[
+              styles.goalLine,
+              {
+                color: colors.textSecondary,
+                fontFamily: surface.numericFontFamily,
+              },
+            ]}
           >
             {outline.meta.goalRace.name || t('plan.goalRace')}
+            {outline.meta.goalRace.distanceMeters
+              ? ` · ${formatDistance(outline.meta.goalRace.distanceMeters, unitSystem, 1)}`
+              : ''}
+            {outline.meta.goalRace.targetTimeSec
+              ? ` · ${formatDuration(outline.meta.goalRace.targetTimeSec)}`
+              : ''}
           </Text>
-          {outline.meta.goalRace.distanceMeters ? (
-            <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 11 }]}>
-              {formatDistance(outline.meta.goalRace.distanceMeters, unitSystem, 1)}
-            </Text>
-          ) : null}
-          {outline.meta.goalRace.targetTimeSec ? (
-            <Text style={[typography.monoStrong, { color: colors.accent, fontSize: 11, marginLeft: 8 }]}>
-              {formatDuration(outline.meta.goalRace.targetTimeSec)}
-            </Text>
-          ) : null}
-        </View>
-      ) : null}
-
-      {/* Periodization Phase Chips */}
-      <View style={[styles.phaseChipsWrap, { marginTop: spacing.sm }]}>
-        {outline.phases.map((phase) => {
-          const token = colors.phases[phase.type];
-          const weekRange =
-            phase.startWeek === phase.endWeek
-              ? `W${phase.startWeek}`
-              : `W${phase.startWeek}–W${phase.endWeek}`;
-          return (
-            <View
-              key={phase.id}
-              style={[
-                styles.phaseChip,
-                {
-                  backgroundColor: token.bg,
-                  borderRadius: surface.pillRadius,
-                },
-              ]}
-            >
-              <View style={[styles.dot, { backgroundColor: token.solid }]} />
-              <Text style={[typography.captionStrong, { color: token.fg }]}>
-                {phase.name}
-              </Text>
-              <Text style={[typography.mono, { color: token.fg, fontSize: 10, opacity: 0.85, marginLeft: 5 }]}>
-                {weekRange}
-              </Text>
-            </View>
-          );
-        })}
+        ) : null}
       </View>
 
-      {/* Weekly Progression inside ONE unified subtleWellStyle block */}
-      <View style={[surface.subtleWellStyle, styles.weeksWell, { marginTop: spacing.md }]}>
+      {/* Weekly Progression Recessed Block */}
+      <View
+        style={[
+          styles.weeksBlock,
+          {
+            backgroundColor: colors.surfaceMuted,
+            borderRadius: blockRadius,
+          },
+        ]}
+      >
         {outline.weekOutlines.map((wk, idx) => {
           const phase = phaseById.get(wk.phaseId);
           const token = colors.phases[phase?.type ?? 'build'];
           const targetPct = Math.max(
-            8,
+            10,
             Math.min(100, Math.round((wk.targetDistanceMeters / peakMeters) * 100)),
           );
-          const capPct = wk.maxDistanceMeters
-            ? Math.max(
-                targetPct,
-                Math.min(100, Math.round((wk.maxDistanceMeters / peakMeters) * 100)),
-              )
-            : targetPct;
 
           return (
             <View
               key={wk.weekNumber}
               style={[
                 styles.weekRow,
-                idx < outline.weekOutlines.length - 1
+                idx > 0
                   ? {
-                      borderBottomWidth: StyleSheet.hairlineWidth,
-                      borderBottomColor: colors.border,
+                      borderTopWidth: StyleSheet.hairlineWidth,
+                      borderTopColor: hairlineColor,
                     }
                   : null,
               ]}
             >
               <View style={styles.weekTopLine}>
-                <View style={styles.weekLabelGroup}>
-                  <View style={[styles.dot, { backgroundColor: token.solid }]} />
-                  <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
-                    {t('common.week', { num: wk.weekNumber })}
-                  </Text>
+                <Text style={[styles.weekTitle, { color: colors.textPrimary }]}>
+                  {t('common.week', { num: wk.weekNumber })}
                   {phase ? (
-                    <Text style={[typography.micro, { color: token.fg, marginLeft: 6 }]}>
-                      {phase.type.toUpperCase()}
+                    <Text style={{ color: colors.textSecondary, fontWeight: '500' }}>
+                      {` · ${phase.name}`}
                     </Text>
                   ) : null}
-                </View>
-
-                <View style={styles.weekMetricsGroup}>
-                  <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
-                    {formatDistance(wk.targetDistanceMeters, unitSystem, 1)}
-                  </Text>
-                  {wk.maxDistanceMeters ? (
-                    <Text style={[typography.mono, { color: colors.textMuted, fontSize: 11, marginLeft: 4 }]}>
-                      / {formatDistance(wk.maxDistanceMeters, unitSystem, 0)}
-                    </Text>
-                  ) : null}
-                  {wk.targetTss !== undefined ? (
-                    <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 10, marginLeft: 8 }]}>
-                      {Math.round(wk.targetTss)} TSS
-                    </Text>
-                  ) : null}
-                </View>
+                </Text>
+                <Text
+                  style={[
+                    styles.weekVol,
+                    {
+                      color: colors.accent,
+                      fontFamily: surface.numericFontFamily,
+                    },
+                  ]}
+                >
+                  {formatDistance(wk.targetDistanceMeters, unitSystem, 1)}
+                  {wk.targetTss !== undefined ? ` · ${Math.round(wk.targetTss)} TSS` : ''}
+                </Text>
               </View>
 
-              {/* Sleek Mileage Progress Track */}
               <View style={[styles.barTrack, { backgroundColor: colors.border }]}>
-                {capPct > targetPct ? (
-                  <View
-                    style={[
-                      styles.barCap,
-                      {
-                        width: `${capPct}%`,
-                        backgroundColor: token.bg,
-                      },
-                    ]}
-                  />
-                ) : null}
                 <View
                   style={[
                     styles.barFill,
@@ -225,7 +164,10 @@ export function MacroOutlineCard({
                 />
               </View>
 
-              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 5 }]}>
+              <Text
+                numberOfLines={2}
+                style={[styles.weekSummary, { color: colors.textSecondary }]}
+              >
                 {wk.keySessionsSummary}
               </Text>
             </View>
@@ -237,40 +179,19 @@ export function MacroOutlineCard({
       {isExpanded ? (
         <View
           style={[
-            styles.expandedBanner,
+            styles.expandedBar,
             {
-              backgroundColor: colors.emeraldSoft,
-              borderRadius: surface.buttonRadius,
-              marginTop: spacing.md,
+              backgroundColor: colors.surfaceMuted,
+              borderRadius: blockRadius,
             },
           ]}
         >
-          <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
-          <Text style={[typography.captionStrong, { color: colors.emerald, marginLeft: 6 }]}>
-            {isZh ? '已展开每日结构化课表（见下方）' : 'Stage 2 Weeks Expanded Below'}
+          <Text style={[styles.expandedText, { color: colors.success }]}>
+            {isZh ? '✓ 已展开每日结构化课表' : '✓ Stage 2 Workouts Expanded Below'}
           </Text>
         </View>
       ) : onApproveAndExpand ? (
-        <View style={[styles.actionsRow, { marginTop: spacing.md }]}>
-          {onReject ? (
-            <Pressable
-              onPress={onReject}
-              disabled={isExpanding}
-              style={({ pressed }) => [
-                styles.secondaryBtn,
-                surface.subtleWellStyle,
-                {
-                  borderRadius: surface.buttonRadius,
-                  opacity: isExpanding ? 0.5 : pressed ? 0.72 : 1,
-                },
-              ]}
-            >
-              <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
-                {t('common.reject')}
-              </Text>
-            </Pressable>
-          ) : null}
-
+        <View style={styles.ctaGroup}>
           <Pressable
             onPress={onApproveAndExpand}
             disabled={isExpanding}
@@ -278,7 +199,9 @@ export function MacroOutlineCard({
               styles.primaryBtn,
               {
                 backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                borderRadius: surface.buttonRadius,
+                borderRadius: blockRadius,
+                borderWidth: isZine ? 1.5 : 0,
+                borderColor: '#0D0D0D',
                 opacity: isExpanding ? 0.85 : 1,
               },
             ]}
@@ -286,16 +209,27 @@ export function MacroOutlineCard({
             {isExpanding ? (
               <ActivityIndicator size="small" color={colors.accentText} />
             ) : (
-              <Ionicons name="sparkles" size={15} color={colors.accentText} />
+              <Text style={[styles.primaryBtnText, { color: colors.accentText }]}>
+                {t('coach.approveAndExpand')}
+              </Text>
             )}
-            <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}>
-              {isExpanding
-                ? isZh
-                  ? '正在展开结构化课表...'
-                  : 'Expanding Weeks...'
-                : t('coach.approveAndExpand')}
-            </Text>
           </Pressable>
+
+          {onReject ? (
+            <Pressable
+              onPress={onReject}
+              disabled={isExpanding}
+              hitSlop={6}
+              style={({ pressed }) => [
+                styles.dismissLink,
+                { opacity: pressed ? 0.6 : 1 },
+              ]}
+            >
+              <Text style={[styles.dismissText, { color: colors.textMuted }]}>
+                {t('common.reject')}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : null}
     </View>
@@ -303,107 +237,111 @@ export function MacroOutlineCard({
 }
 
 const styles = StyleSheet.create({
-  headerRow: {
+  card: {
+    padding: 14,
+    gap: 10,
+  },
+  topRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
   },
-  stagePill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 9,
-    paddingVertical: 3,
+  eyebrow: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    textTransform: 'uppercase',
   },
-  metaStrip: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  metaRight: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  title: {
+    fontSize: 14,
+    lineHeight: 19,
+    fontWeight: '700',
+  },
+  goalLine: {
+    fontSize: 11,
+    lineHeight: 15,
+    marginTop: 2,
+    fontVariant: ['tabular-nums'],
+  },
+  weeksBlock: {
     paddingHorizontal: 10,
-    paddingVertical: 8,
-  },
-  phaseChipsWrap: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 6,
-  },
-  phaseChip: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-  },
-  dot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-    marginRight: 6,
-  },
-  weeksWell: {
-    paddingHorizontal: 12,
   },
   weekRow: {
-    paddingVertical: 10,
+    paddingVertical: 8,
+    gap: 5,
   },
   weekTopLine: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
-    marginBottom: 6,
   },
-  weekLabelGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  weekTitle: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
     flexShrink: 1,
   },
-  weekMetricsGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  weekVol: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
   },
   barTrack: {
-    height: 6,
-    borderRadius: 3,
+    height: 4,
+    borderRadius: 2,
     overflow: 'hidden',
-    position: 'relative',
-  },
-  barCap: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
-    borderRadius: 3,
   },
   barFill: {
-    position: 'absolute',
-    top: 0,
-    bottom: 0,
-    left: 0,
-    borderRadius: 3,
+    height: '100%',
+    borderRadius: 2,
   },
-  expandedBanner: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingVertical: 9,
-    paddingHorizontal: 12,
+  weekSummary: {
+    fontSize: 11,
+    lineHeight: 15,
   },
-  actionsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
-  },
-  secondaryBtn: {
-    paddingHorizontal: 14,
-    paddingVertical: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
+  ctaGroup: {
+    gap: 6,
   },
   primaryBtn: {
-    flex: 1,
-    flexDirection: 'row',
+    width: '100%',
+    paddingVertical: 10,
+    paddingHorizontal: 14,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 14,
-    paddingVertical: 10,
+  },
+  primaryBtnText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  dismissLink: {
+    alignSelf: 'center',
+    paddingVertical: 2,
+    paddingHorizontal: 8,
+  },
+  dismissText: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
+  },
+  expandedBar: {
+    width: '100%',
+    paddingVertical: 9,
+    alignItems: 'center',
+  },
+  expandedText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
   },
 });

@@ -19,10 +19,15 @@ import { ShoeTrackerSection } from '../components/stats/ShoeTrackerSection';
 import { RouteSvg } from '../components/stats/RouteSvg';
 import { ActivityDetailModal } from '../components/stats/ActivityDetailModal';
 import { WatchHrMergeModal } from '../components/stats/WatchHrMergeModal';
-import { ShareRunCardModal } from '../components/stats/ShareRunCardModal';
-import { formatElevation, formatShortDate } from '../components/stats/statsHelpers';
+import {
+  CheckerboardBackdrop,
+  ShareRunCardModal,
+} from '../components/stats/ShareRunCardModal';
+import { formatShortDate } from '../components/stats/statsHelpers';
 
 type ActivityFilter = 'all' | 'missing_hr';
+
+const DEFAULT_VISIBLE_RUNS = 2;
 
 export function StatsScreen({
   initialActivityId,
@@ -31,17 +36,25 @@ export function StatsScreen({
   initialActivityId?: string | null;
   onClearInitialActivity?: () => void;
 }): React.ReactElement {
-  const { activities, prs, profile, unitSystem, locale, theme, t } = useApp();
+  const { activities, profile, unitSystem, locale, theme, t } = useApp();
   const { colors, surface, typography } = theme;
   const isZine = theme.skinId === 'zine';
+  const isChrono = theme.skinId === 'chrono';
   const softAccentFg = isZine ? colors.textPrimary : colors.accent;
 
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>('all');
+  const [showAllRuns, setShowAllRuns] = useState(false);
+  const [shareStickerMode, setShareStickerMode] = useState(false);
+  const [anchorEditorOpen, setAnchorEditorOpen] = useState(false);
+
   const [selectedActivityId, setSelectedActivityId] = useState<string | null>(
     initialActivityId ?? null,
   );
   const [mergeActivityId, setMergeActivityId] = useState<string | null>(null);
   const [shareActivityId, setShareActivityId] = useState<string | null>(null);
+  const [shareInitialVariant, setShareInitialVariant] = useState<
+    'dark_card' | 'transparent_sticker'
+  >('dark_card');
   const [mergeToast, setMergeToast] = useState<string | null>(null);
 
   // Auto-open ActivityDetailModal whenever navigation passes initialActivityId
@@ -63,25 +76,42 @@ export function StatsScreen({
     return activities;
   }, [activities, activityFilter]);
 
-  const prActivityIds = useMemo(() => {
-    const set = new Set<string>();
-    for (const pr of prs) {
-      if (pr.activityId) set.add(pr.activityId);
+  const visibleActivities = useMemo(() => {
+    if (activityFilter === 'missing_hr' || showAllRuns) {
+      return filteredActivities;
     }
-    return set;
-  }, [prs]);
+    return filteredActivities.slice(0, DEFAULT_VISIBLE_RUNS);
+  }, [activityFilter, filteredActivities, showAllRuns]);
+
+  // Featured run for inline Transparent Overlay Sticker preview (latest GPS run)
+  const featuredActivity = useMemo(
+    () =>
+      activities.find((a) => (a.trackpoints?.length ?? 0) >= 2) ??
+      activities[0] ??
+      null,
+    [activities],
+  );
 
   // Always resolve modal activities from live store state so updates appear immediately
   const selectedActivity = useMemo(
-    () => (selectedActivityId ? activities.find((a) => a.id === selectedActivityId) ?? null : null),
+    () =>
+      selectedActivityId
+        ? activities.find((a) => a.id === selectedActivityId) ?? null
+        : null,
     [activities, selectedActivityId],
   );
   const mergeActivity = useMemo(
-    () => (mergeActivityId ? activities.find((a) => a.id === mergeActivityId) ?? null : null),
+    () =>
+      mergeActivityId
+        ? activities.find((a) => a.id === mergeActivityId) ?? null
+        : null,
     [activities, mergeActivityId],
   );
   const shareActivity = useMemo(
-    () => (shareActivityId ? activities.find((a) => a.id === shareActivityId) ?? null : null),
+    () =>
+      shareActivityId
+        ? activities.find((a) => a.id === shareActivityId) ?? null
+        : null,
     [activities, shareActivityId],
   );
 
@@ -95,6 +125,12 @@ export function StatsScreen({
   }, []);
 
   const handleOpenShareCard = useCallback((activity: ActivityRecord) => {
+    setShareInitialVariant('dark_card');
+    setShareActivityId(activity.id);
+  }, []);
+
+  const handleOpenStickerExport = useCallback((activity: ActivityRecord) => {
+    setShareInitialVariant('transparent_sticker');
     setShareActivityId(activity.id);
   }, []);
 
@@ -115,10 +151,8 @@ export function StatsScreen({
     [t],
   );
 
-  const totalDistanceMeters = useMemo(
-    () => activities.reduce((acc, a) => acc + a.distanceMeters, 0),
-    [activities],
-  );
+  const headerPillRadius = isZine || isChrono ? 6 : 999;
+  const mergeBtnRadius = isZine || isChrono ? 6 : 10;
 
   return (
     <View style={[styles.screen, { backgroundColor: colors.bg }]}>
@@ -126,52 +160,107 @@ export function StatsScreen({
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
-        {/* Top Athletic Header */}
+        {/* 1. Compact Clean Header (Eyebrow + VDOT 49.5 + Share Sticker Toggle) */}
         <View style={styles.screenHeader}>
-          <View style={styles.headerTitleBlock}>
-            <Text style={[typography.h1, { color: colors.textPrimary }]}>
-              {t('stats.title')}
+          <Pressable
+            onPress={() => setAnchorEditorOpen((prev) => !prev)}
+            style={({ pressed }) => [
+              styles.headerTitleBlock,
+              { opacity: pressed ? 0.72 : 1 },
+            ]}
+          >
+            <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
+              {locale === 'zh-CN' ? '荣誉与体能分析' : 'RECORDS & ANALYTICS'}
             </Text>
-            <Text style={[typography.caption, { color: colors.textSecondary }]}>
-              {profile.displayName} · {activities.length}{' '}
-              {locale === 'zh-CN' ? '次记录' : 'runs'} ·{' '}
-              {formatDistance(totalDistanceMeters, unitSystem, 1)}
-            </Text>
-          </View>
-
-          {missingHrCount > 0 && (
-            <Pressable
-              onPress={() =>
-                setActivityFilter((prev) => (prev === 'missing_hr' ? 'all' : 'missing_hr'))
-              }
-              style={({ pressed }) => [
-                styles.missingHrHeaderPill,
+            <Text
+              style={[
+                styles.vdotHeadline,
                 {
-                  backgroundColor:
-                    activityFilter === 'missing_hr' ? colors.accent : colors.accentSoft,
-                  borderRadius: surface.pillRadius,
-                  opacity: pressed ? 0.8 : 1,
+                  color: colors.textPrimary,
+                  fontFamily: surface.displayFontFamily,
                 },
               ]}
             >
-              <Ionicons
-                name="pulse-outline"
-                size={13}
-                color={activityFilter === 'missing_hr' ? colors.accentText : softAccentFg}
-              />
-              <Text
-                style={[
-                  typography.captionStrong,
-                  {
-                    color: activityFilter === 'missing_hr' ? colors.accentText : softAccentFg,
-                  },
-                ]}
-              >
-                {missingHrCount} {locale === 'zh-CN' ? '待融合心率' : 'No HR'}
-              </Text>
-            </Pressable>
-          )}
+              VDOT {profile.fitnessVdot.toFixed(1)}
+            </Text>
+          </Pressable>
+
+          <Pressable
+            onPress={() => setShareStickerMode((prev) => !prev)}
+            style={({ pressed }) => [
+              styles.shareStickerPill,
+              {
+                backgroundColor: colors.accentSoft,
+                borderRadius: headerPillRadius,
+                borderWidth: isZine ? 1.5 : 0,
+                borderColor: isZine ? '#0D0D0D' : 'transparent',
+                opacity: pressed ? 0.78 : 1,
+              },
+            ]}
+          >
+            <Text style={[styles.shareStickerText, { color: softAccentFg }]}>
+              {shareStickerMode
+                ? locale === 'zh-CN'
+                  ? '关闭贴纸'
+                  : 'Close Card'
+                : locale === 'zh-CN'
+                  ? '透明分享卡'
+                  : 'Share Sticker'}
+            </Text>
+          </Pressable>
         </View>
+
+        {/* Inline Transparent Overlay Sticker Preview */}
+        {shareStickerMode && featuredActivity && (
+          <Pressable
+            onPress={() => handleOpenStickerExport(featuredActivity)}
+            style={({ pressed }) => [
+              styles.stickerPreviewCard,
+              {
+                borderRadius: isZine ? 6 : 16,
+                opacity: pressed ? 0.92 : 1,
+              },
+            ]}
+          >
+            <View pointerEvents="none" style={StyleSheet.absoluteFill}>
+              <CheckerboardBackdrop width={380} height={148} />
+            </View>
+            <View style={styles.stickerTopRow}>
+              <Text style={styles.stickerEyebrow}>
+                {locale === 'zh-CN' ? '透明底轨迹贴纸' : 'TRANSPARENT STICKER'}
+              </Text>
+              <Text style={styles.stickerBrand}>openRunner</Text>
+            </View>
+            <View style={styles.stickerMainRow}>
+              <View style={styles.stickerStatsCol}>
+                <Text style={styles.stickerDistance}>
+                  {formatDistance(featuredActivity.distanceMeters, unitSystem, 1)}
+                </Text>
+                <Text numberOfLines={1} style={styles.stickerSub}>
+                  {formatPace(featuredActivity.avgPaceSecPerKm, unitSystem)}
+                  {featuredActivity.avgGapSecPerKm !== undefined
+                    ? ` · GAP ${formatPace(featuredActivity.avgGapSecPerKm, unitSystem, false)}`
+                    : ''}
+                  {featuredActivity.avgHr ? ` · ${featuredActivity.avgHr} bpm` : ''}
+                </Text>
+                <Text numberOfLines={1} style={styles.stickerMeta}>
+                  {formatShortDate(featuredActivity.startedAt, locale)} ·{' '}
+                  {featuredActivity.title || 'openRunner Run'}
+                </Text>
+              </View>
+              <RouteSvg
+                trackpoints={featuredActivity.trackpoints}
+                width={96}
+                height={64}
+                padding={6}
+                strokeWidth={3.2}
+                strokeColor="#FF5A1F"
+                glowColor="rgba(255, 90, 31, 0.36)"
+                showMarkers={false}
+              />
+            </View>
+          </Pressable>
+        )}
 
         {/* Merge Confirmation Toast */}
         {mergeToast && (
@@ -184,262 +273,211 @@ export function StatsScreen({
               },
             ]}
           >
-            <Ionicons name="checkmark-circle" size={18} color={colors.emerald} />
+            <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
             <Text style={[typography.captionStrong, { color: colors.emerald, flex: 1 }]}>
               {mergeToast}
             </Text>
           </View>
         )}
 
-        {/* 1. PR Wall + Fitness Anchor */}
-        <PrWallSection onSelectActivity={(id) => setSelectedActivityId(id)} />
+        {/* 2. Tight 2x2 Typographic PR Wall + Collapsible Fitness Anchor */}
+        <PrWallSection
+          onSelectActivity={(id) => setSelectedActivityId(id)}
+          anchorEditorOpen={anchorEditorOpen}
+          onToggleAnchorEditor={() => setAnchorEditorOpen((prev) => !prev)}
+        />
 
-        {/* 2. Fitness / Fatigue / Form Chart (CTL / ATL / TSB) */}
+        {/* 3. Minimalist CTL / ATL / TSB Card */}
         <FitnessCurveChart />
 
-        {/* 3. Recent Activities Feed */}
-        <View style={styles.sectionBlock}>
-          <View style={styles.feedHeaderRow}>
-            <View style={styles.feedTitleBlock}>
-              <Text style={[typography.h2, { color: colors.textPrimary }]}>
-                {t('stats.recentActivities')}
+        {/* 4. Sleek Recent Runs Rows */}
+        <View style={styles.recentSection}>
+          {activities.length > 0 && (
+            <View style={styles.recentHeaderRow}>
+              <Text style={[styles.recentSectionLabel, { color: colors.textSecondary }]}>
+                {locale === 'zh-CN' ? '近期跑步' : 'RECENT RUNS'}
               </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {locale === 'zh-CN'
-                  ? '点击查看轨迹、分段、.gpx/.fit 心率融合与分享卡片'
-                  : 'Tap any run for route map, splits, .gpx/.fit HR merge & share cards'}
-              </Text>
-            </View>
-
-            <View
-              style={[
-                surface.subtleWellStyle,
-                styles.filterBar,
-                { borderRadius: surface.buttonRadius },
-              ]}
-            >
-              <Pressable
-                onPress={() => setActivityFilter('all')}
-                style={[
-                  styles.filterBtn,
-                  {
-                    borderRadius: Math.max(4, surface.buttonRadius - 2),
-                    backgroundColor: activityFilter === 'all' ? colors.accent : 'transparent',
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    typography.micro,
-                    {
-                      color:
-                        activityFilter === 'all' ? colors.accentText : colors.textSecondary,
-                    },
-                  ]}
+              <View style={styles.recentFilters}>
+                <Pressable
+                  hitSlop={6}
+                  onPress={() => setActivityFilter('all')}
                 >
-                  {locale === 'zh-CN' ? `全部 (${activities.length})` : `All (${activities.length})`}
-                </Text>
-              </Pressable>
-
-              <Pressable
-                onPress={() => setActivityFilter('missing_hr')}
-                style={[
-                  styles.filterBtn,
-                  {
-                    borderRadius: Math.max(4, surface.buttonRadius - 2),
-                    backgroundColor:
-                      activityFilter === 'missing_hr' ? colors.accent : 'transparent',
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    typography.micro,
-                    {
-                      color:
-                        activityFilter === 'missing_hr'
-                          ? colors.accentText
-                          : colors.textSecondary,
-                    },
-                  ]}
-                >
-                  {locale === 'zh-CN'
-                    ? `缺心率 (${missingHrCount})`
-                    : `No HR (${missingHrCount})`}
-                </Text>
-              </Pressable>
+                  <Text
+                    style={[
+                      styles.filterText,
+                      {
+                        color:
+                          activityFilter === 'all' ? colors.textPrimary : colors.textMuted,
+                        fontWeight: activityFilter === 'all' ? '700' : '500',
+                      },
+                    ]}
+                  >
+                    {locale === 'zh-CN'
+                      ? `全部 (${activities.length})`
+                      : `All (${activities.length})`}
+                  </Text>
+                </Pressable>
+                {missingHrCount > 0 && (
+                  <Pressable
+                    hitSlop={6}
+                    onPress={() =>
+                      setActivityFilter((prev) =>
+                        prev === 'missing_hr' ? 'all' : 'missing_hr',
+                      )
+                    }
+                  >
+                    <Text
+                      style={[
+                        styles.filterText,
+                        {
+                          color:
+                            activityFilter === 'missing_hr'
+                              ? colors.accent
+                              : colors.textMuted,
+                          fontWeight: activityFilter === 'missing_hr' ? '700' : '500',
+                        },
+                      ]}
+                    >
+                      {locale === 'zh-CN'
+                        ? `待融合 (${missingHrCount})`
+                        : `No HR (${missingHrCount})`}
+                    </Text>
+                  </Pressable>
+                )}
+              </View>
             </View>
-          </View>
+          )}
 
-          {filteredActivities.length === 0 ? (
+          {visibleActivities.length === 0 ? (
             <View style={[surface.cardStyle, styles.emptyCard]}>
-              <Ionicons name="checkmark-done-circle-outline" size={24} color={colors.emerald} />
-              <Text style={[typography.body, { color: colors.textSecondary }]}>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
                 {activityFilter === 'missing_hr'
                   ? locale === 'zh-CN'
-                    ? '所有跑步记录均已包含心率数据！'
-                    : 'Every run already has heart-rate telemetry!'
+                    ? '所有跑步记录均已包含心率数据'
+                    : 'Every run already has heart-rate data'
                   : t('common.noData')}
               </Text>
             </View>
           ) : (
-            filteredActivities.map((act) => {
-              const hasHr = act.avgHr !== undefined && act.avgHr > 0;
-              const isPrRun = prActivityIds.has(act.id);
-
-              return (
-                <Pressable
-                  key={act.id}
-                  onPress={() => setSelectedActivityId(act.id)}
-                  style={({ pressed }) => [
-                    surface.cardStyle,
-                    styles.activityRow,
-                    { opacity: pressed ? 0.88 : 1 },
-                  ]}
-                >
-                  {/* Compact Route SVG Preview */}
-                  <View style={[surface.subtleWellStyle, styles.miniRouteBox]}>
-                    <RouteSvg
-                      trackpoints={act.trackpoints}
-                      width={66}
-                      height={54}
-                      padding={7}
-                      strokeWidth={2.2}
-                      showMarkers={false}
-                    />
-                  </View>
-
-                  {/* Center Info & Telemetry */}
-                  <View style={styles.activityBody}>
-                    <View style={styles.activityTopLine}>
+            <View style={styles.runsList}>
+              {visibleActivities.map((act) => {
+                const hasHr = act.avgHr !== undefined && act.avgHr > 0;
+                return (
+                  <Pressable
+                    key={act.id}
+                    onPress={() => setSelectedActivityId(act.id)}
+                    style={({ pressed }) => [
+                      surface.cardStyle,
+                      styles.runCard,
+                      { opacity: pressed ? 0.86 : 1 },
+                    ]}
+                  >
+                    <View style={styles.runInfoCol}>
                       <Text
                         numberOfLines={1}
-                        style={[typography.h3, { color: colors.textPrimary, flex: 1 }]}
+                        style={[styles.runTitle, { color: colors.textPrimary }]}
                       >
                         {act.title || (locale === 'zh-CN' ? '户外跑步' : 'Outdoor Run')}
                       </Text>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>
-                        {formatShortDate(act.startedAt, locale)}
-                      </Text>
-                    </View>
-
-                    {/* Primary Distance + Pace + Elev */}
-                    <View style={styles.activityPrimaryStats}>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary }]}>
-                        {formatDistance(act.distanceMeters, unitSystem, 2)}
-                      </Text>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>·</Text>
-                      <Text style={[typography.monoStrong, { color: colors.accent }]}>
+                      <Text
+                        numberOfLines={1}
+                        style={[styles.runSubtitle, { color: colors.textSecondary }]}
+                      >
+                        {formatDistance(act.distanceMeters, unitSystem, 1)} ·{' '}
                         {formatPace(act.avgPaceSecPerKm, unitSystem)}
-                      </Text>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>·</Text>
-                      <Text style={[typography.micro, { color: colors.textSecondary }]}>
-                        ▲ {formatElevation(act.elevationGainMeters, unitSystem)}
+                        {act.avgGapSecPerKm !== undefined
+                          ? ` · GAP ${formatPace(act.avgGapSecPerKm, unitSystem, false)}`
+                          : ''}
+                        {hasHr && (
+                          <Text style={{ color: colors.success, fontWeight: '700' }}>
+                            {` · ♥ ${act.avgHr} bpm`}
+                          </Text>
+                        )}
                       </Text>
                     </View>
 
-                    {/* Compact Metadata & Merge Action Pill Row */}
-                    <View style={styles.pillsRow}>
-                      {act.avgGapSecPerKm !== undefined && (
-                        <View
-                          style={[
-                            styles.miniPill,
-                            {
-                              backgroundColor: colors.emeraldSoft,
-                              borderRadius: surface.pillRadius,
-                            },
-                          ]}
+                    {!hasHr ? (
+                      <Pressable
+                        onPress={(e) => {
+                          e.stopPropagation();
+                          handleOpenSensorHrMerge(act);
+                        }}
+                        style={({ pressed }) => [
+                          styles.mergePillBtn,
+                          {
+                            backgroundColor: pressed
+                              ? colors.accentPressed
+                              : colors.accent,
+                            borderRadius: mergeBtnRadius,
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[styles.mergePillText, { color: colors.accentText }]}
                         >
-                          <Text style={[typography.micro, { color: colors.emerald }]}>
-                            GAP {formatPace(act.avgGapSecPerKm, unitSystem, false)}
-                          </Text>
-                        </View>
-                      )}
+                          {locale === 'zh-CN'
+                            ? '融合 .gpx/.fit 心率'
+                            : 'Merge .gpx/.fit HR'}
+                        </Text>
+                      </Pressable>
+                    ) : (
+                      <View style={styles.runRightVisual}>
+                        <RouteSvg
+                          trackpoints={act.trackpoints}
+                          width={40}
+                          height={26}
+                          padding={3}
+                          strokeWidth={2}
+                          showMarkers={false}
+                        />
+                        <Ionicons
+                          name="chevron-forward"
+                          size={14}
+                          color={colors.textMuted}
+                        />
+                      </View>
+                    )}
+                  </Pressable>
+                );
+              })}
 
-                      {hasHr ? (
-                        <View
-                          style={[
-                            styles.miniPill,
-                            {
-                              backgroundColor: colors.dangerSoft,
-                              borderRadius: surface.pillRadius,
-                            },
-                          ]}
-                        >
-                          <Ionicons name="heart" size={10} color={colors.danger} />
-                          <Text style={[typography.micro, { color: colors.danger }]}>
-                            {act.avgHr} {t('common.bpm')}
-                          </Text>
-                        </View>
-                      ) : (
-                        <Pressable
-                          onPress={(e) => {
-                            e.stopPropagation();
-                            handleOpenSensorHrMerge(act);
-                          }}
-                          style={({ pressed }) => [
-                            styles.mergeActionPill,
-                            {
-                              backgroundColor: pressed ? colors.accent : colors.accentSoft,
-                              borderRadius: surface.pillRadius,
-                            },
-                          ]}
-                        >
-                          {({ pressed }) => (
-                            <>
-                              <Ionicons
-                                name="pulse-outline"
-                                size={11}
-                                color={pressed ? colors.accentText : softAccentFg}
-                              />
-                              <Text
-                                style={[
-                                  typography.micro,
-                                  { color: pressed ? colors.accentText : softAccentFg },
-                                ]}
-                              >
-                                {locale === 'zh-CN'
-                                  ? '融合 .gpx / .fit 心率'
-                                  : 'Merge .gpx / .fit HR'}
-                              </Text>
-                            </>
-                          )}
-                        </Pressable>
-                      )}
-
-                      {isPrRun && (
-                        <View
-                          style={[
-                            styles.miniPill,
-                            {
-                              backgroundColor: colors.purpleSoft,
-                              borderRadius: surface.pillRadius,
-                            },
-                          ]}
-                        >
-                          <Ionicons name="trophy" size={10} color={colors.purple} />
-                          <Text style={[typography.micro, { color: colors.purple }]}>
-                            PR
-                          </Text>
-                        </View>
-                      )}
-                    </View>
-                  </View>
-
-                  <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
-                </Pressable>
-              );
-            })
+              {activityFilter === 'all' &&
+                filteredActivities.length > DEFAULT_VISIBLE_RUNS && (
+                  <Pressable
+                    onPress={() => setShowAllRuns((prev) => !prev)}
+                    style={({ pressed }) => [
+                      styles.expandRunsBtn,
+                      { opacity: pressed ? 0.65 : 1 },
+                    ]}
+                  >
+                    <Text
+                      style={[styles.expandRunsText, { color: colors.textSecondary }]}
+                    >
+                      {showAllRuns
+                        ? locale === 'zh-CN'
+                          ? '收起历史记录 ▴'
+                          : 'Show fewer ▴'
+                        : locale === 'zh-CN'
+                          ? `查看全部 ${filteredActivities.length} 条记录 ▾`
+                          : `Show all ${filteredActivities.length} runs ▾`}
+                    </Text>
+                  </Pressable>
+                )}
+            </View>
           )}
         </View>
 
-        {/* 4. Running Shoes & Gear Mileage Tracker */}
+        {/* 5. Minimalist Shoe Rotation Card */}
         <ShoeTrackerSection />
       </ScrollView>
 
       {/* Modals (mutually exclusive visible flags prevent iOS dual-modal stacking glitches) */}
       <ActivityDetailModal
-        visible={selectedActivity !== null && mergeActivity === null && shareActivity === null}
+        visible={
+          selectedActivity !== null &&
+          mergeActivity === null &&
+          shareActivity === null
+        }
         activity={selectedActivity}
         onClose={handleCloseDetail}
         onOpenWatchHrMerge={handleOpenSensorHrMerge}
@@ -456,6 +494,7 @@ export function StatsScreen({
       <ShareRunCardModal
         visible={shareActivity !== null}
         activity={shareActivity}
+        initialVariant={shareInitialVariant}
         onClose={() => setShareActivityId(null)}
       />
     </View>
@@ -467,9 +506,10 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   scrollContent: {
-    padding: 16,
-    paddingBottom: 42,
-    gap: 20,
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 32,
+    gap: 14,
   },
   screenHeader: {
     flexDirection: 'row',
@@ -479,99 +519,162 @@ const styles = StyleSheet.create({
   },
   headerTitleBlock: {
     flex: 1,
-    gap: 2,
   },
-  missingHrHeaderPill: {
+  eyebrow: {
+    fontSize: 10,
+    fontWeight: '700',
+    letterSpacing: 1.0,
+    textTransform: 'uppercase',
+  },
+  vdotHeadline: {
+    fontSize: 20,
+    lineHeight: 25,
+    fontWeight: '800',
+    letterSpacing: -0.4,
+    fontVariant: ['tabular-nums'],
+  },
+  shareStickerPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+  },
+  shareStickerText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  stickerPreviewCard: {
+    padding: 16,
+    overflow: 'hidden',
+    position: 'relative',
+  },
+  stickerTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
+    justifyContent: 'space-between',
+  },
+  stickerEyebrow: {
+    fontSize: 10,
+    fontWeight: '600',
+    letterSpacing: 1.1,
+    textTransform: 'uppercase',
+    color: 'rgba(255, 255, 255, 0.75)',
+  },
+  stickerBrand: {
+    fontSize: 10,
+    fontWeight: '800',
+    color: '#FF5A1F',
+  },
+  stickerMainRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginTop: 12,
+  },
+  stickerStatsCol: {
+    flex: 1,
+    minWidth: 0,
+  },
+  stickerDistance: {
+    fontSize: 28,
+    lineHeight: 31,
+    fontWeight: '900',
+    color: '#FFFFFF',
+    fontVariant: ['tabular-nums'],
+  },
+  stickerSub: {
+    fontSize: 12,
+    lineHeight: 16,
+    color: 'rgba(255, 255, 255, 0.82)',
+    fontVariant: ['tabular-nums'],
+    marginTop: 4,
+  },
+  stickerMeta: {
+    fontSize: 10,
+    lineHeight: 14,
+    color: 'rgba(255, 255, 255, 0.62)',
+    marginTop: 7,
   },
   toastBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
     paddingHorizontal: 12,
-    paddingVertical: 10,
+    paddingVertical: 9,
   },
-  sectionBlock: {
-    gap: 10,
+  recentSection: {
+    gap: 8,
   },
-  feedHeaderRow: {
+  recentHeaderRow: {
     flexDirection: 'row',
-    justifyContent: 'space-between',
     alignItems: 'center',
-    flexWrap: 'wrap',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  recentSectionLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.7,
+    textTransform: 'uppercase',
+  },
+  recentFilters: {
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 10,
   },
-  feedTitleBlock: {
-    flex: 1,
-    minWidth: 180,
-    gap: 2,
-  },
-  filterBar: {
-    flexDirection: 'row',
-    padding: 3,
-    gap: 2,
-  },
-  filterBtn: {
-    paddingHorizontal: 9,
-    paddingVertical: 5,
+  filterText: {
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
   },
   emptyCard: {
-    padding: 20,
+    padding: 14,
     alignItems: 'center',
-    gap: 6,
   },
-  activityRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    padding: 12,
-    gap: 12,
+  runsList: {
+    gap: 10,
   },
-  miniRouteBox: {
-    width: 68,
-    height: 56,
-    alignItems: 'center',
-    justifyContent: 'center',
-    overflow: 'hidden',
-  },
-  activityBody: {
-    flex: 1,
-    gap: 4,
-  },
-  activityTopLine: {
+  runCard: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    gap: 6,
+    padding: 14,
+    gap: 10,
   },
-  activityPrimaryStats: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 6,
+  runInfoCol: {
+    flex: 1,
+    minWidth: 0,
   },
-  pillsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flexWrap: 'wrap',
-    gap: 6,
+  runTitle: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  runSubtitle: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontVariant: ['tabular-nums'],
     marginTop: 2,
   },
-  miniPill: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 3,
-    paddingHorizontal: 8,
-    paddingVertical: 3,
+  mergePillBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    flexShrink: 0,
   },
-  mergeActionPill: {
+  mergePillText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  runRightVisual: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 3,
+    flexShrink: 0,
+  },
+  expandRunsBtn: {
+    alignItems: 'center',
+    paddingVertical: 4,
+  },
+  expandRunsText: {
+    fontSize: 11,
+    fontWeight: '600',
   },
 });

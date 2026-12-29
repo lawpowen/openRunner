@@ -35,12 +35,12 @@ export function AiCoachScreen({
     saveAiProvider,
     theme,
     locale,
-    t,
   } = useApp();
-  const { colors, surface, spacing, typography, skinId } = theme;
+  const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
-  const amberSoftFg = isZine ? colors.textPrimary : colors.amber;
+  const isChrono = skinId === 'chrono';
+  const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
 
   const [activeTab, setActiveTab] = useState<AiCoachTab>(initialTab ?? 'chat');
   const [pickerVisible, setPickerVisible] = useState(false);
@@ -74,97 +74,92 @@ export function AiCoachScreen({
     setPickerVisible(false);
   };
 
-  const activeProviderPillLabel = isMockActive
-    ? isZh
-      ? '离线演示教练'
-      : 'Offline Demo Coach'
-    : activeAiProvider?.name ?? (isZh ? '离线演示教练' : 'Offline Demo Coach');
+  const shortProviderName = (() => {
+    if (isMockActive) {
+      return 'Demo Coach';
+    }
+    const raw = activeAiProvider?.name ?? 'Ollama LAN';
+    if (/ollama/i.test(raw)) return 'Ollama LAN';
+    return raw.length > 18 ? `${raw.slice(0, 17)}…` : raw;
+  })();
 
-  const tabs: Array<{
-    key: AiCoachTab;
-    label: string;
-    icon: keyof typeof Ionicons.glyphMap;
-    badge?: number;
-  }> = [
-    { key: 'chat', label: t('coach.chatTab'), icon: 'chatbubbles-outline' },
-    { key: 'prompt', label: t('coach.importTab'), icon: 'code-working-outline' },
+  const pillDotColor = isMockActive ? colors.warning : colors.success;
+  const pillTextColor = isMockActive
+    ? isZine
+      ? colors.textPrimary
+      : colors.warning
+    : colors.success;
+
+  const segmentOuterRadius = isZine || isChrono ? 8 : 12;
+  const segmentInnerRadius = isZine || isChrono ? 6 : 10;
+
+  const tabs: Array<{ key: AiCoachTab; label: string }> = [
+    { key: 'chat', label: isZh ? '对话调课' : 'Chat' },
+    { key: 'prompt', label: isZh ? 'Prompt/JSON' : 'Prompt' },
     {
       key: 'proposals',
-      label: t('coach.proposalsTab'),
-      icon: 'git-pull-request-outline',
-      badge: pendingProposals.length,
+      label: `${isZh ? '提案' : 'Inbox'}${
+        pendingProposals.length > 0 ? ` (${pendingProposals.length})` : ''
+      }`,
     },
   ];
 
   return (
     <View style={[styles.container, { backgroundColor: colors.bg }]}>
-      {/* Top Bar: Title + Active AI Provider Quick Switch Pill */}
-      <View
-        style={[
-          styles.topBar,
-          {
-            backgroundColor: colors.bg,
-            borderBottomColor: colors.border,
-            paddingHorizontal: spacing.lg,
-            paddingTop: spacing.sm,
-            paddingBottom: spacing.md,
-          },
-        ]}
-      >
+      {/* Compact Header + 3-Segment Control matching showcase */}
+      <View style={styles.headerWrap}>
         <View style={styles.titleRow}>
-          <View style={styles.titleLeft}>
-            <Text style={[typography.h1, { color: colors.textPrimary }]}>
-              {t('coach.title')}
+          <View style={styles.titleCol}>
+            <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
+              BYO AI / LOCAL LLM
+            </Text>
+            <Text
+              style={[
+                styles.title,
+                {
+                  color: colors.textPrimary,
+                  fontFamily: surface.displayFontFamily,
+                },
+              ]}
+            >
+              {isZh ? 'AI 跑步教练' : 'AI Coach'}
             </Text>
           </View>
 
           <Pressable
             onPress={() => setPickerVisible(true)}
+            accessibilityRole="button"
+            accessibilityLabel={isZh ? '切换 AI 模型服务' : 'Switch AI Provider'}
             style={({ pressed }) => [
               styles.providerPill,
-              surface.subtleWellStyle,
               {
-                backgroundColor: isMockActive ? colors.amberSoft : colors.emeraldSoft,
-                borderRadius: surface.pillRadius,
-                opacity: pressed ? 0.78 : 1,
+                backgroundColor: colors.surfaceMuted,
+                borderRadius: isZine || isChrono ? 6 : 999,
+                borderWidth: isZine ? 1.5 : 0,
+                borderColor: colors.border,
+                opacity: pressed ? 0.76 : 1,
               },
             ]}
           >
-            <View
-              style={[
-                styles.statusDot,
-                { backgroundColor: isMockActive ? amberSoftFg : colors.emerald },
-              ]}
-            />
+            <View style={[styles.statusDot, { backgroundColor: pillDotColor }]} />
             <Text
               numberOfLines={1}
-              style={[
-                typography.captionStrong,
-                {
-                  color: isMockActive ? amberSoftFg : colors.emerald,
-                  maxWidth: 155,
-                },
-              ]}
+              style={[styles.providerPillText, { color: pillTextColor }]}
             >
-              {activeProviderPillLabel}
+              {shortProviderName}
             </Text>
-            <Ionicons
-              name="chevron-down"
-              size={14}
-              color={isMockActive ? amberSoftFg : colors.emerald}
-              style={{ marginLeft: 4 }}
-            />
           </Pressable>
         </View>
 
-        {/* 3-Segment Sub-Tab Bar */}
+        {/* Clean 3-Segment Control */}
         <View
           style={[
             styles.segmentTrack,
-            surface.subtleWellStyle,
             {
-              borderRadius: surface.buttonRadius,
-              marginTop: spacing.md,
+              backgroundColor: colors.surfaceMuted,
+              borderRadius: segmentOuterRadius,
+              borderWidth: isZine ? 1.5 : 0,
+              borderColor: colors.border,
             },
           ]}
         >
@@ -174,50 +169,27 @@ export function AiCoachScreen({
               <Pressable
                 key={tab.key}
                 onPress={() => setActiveTab(tab.key)}
+                accessibilityRole="tab"
+                accessibilityState={{ selected: isActive }}
                 style={[
                   styles.segmentBtn,
                   {
-                    backgroundColor: isActive
-                      ? theme.mode === 'dark'
-                        ? colors.surface
-                        : colors.surfaceElevated
-                      : 'transparent',
-                    borderRadius: Math.max(4, surface.buttonRadius - 3),
-                    borderWidth: isActive && isZine ? 1.5 : 0,
-                    borderColor: isZine ? colors.border : 'transparent',
+                    backgroundColor: isActive ? colors.surface : 'transparent',
+                    borderRadius: segmentInnerRadius,
                   },
-                  isActive && theme.mode === 'light' && !isZine ? theme.shadows.card : null,
                 ]}
               >
-                <Ionicons
-                  name={tab.icon}
-                  size={14}
-                  color={isActive ? colors.accent : colors.textSecondary}
-                />
                 <Text
                   numberOfLines={1}
                   style={[
-                    typography.captionStrong,
+                    styles.segmentLabel,
                     {
                       color: isActive ? colors.textPrimary : colors.textSecondary,
-                      marginLeft: 5,
                     },
                   ]}
                 >
                   {tab.label}
                 </Text>
-                {tab.badge !== undefined && tab.badge > 0 ? (
-                  <View
-                    style={[
-                      styles.badgePill,
-                      { backgroundColor: colors.accent, borderRadius: surface.pillRadius },
-                    ]}
-                  >
-                    <Text style={[typography.micro, { color: colors.accentText, fontSize: 10 }]}>
-                      {tab.badge}
-                    </Text>
-                  </View>
-                ) : null}
               </Pressable>
             );
           })}
@@ -248,121 +220,131 @@ export function AiCoachScreen({
         >
           <Pressable
             onPress={() => {}}
-            style={[
-              surface.cardStyle,
-              styles.pickerSheet,
-              { padding: spacing.lg },
-              theme.shadows.elevated,
-            ]}
+            style={[surface.cardStyle, styles.pickerSheet, theme.shadows.elevated]}
           >
-            <View style={styles.pickerHeader}>
-              <Text style={[typography.h2, { color: colors.textPrimary }]}>
-                {isZh ? '切换当前 AI 模型服务' : 'Switch Active AI Provider'}
-              </Text>
-              <Pressable onPress={() => setPickerVisible(false)} hitSlop={8}>
-                <Ionicons name="close" size={22} color={colors.textSecondary} />
+            <View
+              style={[
+                styles.pickerHeader,
+                { borderBottomColor: hairlineColor },
+              ]}
+            >
+              <View style={{ flex: 1 }}>
+                <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
+                  BYO AI PROVIDER
+                </Text>
+                <Text
+                  style={[
+                    styles.modalTitle,
+                    {
+                      color: colors.textPrimary,
+                      fontFamily: surface.displayFontFamily,
+                    },
+                  ]}
+                >
+                  {isZh ? '切换当前模型接口' : 'Switch Active Provider'}
+                </Text>
+              </View>
+              <Pressable onPress={() => setPickerVisible(false)} hitSlop={10}>
+                <Ionicons name="close" size={20} color={colors.textSecondary} />
               </Pressable>
             </View>
 
-            <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 4 }]}>
-              {isZh
-                ? '在「设置 → BYO AI 模型配置」中可添加更多模型或填写 API Key；无 Key 的云端模型将自动使用离线演示教练。'
-                : 'Manage API keys or add local LAN Ollama / Claude / Gemini endpoints in Settings. Cloud providers without a key gracefully use Offline Demo Coach.'}
-            </Text>
+            <ScrollView style={styles.pickerScroll}>
+              {aiProviders.map((provider, idx) => {
+                const isSelected = activeAiProvider?.id === provider.id;
+                const hasKey = Boolean(keyPresenceMap[provider.id]);
+                const isLan =
+                  provider.providerType === 'openai_compat' &&
+                  isLocalNetworkUrl(provider.baseUrl);
+                const liveReady = hasKey || isLan;
 
-            <ScrollView style={{ maxHeight: 340, marginTop: spacing.md }}>
-              <View style={[surface.subtleWellStyle, styles.providerListWell]}>
-                {aiProviders.map((provider, idx) => {
-                  const isSelected = activeAiProvider?.id === provider.id;
-                  const hasKey = Boolean(keyPresenceMap[provider.id]);
-                  const isLan =
-                    provider.providerType === 'openai_compat' &&
-                    isLocalNetworkUrl(provider.baseUrl);
-                  const liveReady = hasKey || isLan;
-
-                  return (
-                    <Pressable
-                      key={provider.id}
-                      onPress={() => {
-                        void handleSelectProvider(provider);
-                      }}
-                      style={({ pressed }) => [
-                        styles.providerOption,
-                        idx < aiProviders.length - 1
-                          ? {
-                              borderBottomWidth: StyleSheet.hairlineWidth,
-                              borderBottomColor: colors.border,
-                            }
-                          : null,
-                        {
-                          backgroundColor: isSelected
-                            ? colors.accentSoft
-                            : pressed
-                              ? colors.surfaceElevated
-                              : 'transparent',
-                        },
-                      ]}
-                    >
-                      <View style={{ flex: 1 }}>
-                        <View style={styles.providerOptionTop}>
-                          <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
-                            {provider.name}
-                          </Text>
-                          <View
-                            style={[
-                              styles.modeTag,
-                              {
-                                backgroundColor: liveReady
-                                  ? colors.emeraldSoft
-                                  : colors.amberSoft,
-                                borderRadius: surface.pillRadius,
-                              },
-                            ]}
-                          >
-                            <Text
-                              style={[
-                                typography.micro,
-                                { color: liveReady ? colors.emerald : amberSoftFg },
-                              ]}
-                            >
-                              {isLan
-                                ? 'LAN'
-                                : hasKey
-                                  ? 'LIVE'
-                                  : isZh
-                                    ? '演示模式'
-                                    : 'MOCK'}
-                            </Text>
-                          </View>
-                        </View>
+                return (
+                  <Pressable
+                    key={provider.id}
+                    onPress={() => {
+                      void handleSelectProvider(provider);
+                    }}
+                    style={({ pressed }) => [
+                      styles.providerOption,
+                      idx > 0
+                        ? {
+                            borderTopWidth: StyleSheet.hairlineWidth,
+                            borderTopColor: hairlineColor,
+                          }
+                        : null,
+                      {
+                        backgroundColor: isSelected
+                          ? colors.surfaceMuted
+                          : pressed
+                            ? colors.surfaceElevated
+                            : 'transparent',
+                      },
+                    ]}
+                  >
+                    <View style={{ flex: 1, marginRight: 10 }}>
+                      <View style={styles.providerOptionTop}>
                         <Text
                           numberOfLines={1}
                           style={[
-                            typography.mono,
-                            { color: colors.textSecondary, fontSize: 11, marginTop: 2 },
+                            styles.providerOptionName,
+                            {
+                              color: isSelected ? colors.accent : colors.textPrimary,
+                            },
                           ]}
                         >
-                          {provider.modelId} · {provider.baseUrl}
+                          {provider.name}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.providerModeText,
+                            {
+                              color: liveReady ? colors.success : colors.textMuted,
+                              fontFamily: typography.mono.fontFamily,
+                            },
+                          ]}
+                        >
+                          {isLan ? 'LAN' : hasKey ? 'LIVE' : 'DEMO'}
                         </Text>
                       </View>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.providerOptionSub,
+                          {
+                            color: colors.textSecondary,
+                            fontFamily: typography.mono.fontFamily,
+                          },
+                        ]}
+                      >
+                        {provider.modelId} · {provider.baseUrl}
+                      </Text>
+                    </View>
 
-                      <Ionicons
-                        name={isSelected ? 'radio-button-on' : 'radio-button-off'}
-                        size={20}
-                        color={
-                          isSelected
-                            ? isZine
-                              ? colors.textPrimary
-                              : colors.accent
-                            : colors.textMuted
-                        }
-                        style={{ marginLeft: 10 }}
-                      />
-                    </Pressable>
-                  );
-                })}
-              </View>
+                    <Text
+                      style={[
+                        styles.selectedMark,
+                        { color: isSelected ? colors.accent : colors.textMuted },
+                      ]}
+                    >
+                      {isSelected ? '●' : '○'}
+                    </Text>
+                  </Pressable>
+                );
+              })}
             </ScrollView>
+
+            <View
+              style={[
+                styles.pickerFooter,
+                { borderTopColor: hairlineColor },
+              ]}
+            >
+              <Text style={[styles.pickerHint, { color: colors.textMuted }]}>
+                {isZh
+                  ? '在「设置 → 当前 AI 网关」中可添加或编辑 API Key / 局域网 Ollama。'
+                  : 'Edit API keys or add local Ollama endpoints in Settings → Active AI Provider.'}
+              </Text>
+            </View>
           </Pressable>
         </Pressable>
       </Modal>
@@ -374,8 +356,10 @@ const styles = StyleSheet.create({
   container: {
     flex: 1,
   },
-  topBar: {
-    borderBottomWidth: StyleSheet.hairlineWidth,
+  headerWrap: {
+    paddingHorizontal: 16,
+    paddingTop: 10,
+    paddingBottom: 10,
   },
   titleRow: {
     flexDirection: 'row',
@@ -383,41 +367,57 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 10,
   },
-  titleLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
+  titleCol: {
+    flexShrink: 1,
+  },
+  eyebrow: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+    letterSpacing: 1.0,
+    textTransform: 'uppercase',
+  },
+  title: {
+    fontSize: 20,
+    lineHeight: 24,
+    fontWeight: '800',
+    letterSpacing: -0.4,
+    marginTop: 1,
   },
   providerPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 11,
-    paddingVertical: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+    maxWidth: 150,
   },
   statusDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
-    marginRight: 6,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+    marginRight: 5,
+  },
+  providerPillText: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
   },
   segmentTrack: {
     flexDirection: 'row',
-    padding: 3,
-    gap: 3,
+    padding: 2,
+    marginTop: 12,
   },
   segmentBtn: {
     flex: 1,
-    flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 8,
-    paddingHorizontal: 6,
+    paddingVertical: 6,
+    paddingHorizontal: 4,
   },
-  badgePill: {
-    marginLeft: 5,
-    paddingHorizontal: 6,
-    paddingVertical: 1,
-    minWidth: 18,
-    alignItems: 'center',
+  segmentLabel: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
   },
   body: {
     flex: 1,
@@ -428,31 +428,65 @@ const styles = StyleSheet.create({
     padding: 20,
   },
   pickerSheet: {
-    maxWidth: 480,
+    maxWidth: 420,
     width: '100%',
     alignSelf: 'center',
+    overflow: 'hidden',
   },
   pickerHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
-  providerListWell: {
-    overflow: 'hidden',
+  modalTitle: {
+    fontSize: 16,
+    lineHeight: 20,
+    fontWeight: '800',
+    marginTop: 2,
+  },
+  pickerScroll: {
+    maxHeight: 320,
   },
   providerOption: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 12,
-    paddingVertical: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
   },
   providerOptionTop: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
   },
-  modeTag: {
-    paddingHorizontal: 7,
-    paddingVertical: 2,
+  providerOptionName: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+    flexShrink: 1,
+  },
+  providerModeText: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  providerOptionSub: {
+    fontSize: 10,
+    lineHeight: 14,
+    marginTop: 2,
+  },
+  selectedMark: {
+    fontSize: 13,
+    fontWeight: '700',
+  },
+  pickerFooter: {
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  pickerHint: {
+    fontSize: 11,
+    lineHeight: 15,
   },
 });
