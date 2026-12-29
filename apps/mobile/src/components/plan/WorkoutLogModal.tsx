@@ -11,26 +11,26 @@ import {
   View,
 } from 'react-native';
 import * as DocumentPicker from 'expo-document-picker';
-import { File as ExpoFile } from 'expo-file-system';
 import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
   computeRtss,
+  consolidateCompanionActivities,
   estimateThresholdPaceFromVdot,
   expandWorkout,
   formatDistance,
   formatDuration,
   formatPace,
+  isDuplicateActivity,
   kmToMeters,
+  matchActivityToPlannedWorkout,
   milesToMeters,
-  parseFitActivity,
-  parseGpxActivity,
-  parseTcxActivity,
   type ActivityRecord,
   type PaceZoneTable,
   type PlannedWorkout,
 } from '@openrunner/core';
 import { useApp, useTheme } from '../../store/AppContext';
+import { parsePickedActivityAsset } from '../../services/activityFileImport';
 import {
   formatDigitsAsDuration,
   formatDigitsAsPace,
@@ -53,35 +53,6 @@ export interface WorkoutLogModalProps {
 type LogTab = 'manual' | 'import' | 'existing';
 
 const KM_PER_MILE = 1.609344;
-
-async function readPickedAssetBytes(
-  asset: DocumentPicker.DocumentPickerAsset,
-): Promise<Uint8Array> {
-  if (Platform.OS === 'web') {
-    if (asset.file) {
-      return new Uint8Array(await asset.file.arrayBuffer());
-    }
-    const res = await fetch(asset.uri);
-    return new Uint8Array(await res.arrayBuffer());
-  }
-  const file = new ExpoFile(asset.uri);
-  const bytes = await file.bytes();
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-}
-
-async function readPickedAssetText(
-  asset: DocumentPicker.DocumentPickerAsset,
-): Promise<string> {
-  if (Platform.OS === 'web') {
-    if (asset.file) {
-      return asset.file.text();
-    }
-    const res = await fetch(asset.uri);
-    return res.text();
-  }
-  const file = new ExpoFile(asset.uri);
-  return file.text();
-}
 
 function dateDiffDays(isoA?: string, isoB?: string): number {
   if (!isoA || !isoB) return 9999;
@@ -418,62 +389,109 @@ export function WorkoutLogModal({
       const picked = await DocumentPicker.getDocumentAsync({
         type: '*/*',
         copyToCacheDirectory: true,
+        multiple: true,
       });
       if (picked.canceled || !picked.assets || picked.assets.length === 0) {
         return;
       }
-      const asset = picked.assets[0];
-      if (!asset) return;
 
-      const lowerName = (asset.name || '').toLowerCase();
-      const baseTitle = (asset.name || '').replace(/\.(fit|tcx|gpx)$/i, '').trim() || activeVariantObj.title;
-      let parsedActivity: ActivityRecord;
+      const assets = picked.assets.filter(Boolean);
+      if (assets.length === 0) return;
 
-      if (lowerName.endsWith('.fit')) {
-        const bytes = await readPickedAssetBytes(asset);
-        parsedActivity = parseFitActivity(bytes, { title: baseTitle, ignoreCrc: true });
-      } else if (lowerName.endsWith('.tcx')) {
-        const xml = await readPickedAssetText(asset);
-        parsedActivity = parseTcxActivity(xml, { title: baseTitle });
-      } else if (lowerName.endsWith('.gpx')) {
-        const xml = await readPickedAssetText(asset);
-        parsedActivity = parseGpxActivity(xml);
-      } else {
-        const bytes = await readPickedAssetBytes(asset);
-        const isFitMagic =
-          bytes.byteLength >= 12 &&
-          bytes[8] === 0x2e &&
-          bytes[9] === 0x46 &&
-          bytes[10] === 0x49 &&
-          bytes[11] === 0x54;
-        if (isFitMagic) {
-          parsedActivity = parseFitActivity(bytes, { title: baseTitle, ignoreCrc: true });
-        } else {
-          const text = new TextDecoder('utf-8').decode(bytes);
-          if (/<TrainingCenterDatabase\b|<Activities\b|<Lap\b/i.test(text)) {
-            parsedActivity = parseTcxActivity(text, { title: baseTitle });
-          } else if (/<gpx\b|<trkpt\b/i.test(text)) {
-            parsedActivity = parseGpxActivity(text);
-          } else {
-            throw new Error(
-              isZh
-                ? `不支持的文件 "${asset.name}"，请选择 .tcx / .gpx / .fit 文件。`
-                : `Unsupported file "${asset.name}". Choose a .tcx, .gpx, or .fit file.`,
-            );
+      const parsedList: ActivityRecord[] = [];
+      let firstErr: string | null = null;
+
+      for (const asset of assets) {
+        try {
+          const parsed = await parsePickedActivityAsset(asset, {
+            fallbackTitle: activeVariantObj.title,
+            isZh,
+            ignoreFitCrc: true,
+          });
+          parsedList.push(parsed.activity);
+        } catch (err) {
+          if (!firstErr) {
+            firstErr = err instanceof Error ? err.message : String(err);
           }
         }
       }
 
+      if (parsedList.length === 0) {
+        throw new Error(
+          firstErr ??
+            (isZh
+              ? '未能解析所选文件，请选择 .tcx / .gpx / .fit 文件。'
+              : 'No valid .tcx, .gpx, or .fit files could be parsed.'),
+        );
+      }
+
+      const { activities: consolidated } = consolidateCompanionActivities(parsedList);
+      if (consolidated.length === 0) return;
+
+      // Choose the consolidated run whose date is closest to this workout's date
+      let primaryIndex = 0;
+      if (workout.date && consolidated.length > 1) {
+        let bestDiff = dateDiffDays(consolidated[0]!.startedAt, workout.date);
+        for (let i = 1; i < consolidated.length; i++) {
+          const diff = dateDiffDays(consolidated[i]!.startedAt, workout.date);
+          if (diff < bestDiff) {
+            bestDiff = diff;
+            primaryIndex = i;
+          }
+        }
+      }
+
+      const primary = consolidated[primaryIndex]!;
       const boundRecord: ActivityRecord = {
-        ...parsedActivity,
+        ...primary,
         plannedWorkoutId: workout.id,
-        shoeId: selectedShoeId ?? parsedActivity.shoeId,
+        shoeId: selectedShoeId ?? primary.shoeId,
       };
 
       const saved = await saveActivity(boundRecord);
       if (activePlan) {
         await updateWorkoutStatus(activePlan.id, workout.id, 'completed', saved.id);
       }
+
+      // If multiple distinct runs were selected, also save non-duplicates & auto-match other workouts
+      if (consolidated.length > 1) {
+        const knownActivities: ActivityRecord[] = [...activities, saved];
+        const allWorkouts = activePlan ? activePlan.plan.weeks.flatMap((w) => w.workouts) : [];
+        const claimedWorkoutIds = new Set<string>(
+          allWorkouts
+            .filter((w) => w.status === 'completed' || Boolean(w.linkedActivityId))
+            .map((w) => w.id),
+        );
+        claimedWorkoutIds.add(workout.id);
+
+        for (let i = 0; i < consolidated.length; i++) {
+          if (i === primaryIndex) continue;
+          const extra = consolidated[i]!;
+          if (isDuplicateActivity(extra, knownActivities)) continue;
+
+          let candidate = extra;
+          if (activePlan && allWorkouts.length > 0) {
+            const available = allWorkouts.filter((w) => !claimedWorkoutIds.has(w.id));
+            const match = matchActivityToPlannedWorkout(candidate, available);
+            if (match) {
+              candidate = { ...candidate, plannedWorkoutId: match.workoutId };
+              claimedWorkoutIds.add(match.workoutId);
+            }
+          }
+
+          const savedExtra = await saveActivity(candidate);
+          knownActivities.push(savedExtra);
+          if (activePlan && savedExtra.plannedWorkoutId) {
+            await updateWorkoutStatus(
+              activePlan.id,
+              savedExtra.plannedWorkoutId,
+              'completed',
+              savedExtra.id,
+            );
+          }
+        }
+      }
+
       onSaved?.(saved);
       onClose();
     } catch (err) {
@@ -857,8 +875,8 @@ export function WorkoutLogModal({
               <View style={styles.sectionStack}>
                 <Text style={[styles.helperBody, { color: colors.textSecondary }]}>
                   {isZh
-                    ? '直接选择手表导出的 .tcx / .gpx / .fit 文件（含室内跑步机摘要 TCX），导入后将强制绑定到当前课表并自动标记已完成，不受日期偏差限制。'
-                    : 'Pick a .tcx, .gpx, or .fit file (including indoor treadmill summary TCX) to bind directly to this workout regardless of date offset.'}
+                    ? '选择手表导出的 .tcx / .gpx / .fit 文件（支持多选，同次跑步的 .gpx + .tcx 会自动融合），导入后将绑定到当前课表并自动标记已完成；其余独立记录也会同步导入。'
+                    : 'Pick one or more .tcx, .gpx, or .fit files (same-run .gpx + .tcx pairs auto-merge). The best match binds to this workout; additional distinct runs are imported automatically.'}
                 </Text>
 
                 {activeShoes.length > 0 && (
@@ -937,7 +955,9 @@ export function WorkoutLogModal({
                     <Ionicons name="cloud-upload-outline" size={18} color={colors.accentText} />
                   )}
                   <Text style={[styles.importBigBtnText, { color: colors.accentText }]}>
-                    {isZh ? '选择 .tcx / .gpx / .fit 并绑定本课' : 'Pick .tcx / .gpx / .fit & Bind'}
+                    {isZh
+                      ? '选择 .tcx / .gpx / .fit（可多选）并绑定本课'
+                      : 'Pick .tcx / .gpx / .fit (Multi-file) & Bind'}
                   </Text>
                 </Pressable>
               </View>

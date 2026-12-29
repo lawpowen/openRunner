@@ -6,6 +6,10 @@ import {
   createOpenRunnerBackup,
   parseOpenRunnerBackup,
 } from '../src/formats/backup';
+import {
+  consolidateCompanionActivities,
+  isDuplicateActivity,
+} from '../src/formats/batchImport';
 import { parseGpxActivity, serializeActivityToGpx } from '../src/formats/gpx';
 import {
   matchActivityToPlannedWorkout,
@@ -1801,5 +1805,138 @@ describe('createOpenRunnerBackup & parseOpenRunnerBackup', () => {
     expect(gpxAct.distanceMeters).toBe(6003);
     expect(gpxAct.elevationGainMeters).toBe(17.8);
     expect(gpxAct.elevationLossMeters).toBe(15.4);
+  });
+});
+
+describe('batchImport: consolidateCompanionActivities & isDuplicateActivity', () => {
+  it('auto-merges same-run .gpx + .tcx companion pair and keeps separate-day runs distinct', () => {
+    const gpxRun: ActivityRecord = {
+      id: 'gpx_run_1',
+      source: 'gpx_import',
+      title: '20261222 Outdoor Run',
+      startedAt: '2026-12-22T21:05:10.000Z',
+      endedAt: '2026-12-22T21:44:27.000Z',
+      elapsedSec: 2357,
+      movingSec: 2357,
+      distanceMeters: 5820,
+      avgPaceSecPerKm: 405,
+      elevationGainMeters: 12,
+      elevationLossMeters: 10,
+      laps: [],
+      trackpoints: [
+        { seq: 0, timestampMs: Date.parse('2026-12-22T21:05:10.000Z'), lat: 3.02915, lon: 101.62191, elevationM: 57.6, cumDistanceM: 0 },
+        { seq: 1, timestampMs: Date.parse('2026-12-22T21:44:27.000Z'), lat: 3.03515, lon: 101.62591, elevationM: 58.3, cumDistanceM: 5820 },
+      ],
+    };
+
+    const tcxCompanion: ActivityRecord = {
+      id: 'tcx_run_1',
+      source: 'tcx_import',
+      title: '20261222 Outdoor Run Watch',
+      startedAt: '2026-12-22T21:05:20.000Z', // 10s offset
+      endedAt: '2026-12-22T21:44:37.000Z',
+      elapsedSec: 2357,
+      movingSec: 2357,
+      distanceMeters: 6000, // calibrated watch distance (+3.1% over GPX)
+      avgPaceSecPerKm: 393,
+      avgHr: 148,
+      maxHr: 168,
+      avgCadenceSpm: 172,
+      elevationGainMeters: 18,
+      elevationLossMeters: 15,
+      laps: [
+        { lapIndex: 0, label: 'Lap 1', distanceMeters: 6000, elapsedSec: 2357, movingSec: 2357, avgPaceSecPerKm: 393, avgHr: 148, avgCadenceSpm: 172 },
+      ],
+      trackpoints: [],
+    };
+
+    const otherDayRun: ActivityRecord = {
+      id: 'gpx_run_2',
+      source: 'gpx_import',
+      title: '20261225 Easy Run',
+      startedAt: '2026-12-25T07:00:00.000Z',
+      endedAt: '2026-12-25T07:45:00.000Z',
+      elapsedSec: 2700,
+      movingSec: 2700,
+      distanceMeters: 7200,
+      avgPaceSecPerKm: 375,
+      elevationGainMeters: 30,
+      elevationLossMeters: 28,
+      laps: [],
+      trackpoints: [
+        { seq: 0, timestampMs: Date.parse('2026-12-25T07:00:00.000Z'), lat: 3.02915, lon: 101.62191, elevationM: 57.6, cumDistanceM: 0 },
+      ],
+    };
+
+    const result = consolidateCompanionActivities([tcxCompanion, gpxRun, otherDayRun]);
+    expect(result.mergedCompanionCount).toBe(1);
+    expect(result.activities).toHaveLength(2);
+
+    const fused = result.activities[0]!;
+    expect(fused.trackpoints).toHaveLength(2);
+    expect(fused.distanceMeters).toBe(6000);
+    expect(fused.avgPaceSecPerKm).toBe(393);
+    expect(fused.avgHr).toBe(148);
+    expect(fused.maxHr).toBe(168);
+    expect(fused.avgCadenceSpm).toBe(172);
+    expect(fused.laps).toHaveLength(1);
+    expect(result.activities[1]?.id).toBe('gpx_run_2');
+  });
+
+  it('detects duplicate re-uploaded runs within +/-2 min and +/-8% distance', () => {
+    const existing: ActivityRecord[] = [
+      {
+        id: 'existing_1',
+        source: 'tcx_import',
+        startedAt: '2026-12-29T07:00:00.000Z',
+        endedAt: '2026-12-29T07:45:12.000Z',
+        elapsedSec: 2712,
+        movingSec: 2712,
+        distanceMeters: 7351,
+        avgPaceSecPerKm: 369,
+        elevationGainMeters: 42,
+        elevationLossMeters: 40,
+        laps: [],
+      },
+    ];
+
+    // Re-upload shifted by 90s and +2% distance -> duplicate
+    expect(
+      isDuplicateActivity(
+        {
+          ...existing[0]!,
+          id: 'dup_1',
+          startedAt: '2026-12-29T07:01:30.000Z',
+          distanceMeters: 7500,
+        },
+        existing,
+      ),
+    ).toBe(true);
+
+    // Distinct run on same morning 30 min later -> not duplicate
+    expect(
+      isDuplicateActivity(
+        {
+          ...existing[0]!,
+          id: 'distinct_1',
+          startedAt: '2026-12-29T07:30:00.000Z',
+          distanceMeters: 7351,
+        },
+        existing,
+      ),
+    ).toBe(false);
+
+    // Same start time but completely different distance (e.g. 1km cooldown vs 7.3km main) -> not duplicate
+    expect(
+      isDuplicateActivity(
+        {
+          ...existing[0]!,
+          id: 'distinct_2',
+          startedAt: '2026-12-29T07:00:30.000Z',
+          distanceMeters: 1200,
+        },
+        existing,
+      ),
+    ).toBe(false);
   });
 });

@@ -24,5 +24,6 @@ export * from './running/alertPolicy';
 export * from './formats/gpx';
 export * from './formats/tcxFit';
 export * from './formats/sensorMerge';
+export * from './formats/batchImport';
 export * from './formats/stravaImport';
 export * from './formats/backup';

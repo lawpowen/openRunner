@@ -16,57 +16,30 @@ import * as Sharing from 'expo-sharing';
 import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
+  consolidateCompanionActivities,
   detectBestEfforts,
   escapeXml,
   evaluateNewPrs,
   formatDistance,
   formatDuration,
   formatPace,
+  isDuplicateActivity,
   matchActivityToPlannedWorkout,
-  parseFitActivity,
-  parseGpxActivity,
   parseOpenRunnerBackup,
   parseStravaArchiveZip,
-  parseTcxActivity,
   serializeActivityToGpx,
   type ActivityRecord,
   type DistanceCategory,
   type PersonalRecord,
   type ShoeRecord,
 } from '@openrunner/core';
+import {
+  parsePickedActivityAsset,
+  readPickedAssetBytes,
+  readPickedAssetText,
+} from '../../services/activityFileImport';
 import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
 import { formatIsoDate } from '../../db/seedData';
-
-async function readPickedAssetBytes(
-  asset: DocumentPicker.DocumentPickerAsset,
-): Promise<Uint8Array> {
-  if (Platform.OS === 'web') {
-    if (asset.file) {
-      const buf = await asset.file.arrayBuffer();
-      return new Uint8Array(buf);
-    }
-    const res = await fetch(asset.uri);
-    const buf = await res.arrayBuffer();
-    return new Uint8Array(buf);
-  }
-  const file = new ExpoFile(asset.uri);
-  const bytes = await file.bytes();
-  return new Uint8Array(bytes.buffer, bytes.byteOffset, bytes.byteLength);
-}
-
-async function readPickedAssetText(
-  asset: DocumentPicker.DocumentPickerAsset,
-): Promise<string> {
-  if (Platform.OS === 'web') {
-    if (asset.file) {
-      return asset.file.text();
-    }
-    const res = await fetch(asset.uri);
-    return res.text();
-  }
-  const file = new ExpoFile(asset.uri);
-  return file.text();
-}
 
 function triggerWebDownload(
   filename: string,
@@ -189,6 +162,7 @@ export function DataMigrationSection(): React.ReactElement {
   const blockRadius = isZine || isChrono ? 6 : 12;
 
   const [busyAction, setBusyAction] = useState<string | null>(null);
+  const [batchProgress, setBatchProgress] = useState<{ done: number; total: number } | null>(null);
   const [statusBanner, setStatusBanner] = useState<{
     kind: 'success' | 'error';
     text: string;
@@ -245,100 +219,168 @@ export function DataMigrationSection(): React.ReactElement {
 
   const handleImportActivityFile = async (): Promise<void> => {
     setStatusBanner(null);
+    setBatchProgress(null);
     setBusyAction('activity-file');
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: '*/*',
         copyToCacheDirectory: true,
+        multiple: true,
       });
       if (picked.canceled || !picked.assets || picked.assets.length === 0) {
         return;
       }
-      const asset = picked.assets[0];
-      if (!asset) return;
 
-      const lowerName = (asset.name || '').toLowerCase();
-      const baseTitle = (asset.name || '').replace(/\.(fit|tcx|gpx)$/i, '').trim() || undefined;
-      let parsedActivity: ActivityRecord;
+      const assets = picked.assets.filter(Boolean);
+      if (assets.length === 0) return;
 
-      if (lowerName.endsWith('.fit')) {
-        const bytes = await readPickedAssetBytes(asset);
-        parsedActivity = parseFitActivity(bytes, {
-          title: baseTitle,
-          ignoreCrc: true,
-        });
-      } else if (lowerName.endsWith('.tcx')) {
-        const xml = await readPickedAssetText(asset);
-        parsedActivity = parseTcxActivity(xml, { title: baseTitle });
-      } else if (lowerName.endsWith('.gpx')) {
-        const xml = await readPickedAssetText(asset);
-        parsedActivity = parseGpxActivity(xml);
-      } else {
-        // Content-based sniffing fallback (handles cloud pickers like Google Drive that strip file extensions)
-        const bytes = await readPickedAssetBytes(asset);
-        const isFitMagic =
-          bytes.byteLength >= 12 &&
-          bytes[8] === 0x2e &&
-          bytes[9] === 0x46 &&
-          bytes[10] === 0x49 &&
-          bytes[11] === 0x54;
-        if (isFitMagic) {
-          parsedActivity = parseFitActivity(bytes, {
-            title: baseTitle,
-            ignoreCrc: true,
+      const parsedList: ActivityRecord[] = [];
+      const parseErrors: Array<{ name: string; message: string }> = [];
+
+      if (assets.length > 1) {
+        setBatchProgress({ done: 0, total: assets.length });
+      }
+
+      for (let i = 0; i < assets.length; i++) {
+        const asset = assets[i]!;
+        try {
+          const parsed = await parsePickedActivityAsset(asset, { isZh, ignoreFitCrc: true });
+          parsedList.push(parsed.activity);
+        } catch (err) {
+          parseErrors.push({
+            name: asset.name || `file-${i + 1}`,
+            message: err instanceof Error ? err.message : String(err),
           });
-        } else {
-          const text = new TextDecoder('utf-8').decode(bytes);
-          if (/<TrainingCenterDatabase\b|<Activities\b|<Lap\b/i.test(text)) {
-            parsedActivity = parseTcxActivity(text, { title: baseTitle });
-          } else if (/<gpx\b|<trkpt\b/i.test(text)) {
-            parsedActivity = parseGpxActivity(text);
-          } else {
-            throw new Error(
-              isZh
-                ? `不支持的文件 "${asset.name}"，请选择 .gpx / .fit / .tcx 文件。`
-                : `Unsupported file "${asset.name}". Select a .gpx, .fit, or .tcx file.`,
-            );
+        } finally {
+          if (assets.length > 1) {
+            setBatchProgress({ done: i + 1, total: assets.length });
           }
         }
       }
 
-      let matchedLabel: string | null = null;
-      if (activePlan) {
-        const allWorkouts = activePlan.plan.weeks.flatMap((w) => w.workouts);
-        const match = matchActivityToPlannedWorkout(parsedActivity, allWorkouts);
-        if (match) {
-          parsedActivity = {
-            ...parsedActivity,
-            plannedWorkoutId: match.workoutId,
-          };
-          matchedLabel = `${match.workout.primary.title} (${Math.round(match.score * 100)}%)`;
-        }
+      if (parsedList.length === 0) {
+        const firstErr = parseErrors[0]?.message ?? (isZh ? '未找到有效运动文件。' : 'No valid activity files found.');
+        throw new Error(
+          assets.length > 1
+            ? isZh
+              ? `所选 ${assets.length} 个文件均解析失败：${firstErr}`
+              : `All ${assets.length} files failed to parse: ${firstErr}`
+            : firstErr,
+        );
       }
 
-      const saved = await saveActivity(parsedActivity);
+      // Automatically merge same-run companion pairs (e.g. .gpx GPS + .tcx HR/calibrated distance)
+      const { activities: consolidated, mergedCompanionCount } =
+        consolidateCompanionActivities(parsedList);
 
-      if (activePlan && saved.plannedWorkoutId) {
-        await updateWorkoutStatus(activePlan.id, saved.plannedWorkoutId, 'completed', saved.id);
-      }
-
+      const knownActivities: ActivityRecord[] = [...activities];
+      const allWorkouts = activePlan ? activePlan.plan.weeks.flatMap((w) => w.workouts) : [];
+      const claimedWorkoutIds = new Set<string>(
+        allWorkouts
+          .filter((w) => w.status === 'completed' || Boolean(w.linkedActivityId))
+          .map((w) => w.id),
+      );
       const runningPrMap = buildPrMap();
-      const newPrCount = await detectAndSavePrsForActivity(saved, runningPrMap);
 
-      const distStr = formatDistance(saved.distanceMeters, unitSystem, 2);
-      const paceStr = formatPace(saved.avgPaceSecPerKm, unitSystem);
-      const hrStr = saved.avgHr ? ` · ${saved.avgHr} bpm` : '';
-      const cadStr = saved.avgCadenceSpm
-        ? isZh
-          ? ` · ${saved.avgCadenceSpm} 步频`
-          : ` · ${saved.avgCadenceSpm} spm`
-        : '';
+      let importedCount = 0;
+      let skippedDuplicateCount = 0;
+      let matchedCount = 0;
+      let newPrCount = 0;
+      let lastSaved: ActivityRecord | null = null;
+      let lastMatchedLabel: string | null = null;
+
+      for (const act of consolidated) {
+        if (isDuplicateActivity(act, knownActivities)) {
+          skippedDuplicateCount += 1;
+          continue;
+        }
+
+        let candidate = act;
+        if (activePlan && allWorkouts.length > 0) {
+          const availableWorkouts = allWorkouts.filter((w) => !claimedWorkoutIds.has(w.id));
+          const match = matchActivityToPlannedWorkout(candidate, availableWorkouts);
+          if (match) {
+            candidate = {
+              ...candidate,
+              plannedWorkoutId: match.workoutId,
+            };
+            claimedWorkoutIds.add(match.workoutId);
+            matchedCount += 1;
+            lastMatchedLabel = `${match.workout.primary.title} (${Math.round(match.score * 100)}%)`;
+          }
+        }
+
+        const saved = await saveActivity(candidate);
+        knownActivities.push(saved);
+        lastSaved = saved;
+        importedCount += 1;
+
+        if (activePlan && saved.plannedWorkoutId) {
+          await updateWorkoutStatus(activePlan.id, saved.plannedWorkoutId, 'completed', saved.id);
+        }
+
+        newPrCount += await detectAndSavePrsForActivity(saved, runningPrMap);
+      }
+
+      if (importedCount === 0 && parseErrors.length > 0) {
+        setStatusBanner({
+          kind: 'error',
+          text: isZh
+            ? `未能导入新记录（${parseErrors.length} 个失败，${skippedDuplicateCount} 个重复）。`
+            : `No new runs imported (${parseErrors.length} failed, ${skippedDuplicateCount} duplicate).`,
+        });
+        return;
+      }
+
+      // Single-file rich message
+      if (assets.length === 1 && lastSaved && importedCount === 1) {
+        const distStr = formatDistance(lastSaved.distanceMeters, unitSystem, 2);
+        const paceStr = formatPace(lastSaved.avgPaceSecPerKm, unitSystem);
+        const hrStr = lastSaved.avgHr ? ` · ${lastSaved.avgHr} bpm` : '';
+        const cadStr = lastSaved.avgCadenceSpm
+          ? isZh
+            ? ` · ${lastSaved.avgCadenceSpm} 步频`
+            : ` · ${lastSaved.avgCadenceSpm} spm`
+          : '';
+
+        setStatusBanner({
+          kind: 'success',
+          text: isZh
+            ? `已导入跑步记录（${distStr} @ ${paceStr}${hrStr}${cadStr}）${lastMatchedLabel ? `，匹配「${lastMatchedLabel}」` : ''}${newPrCount > 0 ? `，刷新 ${newPrCount} 项 PR！` : '。'}`
+            : `Imported (${distStr} @ ${paceStr}${hrStr}${cadStr})${lastMatchedLabel ? ` · Matched "${lastMatchedLabel}"` : ''}${newPrCount > 0 ? ` · ${newPrCount} new PR(s)!` : '.'}`,
+        });
+        return;
+      }
+
+      // Multi-file batch summary message
+      const partsZh = [`已导入 ${importedCount} 条跑步`];
+      const partsEn = [`Imported ${importedCount} run(s)`];
+      if (mergedCompanionCount > 0) {
+        partsZh.push(`自动融合 ${mergedCompanionCount} 份同次跑步文件`);
+        partsEn.push(`merged ${mergedCompanionCount} companion file(s)`);
+      }
+      if (matchedCount > 0) {
+        partsZh.push(`匹配 ${matchedCount} 节课表`);
+        partsEn.push(`matched ${matchedCount} workout(s)`);
+      }
+      if (newPrCount > 0) {
+        partsZh.push(`刷新 ${newPrCount} 项 PR`);
+        partsEn.push(`${newPrCount} new PR(s)`);
+      }
+      if (skippedDuplicateCount > 0) {
+        partsZh.push(`跳过 ${skippedDuplicateCount} 条重复`);
+        partsEn.push(`skipped ${skippedDuplicateCount} duplicate(s)`);
+      }
+      if (parseErrors.length > 0) {
+        partsZh.push(`${parseErrors.length} 个失败（${parseErrors[0]!.name}）`);
+        partsEn.push(`${parseErrors.length} failed (${parseErrors[0]!.name})`);
+      }
 
       setStatusBanner({
-        kind: 'success',
+        kind: importedCount > 0 || skippedDuplicateCount > 0 ? 'success' : 'error',
         text: isZh
-          ? `已导入跑步记录（${distStr} @ ${paceStr}${hrStr}${cadStr}）${matchedLabel ? `，匹配「${matchedLabel}」` : ''}${newPrCount > 0 ? `，刷新 ${newPrCount} 项 PR！` : '。'}`
-          : `Imported (${distStr} @ ${paceStr}${hrStr}${cadStr})${matchedLabel ? ` · Matched "${matchedLabel}"` : ''}${newPrCount > 0 ? ` · ${newPrCount} new PR(s)!` : '.'}`,
+          ? `批量导入完成：${partsZh.join('，')}。`
+          : `Batch import done: ${partsEn.join(' · ')}.`,
       });
     } catch (err) {
       setStatusBanner({
@@ -346,6 +388,7 @@ export function DataMigrationSection(): React.ReactElement {
         text: err instanceof Error ? err.message : String(err),
       });
     } finally {
+      setBatchProgress(null);
       setBusyAction(null);
     }
   };
@@ -764,10 +807,25 @@ export function DataMigrationSection(): React.ReactElement {
             ]}
           >
             <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>
-              {isZh ? '导入运动轨迹文件' : 'Import Activity File'}
+              {isZh ? '批量导入运动轨迹文件' : 'Import Activity Files'}
             </Text>
             {busyAction === 'activity-file' ? (
-              <ActivityIndicator size="small" color={colors.accent} />
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
+                {batchProgress ? (
+                  <Text
+                    style={[
+                      styles.rowMono,
+                      {
+                        color: colors.accent,
+                        fontFamily: typography.mono.fontFamily,
+                      },
+                    ]}
+                  >
+                    {batchProgress.done}/{batchProgress.total}
+                  </Text>
+                ) : null}
+                <ActivityIndicator size="small" color={colors.accent} />
+              </View>
             ) : (
               <Text
                 style={[
@@ -778,7 +836,7 @@ export function DataMigrationSection(): React.ReactElement {
                   },
                 ]}
               >
-                .gpx / .fit / .tcx
+                {isZh ? '.gpx / .fit / .tcx · 多选' : '.gpx / .fit / .tcx · Multi'}
               </Text>
             )}
           </Pressable>

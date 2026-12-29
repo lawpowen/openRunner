@@ -13,13 +13,11 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import * as DocumentPicker from 'expo-document-picker';
-import { File as ExpoFile } from 'expo-file-system';
 import {
   computeTrimp,
   formatDistance,
   formatPace,
   mergeWatchSensorsIntoActivity,
-  parseFitActivity,
   parseGpxActivity,
   parseTcxActivity,
   type ActivityRecord,
@@ -28,7 +26,8 @@ import {
   type WatchSensorSample,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
-import { decodeBase64ToBytes, formatHrSourceLabel } from './statsHelpers';
+import { parsePickedActivityAsset } from '../../services/activityFileImport';
+import { formatHrSourceLabel } from './statsHelpers';
 
 export interface WatchHrMergeModalProps {
   visible: boolean;
@@ -226,7 +225,7 @@ export function WatchHrMergeModal({
       const picked = await DocumentPicker.getDocumentAsync({
         type: '*/*',
         copyToCacheDirectory: true,
-        multiple: false,
+        multiple: true,
       });
 
       if (picked.canceled || !picked.assets || picked.assets.length === 0) {
@@ -234,63 +233,90 @@ export function WatchHrMergeModal({
         return;
       }
 
-      const asset = picked.assets[0];
-      if (!asset) {
+      const assets = picked.assets.filter(Boolean);
+      if (assets.length === 0) {
         setIsProcessing(false);
         return;
       }
 
-      const lowerName = (asset.name || '').toLowerCase();
-      const isFit = lowerName.endsWith('.fit');
-      const isTcx = lowerName.endsWith('.tcx');
+      const parsedList: Array<{
+        activity: ActivityRecord;
+        hrMergeSource: HrMergeSource;
+        fileName: string;
+      }> = [];
+      let firstError: string | null = null;
 
-      let parsedSensorActivity: ActivityRecord;
-      let hrSource: HrMergeSource;
-
-      if (isFit) {
-        let bytes: Uint8Array;
-        if (Platform.OS === 'web') {
-          if (asset.file) {
-            bytes = new Uint8Array(await asset.file.arrayBuffer());
-          } else if (asset.base64) {
-            bytes = decodeBase64ToBytes(asset.base64);
-          } else {
-            const resp = await fetch(asset.uri);
-            bytes = new Uint8Array(await resp.arrayBuffer());
+      for (const asset of assets) {
+        try {
+          const parsed = await parsePickedActivityAsset(asset, {
+            isZh: locale === 'zh-CN',
+            ignoreFitCrc: false,
+          });
+          parsedList.push(parsed);
+        } catch (err) {
+          if (!firstError) {
+            firstError = err instanceof Error ? err.message : String(err);
           }
-        } else {
-          const nativeFile = new ExpoFile(asset.uri);
-          bytes = await nativeFile.bytes();
-        }
-        parsedSensorActivity = parseFitActivity(bytes, { ignoreCrc: false });
-        hrSource = 'fit_merge';
-      } else {
-        let text: string;
-        if (Platform.OS === 'web') {
-          if (asset.file) {
-            text = await asset.file.text();
-          } else if (asset.base64) {
-            const bytes = decodeBase64ToBytes(asset.base64);
-            text = new TextDecoder().decode(bytes);
-          } else {
-            const resp = await fetch(asset.uri);
-            text = await resp.text();
-          }
-        } else {
-          const nativeFile = new ExpoFile(asset.uri);
-          text = await nativeFile.text();
-        }
-
-        if (isTcx || /<TrainingCenterDatabase\b/i.test(text)) {
-          parsedSensorActivity = parseTcxActivity(text);
-          hrSource = 'tcx_merge';
-        } else {
-          parsedSensorActivity = parseGpxActivity(text);
-          hrSource = 'gpx_merge';
         }
       }
 
-      buildPreviewFromInput(parsedSensorActivity, asset.name || 'Sensor Export', hrSource);
+      if (parsedList.length === 0) {
+        throw new Error(
+          firstError ??
+            (locale === 'zh-CN'
+              ? '文件解析失败，请确认格式为 .gpx / .fit / .tcx。'
+              : 'Failed to parse file. Please select a valid .gpx, .fit, or .tcx sensor export.'),
+        );
+      }
+
+      if (parsedList.length === 1) {
+        const first = parsedList[0]!;
+        buildPreviewFromInput(first.activity, first.fileName, first.hrMergeSource);
+        return;
+      }
+
+      // Multi-file merge: pool all timestamped HR/cadence samples first
+      const combinedSamples: WatchSensorSample[] = [];
+      for (const item of parsedList) {
+        for (const tp of item.activity.trackpoints ?? []) {
+          if (
+            (tp.hrBpm !== undefined && tp.hrBpm > 0) ||
+            (tp.cadenceSpm !== undefined && tp.cadenceSpm > 0)
+          ) {
+            combinedSamples.push({
+              timestampMs: tp.timestampMs,
+              hrBpm: tp.hrBpm,
+              cadenceSpm: tp.cadenceSpm,
+            });
+          }
+        }
+      }
+
+      const sourceLabel =
+        locale === 'zh-CN'
+          ? `${parsedList.length} 个传感器文件 (${parsedList.map((p) => p.fileName).join(' + ')})`
+          : `${parsedList.length} Sensor Files (${parsedList.map((p) => p.fileName).join(' + ')})`;
+
+      if (combinedSamples.length > 0) {
+        combinedSamples.sort((a, b) => a.timestampMs - b.timestampMs);
+        buildPreviewFromInput(combinedSamples, sourceLabel, parsedList[0]!.hrMergeSource);
+        return;
+      }
+
+      // Fallback when all selected files are summary-only (e.g. treadmill/flat-HR TCX)
+      const targetStartMs = Date.parse(activity.startedAt);
+      const bestSummary = parsedList
+        .slice()
+        .sort((a, b) => {
+          const aHasHr = a.activity.avgHr && a.activity.avgHr > 0 ? 1 : 0;
+          const bHasHr = b.activity.avgHr && b.activity.avgHr > 0 ? 1 : 0;
+          if (aHasHr !== bHasHr) return bHasHr - aHasHr;
+          const aDiff = Math.abs(Date.parse(a.activity.startedAt) - targetStartMs);
+          const bDiff = Math.abs(Date.parse(b.activity.startedAt) - targetStartMs);
+          return (Number.isFinite(aDiff) ? aDiff : 1e15) - (Number.isFinite(bDiff) ? bDiff : 1e15);
+        })[0]!;
+
+      buildPreviewFromInput(bestSummary.activity, sourceLabel, bestSummary.hrMergeSource);
     } catch (err) {
       setErrorMsg(
         err instanceof Error
@@ -440,8 +466,8 @@ export function WatchHrMergeModal({
                     style={[typography.captionStrong, { color: colors.textPrimary, flexShrink: 1 }]}
                   >
                     {locale === 'zh-CN'
-                      ? '导入 .gpx / .fit / .tcx 传感器心率与步频'
-                      : 'Import .gpx / .fit / .tcx Sensor Data'}
+                      ? '导入 .gpx / .fit / .tcx 传感器文件（可多选）'
+                      : 'Import .gpx / .fit / .tcx (Multi-file)'}
                   </Text>
                 </Pressable>
 
