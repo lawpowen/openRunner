@@ -4,23 +4,27 @@ import React, {
   useContext,
   useEffect,
   useMemo,
+  useRef,
   useState,
 } from 'react';
-import { Platform } from 'react-native';
+import { AppState, Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
-import type {
-  ActivityRecord,
-  AiProposal,
-  AiProviderConfig,
-  AthleteProfile,
-  DailyFitnessMetric,
-  Locale,
-  PaceSmoothingProfile,
-  PersonalRecord,
-  ShoeRecord,
-  UnitSystem,
-  VariantChoice,
-  WorkoutStatus,
+import {
+  countSnapshotEntities,
+  mergeSyncSnapshots,
+  sha256Hex,
+  type ActivityRecord,
+  type AiProposal,
+  type AiProviderConfig,
+  type AthleteProfile,
+  type DailyFitnessMetric,
+  type Locale,
+  type PaceSmoothingProfile,
+  type PersonalRecord,
+  type ShoeRecord,
+  type UnitSystem,
+  type VariantChoice,
+  type WorkoutStatus,
 } from '@openrunner/core';
 import {
   deleteAiProvider as repoDeleteAiProvider,
@@ -28,6 +32,7 @@ import {
   importFullJsonBackup as repoImportFullJsonBackup,
   initDb,
   loadAppState,
+  loadPreSyncRollbackBackup,
   mergeActivitySensors as repoMergeActivitySensors,
   resetToCleanState as repoResetToCleanState,
   resetToSeedData as repoResetToSeedData,
@@ -36,6 +41,7 @@ import {
   saveActivity as repoSaveActivity,
   saveAiProvider as repoSaveAiProvider,
   savePlan as repoSavePlan,
+  savePreSyncRollbackBackup,
   saveProfile as repoSaveProfile,
   saveProposal as repoSaveProposal,
   saveShoe as repoSaveShoe,
@@ -52,6 +58,14 @@ import { createCleanState, isUntouchedDemoState } from '../db/seedData';
 import { translate, type TranslationKey, type TranslationVars } from '../i18n';
 import { getSkinTheme, type ThemeMode, type ThemeSkinId, type ThemeTokens } from '../theme/tokens';
 import { audioCoach } from '../services/audioCoach';
+import {
+  getSyncConfig,
+  getSyncStatus,
+  pullSyncSnapshot,
+  pushSyncSnapshot,
+  saveSyncConfig,
+  SyncConflictError,
+} from '../services/syncClient';
 
 export type { AppStateSnapshot, SensorMergePayload, StoredTrainingPlan };
 
@@ -159,6 +173,17 @@ function writeUiPrefs(patch: Partial<StoredUiPrefs>): void {
   });
 }
 
+export interface LiveSyncState {
+  configured: boolean;
+  autoSyncEnabled: boolean;
+  status: 'idle' | 'syncing' | 'synced' | 'offline_pending' | 'error';
+  pendingPush: boolean;
+  lastRevision?: number;
+  lastSyncAt?: string;
+  lastError?: string;
+  lastSummary?: string;
+}
+
 export interface AppContextValue {
   // Hydration & Onboarding status
   isReady: boolean;
@@ -245,6 +270,13 @@ export interface AppContextValue {
   resetToSeedData: () => Promise<AppStateSnapshot>;
   exportFullJsonBackup: () => Promise<string>;
   importFullJsonBackup: (jsonString: string) => Promise<AppStateSnapshot>;
+
+  // Automatic bidirectional sync state & controls
+  syncState: LiveSyncState;
+  triggerSyncNow: () => Promise<{ ok: boolean; message: string }>;
+  setAutoSyncEnabled: (enabled: boolean) => Promise<void>;
+  refreshSyncConfig: (opts?: { syncNow?: boolean }) => Promise<void>;
+  restoreLocalRollbackBackup: () => Promise<boolean>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -265,8 +297,369 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     ...DEFAULT_COACHING_SETTINGS,
     ...(initialPrefs.coachingSettings ?? {}),
   });
+  const [syncState, setSyncState] = useState<LiveSyncState>({
+    configured: false,
+    autoSyncEnabled: true,
+    status: 'idle',
+    pendingPush: false,
+  });
   const theme = useMemo(() => getSkinTheme(skinId), [skinId]);
   const themeMode: ThemeMode = theme.mode;
+
+  const syncInFlightRef = useRef<Promise<{ ok: boolean; message: string }> | null>(null);
+  const debounceSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const lastForegroundSyncMsRef = useRef<number>(0);
+  const localeRef = useRef<Locale>(snapshot.profile.locale);
+  localeRef.current = snapshot.profile.locale;
+
+  const refreshSyncConfigState = useCallback(async () => {
+    const cfg = await getSyncConfig();
+    setSyncState((prev) => ({
+      ...prev,
+      configured: cfg.serverUrl.trim().length > 0,
+      autoSyncEnabled: cfg.autoSyncEnabled,
+      pendingPush: Boolean(cfg.pendingPush),
+      lastRevision: cfg.lastRevision,
+      lastSyncAt: cfg.lastSyncAt,
+      status:
+        !cfg.serverUrl.trim()
+          ? 'idle'
+          : prev.status === 'syncing'
+            ? 'syncing'
+            : cfg.pendingPush
+              ? 'offline_pending'
+              : cfg.lastRevision
+                ? 'synced'
+                : 'idle',
+    }));
+  }, []);
+
+  const parseRemoteSnapshotState = useCallback((snapshotJson: string, fallback: AppStateSnapshot): AppStateSnapshot => {
+    const parsed = JSON.parse(snapshotJson) as { data?: Partial<AppStateSnapshot> } & Partial<AppStateSnapshot>;
+    const raw = (parsed.data ?? parsed) as Partial<AppStateSnapshot> & {
+      personalRecords?: PersonalRecord[];
+      planRecords?: StoredTrainingPlan[];
+      dailyFitnessMetrics?: DailyFitnessMetric[];
+    };
+    const plans: StoredTrainingPlan[] =
+      Array.isArray(raw.plans) && raw.plans.length > 0 && 'plan' in (raw.plans[0] as object)
+        ? (raw.plans as StoredTrainingPlan[])
+        : Array.isArray(raw.planRecords)
+          ? raw.planRecords
+          : [];
+    return {
+      profile: raw.profile ?? fallback.profile,
+      plans,
+      activities: Array.isArray(raw.activities) ? raw.activities : [],
+      prs: Array.isArray(raw.prs)
+        ? raw.prs
+        : Array.isArray(raw.personalRecords)
+          ? raw.personalRecords
+          : [],
+      shoes: Array.isArray(raw.shoes) ? raw.shoes : [],
+      dailyFitness: Array.isArray(raw.dailyFitness)
+        ? raw.dailyFitness
+        : Array.isArray(raw.dailyFitnessMetrics)
+          ? raw.dailyFitnessMetrics
+          : [],
+      aiProviders: Array.isArray(raw.aiProviders) ? raw.aiProviders : [],
+      proposals: Array.isArray(raw.proposals) ? raw.proposals : [],
+    };
+  }, []);
+
+  const runBidirectionalSync = useCallback(
+    async (
+      reason: 'boot' | 'foreground' | 'mutation' | 'poll' | 'manual',
+    ): Promise<{ ok: boolean; message: string }> => {
+      if (syncInFlightRef.current) {
+        return syncInFlightRef.current;
+      }
+
+      const task = (async (): Promise<{ ok: boolean; message: string }> => {
+        const activeLocale = localeRef.current;
+        const isZh = activeLocale === 'zh-CN';
+        const cfg = await getSyncConfig();
+
+        if (!cfg.serverUrl.trim()) {
+          setSyncState((prev) => ({
+            ...prev,
+            configured: false,
+            autoSyncEnabled: cfg.autoSyncEnabled,
+            status: 'idle',
+          }));
+          return {
+            ok: false,
+            message: isZh ? '尚未配置自托管同步服务。' : 'Sync server not configured.',
+          };
+        }
+
+        if (reason !== 'manual' && !cfg.autoSyncEnabled) {
+          return { ok: true, message: isZh ? '自动同步已关闭。' : 'Auto-sync disabled.' };
+        }
+
+        setSyncState((prev) => ({
+          ...prev,
+          configured: true,
+          autoSyncEnabled: cfg.autoSyncEnabled,
+          status: 'syncing',
+          lastError: undefined,
+        }));
+
+        try {
+          const status = await getSyncStatus(cfg, activeLocale);
+          const remoteRev = status.revision;
+          const knownRev = cfg.lastRevision ?? 0;
+
+          const localState = await loadAppState();
+          const localCounts = countSnapshotEntities(localState);
+          const untouchedDemo = isUntouchedDemoState(localState);
+          const hasRealLocalData = localCounts.total > 0 && !untouchedDemo;
+          const pendingPush = Boolean(cfg.pendingPush);
+
+          const mergeAndPush = async (baseRemoteRev: number): Promise<{ ok: boolean; message: string }> => {
+            const pulled = await pullSyncSnapshot(cfg, activeLocale);
+            if (hasRealLocalData) {
+              const preBackup = await repoExportFullJsonBackup();
+              await savePreSyncRollbackBackup(preBackup);
+            }
+            const remoteState = parseRemoteSnapshotState(pulled.snapshotJson, localState);
+            const { merged, stats } = mergeSyncSnapshots(localState, remoteState);
+
+            const mergedBundle = JSON.stringify(
+              {
+                backupVersion: '1.0.0',
+                app: 'openRunner',
+                exportedAt: new Date().toISOString(),
+                data: merged,
+              },
+              null,
+              2,
+            );
+            const restored = await repoImportFullJsonBackup(mergedBundle);
+            setSnapshot(restored);
+            const mergedCounts = countSnapshotEntities(restored);
+            if (mergedCounts.total > 0 && !isUntouchedDemoState(restored)) {
+              writeUiPrefs({ onboardingCompleted: true });
+              setNeedsOnboarding(false);
+            }
+
+            const pushPayload = await repoExportFullJsonBackup();
+            let pushed;
+            try {
+              pushed = await pushSyncSnapshot(pushPayload, cfg, activeLocale, {
+                expectedRevision: baseRemoteRev,
+              });
+            } catch (pushErr) {
+              if (pushErr instanceof SyncConflictError) {
+                const retryPulled = await pullSyncSnapshot(cfg, activeLocale);
+                const retryRemote = parseRemoteSnapshotState(retryPulled.snapshotJson, restored);
+                const retryMerged = mergeSyncSnapshots(restored, retryRemote).merged;
+                const retryBundle = JSON.stringify(
+                  {
+                    backupVersion: '1.0.0',
+                    app: 'openRunner',
+                    exportedAt: new Date().toISOString(),
+                    data: retryMerged,
+                  },
+                  null,
+                  2,
+                );
+                const retryRestored = await repoImportFullJsonBackup(retryBundle);
+                setSnapshot(retryRestored);
+                const retryPayload = await repoExportFullJsonBackup();
+                pushed = await pushSyncSnapshot(retryPayload, cfg, activeLocale, {
+                  expectedRevision: pushErr.currentRevision,
+                });
+              } else {
+                throw pushErr;
+              }
+            }
+
+            const totalMerged =
+              stats.addedActivities +
+              stats.mergedActivities +
+              stats.addedPlans +
+              stats.addedPrs +
+              stats.addedShoes +
+              stats.resolvedConflicts;
+            const summary =
+              totalMerged > 0
+                ? isZh
+                  ? `已合并并同步 · #${pushed.revision}`
+                  : `Merged & synced · #${pushed.revision}`
+                : isZh
+                  ? `已同步 · #${pushed.revision}`
+                  : `Synced · #${pushed.revision}`;
+
+            setSyncState({
+              configured: true,
+              autoSyncEnabled: cfg.autoSyncEnabled,
+              status: 'synced',
+              pendingPush: false,
+              lastRevision: pushed.revision,
+              lastSyncAt: pushed.updatedAt,
+              lastSummary: summary,
+            });
+            return { ok: true, message: summary };
+          };
+
+          // Branch A: Remote ahead & no pending local edits (or local is blank/untouched demo)
+          if (remoteRev > knownRev && (!pendingPush || !hasRealLocalData)) {
+            const pulled = await pullSyncSnapshot(cfg, activeLocale);
+            if (hasRealLocalData) {
+              const preBackup = await repoExportFullJsonBackup();
+              await savePreSyncRollbackBackup(preBackup);
+            }
+            const restored = await repoImportFullJsonBackup(pulled.snapshotJson);
+            setSnapshot(restored);
+            const restoredCounts = countSnapshotEntities(restored);
+            if (restoredCounts.total > 0 && !isUntouchedDemoState(restored)) {
+              writeUiPrefs({ onboardingCompleted: true });
+              setNeedsOnboarding(false);
+            }
+            const summary = isZh
+              ? `已自动拉取云端更新 · #${pulled.revision}`
+              : `Pulled cloud update · #${pulled.revision}`;
+            setSyncState({
+              configured: true,
+              autoSyncEnabled: cfg.autoSyncEnabled,
+              status: 'synced',
+              pendingPush: false,
+              lastRevision: pulled.revision,
+              lastSyncAt: pulled.updatedAt ?? new Date().toISOString(),
+              lastSummary: summary,
+            });
+            return { ok: true, message: summary };
+          }
+
+          // Branch B: Both remote and local changed -> lossless union merge & push
+          if (remoteRev > knownRev && pendingPush && hasRealLocalData) {
+            return await mergeAndPush(remoteRev);
+          }
+
+          // Branch C: Remote matches knownRev (or empty cloud) & local has real data
+          if (hasRealLocalData && (pendingPush || remoteRev === 0 || reason === 'manual')) {
+            const payload = await repoExportFullJsonBackup();
+            const localSha = sha256Hex(payload.trim());
+            if (status.sha256 && localSha.toLowerCase() === status.sha256.toLowerCase()) {
+              await saveSyncConfig({
+                lastRevision: remoteRev,
+                lastSyncedSha256: status.sha256,
+                lastSyncAt: status.updatedAt ?? new Date().toISOString(),
+                pendingPush: false,
+              });
+              const summary = isZh ? `已是最新 · #${remoteRev}` : `Up to date · #${remoteRev}`;
+              setSyncState({
+                configured: true,
+                autoSyncEnabled: cfg.autoSyncEnabled,
+                status: 'synced',
+                pendingPush: false,
+                lastRevision: remoteRev,
+                lastSyncAt: status.updatedAt ?? new Date().toISOString(),
+                lastSummary: summary,
+              });
+              return { ok: true, message: summary };
+            }
+
+            try {
+              const pushed = await pushSyncSnapshot(payload, cfg, activeLocale, {
+                expectedRevision: remoteRev,
+              });
+              const summary = pushed.unchanged
+                ? isZh
+                  ? `已是最新 · #${pushed.revision}`
+                  : `Up to date · #${pushed.revision}`
+                : isZh
+                  ? `已自动推送 · #${pushed.revision}`
+                  : `Auto-pushed · #${pushed.revision}`;
+              setSyncState({
+                configured: true,
+                autoSyncEnabled: cfg.autoSyncEnabled,
+                status: 'synced',
+                pendingPush: false,
+                lastRevision: pushed.revision,
+                lastSyncAt: pushed.updatedAt,
+                lastSummary: summary,
+              });
+              return { ok: true, message: summary };
+            } catch (pushErr) {
+              if (pushErr instanceof SyncConflictError) {
+                return await mergeAndPush(pushErr.currentRevision);
+              }
+              throw pushErr;
+            }
+          }
+
+          // Branch D: Already in sync
+          const summary =
+            remoteRev > 0
+              ? isZh
+                ? `已是最新 · #${remoteRev}`
+                : `Up to date · #${remoteRev}`
+              : isZh
+                ? '已连接 · 暂无云端数据'
+                : 'Connected · no cloud data yet';
+          setSyncState({
+            configured: true,
+            autoSyncEnabled: cfg.autoSyncEnabled,
+            status: 'synced',
+            pendingPush: false,
+            lastRevision: remoteRev > 0 ? remoteRev : cfg.lastRevision,
+            lastSyncAt: status.updatedAt ?? cfg.lastSyncAt,
+            lastSummary: summary,
+          });
+          return { ok: true, message: summary };
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          const latestCfg = await getSyncConfig();
+          const silentOffline = reason !== 'manual';
+          setSyncState({
+            configured: true,
+            autoSyncEnabled: latestCfg.autoSyncEnabled,
+            status: silentOffline
+              ? latestCfg.pendingPush
+                ? 'offline_pending'
+                : 'idle'
+              : 'error',
+            pendingPush: Boolean(latestCfg.pendingPush),
+            lastRevision: latestCfg.lastRevision,
+            lastSyncAt: latestCfg.lastSyncAt,
+            lastError: silentOffline ? undefined : msg,
+          });
+          return { ok: false, message: msg };
+        }
+      })();
+
+      syncInFlightRef.current = task;
+      try {
+        return await task;
+      } finally {
+        syncInFlightRef.current = null;
+      }
+    },
+    [parseRemoteSnapshotState],
+  );
+
+  const markLocalDirtyAndScheduleSync = useCallback(() => {
+    void getSyncConfig().then((cfg) => {
+      if (!cfg.serverUrl.trim()) return;
+      void saveSyncConfig({ pendingPush: true });
+      setSyncState((prev) => ({
+        ...prev,
+        configured: true,
+        pendingPush: true,
+        status: prev.status === 'syncing' ? 'syncing' : 'offline_pending',
+      }));
+      if (!cfg.autoSyncEnabled) return;
+      if (debounceSyncTimerRef.current) {
+        clearTimeout(debounceSyncTimerRef.current);
+      }
+      debounceSyncTimerRef.current = setTimeout(() => {
+        debounceSyncTimerRef.current = null;
+        void runBidirectionalSync('mutation');
+      }, 2500);
+    });
+  }, [runBidirectionalSync]);
 
   const refreshState = useCallback(async () => {
     setIsLoading(true);
@@ -299,8 +692,67 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   }, []);
 
   useEffect(() => {
-    void refreshState();
-  }, [refreshState]);
+    void refreshState().then(() => refreshSyncConfigState());
+  }, [refreshState, refreshSyncConfigState]);
+
+  // Initial sync on boot once local DB hydration completes
+  useEffect(() => {
+    if (!isReady) return;
+    void runBidirectionalSync('boot');
+  }, [isReady, runBidirectionalSync]);
+
+  // Foreground / online / gentle 60s background poll triggers
+  useEffect(() => {
+    if (!isReady) return;
+
+    const triggerForeground = (force = false) => {
+      const now = Date.now();
+      if (!force && now - lastForegroundSyncMsRef.current < 15_000) return;
+      lastForegroundSyncMsRef.current = now;
+      void runBidirectionalSync('foreground');
+    };
+
+    const appSub = AppState.addEventListener('change', (nextState) => {
+      if (nextState === 'active') {
+        triggerForeground(false);
+      }
+    });
+
+    let cleanupWeb: (() => void) | undefined;
+    if (Platform.OS === 'web' && typeof window !== 'undefined' && typeof document !== 'undefined') {
+      const onVis = () => {
+        if (document.visibilityState === 'visible') triggerForeground(false);
+      };
+      const onFocus = () => triggerForeground(false);
+      const onOnline = () => triggerForeground(true);
+      document.addEventListener('visibilitychange', onVis);
+      window.addEventListener('focus', onFocus);
+      window.addEventListener('online', onOnline);
+      cleanupWeb = () => {
+        document.removeEventListener('visibilitychange', onVis);
+        window.removeEventListener('focus', onFocus);
+        window.removeEventListener('online', onOnline);
+      };
+    }
+
+    const pollTimer = setInterval(() => {
+      const isVisible =
+        Platform.OS !== 'web' || typeof document === 'undefined' || document.visibilityState === 'visible';
+      if (isVisible) {
+        void runBidirectionalSync('poll');
+      }
+    }, 60_000);
+
+    return () => {
+      appSub.remove();
+      cleanupWeb?.();
+      clearInterval(pollTimer);
+      if (debounceSyncTimerRef.current) {
+        clearTimeout(debounceSyncTimerRef.current);
+        debounceSyncTimerRef.current = null;
+      }
+    };
+  }, [isReady, runBidirectionalSync]);
 
   // Keep AudioCoach synchronized with active locale and voice/haptics/timbre settings
   useEffect(() => {
@@ -364,11 +816,15 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     [skinId, themeMode],
   );
 
-  const saveProfile = useCallback(async (profile: AthleteProfile) => {
-    const saved = await repoSaveProfile(profile);
-    setSnapshot((prev) => ({ ...prev, profile: saved }));
-    return saved;
-  }, []);
+  const saveProfile = useCallback(
+    async (profile: AthleteProfile) => {
+      const saved = await repoSaveProfile(profile);
+      setSnapshot((prev) => ({ ...prev, profile: saved }));
+      markLocalDirtyAndScheduleSync();
+      return saved;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
 
   const updateProfile = useCallback(
     async (patch: Partial<AthleteProfile>) => {
@@ -401,19 +857,24 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       const saved = await repoSavePlan(storedPlan, options);
       const reloaded = await loadAppState();
       setSnapshot(reloaded);
+      markLocalDirtyAndScheduleSync();
       return saved;
     },
-    [],
+    [markLocalDirtyAndScheduleSync],
   );
 
-  const setActivePlan = useCallback(async (planId: string) => {
-    const current = await loadAppState();
-    const target = current.plans.find((p) => p.id === planId);
-    if (!target) return;
-    await repoSavePlan(target, { setActive: true });
-    const reloaded = await loadAppState();
-    setSnapshot(reloaded);
-  }, []);
+  const setActivePlan = useCallback(
+    async (planId: string) => {
+      const current = await loadAppState();
+      const target = current.plans.find((p) => p.id === planId);
+      if (!target) return;
+      await repoSavePlan(target, { setActive: true });
+      const reloaded = await loadAppState();
+      setSnapshot(reloaded);
+      markLocalDirtyAndScheduleSync();
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
 
   const toggleWorkoutVariant = useCallback(
     async (planId: string, workoutId: string, variant?: VariantChoice) => {
@@ -421,10 +882,11 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       if (updated) {
         const reloaded = await loadAppState();
         setSnapshot(reloaded);
+        markLocalDirtyAndScheduleSync();
       }
       return updated;
     },
-    [],
+    [markLocalDirtyAndScheduleSync],
   );
 
   const updateWorkoutStatus = useCallback(
@@ -438,18 +900,23 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       if (updated) {
         const reloaded = await loadAppState();
         setSnapshot(reloaded);
+        markLocalDirtyAndScheduleSync();
       }
       return updated;
     },
-    [],
+    [markLocalDirtyAndScheduleSync],
   );
 
-  const saveActivity = useCallback(async (activity: ActivityRecord) => {
-    const saved = await repoSaveActivity(activity);
-    const reloaded = await loadAppState();
-    setSnapshot(reloaded);
-    return saved;
-  }, []);
+  const saveActivity = useCallback(
+    async (activity: ActivityRecord) => {
+      const saved = await repoSaveActivity(activity);
+      const reloaded = await loadAppState();
+      setSnapshot(reloaded);
+      markLocalDirtyAndScheduleSync();
+      return saved;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
 
   const mergeActivitySensors = useCallback(
     async (activityId: string, payload: SensorMergePayload) => {
@@ -457,63 +924,92 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       if (merged) {
         const reloaded = await loadAppState();
         setSnapshot(reloaded);
+        markLocalDirtyAndScheduleSync();
       }
       return merged;
     },
-    [],
+    [markLocalDirtyAndScheduleSync],
   );
 
-  const upsertPr = useCallback(async (pr: PersonalRecord) => {
-    const saved = await repoUpsertPr(pr);
-    const reloaded = await loadAppState();
-    setSnapshot(reloaded);
-    return saved;
-  }, []);
-
-  const deletePr = useCallback(async (prId: string) => {
-    const deleted = await repoDeletePr(prId);
-    if (deleted) {
+  const upsertPr = useCallback(
+    async (pr: PersonalRecord) => {
+      const saved = await repoUpsertPr(pr);
       const reloaded = await loadAppState();
       setSnapshot(reloaded);
-    }
-    return deleted;
-  }, []);
+      markLocalDirtyAndScheduleSync();
+      return saved;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
 
-  const saveShoe = useCallback(async (shoe: ShoeRecord) => {
-    const saved = await repoSaveShoe(shoe);
-    const reloaded = await loadAppState();
-    setSnapshot(reloaded);
-    return saved;
-  }, []);
+  const deletePr = useCallback(
+    async (prId: string) => {
+      const deleted = await repoDeletePr(prId);
+      if (deleted) {
+        const reloaded = await loadAppState();
+        setSnapshot(reloaded);
+        markLocalDirtyAndScheduleSync();
+      }
+      return deleted;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
 
-  const retireShoe = useCallback(async (shoeId: string, isRetired = true) => {
-    const updated = await repoRetireShoe(shoeId, isRetired);
-    if (updated) {
+  const saveShoe = useCallback(
+    async (shoe: ShoeRecord) => {
+      const saved = await repoSaveShoe(shoe);
       const reloaded = await loadAppState();
       setSnapshot(reloaded);
-    }
-    return updated;
-  }, []);
+      markLocalDirtyAndScheduleSync();
+      return saved;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
 
-  const saveAiProvider = useCallback(async (provider: AiProviderConfig) => {
-    const saved = await repoSaveAiProvider(provider);
-    const reloaded = await loadAppState();
-    setSnapshot(reloaded);
-    return saved;
-  }, []);
+  const retireShoe = useCallback(
+    async (shoeId: string, isRetired = true) => {
+      const updated = await repoRetireShoe(shoeId, isRetired);
+      if (updated) {
+        const reloaded = await loadAppState();
+        setSnapshot(reloaded);
+        markLocalDirtyAndScheduleSync();
+      }
+      return updated;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
 
-  const deleteAiProvider = useCallback(async (providerId: string) => {
-    await repoDeleteAiProvider(providerId);
-    const reloaded = await loadAppState();
-    setSnapshot(reloaded);
-  }, []);
+  const saveAiProvider = useCallback(
+    async (provider: AiProviderConfig) => {
+      const saved = await repoSaveAiProvider(provider);
+      const reloaded = await loadAppState();
+      setSnapshot(reloaded);
+      markLocalDirtyAndScheduleSync();
+      return saved;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
 
-  const saveProposal = useCallback(async (proposal: AiProposal) => {
-    const saved = await repoSaveProposal(proposal);
-    const reloaded = await loadAppState();
-    setSnapshot(reloaded);
-    return saved;
-  }, []);
+  const deleteAiProvider = useCallback(
+    async (providerId: string) => {
+      await repoDeleteAiProvider(providerId);
+      const reloaded = await loadAppState();
+      setSnapshot(reloaded);
+      markLocalDirtyAndScheduleSync();
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
+
+  const saveProposal = useCallback(
+    async (proposal: AiProposal) => {
+      const saved = await repoSaveProposal(proposal);
+      const reloaded = await loadAppState();
+      setSnapshot(reloaded);
+      markLocalDirtyAndScheduleSync();
+      return saved;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
 
   const resolveProposal = useCallback(
     async (proposalId: string, status: 'applied' | 'rejected' | 'reverted') => {
@@ -521,10 +1017,11 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       if (resolved) {
         const reloaded = await loadAppState();
         setSnapshot(reloaded);
+        markLocalDirtyAndScheduleSync();
       }
       return resolved;
     },
-    [],
+    [markLocalDirtyAndScheduleSync],
   );
 
   const completeOnboarding = useCallback(async () => {
@@ -540,12 +1037,32 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const resetToCleanState = useCallback(async (options?: CleanStateOptions) => {
     const clean = await repoResetToCleanState(options);
     setSnapshot(clean);
+    if (debounceSyncTimerRef.current) {
+      clearTimeout(debounceSyncTimerRef.current);
+      debounceSyncTimerRef.current = null;
+    }
+    await saveSyncConfig({ pendingPush: false });
+    setSyncState((prev) => ({
+      ...prev,
+      pendingPush: false,
+      status: prev.configured ? 'idle' : 'idle',
+    }));
     return clean;
   }, []);
 
   const resetToSeedData = useCallback(async () => {
     const seeded = await repoResetToSeedData();
     setSnapshot(seeded);
+    if (debounceSyncTimerRef.current) {
+      clearTimeout(debounceSyncTimerRef.current);
+      debounceSyncTimerRef.current = null;
+    }
+    await saveSyncConfig({ pendingPush: false });
+    setSyncState((prev) => ({
+      ...prev,
+      pendingPush: false,
+      status: prev.configured ? 'idle' : 'idle',
+    }));
     return seeded;
   }, []);
 
@@ -553,12 +1070,52 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     return repoExportFullJsonBackup();
   }, []);
 
-  const importFullJsonBackup = useCallback(async (jsonString: string) => {
-    const restored = await repoImportFullJsonBackup(jsonString);
+  const importFullJsonBackup = useCallback(
+    async (jsonString: string) => {
+      const restored = await repoImportFullJsonBackup(jsonString);
+      setSnapshot(restored);
+      writeUiPrefs({ onboardingCompleted: true });
+      setNeedsOnboarding(false);
+      markLocalDirtyAndScheduleSync();
+      return restored;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
+
+  const triggerSyncNow = useCallback(async () => {
+    return runBidirectionalSync('manual');
+  }, [runBidirectionalSync]);
+
+  const setAutoSyncEnabled = useCallback(
+    async (enabled: boolean) => {
+      await saveSyncConfig({ autoSyncEnabled: enabled });
+      setSyncState((prev) => ({
+        ...prev,
+        autoSyncEnabled: enabled,
+      }));
+      if (enabled) {
+        void runBidirectionalSync('foreground');
+      }
+    },
+    [runBidirectionalSync],
+  );
+
+  const refreshSyncConfig = useCallback(
+    async (opts?: { syncNow?: boolean }) => {
+      await refreshSyncConfigState();
+      if (opts?.syncNow) {
+        void runBidirectionalSync('manual');
+      }
+    },
+    [refreshSyncConfigState, runBidirectionalSync],
+  );
+
+  const restoreLocalRollbackBackup = useCallback(async (): Promise<boolean> => {
+    const raw = await loadPreSyncRollbackBackup();
+    if (!raw) return false;
+    const restored = await repoImportFullJsonBackup(raw);
     setSnapshot(restored);
-    writeUiPrefs({ onboardingCompleted: true });
-    setNeedsOnboarding(false);
-    return restored;
+    return true;
   }, []);
 
   const isUntouchedDemo = useMemo(() => isUntouchedDemoState(snapshot), [snapshot]);
@@ -640,6 +1197,11 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       resetToSeedData,
       exportFullJsonBackup,
       importFullJsonBackup,
+      syncState,
+      triggerSyncNow,
+      setAutoSyncEnabled,
+      refreshSyncConfig,
+      restoreLocalRollbackBackup,
     }),
     [
       isReady,
@@ -687,6 +1249,11 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       resetToSeedData,
       exportFullJsonBackup,
       importFullJsonBackup,
+      syncState,
+      triggerSyncNow,
+      setAutoSyncEnabled,
+      refreshSyncConfig,
+      restoreLocalRollbackBackup,
     ],
   );
 

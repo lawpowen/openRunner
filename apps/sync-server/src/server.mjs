@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 
 const SERVICE_NAME = 'openrunner-hub';
 const SERVICE_VERSION = '0.1.0';
-const HISTORY_LIMIT = 15;
+const DEFAULT_HISTORY_LIMIT = 30;
 const DEFAULT_HOST = '0.0.0.0';
 const DEFAULT_PORT = 8792;
 const DEFAULT_DATA_DIR = '/data';
@@ -20,10 +20,11 @@ const DEFAULT_LLM_TIMEOUT_MS = 300_000;
 
 const CORS_HEADERS = Object.freeze({
   'Access-Control-Allow-Origin': '*',
-  'Access-Control-Allow-Headers': 'Authorization, Content-Type, X-OpenRunner-Device, X-Device-Id',
+  'Access-Control-Allow-Headers':
+    'Authorization, Content-Type, X-OpenRunner-Device, X-Device-Id, X-OpenRunner-Expected-Revision, X-OpenRunner-Allow-Empty, X-OpenRunner-Force',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
   'Access-Control-Expose-Headers':
-    'X-OpenRunner-Revision, X-OpenRunner-Updated-At, X-OpenRunner-Sha256',
+    'X-OpenRunner-Revision, X-OpenRunner-Updated-At, X-OpenRunner-Sha256, X-OpenRunner-Unchanged',
 });
 
 const HOP_BY_HOP_HEADERS = new Set([
@@ -111,6 +112,11 @@ function resolveConfig(overrides = {}) {
     DEFAULT_LLM_TIMEOUT_MS,
     { min: 500 },
   );
+  const historyLimit = parseInteger(
+    overrides.historyLimit ?? process.env.SYNC_HISTORY_LIMIT,
+    DEFAULT_HISTORY_LIMIT,
+    { min: 5 },
+  );
 
   return {
     host,
@@ -123,6 +129,7 @@ function resolveConfig(overrides = {}) {
     llmApiKey,
     maxSnapshotBytes,
     llmTimeoutMs,
+    historyLimit,
   };
 }
 
@@ -372,6 +379,32 @@ function readRequestBody(req, maxBytes) {
       fail(err);
     });
   });
+}
+
+function countPayloadEntities(parsed) {
+  if (!parsed || typeof parsed !== 'object' || !parsed.data || typeof parsed.data !== 'object') {
+    return null;
+  }
+  const data = parsed.data;
+  const hasAnyArray =
+    Array.isArray(data.plans) ||
+    Array.isArray(data.planRecords) ||
+    Array.isArray(data.activities) ||
+    Array.isArray(data.prs) ||
+    Array.isArray(data.personalRecords) ||
+    Array.isArray(data.shoes);
+  if (!hasAnyArray) {
+    return null;
+  }
+  const plans =
+    (Array.isArray(data.plans) ? data.plans.length : 0) +
+    (Array.isArray(data.planRecords) ? data.planRecords.length : 0);
+  const activities = Array.isArray(data.activities) ? data.activities.length : 0;
+  const prs =
+    (Array.isArray(data.prs) ? data.prs.length : 0) +
+    (Array.isArray(data.personalRecords) ? data.personalRecords.length : 0);
+  const shoes = Array.isArray(data.shoes) ? data.shoes.length : 0;
+  return plans + activities + prs + shoes;
 }
 
 function isValidSnapshotObject(parsed) {
@@ -822,7 +855,7 @@ export function createOpenRunnerHubServer(overrides = {}) {
       sendUnauthorized(res, 'openRunner Sync');
       return;
     }
-    const rows = selectHistoryStmt.all(HISTORY_LIMIT);
+    const rows = selectHistoryStmt.all(config.historyLimit);
     const revisions = rows.map(formatSyncMeta);
     sendJson(res, 200, {
       ok: true,
@@ -952,13 +985,74 @@ export function createOpenRunnerHubServer(overrides = {}) {
     const sizeBytes = Buffer.byteLength(rawText, 'utf8');
     const sha256 = crypto.createHash('sha256').update(rawText, 'utf8').digest('hex');
 
+    const forceOverwrite = String(req.headers['x-openrunner-force'] ?? '') === '1';
+    const allowEmpty = String(req.headers['x-openrunner-allow-empty'] ?? '') === '1';
+    const expectedRevHeader = req.headers['x-openrunner-expected-revision'];
+    const parsedExpectedRev =
+      expectedRevHeader !== undefined && expectedRevHeader !== ''
+        ? Number(expectedRevHeader)
+        : null;
+    const hasExpectedRev =
+      !forceOverwrite &&
+      parsedExpectedRev !== null &&
+      Number.isInteger(parsedExpectedRev) &&
+      parsedExpectedRev >= 0;
+
     let revision;
+    let conflictMeta = null;
+    let emptyWipeBlockedMeta = null;
+    let unchangedMeta = null;
+
     db.exec('BEGIN IMMEDIATE');
     try {
-      const info = insertSnapshotStmt.run(updatedAt, deviceId, sha256, sizeBytes, rawText);
-      trimSnapshotsStmt.run(HISTORY_LIMIT);
-      db.exec('COMMIT');
-      revision = Number(info.lastInsertRowid);
+      const latest = selectLatestSnapshotStmt.get();
+      const currentRev = latest ? Number(latest.revision) : 0;
+
+      // 1. Optimistic Concurrency Control (prevents silent lost updates across devices)
+      if (hasExpectedRev && parsedExpectedRev !== currentRev) {
+        db.exec('ROLLBACK');
+        conflictMeta = {
+          currentRevision: currentRev,
+          updatedAt: latest?.created_at ?? null,
+          sha256: latest?.sha256 ?? null,
+        };
+      } else {
+        // 2. Empty-Wipe Protection (refuses blank payload overwriting non-empty cloud snapshot)
+        const incomingCount = countPayloadEntities(parsed);
+        if (!allowEmpty && latest && incomingCount === 0) {
+          let latestCount = null;
+          try {
+            latestCount = countPayloadEntities(JSON.parse(latest.payload_json));
+          } catch {
+            latestCount = null;
+          }
+          if (latestCount !== null && latestCount > 0) {
+            db.exec('ROLLBACK');
+            emptyWipeBlockedMeta = {
+              currentRevision: currentRev,
+              latestCount,
+            };
+          }
+        }
+      }
+
+      if (!conflictMeta && !emptyWipeBlockedMeta) {
+        // 3. Identical Payload Deduplication (skip wasting a history revision)
+        if (latest && latest.sha256 === sha256) {
+          db.exec('ROLLBACK');
+          unchangedMeta = {
+            revision: Number(latest.revision),
+            updatedAt: latest.created_at,
+            sizeBytes: Number(latest.size_bytes),
+            sha256: latest.sha256,
+          };
+        } else {
+          const info = insertSnapshotStmt.run(updatedAt, deviceId, sha256, sizeBytes, rawText);
+          trimSnapshotsStmt.run(config.historyLimit);
+          db.exec('COMMIT');
+          revision = Number(info.lastInsertRowid);
+        }
+      }
     } catch (err) {
       try {
         db.exec('ROLLBACK');
@@ -966,6 +1060,45 @@ export function createOpenRunnerHubServer(overrides = {}) {
         // Ignore rollback failure
       }
       throw err;
+    }
+
+    if (conflictMeta) {
+      sendJson(res, 409, {
+        ok: false,
+        error: 'Conflict',
+        message: 'Remote revision changed',
+        ...conflictMeta,
+      });
+      return;
+    }
+
+    if (emptyWipeBlockedMeta) {
+      sendJson(res, 422, {
+        ok: false,
+        error: 'EmptyWipeBlocked',
+        message: 'Refused to overwrite non-empty cloud snapshot with empty data',
+        currentRevision: emptyWipeBlockedMeta.currentRevision,
+      });
+      return;
+    }
+
+    if (unchangedMeta) {
+      sendJson(
+        res,
+        200,
+        {
+          ok: true,
+          ...unchangedMeta,
+          unchanged: true,
+        },
+        {
+          'X-OpenRunner-Revision': String(unchangedMeta.revision),
+          'X-OpenRunner-Updated-At': unchangedMeta.updatedAt,
+          'X-OpenRunner-Sha256': unchangedMeta.sha256,
+          'X-OpenRunner-Unchanged': '1',
+        },
+      );
+      return;
     }
 
     sendJson(

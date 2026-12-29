@@ -7,13 +7,20 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { useApp } from '../../store/AppContext';
+import { InfoTipButton } from '../common/InfoTipButton';
+import { ToggleSwitch } from '../common/ToggleSwitch';
+import { savePreSyncRollbackBackup } from '../../db/repository';
 import {
   checkSyncServerHealth,
   getSyncConfig,
+  getSyncHistory,
+  isInsecurePublicHttpUrl,
   pullSyncSnapshot,
   pushSyncSnapshot,
   saveSyncConfig,
+  type SyncHistoryEntry,
 } from '../../services/syncClient';
 
 export interface SelfHostedSyncSectionProps {
@@ -21,14 +28,14 @@ export interface SelfHostedSyncSectionProps {
   hairlineColor?: string;
 }
 
-type SyncBusyAction = 'test' | 'push' | 'pull' | null;
+type SyncBusyAction = 'test' | 'sync' | 'push' | 'pull' | 'history' | 'restore_rev' | null;
 
 interface SyncFeedback {
   kind: 'success' | 'error';
   text: string;
 }
 
-function formatShortTimestamp(iso?: string): string {
+function formatShortTimestamp(iso?: string | null): string {
   if (!iso) return '';
   const date = new Date(iso);
   if (Number.isNaN(date.getTime())) return '';
@@ -43,7 +50,16 @@ export function SelfHostedSyncSection({
   embedded = true,
   hairlineColor: hairlineProp,
 }: SelfHostedSyncSectionProps): React.ReactElement {
-  const { exportFullJsonBackup, importFullJsonBackup, theme, locale } = useApp();
+  const {
+    exportFullJsonBackup,
+    importFullJsonBackup,
+    syncState,
+    triggerSyncNow,
+    setAutoSyncEnabled,
+    refreshSyncConfig,
+    theme,
+    locale,
+  } = useApp();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
@@ -55,11 +71,15 @@ export function SelfHostedSyncSection({
   const [serverUrl, setServerUrl] = useState('');
   const [token, setToken] = useState('');
   const [showToken, setShowToken] = useState(false);
-  const [lastRevision, setLastRevision] = useState<number | undefined>(undefined);
-  const [lastSyncAt, setLastSyncAt] = useState<string | undefined>(undefined);
   const [busyAction, setBusyAction] = useState<SyncBusyAction>(null);
-  const [confirmingPull, setConfirmingPull] = useState(false);
   const [feedback, setFeedback] = useState<SyncFeedback | null>(null);
+
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [historyList, setHistoryList] = useState<SyncHistoryEntry[]>([]);
+  const [confirmRestoreRev, setConfirmRestoreRev] = useState<number | null>(null);
+
+  const [advancedOpen, setAdvancedOpen] = useState(false);
+  const [confirmAdvanced, setConfirmAdvanced] = useState<'push' | 'pull' | null>(null);
 
   useEffect(() => {
     let active = true;
@@ -67,8 +87,6 @@ export function SelfHostedSyncSection({
       if (!active) return;
       setServerUrl(cfg.serverUrl);
       setToken(cfg.token);
-      setLastRevision(cfg.lastRevision);
-      setLastSyncAt(cfg.lastSyncAt);
     });
     return () => {
       active = false;
@@ -82,20 +100,18 @@ export function SelfHostedSyncSection({
     });
     setServerUrl(saved.serverUrl);
     setToken(saved.token);
+    await refreshSyncConfig();
     return { serverUrl: saved.serverUrl, token: saved.token };
   };
 
   const handleTestConnection = async (): Promise<void> => {
     setFeedback(null);
-    setConfirmingPull(false);
+    setConfirmAdvanced(null);
     setBusyAction('test');
     try {
       const cfg = await persistInputs();
       const result = await checkSyncServerHealth(cfg, locale);
       if (result.ok) {
-        if (typeof result.revision === 'number' && result.revision > 0) {
-          setLastRevision(result.revision);
-        }
         setFeedback({
           kind: 'success',
           text: isZh ? `连接成功：${result.message}` : `Connected: ${result.message}`,
@@ -116,22 +132,70 @@ export function SelfHostedSyncSection({
     }
   };
 
-  const handlePushBackup = async (): Promise<void> => {
+  const handleSyncNow = async (): Promise<void> => {
     setFeedback(null);
-    setConfirmingPull(false);
-    setBusyAction('push');
+    setConfirmAdvanced(null);
+    setBusyAction('sync');
+    try {
+      await persistInputs();
+      const result = await triggerSyncNow();
+      setFeedback({
+        kind: result.ok ? 'success' : 'error',
+        text: result.message,
+      });
+      if (result.ok && historyOpen) {
+        const rows = await getSyncHistory(undefined, locale).catch(() => historyList);
+        setHistoryList(rows);
+      }
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleToggleHistory = async (): Promise<void> => {
+    if (historyOpen) {
+      setHistoryOpen(false);
+      setConfirmRestoreRev(null);
+      return;
+    }
+    setFeedback(null);
+    setConfirmRestoreRev(null);
+    setBusyAction('history');
     try {
       const cfg = await persistInputs();
-      const backupJson = await exportFullJsonBackup();
-      const pushed = await pushSyncSnapshot(backupJson, cfg, locale);
-      setLastRevision(pushed.revision);
-      setLastSyncAt(pushed.updatedAt);
-      const sizeKb = Math.max(1, Math.round(pushed.sizeBytes / 1024));
+      const rows = await getSyncHistory(cfg, locale);
+      setHistoryList(rows);
+      setHistoryOpen(true);
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRestoreRevision = async (revision: number): Promise<void> => {
+    setFeedback(null);
+    setBusyAction('restore_rev');
+    try {
+      const cfg = await persistInputs();
+      const pulled = await pullSyncSnapshot(cfg, locale, { revision });
+      const preBackup = await exportFullJsonBackup();
+      await savePreSyncRollbackBackup(preBackup);
+      await importFullJsonBackup(pulled.snapshotJson);
+      setConfirmRestoreRev(null);
       setFeedback({
         kind: 'success',
         text: isZh
-          ? `已推送快照 Rev #${pushed.revision}（${sizeKb} KB）`
-          : `Pushed snapshot Rev #${pushed.revision} (${sizeKb} KB).`,
+          ? `已回滚到版本 #${revision}（本地已保留回滚备份）`
+          : `Restored revision #${revision} (local backup saved).`,
       });
     } catch (err) {
       setFeedback({
@@ -143,25 +207,49 @@ export function SelfHostedSyncSection({
     }
   };
 
-  const handleConfirmPullRestore = async (): Promise<void> => {
+  const handleForcePush = async (): Promise<void> => {
+    setFeedback(null);
+    setBusyAction('push');
+    try {
+      const cfg = await persistInputs();
+      const backupJson = await exportFullJsonBackup();
+      const pushed = await pushSyncSnapshot(backupJson, cfg, locale, { force: true });
+      await refreshSyncConfig();
+      setConfirmAdvanced(null);
+      const sizeKb = Math.max(1, Math.round(pushed.sizeBytes / 1024));
+      setFeedback({
+        kind: 'success',
+        text: isZh
+          ? `已强制推送 #${pushed.revision}（${sizeKb} KB）`
+          : `Force pushed #${pushed.revision} (${sizeKb} KB).`,
+      });
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleForcePull = async (): Promise<void> => {
     setFeedback(null);
     setBusyAction('pull');
     try {
       const cfg = await persistInputs();
       const pulled = await pullSyncSnapshot(cfg, locale);
+      const preBackup = await exportFullJsonBackup();
+      await savePreSyncRollbackBackup(preBackup);
       await importFullJsonBackup(pulled.snapshotJson);
-      if (pulled.revision > 0) {
-        setLastRevision(pulled.revision);
-      }
-      setLastSyncAt(new Date().toISOString());
-      setConfirmingPull(false);
+      await refreshSyncConfig();
+      setConfirmAdvanced(null);
       const sizeKb = Math.max(1, Math.round(pulled.sizeBytes / 1024));
-      const revLabel = pulled.revision > 0 ? ` Rev #${pulled.revision}` : '';
       setFeedback({
         kind: 'success',
         text: isZh
-          ? `已拉取并恢复${revLabel}（${sizeKb} KB）`
-          : `Pulled & restored${revLabel} (${sizeKb} KB).`,
+          ? `已拉取覆盖 #${pulled.revision}（${sizeKb} KB）`
+          : `Pulled & restored #${pulled.revision} (${sizeKb} KB).`,
       });
     } catch (err) {
       setFeedback({
@@ -173,27 +261,65 @@ export function SelfHostedSyncSection({
     }
   };
 
-  const isConfigured = serverUrl.trim().length > 0;
+  const isConfigured = serverUrl.trim().length > 0 || syncState.configured;
+  const insecurePublicHttp = isInsecurePublicHttpUrl(serverUrl);
+  const rev = syncState.lastRevision;
+
   const rightSummary = (() => {
     if (!isConfigured) {
       return isZh ? '可选 · 未配置' : 'Optional';
     }
-    if (lastRevision && lastRevision > 0) {
-      return isZh ? `版本 #${lastRevision}` : `Rev #${lastRevision}`;
+    if (syncState.status === 'syncing') {
+      return isZh ? '同步中…' : 'Syncing…';
+    }
+    if (syncState.status === 'offline_pending' || syncState.pendingPush) {
+      return isZh ? '待同步' : 'Pending';
+    }
+    if (syncState.autoSyncEnabled && rev && rev > 0) {
+      return isZh ? `自动同步 · #${rev}` : `Auto · #${rev}`;
+    }
+    if (rev && rev > 0) {
+      return isZh ? `版本 #${rev}` : `Rev #${rev}`;
     }
     return isZh ? '已配置' : 'Configured';
   })();
 
-  const metaSummary = (() => {
-    if (!lastRevision || lastRevision <= 0) return null;
-    const revStr = isZh ? `版本 #${lastRevision}` : `Rev #${lastRevision}`;
-    const timeStr = formatShortTimestamp(lastSyncAt);
-    return timeStr ? `${revStr} · ${timeStr}` : revStr;
+  const statusLine = (() => {
+    if (!isConfigured) return null;
+    if (syncState.status === 'syncing') {
+      return {
+        color: colors.accent,
+        icon: 'sync-outline' as const,
+        text: isZh ? '正在与托管服务同步…' : 'Syncing with hub…',
+      };
+    }
+    if (syncState.status === 'offline_pending' || syncState.pendingPush) {
+      return {
+        color: colors.warning,
+        icon: 'cloud-offline-outline' as const,
+        text: isZh ? '离线待同步（联网后自动推送）' : 'Pending offline (auto-pushes online)',
+      };
+    }
+    if (rev && rev > 0) {
+      const timeStr = formatShortTimestamp(syncState.lastSyncAt);
+      return {
+        color: colors.success,
+        icon: 'checkmark-circle-outline' as const,
+        text: timeStr
+          ? isZh
+            ? `已同步 · #${rev} · ${timeStr}`
+            : `Synced · #${rev} · ${timeStr}`
+          : isZh
+            ? `已同步 · #${rev}`
+            : `Synced · #${rev}`,
+      };
+    }
+    return null;
   })();
 
   const content = (
     <View>
-      {/* Crisp 12px Hairline Trigger Row */}
+      {/* Crisp Hairline Trigger Row */}
       <Pressable
         onPress={() => setExpanded((v) => !v)}
         style={({ pressed }) => [
@@ -216,10 +342,12 @@ export function SelfHostedSyncSection({
             {
               color: expanded
                 ? colors.accent
-                : isConfigured
-                  ? colors.textSecondary
-                  : colors.textMuted,
-              fontFamily: lastRevision ? typography.mono.fontFamily : undefined,
+                : syncState.status === 'offline_pending'
+                  ? colors.warning
+                  : isConfigured
+                    ? colors.textSecondary
+                    : colors.textMuted,
+              fontFamily: rev ? typography.mono.fontFamily : undefined,
             },
           ]}
         >
@@ -238,18 +366,60 @@ export function SelfHostedSyncSection({
             },
           ]}
         >
-          {metaSummary ? (
-            <Text
-              style={[
-                styles.metaLine,
-                {
-                  color: colors.textMuted,
-                  fontFamily: typography.mono.fontFamily,
-                },
-              ]}
-            >
-              {metaSummary}
-            </Text>
+          {/* Auto Bidirectional Sync Toggle + Security InfoTip */}
+          <Pressable
+            onPress={() => {
+              void setAutoSyncEnabled(!syncState.autoSyncEnabled);
+            }}
+            accessibilityRole="switch"
+            accessibilityState={{ checked: syncState.autoSyncEnabled }}
+            style={styles.autoSyncRow}
+          >
+            <View style={styles.labelCluster}>
+              <Text style={[styles.autoSyncLabel, { color: colors.textPrimary }]}>
+                {isZh ? '自动双向同步' : 'Auto Bidirectional Sync'}
+              </Text>
+              <InfoTipButton
+                title={isZh ? '数据安全保护' : 'Data Safety Protections'}
+                accessibilityLabel={isZh ? '同步安全说明' : 'Sync safety details'}
+                items={
+                  isZh
+                    ? [
+                        '乐观锁防覆盖：多设备同时修改时自动触发无损合并，不丢跑步记录与 PR',
+                        'SHA-256 完整性校验：上传与下载均校验哈希，损坏数据直接中止恢复',
+                        '防误清空保护：空白或重置设备默认禁止覆盖云端已有数据',
+                        '历史快照回滚：云端保留最近 30 份版本，恢复前本地也会先保留回滚备份',
+                        '凭证隔离：AI 网关 API Key 与敏感请求头不会上传到云端',
+                      ]
+                    : [
+                        'Optimistic locking: concurrent multi-device edits trigger lossless merge',
+                        'SHA-256 integrity checks on every upload and download',
+                        'Empty-wipe guard blocks blank devices from overwriting cloud data',
+                        'Cloud keeps the latest 30 revisions; local rollback copy saved before restore',
+                        'Credential isolation: AI API keys & sensitive headers are never synced',
+                      ]
+                }
+              />
+            </View>
+            <ToggleSwitch interactive={false} value={syncState.autoSyncEnabled} />
+          </Pressable>
+
+          {/* Live Sync Status Line */}
+          {statusLine ? (
+            <View style={styles.statusRow}>
+              <Ionicons name={statusLine.icon} size={13} color={statusLine.color} />
+              <Text
+                style={[
+                  styles.metaLine,
+                  {
+                    color: statusLine.color,
+                    fontFamily: typography.mono.fontFamily,
+                  },
+                ]}
+              >
+                {statusLine.text}
+              </Text>
+            </View>
           ) : null}
 
           {/* Server URL Input */}
@@ -267,7 +437,7 @@ export function SelfHostedSyncSection({
                   });
                 }
               }}
-              placeholder="http://my-hub.tail.ts.net:8792"
+              placeholder="https://my-hub.tail.ts.net:10012"
               placeholderTextColor={colors.textMuted}
               autoCapitalize="none"
               autoCorrect={false}
@@ -282,6 +452,13 @@ export function SelfHostedSyncSection({
                 },
               ]}
             />
+            {insecurePublicHttp ? (
+              <Text style={[styles.warnText, { color: colors.warning }]}>
+                {isZh
+                  ? '! 公网地址建议使用 HTTPS 或 Tailscale 私网加密传输'
+                  : '! Prefer HTTPS or Tailscale for non-local hosts'}
+              </Text>
+            ) : null}
           </View>
 
           {/* Bearer Token Input */}
@@ -290,10 +467,7 @@ export function SelfHostedSyncSection({
               <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
                 {isZh ? '访问令牌' : 'Bearer Token'}
               </Text>
-              <Pressable
-                onPress={() => setShowToken((v) => !v)}
-                hitSlop={8}
-              >
+              <Pressable onPress={() => setShowToken((v) => !v)} hitSlop={8}>
                 <Text style={[styles.microLink, { color: colors.accent }]}>
                   {showToken ? (isZh ? '隐藏' : 'Hide') : isZh ? '显示' : 'Show'}
                 </Text>
@@ -319,7 +493,7 @@ export function SelfHostedSyncSection({
             />
           </View>
 
-          {/* Compact 3-Action Bar: Test | Push Backup ↑ | Pull & Restore ↓ */}
+          {/* Primary 3-Button Row: Test | Sync Now | History (30) */}
           <View style={styles.actionRow}>
             <Pressable
               onPress={() => {
@@ -347,7 +521,7 @@ export function SelfHostedSyncSection({
 
             <Pressable
               onPress={() => {
-                void handlePushBackup();
+                void handleSyncNow();
               }}
               disabled={busyAction !== null}
               style={({ pressed }) => [
@@ -360,100 +534,233 @@ export function SelfHostedSyncSection({
                 },
               ]}
             >
-              {busyAction === 'push' ? (
+              {busyAction === 'sync' ? (
                 <ActivityIndicator size="small" color={colors.accentText} />
               ) : (
                 <Text style={[styles.actionBtnText, { color: colors.accentText }]}>
-                  {isZh ? '推送备份 ↑' : 'Push Backup ↑'}
+                  {isZh ? '立即同步' : 'Sync Now'}
                 </Text>
               )}
             </Pressable>
 
             <Pressable
               onPress={() => {
-                setFeedback(null);
-                setConfirmingPull((v) => !v);
+                void handleToggleHistory();
               }}
               disabled={busyAction !== null}
               style={({ pressed }) => [
                 styles.actionBtn,
-                styles.syncBtn,
+                styles.historyBtn,
                 {
-                  backgroundColor: confirmingPull ? colors.accentSoft : colors.surface,
+                  backgroundColor: historyOpen ? colors.accentSoft : colors.surface,
                   borderRadius: blockRadius,
                   opacity: pressed || busyAction !== null ? 0.65 : 1,
                 },
               ]}
             >
-              {busyAction === 'pull' ? (
+              {busyAction === 'history' ? (
                 <ActivityIndicator size="small" color={colors.accent} />
               ) : (
                 <Text
                   style={[
                     styles.actionBtnText,
-                    { color: confirmingPull ? colors.accent : colors.textPrimary },
+                    { color: historyOpen ? (isZine ? colors.textPrimary : colors.accent) : colors.textPrimary },
                   ]}
                 >
-                  {isZh ? '拉取恢复 ↓' : 'Pull & Restore ↓'}
+                  {isZh ? '历史 (30)' : 'History'}
                 </Text>
               )}
             </Pressable>
           </View>
 
-          {/* Inline 2-Tap Restore Guard */}
-          {confirmingPull ? (
+          {/* Collapsible Cloud History Rollback List */}
+          {historyOpen ? (
             <View
               style={[
-                styles.confirmBar,
-                {
-                  backgroundColor: colors.surface,
-                  borderRadius: blockRadius,
-                },
+                styles.historyPanel,
+                { backgroundColor: colors.surface, borderRadius: blockRadius },
               ]}
             >
-              <Text style={[styles.confirmText, { color: colors.textSecondary }]}>
-                {isZh
-                  ? '将使用云端最新快照覆盖当前本地数据库，确认继续？'
-                  : 'Overwrite local database with the latest server snapshot?'}
-              </Text>
-              <View style={styles.confirmActions}>
+              {historyList.length === 0 ? (
+                <Text style={[styles.historyEmpty, { color: colors.textMuted }]}>
+                  {isZh ? '云端暂无历史版本' : 'No cloud revisions yet'}
+                </Text>
+              ) : (
+                historyList.slice(0, 8).map((entry, idx) => {
+                  const kb = Math.max(1, Math.round(entry.sizeBytes / 1024));
+                  const isConfirming = confirmRestoreRev === entry.revision;
+                  return (
+                    <View
+                      key={entry.revision}
+                      style={[
+                        styles.historyRow,
+                        idx > 0
+                          ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: lineColor }
+                          : null,
+                      ]}
+                    >
+                      <View style={{ flex: 1, gap: 1 }}>
+                        <Text
+                          style={[
+                            styles.historyTitle,
+                            { color: colors.textPrimary, fontFamily: typography.mono.fontFamily },
+                          ]}
+                        >
+                          #{entry.revision} · {formatShortTimestamp(entry.updatedAt) || '—'}
+                        </Text>
+                        <Text numberOfLines={1} style={[styles.historyMeta, { color: colors.textMuted }]}>
+                          {(entry.deviceId || (isZh ? '未知设备' : 'Device'))} · {kb} KB
+                        </Text>
+                      </View>
+                      <Pressable
+                        disabled={busyAction !== null}
+                        onPress={() => {
+                          if (isConfirming) {
+                            void handleRestoreRevision(entry.revision);
+                          } else {
+                            setConfirmRestoreRev(entry.revision);
+                          }
+                        }}
+                        style={[
+                          styles.historyRestoreBtn,
+                          {
+                            backgroundColor: isConfirming ? colors.warning : colors.surfaceMuted,
+                            borderRadius: Math.max(4, blockRadius - 3),
+                          },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.historyRestoreText,
+                            { color: isConfirming ? colors.textInverse : colors.textPrimary },
+                          ]}
+                        >
+                          {isConfirming
+                            ? isZh
+                              ? '确认'
+                              : 'Confirm'
+                            : isZh
+                              ? '恢复'
+                              : 'Restore'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  );
+                })
+              )}
+            </View>
+          ) : null}
+
+          {/* Quiet Advanced Manual Override Toggle */}
+          <Pressable
+            onPress={() => {
+              setAdvancedOpen((v) => !v);
+              setConfirmAdvanced(null);
+            }}
+            style={styles.advancedToggle}
+          >
+            <Text style={[styles.advancedToggleText, { color: colors.textMuted }]}>
+              {isZh ? '手动覆盖操作' : 'Manual overrides'} {advancedOpen ? '▴' : '▾'}
+            </Text>
+          </Pressable>
+
+          {advancedOpen ? (
+            <View style={{ gap: 8 }}>
+              <View style={styles.actionRow}>
                 <Pressable
-                  onPress={() => setConfirmingPull(false)}
-                  disabled={busyAction === 'pull'}
-                  style={[
-                    styles.confirmBtn,
+                  onPress={() => setConfirmAdvanced(confirmAdvanced === 'push' ? null : 'push')}
+                  disabled={busyAction !== null}
+                  style={({ pressed }) => [
+                    styles.actionBtn,
+                    styles.syncBtn,
                     {
-                      backgroundColor: colors.surfaceMuted,
+                      backgroundColor: colors.surface,
                       borderRadius: blockRadius,
+                      opacity: pressed || busyAction !== null ? 0.65 : 1,
                     },
                   ]}
                 >
-                  <Text style={[styles.confirmBtnText, { color: colors.textPrimary }]}>
-                    {isZh ? '取消' : 'Cancel'}
+                  <Text style={[styles.actionBtnText, { color: colors.textPrimary }]}>
+                    {isZh ? '强制推送 ↑' : 'Force Push ↑'}
                   </Text>
                 </Pressable>
+
                 <Pressable
-                  onPress={() => {
-                    void handleConfirmPullRestore();
-                  }}
-                  disabled={busyAction === 'pull'}
-                  style={[
-                    styles.confirmBtn,
+                  onPress={() => setConfirmAdvanced(confirmAdvanced === 'pull' ? null : 'pull')}
+                  disabled={busyAction !== null}
+                  style={({ pressed }) => [
+                    styles.actionBtn,
+                    styles.syncBtn,
                     {
-                      backgroundColor: colors.warning,
+                      backgroundColor: colors.surface,
                       borderRadius: blockRadius,
+                      opacity: pressed || busyAction !== null ? 0.65 : 1,
                     },
                   ]}
                 >
-                  {busyAction === 'pull' ? (
-                    <ActivityIndicator size="small" color={colors.textInverse} />
-                  ) : (
-                    <Text style={[styles.confirmBtnText, { color: colors.textInverse }]}>
-                      {isZh ? '确认恢复 ↓' : 'Confirm Restore ↓'}
-                    </Text>
-                  )}
+                  <Text style={[styles.actionBtnText, { color: colors.textPrimary }]}>
+                    {isZh ? '拉取覆盖 ↓' : 'Pull Overwrite ↓'}
+                  </Text>
                 </Pressable>
               </View>
+
+              {confirmAdvanced ? (
+                <View
+                  style={[
+                    styles.confirmBar,
+                    { backgroundColor: colors.surface, borderRadius: blockRadius },
+                  ]}
+                >
+                  <Text style={[styles.confirmText, { color: colors.textSecondary }]}>
+                    {confirmAdvanced === 'push'
+                      ? isZh
+                        ? '跳过冲突合并，直接用本机数据覆盖云端？'
+                        : 'Skip merge and overwrite the cloud snapshot with this device?'
+                      : isZh
+                        ? '用云端最新快照覆盖本机（会先保留本地回滚备份）？'
+                        : 'Overwrite local database with latest cloud snapshot (local backup saved)?'}
+                  </Text>
+                  <View style={styles.confirmActions}>
+                    <Pressable
+                      onPress={() => setConfirmAdvanced(null)}
+                      disabled={busyAction !== null}
+                      style={[
+                        styles.confirmBtn,
+                        { backgroundColor: colors.surfaceMuted, borderRadius: blockRadius },
+                      ]}
+                    >
+                      <Text style={[styles.confirmBtnText, { color: colors.textPrimary }]}>
+                        {isZh ? '取消' : 'Cancel'}
+                      </Text>
+                    </Pressable>
+                    <Pressable
+                      onPress={() => {
+                        if (confirmAdvanced === 'push') void handleForcePush();
+                        else void handleForcePull();
+                      }}
+                      disabled={busyAction !== null}
+                      style={[
+                        styles.confirmBtn,
+                        { backgroundColor: colors.warning, borderRadius: blockRadius },
+                      ]}
+                    >
+                      {busyAction === 'push' || busyAction === 'pull' ? (
+                        <ActivityIndicator size="small" color={colors.textInverse} />
+                      ) : (
+                        <Text style={[styles.confirmBtnText, { color: colors.textInverse }]}>
+                          {confirmAdvanced === 'push'
+                            ? isZh
+                              ? '确认推送'
+                              : 'Confirm Push'
+                            : isZh
+                              ? '确认覆盖'
+                              : 'Confirm Pull'}
+                        </Text>
+                      )}
+                    </Pressable>
+                  </View>
+                </View>
+              ) : null}
             </View>
           ) : null}
 
@@ -516,15 +823,38 @@ const styles = StyleSheet.create({
   drawer: {
     borderTopWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 16,
-    paddingVertical: 10,
-    gap: 9,
+    paddingVertical: 12,
+    gap: 10,
+  },
+  autoSyncRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  labelCluster: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flex: 1,
+  },
+  autoSyncLabel: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+  },
+  statusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
   },
   metaLine: {
-    fontSize: 10,
+    fontSize: 11,
     lineHeight: 14,
+    fontVariant: ['tabular-nums'],
   },
   fieldBlock: {
-    gap: 3,
+    gap: 4,
   },
   fieldLabelRow: {
     flexDirection: 'row',
@@ -532,45 +862,100 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
   },
   fieldLabel: {
-    fontSize: 10,
-    lineHeight: 13,
+    fontSize: 10.5,
+    lineHeight: 14,
     fontWeight: '600',
   },
+  warnText: {
+    fontSize: 10.5,
+    lineHeight: 14,
+    fontWeight: '500',
+    marginTop: 2,
+  },
   microLink: {
-    fontSize: 10,
-    lineHeight: 13,
+    fontSize: 10.5,
+    lineHeight: 14,
     fontWeight: '700',
   },
   compactInput: {
-    paddingHorizontal: 9,
-    paddingVertical: 7,
+    paddingHorizontal: 10,
+    paddingVertical: 8,
     fontSize: 11.5,
     lineHeight: 15,
   },
   actionRow: {
     flexDirection: 'row',
-    gap: 6,
+    gap: 8,
     marginTop: 2,
   },
   actionBtn: {
-    paddingVertical: 8,
+    height: 36,
     paddingHorizontal: 8,
     alignItems: 'center',
     justifyContent: 'center',
   },
   testBtn: {
-    flex: 0.72,
+    flex: 0.75,
   },
   syncBtn: {
-    flex: 1.14,
+    flex: 1.2,
+  },
+  historyBtn: {
+    flex: 1.0,
   },
   actionBtnText: {
-    fontSize: 11,
-    lineHeight: 14,
+    fontSize: 11.5,
+    lineHeight: 15,
     fontWeight: '700',
   },
+  historyPanel: {
+    paddingHorizontal: 12,
+    paddingVertical: 4,
+  },
+  historyEmpty: {
+    fontSize: 11,
+    lineHeight: 15,
+    paddingVertical: 10,
+    textAlign: 'center',
+  },
+  historyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 8,
+  },
+  historyTitle: {
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+  },
+  historyMeta: {
+    fontSize: 10,
+    lineHeight: 13,
+  },
+  historyRestoreBtn: {
+    paddingHorizontal: 10,
+    height: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  historyRestoreText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
+  },
+  advancedToggle: {
+    alignSelf: 'flex-start',
+    paddingVertical: 2,
+  },
+  advancedToggleText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '500',
+  },
   confirmBar: {
-    padding: 9,
+    padding: 10,
     gap: 8,
   },
   confirmText: {
@@ -584,7 +969,7 @@ const styles = StyleSheet.create({
   },
   confirmBtn: {
     flex: 1,
-    paddingVertical: 7,
+    height: 34,
     alignItems: 'center',
     justifyContent: 'center',
   },

@@ -1,4 +1,5 @@
 import { Platform } from 'react-native';
+import { File as ExpoFile, Paths } from 'expo-file-system';
 import type * as SQLite from 'expo-sqlite';
 import {
   computeActivityAverageGap,
@@ -6,6 +7,7 @@ import {
   computeTrimp,
   estimateThresholdPaceFromVdot,
   extractPlanShoeSpecs,
+  sanitizeAiProvidersForSync,
   type ActivityRecord,
   type ActivitySource,
   type AiProposal,
@@ -60,6 +62,48 @@ export interface FullJsonBackup {
 }
 
 const WEB_STORAGE_KEY = 'openrunner_local_state_v1';
+const WEB_ROLLBACK_KEY = 'openrunner_pre_sync_rollback_v1';
+const NATIVE_ROLLBACK_FILENAME = 'openrunner-pre-sync-rollback.json';
+
+export async function savePreSyncRollbackBackup(jsonString: string): Promise<void> {
+  if (!jsonString.trim()) return;
+  if (isWeb) {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      try {
+        globalThis.localStorage.setItem(WEB_ROLLBACK_KEY, jsonString);
+      } catch {
+        // Ignore quota errors on rollback copy
+      }
+    }
+    return;
+  }
+  try {
+    const file = new ExpoFile(Paths.document, NATIVE_ROLLBACK_FILENAME);
+    file.write(jsonString);
+  } catch {
+    // Best effort only
+  }
+}
+
+export async function loadPreSyncRollbackBackup(): Promise<string | null> {
+  if (isWeb) {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      try {
+        return globalThis.localStorage.getItem(WEB_ROLLBACK_KEY);
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+  try {
+    const file = new ExpoFile(Paths.document, NATIVE_ROLLBACK_FILENAME);
+    if (!file.exists) return null;
+    return await file.text();
+  } catch {
+    return null;
+  }
+}
 
 const isWeb = Platform.OS === 'web';
 
@@ -1438,11 +1482,15 @@ export async function resetToSeedData(): Promise<AppStateSnapshot> {
 
 export async function exportFullJsonBackup(): Promise<string> {
   const state = await loadAppState();
+  const sanitizedState: AppStateSnapshot = {
+    ...state,
+    aiProviders: sanitizeAiProvidersForSync(state.aiProviders),
+  };
   const backup: FullJsonBackup = {
     backupVersion: '1.0.0',
     app: 'openRunner',
     exportedAt: new Date().toISOString(),
-    data: state,
+    data: sanitizedState,
   };
   return JSON.stringify(backup, null, 2);
 }
@@ -1470,7 +1518,9 @@ export async function importFullJsonBackup(jsonString: string): Promise<AppState
     prs: normalizePrAllTimeFlags(Array.isArray(data.prs) ? data.prs : []),
     shoes: Array.isArray(data.shoes) ? data.shoes : [],
     dailyFitness: Array.isArray(data.dailyFitness) ? data.dailyFitness : [],
-    aiProviders: Array.isArray(data.aiProviders) ? data.aiProviders : [],
+    aiProviders: sanitizeAiProvidersForSync(
+      Array.isArray(data.aiProviders) ? data.aiProviders : [],
+    ),
     proposals: Array.isArray(data.proposals) ? data.proposals : [],
   });
 

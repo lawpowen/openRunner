@@ -272,6 +272,7 @@ test('Sync PUT/GET snapshot round-trip, validation, revision increment, and 15-r
     downloadsDir: dirs.downloadsDir,
     syncToken: 'sync-key',
     maxSnapshotBytes: 4096,
+    historyLimit: 15,
   });
 
   const authHeaders = {
@@ -697,6 +698,117 @@ test('Open-access mode (no tokens), upstream /v1 suffix dedup, historical revisi
   } finally {
     await hub.close();
     await upstream.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync data safety: OCC 409 conflict, Force bypass, 422 EmptyWipeBlocked, and identical payload dedup', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'safety-token',
+  });
+
+  const baseHeaders = {
+    Authorization: 'Bearer safety-token',
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const { url } = await hub.listen();
+
+    const nonEmptyPayload = JSON.stringify({
+      backupVersion: '1.0.0',
+      data: {
+        plans: [],
+        activities: [{ id: 'act-1', distanceMeters: 5000 }],
+        prs: [],
+        shoes: [],
+      },
+    });
+    const emptyPayload = JSON.stringify({
+      backupVersion: '1.0.0',
+      data: { plans: [], activities: [], prs: [], shoes: [] },
+    });
+    const updatedPayload = JSON.stringify({
+      backupVersion: '1.0.0',
+      data: {
+        plans: [],
+        activities: [{ id: 'act-1', distanceMeters: 5000 }, { id: 'act-2', distanceMeters: 10000 }],
+        prs: [],
+        shoes: [],
+      },
+    });
+
+    // 1. Initial push with expected revision 0 succeeds -> rev 1
+    const r1 = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...baseHeaders, 'X-OpenRunner-Expected-Revision': '0' },
+      body: nonEmptyPayload,
+    });
+    assert.equal(r1.status, 200);
+    const j1 = await r1.json();
+    assert.equal(j1.revision, 1);
+
+    // 2. Identical payload dedup -> rev stays 1, unchanged: true
+    const rDup = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...baseHeaders, 'X-OpenRunner-Expected-Revision': '1' },
+      body: nonEmptyPayload,
+    });
+    assert.equal(rDup.status, 200);
+    assert.equal(rDup.headers.get('x-openrunner-unchanged'), '1');
+    const jDup = await rDup.json();
+    assert.equal(jDup.revision, 1);
+    assert.equal(jDup.unchanged, true);
+
+    // 3. Stale expected revision -> 409 Conflict
+    const rConflict = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...baseHeaders, 'X-OpenRunner-Expected-Revision': '0' },
+      body: updatedPayload,
+    });
+    assert.equal(rConflict.status, 409);
+    const jConflict = await rConflict.json();
+    assert.equal(jConflict.error, 'Conflict');
+    assert.equal(jConflict.currentRevision, 1);
+
+    // 4. Empty wipe against non-empty cloud snapshot -> 422 EmptyWipeBlocked
+    const rWipe = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...baseHeaders, 'X-OpenRunner-Expected-Revision': '1' },
+      body: emptyPayload,
+    });
+    assert.equal(rWipe.status, 422);
+    const jWipe = await rWipe.json();
+    assert.equal(jWipe.error, 'EmptyWipeBlocked');
+    assert.equal(jWipe.currentRevision, 1);
+
+    // 5. Force overwrite bypasses 409 -> rev 2
+    const rForce = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...baseHeaders, 'X-OpenRunner-Expected-Revision': '0', 'X-OpenRunner-Force': '1' },
+      body: updatedPayload,
+    });
+    assert.equal(rForce.status, 200);
+    const jForce = await rForce.json();
+    assert.equal(jForce.revision, 2);
+
+    // 6. Explicit Allow-Empty header permits intentional reset -> rev 3
+    const rAllowEmpty = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...baseHeaders, 'X-OpenRunner-Expected-Revision': '2', 'X-OpenRunner-Allow-Empty': '1' },
+      body: emptyPayload,
+    });
+    assert.equal(rAllowEmpty.status, 200);
+    const jAllowEmpty = await rAllowEmpty.json();
+    assert.equal(jAllowEmpty.revision, 3);
+  } finally {
+    await hub.close();
     cleanupTempDir(dirs.root);
   }
 });

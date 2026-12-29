@@ -1,12 +1,16 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
-import type { Locale } from '@openrunner/core';
+import { sha256Hex, type Locale } from '@openrunner/core';
 
 export interface SyncConfig {
   serverUrl: string;
   token: string;
+  autoSyncEnabled: boolean;
+  deviceId: string;
   lastSyncAt?: string;
   lastRevision?: number;
+  lastSyncedSha256?: string;
+  pendingPush?: boolean;
 }
 
 export interface SyncServerHealth {
@@ -25,12 +29,29 @@ export interface SyncServerHealth {
   statusCode?: number;
 }
 
+export interface SyncStatusResponse {
+  revision: number;
+  updatedAt: string | null;
+  sizeBytes: number;
+  sha256: string | null;
+  deviceId: string | null;
+}
+
+export interface SyncHistoryEntry {
+  revision: number;
+  updatedAt: string | null;
+  sizeBytes: number;
+  sha256: string | null;
+  deviceId: string | null;
+}
+
 export interface SyncPushResult {
   ok: true;
   revision: number;
   updatedAt: string;
   sizeBytes: number;
   sha256: string;
+  unchanged?: boolean;
 }
 
 export interface SyncPullResult {
@@ -42,10 +63,51 @@ export interface SyncPullResult {
   sizeBytes: number;
 }
 
+export interface PushSyncOptions {
+  expectedRevision?: number;
+  force?: boolean;
+  allowEmpty?: boolean;
+}
+
+export interface PullSyncOptions {
+  revision?: number;
+}
+
+export class SyncConflictError extends Error {
+  public readonly currentRevision: number;
+  public readonly remoteUpdatedAt?: string | null;
+  public readonly remoteSha256?: string | null;
+
+  constructor(
+    message: string,
+    params: { currentRevision: number; remoteUpdatedAt?: string | null; remoteSha256?: string | null },
+  ) {
+    super(message);
+    this.name = 'SyncConflictError';
+    this.currentRevision = params.currentRevision;
+    this.remoteUpdatedAt = params.remoteUpdatedAt;
+    this.remoteSha256 = params.remoteSha256;
+  }
+}
+
+export class SyncEmptyWipeError extends Error {
+  public readonly currentRevision: number;
+
+  constructor(message: string, currentRevision: number) {
+    super(message);
+    this.name = 'SyncEmptyWipeError';
+    this.currentRevision = currentRevision;
+  }
+}
+
 interface StoredSyncMeta {
   serverUrl: string;
+  autoSyncEnabled?: boolean;
+  deviceId?: string;
   lastSyncAt?: string;
   lastRevision?: number;
+  lastSyncedSha256?: string;
+  pendingPush?: boolean;
 }
 
 const SECURE_META_KEY = 'openrunner.sync.meta_v1';
@@ -58,7 +120,13 @@ const DEFAULT_TRANSFER_TIMEOUT_MS = 45_000;
 
 let memoryConfigCache: SyncConfig | null = null;
 
-function isPrivateOrLocalHost(host: string): boolean {
+function generateDeviceId(): string {
+  const rand = Math.random().toString(36).slice(2, 8);
+  const stamp = Date.now().toString(36).slice(-4);
+  return `${Platform.OS}-${rand}${stamp}`;
+}
+
+export function isPrivateOrLocalHost(host: string): boolean {
   const lower = host.toLowerCase();
   if (
     lower === 'localhost' ||
@@ -76,6 +144,18 @@ function isPrivateOrLocalHost(host: string): boolean {
   if (/^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(lower)) return true;
   if (/^100\.(6[4-9]|[7-9]\d|1[0-1]\d|12[0-7])\.\d+\.\d+$/.test(lower)) return true;
   return false;
+}
+
+export function isInsecurePublicHttpUrl(rawUrl: string): boolean {
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return false;
+  try {
+    const normalized = normalizeSyncServerUrl(trimmed);
+    const parsed = new URL(normalized);
+    return parsed.protocol === 'http:' && !isPrivateOrLocalHost(parsed.hostname);
+  } catch {
+    return false;
+  }
 }
 
 export function normalizeSyncServerUrl(rawUrl: string): string {
@@ -100,7 +180,6 @@ export function normalizeSyncServerUrl(rawUrl: string): string {
     throw new Error('Sync server URL must use http:// or https://');
   }
 
-  // Strip trailing slashes and accidental /health or /api/sync/* suffixes
   let cleanPath = parsed.pathname.replace(/\/+$/, '');
   cleanPath = cleanPath
     .replace(/\/api\/sync(?:\/(?:snapshot|status|history))?$/i, '')
@@ -161,6 +240,26 @@ async function writeStorageValue(
   }
 }
 
+async function persistConfig(next: SyncConfig): Promise<SyncConfig> {
+  memoryConfigCache = next;
+  const metaPayload: StoredSyncMeta = {
+    serverUrl: next.serverUrl,
+    autoSyncEnabled: next.autoSyncEnabled,
+    deviceId: next.deviceId,
+    ...(next.lastSyncAt ? { lastSyncAt: next.lastSyncAt } : {}),
+    ...(next.lastRevision !== undefined ? { lastRevision: next.lastRevision } : {}),
+    ...(next.lastSyncedSha256 ? { lastSyncedSha256: next.lastSyncedSha256 } : {}),
+    ...(next.pendingPush !== undefined ? { pendingPush: next.pendingPush } : {}),
+  };
+
+  await Promise.all([
+    writeStorageValue(SECURE_META_KEY, WEB_META_KEY, JSON.stringify(metaPayload)),
+    writeStorageValue(SECURE_TOKEN_KEY, WEB_TOKEN_KEY, next.token),
+  ]);
+
+  return { ...next };
+}
+
 export async function getSyncConfig(): Promise<SyncConfig> {
   if (memoryConfigCache) {
     return { ...memoryConfigCache };
@@ -172,29 +271,48 @@ export async function getSyncConfig(): Promise<SyncConfig> {
   ]);
 
   let meta: StoredSyncMeta = { serverUrl: '' };
+  let generatedDevice = false;
   if (rawMeta) {
     try {
       const parsed = JSON.parse(rawMeta) as Partial<StoredSyncMeta>;
       meta = {
         serverUrl: typeof parsed.serverUrl === 'string' ? parsed.serverUrl : '',
+        autoSyncEnabled: typeof parsed.autoSyncEnabled === 'boolean' ? parsed.autoSyncEnabled : true,
+        deviceId: typeof parsed.deviceId === 'string' && parsed.deviceId.trim() ? parsed.deviceId : undefined,
         lastSyncAt: typeof parsed.lastSyncAt === 'string' ? parsed.lastSyncAt : undefined,
         lastRevision:
           typeof parsed.lastRevision === 'number' && Number.isFinite(parsed.lastRevision)
             ? parsed.lastRevision
             : undefined,
+        lastSyncedSha256:
+          typeof parsed.lastSyncedSha256 === 'string' ? parsed.lastSyncedSha256 : undefined,
+        pendingPush: typeof parsed.pendingPush === 'boolean' ? parsed.pendingPush : false,
       };
     } catch {
       meta = { serverUrl: '' };
     }
   }
 
+  if (!meta.deviceId) {
+    meta.deviceId = generateDeviceId();
+    generatedDevice = true;
+  }
+
   const config: SyncConfig = {
     serverUrl: meta.serverUrl,
     token: rawToken?.trim() ?? '',
+    autoSyncEnabled: meta.autoSyncEnabled ?? true,
+    deviceId: meta.deviceId,
     lastSyncAt: meta.lastSyncAt,
     lastRevision: meta.lastRevision,
+    lastSyncedSha256: meta.lastSyncedSha256,
+    pendingPush: meta.pendingPush ?? false,
   };
   memoryConfigCache = config;
+
+  if (generatedDevice && rawMeta) {
+    void persistConfig(config);
+  }
   return { ...config };
 }
 
@@ -211,30 +329,26 @@ export async function saveSyncConfig(patch: Partial<SyncConfig>): Promise<SyncCo
   const next: SyncConfig = {
     serverUrl: nextUrl,
     token: nextToken,
+    autoSyncEnabled:
+      patch.autoSyncEnabled !== undefined ? patch.autoSyncEnabled : existing.autoSyncEnabled,
+    deviceId: patch.deviceId?.trim() || existing.deviceId || generateDeviceId(),
     lastSyncAt: patch.lastSyncAt !== undefined ? patch.lastSyncAt : existing.lastSyncAt,
     lastRevision:
       patch.lastRevision !== undefined ? patch.lastRevision : existing.lastRevision,
+    lastSyncedSha256:
+      patch.lastSyncedSha256 !== undefined
+        ? patch.lastSyncedSha256
+        : existing.lastSyncedSha256,
+    pendingPush:
+      patch.pendingPush !== undefined ? patch.pendingPush : existing.pendingPush,
   };
 
-  memoryConfigCache = next;
-
-  const metaPayload: StoredSyncMeta = {
-    serverUrl: next.serverUrl,
-    ...(next.lastSyncAt ? { lastSyncAt: next.lastSyncAt } : {}),
-    ...(next.lastRevision !== undefined ? { lastRevision: next.lastRevision } : {}),
-  };
-
-  await Promise.all([
-    writeStorageValue(SECURE_META_KEY, WEB_META_KEY, JSON.stringify(metaPayload)),
-    writeStorageValue(SECURE_TOKEN_KEY, WEB_TOKEN_KEY, next.token),
-  ]);
-
-  return { ...next };
+  return persistConfig(next);
 }
 
 async function resolveEffectiveConfig(
   overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
-): Promise<{ baseUrl: string; token: string }> {
+): Promise<{ baseUrl: string; token: string; deviceId: string }> {
   const stored = await getSyncConfig();
   const rawUrl = overrideConfig?.serverUrl ?? stored.serverUrl;
   const token = (overrideConfig?.token ?? stored.token).trim();
@@ -243,7 +357,7 @@ async function resolveEffectiveConfig(
     throw new Error('Configure a Self-Hosted Sync Server URL first.');
   }
   const baseUrl = normalizeSyncServerUrl(rawUrl);
-  return { baseUrl, token };
+  return { baseUrl, token, deviceId: stored.deviceId };
 }
 
 function buildAuthHeaders(token: string, extra?: Record<string, string>): Record<string, string> {
@@ -286,6 +400,70 @@ async function readErrorSummary(res: Response): Promise<string> {
   } catch {
     return `HTTP ${res.status}`;
   }
+}
+
+export async function getSyncStatus(
+  overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  locale: Locale = 'en',
+): Promise<SyncStatusResponse> {
+  const isZh = locale === 'zh-CN';
+  const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
+  const res = await fetchWithTimeout(
+    `${baseUrl}/api/sync/status`,
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(token, { Accept: 'application/json' }),
+    },
+    DEFAULT_HEALTH_TIMEOUT_MS,
+  );
+  if (res.status === 401) {
+    throw new Error(
+      isZh
+        ? '鉴权失败 (401)：请检查访问令牌。'
+        : 'Unauthorized (401): check your Bearer Token.',
+    );
+  }
+  if (!res.ok) {
+    const detail = await readErrorSummary(res);
+    throw new Error(isZh ? `状态检查失败 (${res.status})：${detail}` : detail);
+  }
+  const json = (await res.json()) as Partial<SyncStatusResponse>;
+  return {
+    revision: typeof json.revision === 'number' ? json.revision : 0,
+    updatedAt: typeof json.updatedAt === 'string' ? json.updatedAt : null,
+    sizeBytes: typeof json.sizeBytes === 'number' ? json.sizeBytes : 0,
+    sha256: typeof json.sha256 === 'string' ? json.sha256 : null,
+    deviceId: typeof json.deviceId === 'string' ? json.deviceId : null,
+  };
+}
+
+export async function getSyncHistory(
+  overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  locale: Locale = 'en',
+): Promise<SyncHistoryEntry[]> {
+  const isZh = locale === 'zh-CN';
+  const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
+  const res = await fetchWithTimeout(
+    `${baseUrl}/api/sync/history`,
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(token, { Accept: 'application/json' }),
+    },
+    DEFAULT_HEALTH_TIMEOUT_MS,
+  );
+  if (res.status === 401) {
+    throw new Error(
+      isZh
+        ? '鉴权失败 (401)：请检查访问令牌。'
+        : 'Unauthorized (401): check your Bearer Token.',
+    );
+  }
+  if (!res.ok) {
+    const detail = await readErrorSummary(res);
+    throw new Error(isZh ? `拉取历史失败 (${res.status})：${detail}` : detail);
+  }
+  const json = (await res.json()) as { revisions?: SyncHistoryEntry[] };
+  return Array.isArray(json.revisions) ? json.revisions : [];
 }
 
 export async function checkSyncServerHealth(
@@ -354,7 +532,6 @@ export async function checkSyncServerHealth(
       };
     }
 
-    // Verify sync token against /api/sync/status when server enforces auth or client provided a token
     let authChecked = false;
     let authOk = true;
     let statusRevision = payload.revision;
@@ -384,7 +561,7 @@ export async function checkSyncServerHealth(
           authOk: false,
           statusCode: 401,
           message: isZh
-            ? '服务器已连通，但访问令牌 (Bearer Token) 校验未通过 (401)。'
+            ? '服务器已连通，但访问令牌校验未通过 (401)。'
             : 'Server reachable, but Bearer Token was rejected (401 Unauthorized).',
         };
       }
@@ -436,23 +613,39 @@ export async function pushSyncSnapshot(
   jsonBackup: string,
   overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
   locale: Locale = 'en',
+  options: PushSyncOptions = {},
 ): Promise<SyncPushResult> {
   const isZh = locale === 'zh-CN';
-  const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
+  const { baseUrl, token, deviceId } = await resolveEffectiveConfig(overrideConfig);
   const trimmed = jsonBackup.trim();
   if (!trimmed) {
-    throw new Error(isZh ? '备份数据为空。' : 'Backup JSON payload is empty.');
+    throw new Error(isZh ? '备份数据为空。' : 'Backup payload is empty.');
+  }
+
+  const localSha = sha256Hex(trimmed);
+  const extraHeaders: Record<string, string> = {
+    'Content-Type': 'application/json; charset=utf-8',
+    Accept: 'application/json',
+    'X-OpenRunner-Device': deviceId,
+  };
+  if (options.force) {
+    extraHeaders['X-OpenRunner-Force'] = '1';
+  } else if (
+    typeof options.expectedRevision === 'number' &&
+    Number.isInteger(options.expectedRevision) &&
+    options.expectedRevision >= 0
+  ) {
+    extraHeaders['X-OpenRunner-Expected-Revision'] = String(options.expectedRevision);
+  }
+  if (options.allowEmpty) {
+    extraHeaders['X-OpenRunner-Allow-Empty'] = '1';
   }
 
   const res = await fetchWithTimeout(
     `${baseUrl}/api/sync/snapshot`,
     {
       method: 'PUT',
-      headers: buildAuthHeaders(token, {
-        'Content-Type': 'application/json; charset=utf-8',
-        Accept: 'application/json',
-        'X-OpenRunner-Device': `openrunner-${Platform.OS}`,
-      }),
+      headers: buildAuthHeaders(token, extraHeaders),
       body: trimmed,
     },
     DEFAULT_TRANSFER_TIMEOUT_MS,
@@ -461,8 +654,32 @@ export async function pushSyncSnapshot(
   if (res.status === 401) {
     throw new Error(
       isZh
-        ? '鉴权失败 (401)：请检查访问令牌 (Bearer Token)。'
+        ? '鉴权失败 (401)：请检查访问令牌。'
         : 'Unauthorized (401): check your Sync Bearer Token.',
+    );
+  }
+  if (res.status === 409) {
+    const body = (await res.json().catch(() => ({}))) as {
+      currentRevision?: number;
+      updatedAt?: string | null;
+      sha256?: string | null;
+    };
+    throw new SyncConflictError(
+      isZh ? '云端已有更新版本，正在合并。' : 'Remote revision changed (409 Conflict).',
+      {
+        currentRevision: typeof body.currentRevision === 'number' ? body.currentRevision : 0,
+        remoteUpdatedAt: body.updatedAt ?? null,
+        remoteSha256: body.sha256 ?? null,
+      },
+    );
+  }
+  if (res.status === 422) {
+    const body = (await res.json().catch(() => ({}))) as { currentRevision?: number };
+    throw new SyncEmptyWipeError(
+      isZh
+        ? '已拦截：拒绝用空白数据覆盖云端现有记录。'
+        : 'Blocked: refused to overwrite non-empty cloud snapshot with empty data.',
+      typeof body.currentRevision === 'number' ? body.currentRevision : 0,
     );
   }
   if (res.status === 413) {
@@ -480,16 +697,27 @@ export async function pushSyncSnapshot(
   }
 
   const json = (await res.json()) as Partial<SyncPushResult>;
+  if (json.sha256 && json.sha256.toLowerCase() !== localSha.toLowerCase()) {
+    throw new Error(
+      isZh
+        ? '传输校验失败：云端 SHA-256 与本地不一致。'
+        : 'Integrity check failed: server SHA-256 mismatch.',
+    );
+  }
+
   const revision = typeof json.revision === 'number' ? json.revision : 1;
   const updatedAt = typeof json.updatedAt === 'string' ? json.updatedAt : new Date().toISOString();
   const sizeBytes = typeof json.sizeBytes === 'number' ? json.sizeBytes : trimmed.length;
-  const sha256 = typeof json.sha256 === 'string' ? json.sha256 : '';
+  const sha256 = typeof json.sha256 === 'string' ? json.sha256 : localSha;
+  const unchanged = Boolean(json.unchanged);
 
   await saveSyncConfig({
     serverUrl: baseUrl,
     token,
     lastSyncAt: updatedAt,
     lastRevision: revision,
+    lastSyncedSha256: sha256,
+    pendingPush: false,
   });
 
   return {
@@ -498,18 +726,25 @@ export async function pushSyncSnapshot(
     updatedAt,
     sizeBytes,
     sha256,
+    unchanged,
   };
 }
 
 export async function pullSyncSnapshot(
   overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
   locale: Locale = 'en',
+  options: PullSyncOptions = {},
 ): Promise<SyncPullResult> {
   const isZh = locale === 'zh-CN';
   const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
 
+  const query =
+    typeof options.revision === 'number' && Number.isInteger(options.revision) && options.revision > 0
+      ? `?revision=${options.revision}`
+      : '';
+
   const res = await fetchWithTimeout(
-    `${baseUrl}/api/sync/snapshot`,
+    `${baseUrl}/api/sync/snapshot${query}`,
     {
       method: 'GET',
       headers: buildAuthHeaders(token, {
@@ -522,14 +757,14 @@ export async function pullSyncSnapshot(
   if (res.status === 401) {
     throw new Error(
       isZh
-        ? '鉴权失败 (401)：请检查访问令牌 (Bearer Token)。'
+        ? '鉴权失败 (401)：请检查访问令牌。'
         : 'Unauthorized (401): check your Sync Bearer Token.',
     );
   }
   if (res.status === 404) {
     throw new Error(
       isZh
-        ? '云端尚无同步备份，请先从任意设备推送一次备份。'
+        ? '云端尚无同步备份，请先从任意设备推送一次。'
         : 'No sync snapshot stored on server yet. Push a backup first.',
     );
   }
@@ -545,25 +780,53 @@ export async function pullSyncSnapshot(
     throw new Error(isZh ? '服务端返回的备份内容为空。' : 'Server returned an empty snapshot payload.');
   }
 
-  // Verify JSON parses cleanly before touching local SQLite
+  const shaHeader = res.headers.get('X-OpenRunner-Sha256');
+  const computedSha = sha256Hex(snapshotJson.trim());
+  if (shaHeader && computedSha.toLowerCase() !== shaHeader.toLowerCase()) {
+    throw new Error(
+      isZh
+        ? '完整性校验失败：下载的数据哈希不一致，已中止恢复。'
+        : 'Integrity check failed: SHA-256 mismatch on downloaded snapshot.',
+    );
+  }
+
+  // Verify JSON parses cleanly & has expected openRunner structure before touching local SQLite
+  let parsed: Record<string, unknown>;
   try {
-    JSON.parse(snapshotJson);
+    parsed = JSON.parse(snapshotJson) as Record<string, unknown>;
   } catch {
-    throw new Error(isZh ? '服务端返回的 JSON 快照格式损坏。' : 'Server returned malformed JSON snapshot data.');
+    throw new Error(
+      isZh ? '服务端返回的备份格式损坏。' : 'Server returned malformed snapshot data.',
+    );
+  }
+  const inner = (parsed?.data && typeof parsed.data === 'object' ? parsed.data : parsed) as Record<
+    string,
+    unknown
+  >;
+  if (!inner || !inner.profile || !Array.isArray(inner.plans) || !Array.isArray(inner.activities)) {
+    throw new Error(
+      isZh
+        ? '服务端返回的备份缺少核心字段，已中止恢复。'
+        : 'Server snapshot is missing required fields.',
+    );
   }
 
   const revHeader = res.headers.get('X-OpenRunner-Revision');
   const parsedRev = revHeader ? Number.parseInt(revHeader, 10) : NaN;
   const revision = Number.isFinite(parsedRev) && parsedRev > 0 ? parsedRev : 0;
   const updatedAt = res.headers.get('X-OpenRunner-Updated-At') ?? undefined;
-  const sha256 = res.headers.get('X-OpenRunner-Sha256') ?? undefined;
+  const sha256 = shaHeader ?? computedSha;
 
-  await saveSyncConfig({
-    serverUrl: baseUrl,
-    token,
-    lastSyncAt: new Date().toISOString(),
-    ...(revision > 0 ? { lastRevision: revision } : {}),
-  });
+  if (!options.revision) {
+    await saveSyncConfig({
+      serverUrl: baseUrl,
+      token,
+      lastSyncAt: new Date().toISOString(),
+      ...(revision > 0 ? { lastRevision: revision } : {}),
+      lastSyncedSha256: sha256,
+      pendingPush: false,
+    });
+  }
 
   return {
     ok: true,
