@@ -404,6 +404,9 @@ export function RunScreen({
   // Virtual monotonic timeline refs (keeps 5x simulator mathematically faithful for pace/alerts/PRs)
   const virtualClockMsRef = useRef<number>(0);
   const lastRawSampleMsRef = useRef<number | null>(null);
+  const runStartWallMsRef = useRef<number>(0);
+  const liveGpsClockOffsetMsRef = useRef<number | null>(null);
+  const lastLiveSampleTsRef = useRef<number | null>(null);
   const pausedAtWallMsRef = useRef<number | null>(null);
   const simMultiplierRef = useRef<1 | 5>(1);
   const simPresetRef = useRef<SimPacePreset>('on_pace');
@@ -875,6 +878,7 @@ export function RunScreen({
     // 1. Instantiate @openrunner/core engines
     const smoother = new GpsPaceSmoother({
       autoPauseEnabled: coachingSettings.autoPause,
+      maxAccuracyM: runMode === 'gps_live' ? 20 : 25,
     });
     const engine = new WorkoutRunnerEngine({
       mode: isTreadmillMode ? 'treadmill' : 'gps',
@@ -896,6 +900,9 @@ export function RunScreen({
     alertPolicyRef.current = policy;
 
     const startWallMs = Date.now();
+    runStartWallMsRef.current = startWallMs;
+    liveGpsClockOffsetMsRef.current = null;
+    lastLiveSampleTsRef.current = null;
     runStartedAtIsoRef.current = new Date(startWallMs).toISOString();
     lastCheckpointAtMsRef.current = startWallMs;
     setPendingCheckpoint(null);
@@ -1000,7 +1007,22 @@ export function RunScreen({
           sampleTsMs = virtualClockMsRef.current;
         }
       } else {
-        virtualClockMsRef.current = Math.max(virtualClockMsRef.current, sample.timestampMs);
+        // Discard stale cached OS fixes delivered from before the run started
+        if (sample.timestampMs < runStartWallMsRef.current - 2500) {
+          return;
+        }
+        if (liveGpsClockOffsetMsRef.current === null) {
+          liveGpsClockOffsetMsRef.current = Math.max(
+            0,
+            runStartWallMsRef.current - sample.timestampMs,
+          );
+        }
+        const adjustedLiveTs = sample.timestampMs + liveGpsClockOffsetMsRef.current;
+        if (lastLiveSampleTsRef.current !== null && adjustedLiveTs <= lastLiveSampleTsRef.current) {
+          return;
+        }
+        lastLiveSampleTsRef.current = adjustedLiveTs;
+        virtualClockMsRef.current = Math.max(virtualClockMsRef.current, adjustedLiveTs);
         sampleTsMs = virtualClockMsRef.current;
       }
 
@@ -1011,17 +1033,23 @@ export function RunScreen({
         lon: sample.lon,
         elevationM: sample.elevationM,
         accuracyM: sample.accuracyM,
+        speedMps: sample.speedMps,
         stepIndex: preStepIdx,
       });
 
+      // Cold-start display & voice gate on real outdoor GPS (4s & 12m warm-up like Garmin/Apple Watch)
+      const livePaceReady =
+        sample.simulated || (update.movingSec >= 4 && update.cumDistanceM >= 12);
+      const displaySmoothedPace = livePaceReady ? update.smoothedPaceSecPerKm : undefined;
+
       let liveGapSecPerKm: number | undefined;
       if (
-        update.smoothedPaceSecPerKm !== undefined &&
-        update.smoothedPaceSecPerKm > 0 &&
+        displaySmoothedPace !== undefined &&
+        displaySmoothedPace > 0 &&
         !update.isPaused
       ) {
         liveGapSecPerKm = Math.round(
-          calculateGapSecPerKm(update.smoothedPaceSecPerKm, update.gradePercent / 100),
+          calculateGapSecPerKm(displaySmoothedPace, update.gradePercent / 100),
         );
       }
 
@@ -1035,7 +1063,7 @@ export function RunScreen({
       const events = currentEngine.tick({
         timestampMs: sampleTsMs,
         deltaDistanceM: update.accepted ? update.deltaDistanceM : 0,
-        currentPaceSecPerKm: update.smoothedPaceSecPerKm,
+        currentPaceSecPerKm: displaySmoothedPace,
         currentGapSecPerKm: liveGapSecPerKm,
         isAutoPaused: update.isPaused,
       });
@@ -1044,7 +1072,7 @@ export function RunScreen({
 
       setLiveTelemetry({
         snapshot: snap,
-        smoothedPaceSecPerKm: update.smoothedPaceSecPerKm,
+        smoothedPaceSecPerKm: displaySmoothedPace,
         currentGapSecPerKm: liveGapSecPerKm,
         gradePercent: update.gradePercent,
         elevationGainM: update.elevationGainM,
@@ -1054,7 +1082,7 @@ export function RunScreen({
       });
 
       processRunnerEvents(events, snap);
-      syncLockScreenNotification(snap, liveGapSecPerKm ?? update.smoothedPaceSecPerKm);
+      syncLockScreenNotification(snap, liveGapSecPerKm ?? displaySmoothedPace);
       persistCheckpointIfDue(snap, update.elevationGainM, update.elevationLossM);
 
       // Anti-spam Pace Alert Policy evaluation
@@ -1065,7 +1093,7 @@ export function RunScreen({
           stepLabel: snap.currentStep?.label,
           stepElapsedSec: snap.stepMovingSec,
           targetPaceRangeSecPerKm: snap.currentStep?.resolvedPaceRangeSecPerKm,
-          currentPaceSecPerKm: update.smoothedPaceSecPerKm,
+          currentPaceSecPerKm: displaySmoothedPace,
           currentGapSecPerKm: liveGapSecPerKm,
           isPaused: update.isPaused,
         });
@@ -1101,7 +1129,7 @@ export function RunScreen({
       await gpsTrackerRef.current.start({
         mode: trackerMode,
         timeIntervalMs: 1000,
-        distanceIntervalM: 2,
+        distanceIntervalM: 1,
         simulatedPaceSecPerKm: initialPace,
         simulatedSpeedMultiplier: 1,
         onSample: handleGpsSample,
@@ -1178,6 +1206,7 @@ export function RunScreen({
         pausedAtWallMsRef.current = null;
       }
       lastRawSampleMsRef.current = nowWall;
+      smootherRef.current?.notifyManualResume();
       engine.resume(virtualClockMsRef.current);
       if (!isTreadmillMode) {
         gpsTrackerRef.current.resume();
@@ -1327,7 +1356,14 @@ export function RunScreen({
       unitSystem === 'imperial'
         ? (snap.totalDistanceMeters / METERS_PER_MILE).toFixed(2)
         : (snap.totalDistanceMeters / 1000).toFixed(2);
-    const currentLapPaceVal = snap.currentStepPaceSecPerKm ?? snap.overallPaceSecPerKm;
+    const currentLapPaceVal =
+      runMode === 'gps_live' && (snap.stepDistanceMeters < 12 || snap.stepMovingSec < 4)
+        ? undefined
+        : snap.currentStepPaceSecPerKm ?? snap.overallPaceSecPerKm;
+    const overallPaceVal =
+      runMode === 'gps_live' && (snap.totalDistanceMeters < 12 || snap.totalMovingSec < 4)
+        ? undefined
+        : snap.overallPaceSecPerKm;
     const hasElapsedGap = Math.abs(snap.totalElapsedSec - snap.totalMovingSec) >= 2;
     const elevDisplay = isTreadmillMode
       ? unitSystem === 'imperial'
@@ -1392,8 +1428,8 @@ export function RunScreen({
         ? '本段配速'
         : 'LAP';
     const col3Value = showSecondaryStrip
-      ? snap.overallPaceSecPerKm
-        ? formatPace(snap.overallPaceSecPerKm, unitSystem, false)
+      ? overallPaceVal
+        ? formatPace(overallPaceVal, unitSystem, false)
         : '--:--'
       : currentLapPaceVal
         ? formatPace(currentLapPaceVal, unitSystem, false)

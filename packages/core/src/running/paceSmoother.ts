@@ -81,6 +81,8 @@ export interface GpsSample {
   lon: number;
   elevationM?: number;
   accuracyM?: number;
+  /** Optional GNSS hardware Doppler speed in m/s (Android/iOS LocationObject.coords.speed) */
+  speedMps?: number | null;
   hrBpm?: number;
   cadenceSpm?: number;
   stepIndex?: number;
@@ -89,14 +91,18 @@ export interface GpsSample {
 export interface PaceSmootherConfig {
   /** Reject GPS samples with horizontal accuracy worse than this (meters). Default: 25 */
   maxAccuracyM?: number;
-  /** Reject instantaneous speed spikes above this threshold (m/s). Default: 11 (~1:30/km) */
+  /** Reject/clamp instantaneous speed spikes above this threshold (m/s). Default: 7.2 (~2:19/km) */
   maxSpeedMps?: number;
-  /** Rolling velocity window duration in seconds. Default: 12 */
+  /** Rolling velocity window duration in seconds. Default: 10 */
   rollingWindowSec?: number;
-  /** 1D Kalman process noise (m^2/s^2 per second). Default: 0.2 */
+  /** 1D Kalman process noise (m^2/s^2 per second). Default: 0.12 */
   kalmanProcessNoise?: number;
-  /** 1D Kalman measurement noise (m^2/s^2). Default: 0.6 */
+  /** 1D Kalman measurement noise (m^2/s^2). Default: 1.0 */
   kalmanMeasurementNoise?: number;
+  /** Maximum physical running acceleration/deceleration rate (m/s^2). Default: 1.2 */
+  maxAccelMps2?: number;
+  /** Minimum timestamp spacing between accepted fixes to reject OS micro-bursts (seconds). Default: 0.35 */
+  minDeltaSec?: number;
   /** Enable automatic pausing when stopped. Default: true */
   autoPauseEnabled?: boolean;
   /** Speed threshold below which standstill timer accumulates (m/s). Default: 0.7 */
@@ -156,9 +162,11 @@ interface ElevationPoint {
 }
 
 /**
- * Pure-TS live GPS signal filter:
- * - Rejects inaccurate fixes (accuracyM > 25m) and physically impossible spikes (> 11 m/s)
- * - Runs a 1D Kalman velocity filter combined with a 12-second exponentially weighted rolling window
+ * Pure-TS live GPS signal filter (sports-watch sensor fusion pipeline):
+ * - Rejects inaccurate fixes (accuracyM > maxAccuracyM), OS micro-bursts (< 0.35s), and spikes (> 7.2 m/s)
+ * - Fuses GNSS hardware Doppler velocity (speedMps) with Haversine position speed and clamps multipath jumps
+ * - Applies a 5-sample Hampel/median pre-filter + acceleration slew-rate cap (1.2 m/s^2) + 1D Kalman filter
+ *   + 10-second exponentially weighted rolling window
  * - Tracks configurable Auto-Pause (speed < 0.7 m/s sustained for 3s) separating elapsedSec vs movingSec
  * - Tracks smoothed elevation grade (%) and hysteresis-deadband elevation gain/loss (2m)
  */
@@ -168,6 +176,8 @@ export class GpsPaceSmoother {
   private readonly rollingWindowSec: number;
   private readonly kalmanQ: number;
   private readonly kalmanR: number;
+  private readonly maxAccelMps2: number;
+  private readonly minDeltaSec: number;
   private autoPauseEnabled: boolean;
   private readonly autoPauseSpeedMps: number;
   private readonly autoPauseSustainedSec: number;
@@ -183,16 +193,23 @@ export class GpsPaceSmoother {
   private movingSec = 0;
   private cumDistanceM = 0;
 
-  // Auto-pause state
+  // Auto-pause & manual-pause bridge state
   private isPaused = false;
   private lowSpeedAccumSec = 0;
+  private reanchorOnNextFix = false;
+
+  // GNSS Doppler trust tracker (prevents chips that always output speed=0 from stalling pace)
+  private hasSeenPositiveDoppler = false;
+
+  // 5-sample running median pre-filter for spike immunity
+  private recentMeasuredSpeeds: number[] = [];
 
   // 1D Kalman velocity filter state
   private kalmanInitialized = false;
   private kalmanSpeed = 0;
   private kalmanVariance = 1;
 
-  // 12-second active rolling window
+  // 15-second active rolling window
   private rollingWindow: RollingSpeedEntry[] = [];
   private smoothedSpeedMps = 0;
 
@@ -208,10 +225,12 @@ export class GpsPaceSmoother {
 
   constructor(config: PaceSmootherConfig = {}) {
     this.maxAccuracyM = config.maxAccuracyM ?? 25;
-    this.maxSpeedMps = config.maxSpeedMps ?? 11;
-    this.rollingWindowSec = config.rollingWindowSec ?? 12;
-    this.kalmanQ = config.kalmanProcessNoise ?? 0.2;
-    this.kalmanR = config.kalmanMeasurementNoise ?? 0.6;
+    this.maxSpeedMps = config.maxSpeedMps ?? 7.2;
+    this.rollingWindowSec = config.rollingWindowSec ?? 10;
+    this.kalmanQ = config.kalmanProcessNoise ?? 0.12;
+    this.kalmanR = config.kalmanMeasurementNoise ?? 1.0;
+    this.maxAccelMps2 = config.maxAccelMps2 ?? 1.2;
+    this.minDeltaSec = config.minDeltaSec ?? 0.35;
     this.autoPauseEnabled = config.autoPauseEnabled ?? true;
     this.autoPauseSpeedMps = config.autoPauseSpeedThresholdMps ?? 0.7;
     this.autoPauseSustainedSec = config.autoPauseSustainedSec ?? 3;
@@ -231,6 +250,22 @@ export class GpsPaceSmoother {
     return this.autoPauseEnabled;
   }
 
+  /**
+   * Call when the runner manually resumes after a manual pause so the first post-resume fix
+   * re-anchors position cleanly instead of bridging any movement or GPS drift while paused.
+   */
+  public notifyManualResume(): void {
+    this.rollingWindow = [];
+    this.recentMeasuredSpeeds = [];
+    this.kalmanInitialized = false;
+    this.smoothedSpeedMps = 0;
+    this.lowSpeedAccumSec = 0;
+    this.isPaused = false;
+    if (this.lastAccepted !== null) {
+      this.reanchorOnNextFix = true;
+    }
+  }
+
   public addSample(sample: GpsSample): GpsSmootherUpdate {
     if (sample.accuracyM !== undefined && sample.accuracyM > this.maxAccuracyM) {
       this.rejectedCount++;
@@ -241,6 +276,14 @@ export class GpsPaceSmoother {
     if (this.lastAccepted === null || this.startTimestampMs === null) {
       this.startTimestampMs = sample.timestampMs;
       this.lastAccepted = sample;
+      if (
+        typeof sample.speedMps === 'number' &&
+        Number.isFinite(sample.speedMps) &&
+        sample.speedMps > 0.25 &&
+        sample.speedMps <= this.maxSpeedMps
+      ) {
+        this.hasSeenPositiveDoppler = true;
+      }
 
       if (sample.elevationM !== undefined && Number.isFinite(sample.elevationM)) {
         this.elevationAnchorM = sample.elevationM;
@@ -269,9 +312,32 @@ export class GpsPaceSmoother {
     }
 
     const dtSec = (sample.timestampMs - this.lastAccepted.timestampMs) / 1000;
-    if (dtSec <= 0) {
+    if (dtSec <= 0 || dtSec < this.minDeltaSec) {
       this.rejectedCount++;
       return this.buildRejectedUpdate('non_monotonic_time', 0);
+    }
+
+    // Re-anchor cleanly on first fix after a manual pause so paused drift/walking isn't added
+    if (this.reanchorOnNextFix) {
+      this.reanchorOnNextFix = false;
+      this.elapsedSec = (sample.timestampMs - this.startTimestampMs) / 1000;
+      this.lastAccepted = sample;
+      const tp = this.recordTrackPoint(sample, this.cumDistanceM, undefined);
+      return {
+        accepted: true,
+        isPaused: false,
+        elapsedSec: Math.round(this.elapsedSec * 100) / 100,
+        movingSec: Math.round(this.movingSec * 100) / 100,
+        cumDistanceM: Math.round(this.cumDistanceM * 100) / 100,
+        deltaDistanceM: 0,
+        instantSpeedMps: 0,
+        smoothedSpeedMps: 0,
+        smoothedPaceSecPerKm: undefined,
+        gradePercent: Math.round(this.gradePercent * 10) / 10,
+        elevationGainM: Math.round(this.elevationGainM * 10) / 10,
+        elevationLossM: Math.round(this.elevationLossM * 10) / 10,
+        trackPoint: tp,
+      };
     }
 
     const rawDistM = haversineMeters(
@@ -280,20 +346,61 @@ export class GpsPaceSmoother {
       sample.lat,
       sample.lon,
     );
-    const instantSpeedMps = rawDistM / dtSec;
+    const posSpeedMps = rawDistM / dtSec;
 
-    if (instantSpeedMps > this.maxSpeedMps) {
-      this.rejectedCount++;
-      return this.buildRejectedUpdate('speed_spike', instantSpeedMps);
+    // Sensor fusion: blend hardware GNSS Doppler speed with Haversine position speed when available
+    const rawDoppler =
+      typeof sample.speedMps === 'number' &&
+      Number.isFinite(sample.speedMps) &&
+      sample.speedMps >= 0 &&
+      sample.speedMps <= this.maxSpeedMps
+        ? sample.speedMps
+        : undefined;
+
+    if (rawDoppler !== undefined && rawDoppler > 0.25) {
+      this.hasSeenPositiveDoppler = true;
+    }
+
+    const hasTrustedDoppler =
+      rawDoppler !== undefined &&
+      (rawDoppler > 0.05 ||
+        this.hasSeenPositiveDoppler ||
+        posSpeedMps < 1.2 ||
+        posSpeedMps > this.maxSpeedMps);
+
+    let measuredSpeedMps: number;
+    let effectiveDistM = rawDistM;
+
+    if (hasTrustedDoppler) {
+      const dopplerSpeed = rawDoppler!;
+      if (posSpeedMps > this.maxSpeedMps || posSpeedMps > dopplerSpeed + 1.8) {
+        // Multipath coordinate bounce while Doppler velocity is steady:
+        // trust Doppler for pace AND cap distance delta to physically plausible travel.
+        measuredSpeedMps = dopplerSpeed;
+        const plausibleSpeed = Math.max(
+          dopplerSpeed,
+          this.kalmanInitialized ? this.kalmanSpeed : dopplerSpeed,
+          0.4,
+        );
+        effectiveDistM = Math.min(rawDistM, plausibleSpeed * dtSec * 1.35);
+      } else {
+        measuredSpeedMps = 0.7 * dopplerSpeed + 0.3 * posSpeedMps;
+      }
+    } else {
+      if (posSpeedMps > this.maxSpeedMps) {
+        this.rejectedCount++;
+        return this.buildRejectedUpdate('speed_spike', posSpeedMps);
+      }
+      measuredSpeedMps = posSpeedMps;
     }
 
     // Sample is accepted
     this.elapsedSec = (sample.timestampMs - this.startTimestampMs) / 1000;
     const wasPaused = this.isPaused;
 
-    // Auto-pause state machine
+    // Auto-pause state machine (uses fused speed so stationary GPS wander cannot break auto-pause)
     if (this.autoPauseEnabled) {
-      if (instantSpeedMps < this.autoPauseSpeedMps) {
+      if (measuredSpeedMps < this.autoPauseSpeedMps) {
         this.lowSpeedAccumSec += dtSec;
         if (!this.isPaused && this.lowSpeedAccumSec >= this.autoPauseSustainedSec - 1e-9) {
           this.isPaused = true;
@@ -310,21 +417,24 @@ export class GpsPaceSmoother {
     let deltaDistanceM = 0;
     if (!this.isPaused) {
       this.movingSec += dtSec;
-      deltaDistanceM = rawDistM;
+      deltaDistanceM = effectiveDistM;
       this.cumDistanceM += deltaDistanceM;
 
       // Reset filter cleanly when resuming from auto-pause so paused stillness does not drag pace
       if (wasPaused) {
         this.rollingWindow = [];
+        this.recentMeasuredSpeeds = [];
         this.kalmanInitialized = false;
       }
 
-      const kalmanSpeedMps = this.updateKalmanSpeed(instantSpeedMps, dtSec, sample.accuracyM);
-      this.smoothedSpeedMps = this.updateRollingWindow(
-        sample.timestampMs,
-        dtSec,
-        deltaDistanceM,
-        kalmanSpeedMps,
+      const medianSpeedMps = this.updateMedianSpeed(measuredSpeedMps);
+      const kalmanSpeedMps = this.updateKalmanSpeed(medianSpeedMps, dtSec, sample.accuracyM);
+      this.smoothedSpeedMps = Math.min(
+        this.maxSpeedMps,
+        Math.max(
+          0,
+          this.updateRollingWindow(sample.timestampMs, dtSec, deltaDistanceM, kalmanSpeedMps),
+        ),
       );
     } else {
       this.smoothedSpeedMps = 0;
@@ -351,7 +461,7 @@ export class GpsPaceSmoother {
       movingSec: Math.round(this.movingSec * 100) / 100,
       cumDistanceM: Math.round(this.cumDistanceM * 100) / 100,
       deltaDistanceM: Math.round(deltaDistanceM * 100) / 100,
-      instantSpeedMps,
+      instantSpeedMps: measuredSpeedMps,
       smoothedSpeedMps: this.smoothedSpeedMps,
       smoothedPaceSecPerKm,
       gradePercent: Math.round(this.gradePercent * 10) / 10,
@@ -396,6 +506,9 @@ export class GpsPaceSmoother {
     this.cumDistanceM = 0;
     this.isPaused = false;
     this.lowSpeedAccumSec = 0;
+    this.reanchorOnNextFix = false;
+    this.hasSeenPositiveDoppler = false;
+    this.recentMeasuredSpeeds = [];
     this.kalmanInitialized = false;
     this.kalmanSpeed = 0;
     this.kalmanVariance = 1;
@@ -410,17 +523,48 @@ export class GpsPaceSmoother {
     this.trackpoints = [];
   }
 
+  private updateMedianSpeed(measuredSpeedMps: number): number {
+    this.recentMeasuredSpeeds.push(measuredSpeedMps);
+    if (this.recentMeasuredSpeeds.length > 5) {
+      this.recentMeasuredSpeeds.shift();
+    }
+    const len = this.recentMeasuredSpeeds.length;
+    if (len === 1) {
+      return this.recentMeasuredSpeeds[0]!;
+    }
+    const sorted = this.recentMeasuredSpeeds.slice().sort((a, b) => a - b);
+    const mid = Math.floor(len / 2);
+    if (len % 2 === 1) {
+      return sorted[mid]!;
+    }
+    return (sorted[mid - 1]! + sorted[mid]!) / 2;
+  }
+
   private updateKalmanSpeed(
     measuredSpeedMps: number,
     dtSec: number,
     accuracyM?: number,
   ): number {
+    const boundedInitial = Math.max(0, Math.min(this.maxSpeedMps, measuredSpeedMps));
     if (!this.kalmanInitialized) {
-      this.kalmanSpeed = measuredSpeedMps;
-      this.kalmanVariance = this.kalmanR;
+      this.kalmanSpeed = boundedInitial;
+      this.kalmanVariance = this.kalmanR * 2;
       this.kalmanInitialized = true;
       return this.kalmanSpeed;
     }
+
+    // Physical acceleration slew-rate limiter (prevents impossible 1-second pace jumps)
+    const maxDelta = this.maxAccelMps2 * Math.max(0.5, dtSec);
+    const clampedMeasurement = Math.max(
+      0,
+      Math.min(
+        this.maxSpeedMps,
+        Math.max(
+          this.kalmanSpeed - maxDelta,
+          Math.min(this.kalmanSpeed + maxDelta, measuredSpeedMps),
+        ),
+      ),
+    );
 
     // Predict
     const predictedVariance = this.kalmanVariance + this.kalmanQ * dtSec;
@@ -432,10 +576,10 @@ export class GpsPaceSmoother {
 
     // Update
     const gain = predictedVariance / (predictedVariance + measurementR);
-    this.kalmanSpeed = this.kalmanSpeed + gain * (measuredSpeedMps - this.kalmanSpeed);
+    this.kalmanSpeed = this.kalmanSpeed + gain * (clampedMeasurement - this.kalmanSpeed);
     this.kalmanVariance = (1 - gain) * predictedVariance;
 
-    return Math.max(0, this.kalmanSpeed);
+    return Math.max(0, Math.min(this.maxSpeedMps, this.kalmanSpeed));
   }
 
   private updateRollingWindow(

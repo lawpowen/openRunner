@@ -405,6 +405,151 @@ describe('GpsPaceSmoother & haversineMeters', () => {
     expect(summitState.elevationGainM).toBeGreaterThanOrEqual(4);
     expect(summitState.elevationLossM).toBe(0);
   });
+
+  it('suppresses real-world multipath jumps (1:55/km spikes) and sub-350ms Android micro-bursts', () => {
+    const smoother = new GpsPaceSmoother({ maxAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 29, 7, 0, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    let dist = 0;
+    let fastestPaceSecPerKm = 9999;
+
+    // Simulate 30s steady 6:00/km (2.778 m/s) with ugly real-phone multipath bounces & micro-bursts
+    for (let s = 0; s <= 30; s++) {
+      let stepDist = 0;
+      if (s > 0) {
+        if (s === 8 || s === 18) {
+          // 8.7m jump in 1s -> raw 8.7 m/s (1:55/km) multipath spike!
+          stepDist = 8.7;
+        } else if (s === 12) {
+          // Moderate 6.2m multipath glitch in 1s -> raw 6.2 m/s (2:41/km) below maxSpeedMps!
+          stepDist = 6.2;
+        } else if (s === 13) {
+          // Followed by pullback 0.8m
+          stepDist = 0.8;
+        } else {
+          stepDist = 2.778;
+        }
+        dist += stepDist;
+      }
+
+      const res = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: 8,
+      });
+
+      // Inject an Android FusedLocation 150ms micro-burst with 1.3m jump (8.67 m/s = 1:55/km)
+      if (s === 15) {
+        const burst = smoother.addSample({
+          timestampMs: t0 + s * 1000 + 150,
+          lat: baseLat + latOffsetForMeters(dist + 1.3),
+          lon: baseLon,
+          accuracyM: 7,
+        });
+        expect(burst.accepted).toBe(false);
+        expect(burst.rejectReason).toBe('non_monotonic_time');
+      }
+
+      if (res.accepted && res.movingSec >= 4 && res.smoothedPaceSecPerKm !== undefined) {
+        fastestPaceSecPerKm = Math.min(fastestPaceSecPerKm, res.smoothedPaceSecPerKm);
+      }
+    }
+
+    // Even with 1:55/km and 2:41/km position jumps + 150ms bursts, live pace NEVER flashes absurdly fast
+    expect(fastestPaceSecPerKm).toBeGreaterThanOrEqual(330); // never faster than 5:30/km during a 6:00/km run!
+    const endPace = smoother.getState().smoothedPaceSecPerKm!;
+    expect(endPace).toBeGreaterThanOrEqual(345);
+    expect(endPace).toBeLessThanOrEqual(375);
+  });
+
+  it('fuses GNSS hardware Doppler speed to defeat multipath lat/lon bounce and protect distance', () => {
+    const smoother = new GpsPaceSmoother({ maxAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 29, 7, 0, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    let dist = 0;
+    for (let s = 0; s <= 15; s++) {
+      if (s > 0) {
+        // At s=7, GPS coordinates bounce 9.0m in 1s (1:51/km raw), while GNSS Doppler reports steady 2.8 m/s (5:57/km)
+        dist += s === 7 ? 9.0 : 2.8;
+      }
+      const res = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: 6,
+        speedMps: 2.8,
+      });
+      expect(res.accepted).toBe(true);
+      if (s === 7) {
+        // Distance delta should be clamped near ~2.8-3.8m, NOT 9.0m!
+        expect(res.deltaDistanceM).toBeLessThan(4.2);
+      }
+    }
+
+    const snap = smoother.getState();
+    // 15s * 2.8m = 42m true distance (not 48.2m inflated)
+    expect(snap.cumDistanceM).toBeLessThan(44.5);
+    expect(snap.smoothedPaceSecPerKm).toBeGreaterThanOrEqual(350);
+    expect(snap.smoothedPaceSecPerKm).toBeLessThanOrEqual(365);
+  });
+
+  it('tracks genuine pace acceleration from 6:00/km to 4:30/km smoothly within ~12s and handles manual pause resume', () => {
+    const smoother = new GpsPaceSmoother({ maxAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 29, 7, 0, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    let dist = 0;
+    // 15s at 6:00/km (2.778 m/s)
+    for (let s = 0; s <= 15; s++) {
+      if (s > 0) dist += 2.778;
+      smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: 5,
+        speedMps: 2.778,
+      });
+    }
+    expect(smoother.getState().smoothedPaceSecPerKm).toBeGreaterThanOrEqual(355);
+    expect(smoother.getState().smoothedPaceSecPerKm).toBeLessThanOrEqual(365);
+
+    // Accelerate to 4:30/km (3.704 m/s) for 15s
+    for (let s = 16; s <= 30; s++) {
+      dist += 3.704;
+      smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: 5,
+        speedMps: 3.704,
+      });
+    }
+    // Pace should cleanly settle right around 4:30/km (270 s/km)
+    const fastPace = smoother.getState().smoothedPaceSecPerKm!;
+    expect(fastPace).toBeGreaterThanOrEqual(265);
+    expect(fastPace).toBeLessThanOrEqual(285);
+
+    // Manual pause: user walks 40m while paused for 10s, then resumes
+    const distBeforePause = smoother.getState().cumDistanceM;
+    smoother.notifyManualResume();
+    dist += 40;
+    const reanchor = smoother.addSample({
+      timestampMs: t0 + 40000,
+      lat: baseLat + latOffsetForMeters(dist),
+      lon: baseLon,
+      accuracyM: 5,
+      speedMps: 2.8,
+    });
+    expect(reanchor.accepted).toBe(true);
+    expect(reanchor.deltaDistanceM).toBe(0);
+    expect(smoother.getState().cumDistanceM).toBeCloseTo(distBeforePause, 1);
+  });
 });
 
 // ============================================================================
