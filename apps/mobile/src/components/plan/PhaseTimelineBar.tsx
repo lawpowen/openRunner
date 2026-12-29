@@ -196,7 +196,7 @@ export function PhaseTimelineBar({
       <View style={styles.ekidenRightCol}>
         <View style={[styles.ekidenSmallTile, surface.cardStyle]}>
           <Text style={[styles.ekidenSmallLabel, { color: colors.textMuted }]}>
-            VDOT / T-PACE
+            {locale === 'zh-CN' ? '跑力 / 阈值配速' : 'VDOT / T-PACE'}
           </Text>
           <Text
             numberOfLines={1}

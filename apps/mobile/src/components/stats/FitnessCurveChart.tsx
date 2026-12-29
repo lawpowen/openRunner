@@ -67,8 +67,8 @@ export function FitnessCurveChart(): React.ReactElement {
     }, null);
 
     const hasPreWindowHistory = earliestActivityIso !== null && earliestActivityIso < startIso;
-    const fallbackInitCtl = storedFitness[0]?.ctl ?? 41.2;
-    const fallbackInitAtl = storedFitness[0]?.atl ?? 37.8;
+    const fallbackInitCtl = storedFitness[0]?.ctl ?? 0;
+    const fallbackInitAtl = storedFitness[0]?.atl ?? 0;
 
     return computeFitnessCurve(
       activities.map((a) => ({

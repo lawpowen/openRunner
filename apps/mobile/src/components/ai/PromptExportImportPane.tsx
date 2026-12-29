@@ -221,12 +221,18 @@ export function PromptExportImportPane({
   const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
 
   const defaultGoalDate = useMemo(() => addDaysIso(formatIsoDate(new Date()), 84), []);
-  const [raceName, setRaceName] = useState('Autumn Waterfront Half Marathon');
+  const [raceName, setRaceName] = useState(
+    locale === 'zh-CN' ? '秋季城市半程马拉松' : 'Autumn Waterfront Half Marathon',
+  );
   const [raceDate, setRaceDate] = useState(defaultGoalDate);
   const [distanceKey, setDistanceKey] = useState<(typeof DISTANCE_PRESETS)[number]['key']>('HM');
   const [targetTimeStr, setTargetTimeStr] = useState('1:34:00');
   const [daysPerWeek, setDaysPerWeek] = useState<number>(5);
-  const [notes, setNotes] = useState('Tuesday track intervals, Sunday long run, treadmill Plan B');
+  const [notes, setNotes] = useState(
+    locale === 'zh-CN'
+      ? '周二操场间歇、周日长距离、遇雨切室内跑步机 Plan B'
+      : 'Tuesday track intervals, Sunday long run, treadmill Plan B',
+  );
   const [promptMode, setPromptMode] = useState<'generate' | 'extract'>('extract');
   const [showGoalEditor, setShowGoalEditor] = useState(false);
   const [showFullPrompt, setShowFullPrompt] = useState(false);
@@ -572,7 +578,7 @@ export function PromptExportImportPane({
               <TextInput
                 value={raceName}
                 onChangeText={setRaceName}
-                placeholder="City Half Marathon"
+                placeholder={isZh ? '如：城市半程马拉松' : 'City Half Marathon'}
                 placeholderTextColor={colors.textMuted}
                 style={[
                   styles.textInput,
@@ -636,7 +642,7 @@ export function PromptExportImportPane({
                 <TextInput
                   value={raceDate}
                   onChangeText={setRaceDate}
-                  placeholder="YYYY-MM-DD"
+                  placeholder={isZh ? '例：2026-11-15' : 'YYYY-MM-DD'}
                   placeholderTextColor={colors.textMuted}
                   style={[
                     styles.textInput,
@@ -719,7 +725,11 @@ export function PromptExportImportPane({
               <TextInput
                 value={notes}
                 onChangeText={setNotes}
-                placeholder="Schedule preferences, surfaces..."
+                placeholder={
+                  isZh
+                    ? '周几可练、场地偏好、跑鞋轮换要求...'
+                    : 'Schedule preferences, surfaces...'
+                }
                 placeholderTextColor={colors.textMuted}
                 multiline
                 style={[

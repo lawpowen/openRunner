@@ -7,6 +7,7 @@ import React, {
   useState,
 } from 'react';
 import { Platform } from 'react-native';
+import * as SecureStore from 'expo-secure-store';
 import type {
   ActivityRecord,
   AiProposal,
@@ -27,6 +28,7 @@ import {
   initDb,
   loadAppState,
   mergeActivitySensors as repoMergeActivitySensors,
+  resetToCleanState as repoResetToCleanState,
   resetToSeedData as repoResetToSeedData,
   resolveProposal as repoResolveProposal,
   retireShoe as repoRetireShoe,
@@ -40,10 +42,11 @@ import {
   updateWorkoutStatus as repoUpdateWorkoutStatus,
   upsertPr as repoUpsertPr,
   type AppStateSnapshot,
+  type CleanStateOptions,
   type SensorMergePayload,
   type StoredTrainingPlan,
 } from '../db/repository';
-import { createSeedState } from '../db/seedData';
+import { createCleanState, isUntouchedDemoState } from '../db/seedData';
 import { translate, type TranslationKey, type TranslationVars } from '../i18n';
 import { getSkinTheme, type ThemeMode, type ThemeSkinId, type ThemeTokens } from '../theme/tokens';
 import { audioCoach } from '../services/audioCoach';
@@ -69,19 +72,26 @@ const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
 };
 
 const PREFS_STORAGE_KEY = 'openrunner_ui_prefs_v2';
+const NATIVE_PREFS_SECURE_KEY = 'openrunner.ui_prefs.v2';
 
 interface StoredUiPrefs {
   skinId?: ThemeSkinId;
   themeMode?: ThemeMode;
   coachingSettings?: Partial<CoachingSettings>;
+  onboardingCompleted?: boolean;
 }
 
-function readUiPrefs(): StoredUiPrefs {
+let cachedUiPrefs: StoredUiPrefs | null = null;
+
+function readUiPrefsSync(): StoredUiPrefs {
+  if (cachedUiPrefs) return cachedUiPrefs;
   if (Platform.OS === 'web' && typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
     try {
       const raw = globalThis.localStorage.getItem(PREFS_STORAGE_KEY);
       if (raw) {
-        return JSON.parse(raw) as StoredUiPrefs;
+        const parsed = JSON.parse(raw) as StoredUiPrefs;
+        cachedUiPrefs = parsed;
+        return parsed;
       }
     } catch {
       // Ignore storage access errors
@@ -90,21 +100,47 @@ function readUiPrefs(): StoredUiPrefs {
   return {};
 }
 
-function writeUiPrefs(prefs: StoredUiPrefs): void {
+async function readUiPrefsAsync(): Promise<StoredUiPrefs> {
+  if (Platform.OS === 'web') {
+    return readUiPrefsSync();
+  }
+  try {
+    const raw = await SecureStore.getItemAsync(NATIVE_PREFS_SECURE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as StoredUiPrefs;
+      cachedUiPrefs = parsed;
+      return parsed;
+    }
+  } catch {
+    // Ignore secure store errors
+  }
+  return cachedUiPrefs ?? {};
+}
+
+function writeUiPrefs(patch: Partial<StoredUiPrefs>): void {
+  const merged: StoredUiPrefs = { ...(cachedUiPrefs ?? readUiPrefsSync()), ...patch };
+  cachedUiPrefs = merged;
+  const serialized = JSON.stringify(merged);
   if (Platform.OS === 'web' && typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
     try {
-      globalThis.localStorage.setItem(PREFS_STORAGE_KEY, JSON.stringify(prefs));
+      globalThis.localStorage.setItem(PREFS_STORAGE_KEY, serialized);
     } catch {
       // Ignore storage write errors
     }
+    return;
   }
+  void SecureStore.setItemAsync(NATIVE_PREFS_SECURE_KEY, serialized).catch(() => {
+    // Ignore storage write errors on unsupported platforms
+  });
 }
 
 export interface AppContextValue {
-  // Hydration status
+  // Hydration & Onboarding status
   isReady: boolean;
   isLoading: boolean;
   error: string | null;
+  needsOnboarding: boolean;
+  isUntouchedDemo: boolean;
 
   // Core reactive state
   profile: AthleteProfile;
@@ -177,6 +213,9 @@ export interface AppContextValue {
     status: 'applied' | 'rejected' | 'reverted',
   ) => Promise<AiProposal | null>;
 
+  completeOnboarding: () => Promise<void>;
+  restartOnboarding: () => void;
+  resetToCleanState: (options?: CleanStateOptions) => Promise<AppStateSnapshot>;
   resetToSeedData: () => Promise<AppStateSnapshot>;
   exportFullJsonBackup: () => Promise<string>;
   importFullJsonBackup: (jsonString: string) => Promise<AppStateSnapshot>;
@@ -189,11 +228,12 @@ export interface AppProviderProps {
 }
 
 export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
-  const initialPrefs = useMemo(() => readUiPrefs(), []);
-  const [snapshot, setSnapshot] = useState<AppStateSnapshot>(() => createSeedState());
+  const initialPrefs = useMemo(() => readUiPrefsSync(), []);
+  const [snapshot, setSnapshot] = useState<AppStateSnapshot>(() => createCleanState());
   const [isReady, setIsReady] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
+  const [needsOnboarding, setNeedsOnboarding] = useState(false);
   const [skinId, setSkinIdState] = useState<ThemeSkinId>(initialPrefs.skinId ?? 'ekiden');
   const [coachingSettings, setCoachingSettings] = useState<CoachingSettings>({
     ...DEFAULT_COACHING_SETTINGS,
@@ -205,9 +245,24 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const refreshState = useCallback(async () => {
     setIsLoading(true);
     try {
-      await initDb();
+      const [prefs] = await Promise.all([readUiPrefsAsync(), initDb()]);
+      if (prefs.skinId) {
+        setSkinIdState(prefs.skinId);
+      }
+      if (prefs.coachingSettings) {
+        setCoachingSettings((prev) => ({ ...prev, ...prefs.coachingSettings }));
+      }
       const loaded = await loadAppState();
       setSnapshot(loaded);
+
+      const untouchedDemo = isUntouchedDemoState(loaded);
+      const isFreshClean =
+        loaded.plans.length === 0 &&
+        loaded.activities.length === 0 &&
+        loaded.prs.length === 0 &&
+        loaded.shoes.length === 0;
+      const shouldOnboard = !prefs.onboardingCompleted && (isFreshClean || untouchedDemo);
+      setNeedsOnboarding(shouldOnboard);
       setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : String(err));
@@ -424,6 +479,22 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     [],
   );
 
+  const completeOnboarding = useCallback(async () => {
+    writeUiPrefs({ onboardingCompleted: true });
+    setNeedsOnboarding(false);
+  }, []);
+
+  const restartOnboarding = useCallback(() => {
+    writeUiPrefs({ onboardingCompleted: false });
+    setNeedsOnboarding(true);
+  }, []);
+
+  const resetToCleanState = useCallback(async (options?: CleanStateOptions) => {
+    const clean = await repoResetToCleanState(options);
+    setSnapshot(clean);
+    return clean;
+  }, []);
+
   const resetToSeedData = useCallback(async () => {
     const seeded = await repoResetToSeedData();
     setSnapshot(seeded);
@@ -437,8 +508,12 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const importFullJsonBackup = useCallback(async (jsonString: string) => {
     const restored = await repoImportFullJsonBackup(jsonString);
     setSnapshot(restored);
+    writeUiPrefs({ onboardingCompleted: true });
+    setNeedsOnboarding(false);
     return restored;
   }, []);
+
+  const isUntouchedDemo = useMemo(() => isUntouchedDemoState(snapshot), [snapshot]);
 
   const locale = snapshot.profile.locale;
   const unitSystem = snapshot.profile.unitSystem;
@@ -468,6 +543,8 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       isReady,
       isLoading,
       error,
+      needsOnboarding,
+      isUntouchedDemo,
       profile: snapshot.profile,
       plans: snapshot.plans,
       activePlan,
@@ -508,6 +585,9 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       deleteAiProvider,
       saveProposal,
       resolveProposal,
+      completeOnboarding,
+      restartOnboarding,
+      resetToCleanState,
       resetToSeedData,
       exportFullJsonBackup,
       importFullJsonBackup,
@@ -516,6 +596,8 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       isReady,
       isLoading,
       error,
+      needsOnboarding,
+      isUntouchedDemo,
       snapshot,
       activePlan,
       activeAiProvider,
@@ -549,6 +631,9 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       deleteAiProvider,
       saveProposal,
       resolveProposal,
+      completeOnboarding,
+      restartOnboarding,
+      resetToCleanState,
       resetToSeedData,
       exportFullJsonBackup,
       importFullJsonBackup,

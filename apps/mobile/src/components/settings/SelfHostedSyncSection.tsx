@@ -91,7 +91,7 @@ export function SelfHostedSyncSection({
     setBusyAction('test');
     try {
       const cfg = await persistInputs();
-      const result = await checkSyncServerHealth(cfg);
+      const result = await checkSyncServerHealth(cfg, locale);
       if (result.ok) {
         if (typeof result.revision === 'number' && result.revision > 0) {
           setLastRevision(result.revision);
@@ -123,7 +123,7 @@ export function SelfHostedSyncSection({
     try {
       const cfg = await persistInputs();
       const backupJson = await exportFullJsonBackup();
-      const pushed = await pushSyncSnapshot(backupJson, cfg);
+      const pushed = await pushSyncSnapshot(backupJson, cfg, locale);
       setLastRevision(pushed.revision);
       setLastSyncAt(pushed.updatedAt);
       const sizeKb = Math.max(1, Math.round(pushed.sizeBytes / 1024));
@@ -148,7 +148,7 @@ export function SelfHostedSyncSection({
     setBusyAction('pull');
     try {
       const cfg = await persistInputs();
-      const pulled = await pullSyncSnapshot(cfg);
+      const pulled = await pullSyncSnapshot(cfg, locale);
       await importFullJsonBackup(pulled.snapshotJson);
       if (pulled.revision > 0) {
         setLastRevision(pulled.revision);
@@ -179,17 +179,24 @@ export function SelfHostedSyncSection({
       return isZh ? '可选 · 未配置' : 'Optional';
     }
     if (lastRevision && lastRevision > 0) {
-      return `Rev #${lastRevision}`;
+      return isZh ? `版本 #${lastRevision}` : `Rev #${lastRevision}`;
     }
     return isZh ? '已配置' : 'Configured';
   })();
 
   const metaSummary = (() => {
-    const revStr = lastRevision && lastRevision > 0 ? `Rev #${lastRevision}` : 'SQLite Snapshot';
+    const revStr =
+      lastRevision && lastRevision > 0
+        ? isZh
+          ? `版本 #${lastRevision}`
+          : `Rev #${lastRevision}`
+        : isZh
+          ? 'SQLite 快照'
+          : 'SQLite Snapshot';
     const timeStr = formatShortTimestamp(lastSyncAt);
     return timeStr
-      ? `LAN / Tailscale · ${revStr} · ${timeStr}`
-      : `Docker Hub · ${revStr} · 100% Private`;
+      ? `${isZh ? '局域网 / Tailscale' : 'LAN / Tailscale'} · ${revStr} · ${timeStr}`
+      : `${isZh ? '私有同步中心' : 'Docker Hub'} · ${revStr} · ${isZh ? '100% 私有' : '100% Private'}`;
   })();
 
   const content = (

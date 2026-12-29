@@ -245,7 +245,7 @@ export function StatsScreen({
                 </Text>
                 <Text numberOfLines={1} style={styles.stickerMeta}>
                   {formatShortDate(featuredActivity.startedAt, locale)} ·{' '}
-                  {featuredActivity.title || 'openRunner Run'}
+                  {featuredActivity.title || (locale === 'zh-CN' ? '跑步记录' : 'openRunner Run')}
                 </Text>
               </View>
               <RouteSvg

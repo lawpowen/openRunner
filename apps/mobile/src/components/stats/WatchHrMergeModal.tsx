@@ -602,7 +602,9 @@ export function WatchHrMergeModal({
                     ]}
                   >
                     <View style={styles.previewLedgerCol}>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>AVG HR</Text>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        {locale === 'zh-CN' ? '平均心率' : 'AVG HR'}
+                      </Text>
                       <Text style={[typography.h3, { color: colors.danger }]}>
                         {preview.mergeResult.activity.avgHr ?? '--'} {t('common.bpm')}
                       </Text>
@@ -611,7 +613,9 @@ export function WatchHrMergeModal({
                     <View style={[styles.previewVerticalRule, { backgroundColor: colors.border }]} />
 
                     <View style={styles.previewLedgerCol}>
-                      <Text style={[typography.micro, { color: colors.textMuted }]}>MAX HR</Text>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        {locale === 'zh-CN' ? '最高心率' : 'MAX HR'}
+                      </Text>
                       <Text style={[typography.h3, { color: colors.textPrimary }]}>
                         {preview.mergeResult.activity.maxHr ?? '--'} {t('common.bpm')}
                       </Text>
@@ -632,7 +636,7 @@ export function WatchHrMergeModal({
 
                     <View style={styles.previewLedgerCol}>
                       <Text style={[typography.micro, { color: colors.textMuted }]}>
-                        TRIMP LOAD
+                        {locale === 'zh-CN' ? 'TRIMP 负荷' : 'TRIMP LOAD'}
                       </Text>
                       <Text style={[typography.h3, { color: colors.emerald }]}>
                         {preview.computedTrimp > 0 ? preview.computedTrimp.toFixed(1) : '--'}

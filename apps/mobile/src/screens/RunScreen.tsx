@@ -1161,7 +1161,11 @@ export function RunScreen({
           <Pressable
             onPress={() => setShowSecondaryStrip((prev) => !prev)}
             accessibilityRole="button"
-            accessibilityLabel="Toggle primary and secondary run metrics"
+            accessibilityLabel={
+              locale === 'zh-CN'
+                ? '切换主副跑步指标显示'
+                : 'Toggle primary and secondary run metrics'
+            }
             style={[
               styles.telemetryStrip,
               {

@@ -28,13 +28,15 @@ import { openOpenRunnerNativeDb, type NativeSqliteDb } from './sqliteDriver';
 import {
   addDaysIso,
   computeDailyFitnessSeries,
+  createCleanState,
   createSeedState,
   formatIsoDate,
   type AppStateSnapshot,
+  type CleanStateOptions,
   type StoredTrainingPlan,
 } from './seedData';
 
-export type { AppStateSnapshot, StoredTrainingPlan };
+export type { AppStateSnapshot, CleanStateOptions, StoredTrainingPlan };
 
 export interface SensorMergePayload {
   hrSource: HrMergeSource;
@@ -122,7 +124,16 @@ function recomputeShoesAndFitness(state: AppStateSnapshot): AppStateSnapshot {
   }));
 
   const todayIso = formatIsoDate(new Date());
-  const dailyFitness = computeDailyFitnessSeries(state.activities, todayIso, 28, 41.2, 37.8);
+  const isLegacyDemo =
+    state.profile.id === 'athlete-01' &&
+    state.activities.some((a) => /^act-0[1-9]$/.test(a.id));
+  const dailyFitness = computeDailyFitnessSeries(
+    state.activities,
+    todayIso,
+    28,
+    isLegacyDemo ? 41.2 : 0,
+    isLegacyDemo ? 37.8 : 0,
+  );
 
   return {
     ...state,
@@ -629,9 +640,9 @@ interface ProposalRow {
 async function loadStateFromSqlite(db: SQLite.SQLiteDatabase): Promise<AppStateSnapshot> {
   const profileRow = await db.getFirstAsync<ProfileRow>('SELECT * FROM athlete_profiles LIMIT 1');
   if (!profileRow) {
-    const seeded = createSeedState();
-    await persistFullStateToSqlite(db, seeded);
-    return seeded;
+    const clean = createCleanState();
+    await persistFullStateToSqlite(db, clean);
+    return clean;
   }
 
   const profile: AthleteProfile = {
@@ -845,8 +856,8 @@ export async function initDb(): Promise<void> {
   if (isWeb) {
     const existing = readWebStore();
     if (!existing) {
-      const seeded = createSeedState();
-      writeWebStore(seeded);
+      const clean = createCleanState();
+      writeWebStore(clean);
     }
     initialized = true;
     return;
@@ -857,8 +868,8 @@ export async function initDb(): Promise<void> {
     'SELECT COUNT(*) as count FROM athlete_profiles',
   );
   if (!countRow || countRow.count === 0) {
-    const seeded = createSeedState();
-    await persistFullStateToSqlite(db, seeded);
+    const clean = createCleanState();
+    await persistFullStateToSqlite(db, clean);
   }
   initialized = true;
 }
@@ -868,9 +879,9 @@ export async function loadAppState(): Promise<AppStateSnapshot> {
   if (isWeb) {
     const existing = readWebStore();
     if (existing) return existing;
-    const seeded = createSeedState();
-    writeWebStore(seeded);
-    return cloneState(seeded);
+    const clean = createCleanState();
+    writeWebStore(clean);
+    return cloneState(clean);
   }
   const db = await getNativeDb();
   return loadStateFromSqlite(db);
@@ -1257,6 +1268,22 @@ export async function resolveProposal(
   return resolved;
 }
 
+export async function resetToCleanState(
+  options: CleanStateOptions = {},
+): Promise<AppStateSnapshot> {
+  await initDb();
+  const clean = createCleanState(options);
+
+  if (isWeb) {
+    writeWebStore(clean);
+    return cloneState(clean);
+  }
+
+  const db = await getNativeDb();
+  await persistFullStateToSqlite(db, clean);
+  return clean;
+}
+
 export async function resetToSeedData(): Promise<AppStateSnapshot> {
   await initDb();
   const seeded = createSeedState();
@@ -1298,7 +1325,6 @@ export async function importFullJsonBackup(jsonString: string): Promise<AppState
     throw new Error('Backup JSON is missing required openRunner fields (profile, plans, activities).');
   }
 
-  const fallback = createSeedState();
   const normalized: AppStateSnapshot = recomputeShoesAndFitness({
     profile: data.profile,
     plans: data.plans,
@@ -1306,7 +1332,7 @@ export async function importFullJsonBackup(jsonString: string): Promise<AppState
     prs: normalizePrAllTimeFlags(Array.isArray(data.prs) ? data.prs : []),
     shoes: Array.isArray(data.shoes) ? data.shoes : [],
     dailyFitness: Array.isArray(data.dailyFitness) ? data.dailyFitness : [],
-    aiProviders: Array.isArray(data.aiProviders) && data.aiProviders.length > 0 ? data.aiProviders : fallback.aiProviders,
+    aiProviders: Array.isArray(data.aiProviders) ? data.aiProviders : [],
     proposals: Array.isArray(data.proposals) ? data.proposals : [],
   });
 

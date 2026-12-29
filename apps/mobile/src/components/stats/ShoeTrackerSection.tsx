@@ -302,7 +302,11 @@ export function ShoeTrackerSection(): React.ReactElement {
                   setNameInput(v);
                   setFormError(null);
                 }}
-                placeholder="e.g. Saucony Endorphin Speed 4"
+                placeholder={
+                  locale === 'zh-CN'
+                    ? '例如：飞影 PB / Endorphin Speed 4'
+                    : 'e.g. Saucony Endorphin Speed 4'
+                }
                 placeholderTextColor={colors.textMuted}
                 style={[
                   surface.subtleWellStyle,
@@ -321,7 +325,7 @@ export function ShoeTrackerSection(): React.ReactElement {
               <TextInput
                 value={brandInput}
                 onChangeText={setBrandInput}
-                placeholder="e.g. Saucony"
+                placeholder={locale === 'zh-CN' ? '例如：特步 / Saucony' : 'e.g. Saucony'}
                 placeholderTextColor={colors.textMuted}
                 style={[
                   surface.subtleWellStyle,

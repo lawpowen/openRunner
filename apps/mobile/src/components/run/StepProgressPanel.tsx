@@ -160,7 +160,13 @@ export function StepProgressPanel({
                   },
                 ]}
               >
-                {useGapAlerts ? 'GAP ON' : 'GAP OFF'}
+                {useGapAlerts
+                  ? locale === 'zh-CN'
+                    ? 'GAP 开启'
+                    : 'GAP ON'
+                  : locale === 'zh-CN'
+                    ? 'GAP 关闭'
+                    : 'GAP OFF'}
               </Text>
             </Pressable>
           )}
@@ -185,7 +191,7 @@ export function StepProgressPanel({
                   },
                 ]}
               >
-                {is5x ? '5x ON' : '5x'}
+                {is5x ? (locale === 'zh-CN' ? '5倍速开' : '5x ON') : locale === 'zh-CN' ? '5倍速' : '5x'}
               </Text>
             </Pressable>
           )}
@@ -199,7 +205,15 @@ export function StepProgressPanel({
           <Pressable
             onPress={onToggleVoice}
             accessibilityRole="button"
-            accessibilityLabel={voiceEnabled ? 'Mute voice coach' : 'Unmute voice coach'}
+            accessibilityLabel={
+              voiceEnabled
+                ? locale === 'zh-CN'
+                  ? '关闭语音教练'
+                  : 'Mute voice coach'
+                : locale === 'zh-CN'
+                  ? '开启语音教练'
+                  : 'Unmute voice coach'
+            }
             style={({ pressed }) => [
               styles.mutePill,
               {

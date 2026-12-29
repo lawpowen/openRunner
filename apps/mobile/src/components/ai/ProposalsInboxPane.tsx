@@ -25,9 +25,9 @@ export interface ProposalsInboxPaneProps {
 function getOriginTitle(origin: AiProposal['origin'], isZh: boolean): string {
   switch (origin) {
     case 'android_appfunction':
-      return 'Android Gemini AppFunction';
+      return isZh ? 'Android Gemini 系统调用' : 'Android Gemini AppFunction';
     case 'ios_app_intent':
-      return 'iOS App Intent';
+      return isZh ? 'iOS 系统快捷指令' : 'iOS App Intent';
     case 'manual_import':
       return isZh ? '外部 JSON 导入' : 'External JSON Import';
     case 'in_app_chat':
@@ -177,7 +177,7 @@ export function ProposalsInboxPane({
               {originTitle}
             </Text>
             <Text style={[styles.statusText, { color: colors.danger }]}>
-              ERROR
+              {isZh ? '错误' : 'ERROR'}
             </Text>
           </View>
           <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>

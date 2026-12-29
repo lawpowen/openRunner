@@ -1,5 +1,6 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
+import type { Locale } from '@openrunner/core';
 
 export interface SyncConfig {
   serverUrl: string;
@@ -289,7 +290,9 @@ async function readErrorSummary(res: Response): Promise<string> {
 
 export async function checkSyncServerHealth(
   overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  locale: Locale = 'en',
 ): Promise<SyncServerHealth> {
+  const isZh = locale === 'zh-CN';
   const startedAt = Date.now();
   let baseUrl: string;
   let token: string;
@@ -301,7 +304,11 @@ export async function checkSyncServerHealth(
     return {
       ok: false,
       latencyMs: 0,
-      message: err instanceof Error ? err.message : String(err),
+      message: isZh
+        ? '请先填写自托管同步服务器地址。'
+        : err instanceof Error
+          ? err.message
+          : String(err),
     };
   }
 
@@ -319,7 +326,9 @@ export async function checkSyncServerHealth(
         ok: false,
         latencyMs,
         statusCode: healthRes.status,
-        message: `Health check failed (${healthRes.status}): ${detail}`,
+        message: isZh
+          ? `健康检查失败 (${healthRes.status})：${detail}`
+          : `Health check failed (${healthRes.status}): ${detail}`,
       };
     }
 
@@ -339,7 +348,9 @@ export async function checkSyncServerHealth(
         ok: false,
         latencyMs,
         statusCode: healthRes.status,
-        message: 'Endpoint responded but is not a valid openRunner Sync Hub.',
+        message: isZh
+          ? '服务器有响应，但不是有效的 openRunner 同步中心。'
+          : 'Endpoint responded but is not a valid openRunner Sync Hub.',
       };
     }
 
@@ -372,7 +383,9 @@ export async function checkSyncServerHealth(
           authChecked: true,
           authOk: false,
           statusCode: 401,
-          message: 'Server reachable, but Bearer Token was rejected (401 Unauthorized).',
+          message: isZh
+            ? '服务器已连通，但访问令牌 (Bearer Token) 校验未通过 (401)。'
+            : 'Server reachable, but Bearer Token was rejected (401 Unauthorized).',
         };
       }
       if (statusRes.ok) {
@@ -388,8 +401,12 @@ export async function checkSyncServerHealth(
     const verLabel = payload.version ? ` v${payload.version}` : '';
     const revLabel =
       typeof statusRevision === 'number' && statusRevision > 0
-        ? ` · Rev #${statusRevision}`
-        : ' · No backup yet';
+        ? isZh
+          ? ` · 版本 #${statusRevision}`
+          : ` · Rev #${statusRevision}`
+        : isZh
+          ? ' · 尚无备份'
+          : ' · No backup yet';
 
     return {
       ok: true,
@@ -418,11 +435,13 @@ export async function checkSyncServerHealth(
 export async function pushSyncSnapshot(
   jsonBackup: string,
   overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  locale: Locale = 'en',
 ): Promise<SyncPushResult> {
+  const isZh = locale === 'zh-CN';
   const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
   const trimmed = jsonBackup.trim();
   if (!trimmed) {
-    throw new Error('Backup JSON payload is empty.');
+    throw new Error(isZh ? '备份数据为空。' : 'Backup JSON payload is empty.');
   }
 
   const res = await fetchWithTimeout(
@@ -440,14 +459,24 @@ export async function pushSyncSnapshot(
   );
 
   if (res.status === 401) {
-    throw new Error('Unauthorized (401): check your Sync Bearer Token.');
+    throw new Error(
+      isZh
+        ? '鉴权失败 (401)：请检查访问令牌 (Bearer Token)。'
+        : 'Unauthorized (401): check your Sync Bearer Token.',
+    );
   }
   if (res.status === 413) {
-    throw new Error('Backup exceeds the server MAX_SNAPSHOT_BYTES limit (413).');
+    throw new Error(
+      isZh
+        ? '备份体积超出服务端上限 (413)。'
+        : 'Backup exceeds the server MAX_SNAPSHOT_BYTES limit (413).',
+    );
   }
   if (!res.ok) {
     const detail = await readErrorSummary(res);
-    throw new Error(`Push failed (${res.status}): ${detail}`);
+    throw new Error(
+      isZh ? `推送失败 (${res.status})：${detail}` : `Push failed (${res.status}): ${detail}`,
+    );
   }
 
   const json = (await res.json()) as Partial<SyncPushResult>;
@@ -474,7 +503,9 @@ export async function pushSyncSnapshot(
 
 export async function pullSyncSnapshot(
   overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  locale: Locale = 'en',
 ): Promise<SyncPullResult> {
+  const isZh = locale === 'zh-CN';
   const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
 
   const res = await fetchWithTimeout(
@@ -489,26 +520,36 @@ export async function pullSyncSnapshot(
   );
 
   if (res.status === 401) {
-    throw new Error('Unauthorized (401): check your Sync Bearer Token.');
+    throw new Error(
+      isZh
+        ? '鉴权失败 (401)：请检查访问令牌 (Bearer Token)。'
+        : 'Unauthorized (401): check your Sync Bearer Token.',
+    );
   }
   if (res.status === 404) {
-    throw new Error('No sync snapshot stored on server yet. Push a backup first.');
+    throw new Error(
+      isZh
+        ? '云端尚无同步备份，请先从任意设备推送一次备份。'
+        : 'No sync snapshot stored on server yet. Push a backup first.',
+    );
   }
   if (!res.ok) {
     const detail = await readErrorSummary(res);
-    throw new Error(`Pull failed (${res.status}): ${detail}`);
+    throw new Error(
+      isZh ? `拉取失败 (${res.status})：${detail}` : `Pull failed (${res.status}): ${detail}`,
+    );
   }
 
   const snapshotJson = await res.text();
   if (!snapshotJson.trim()) {
-    throw new Error('Server returned an empty snapshot payload.');
+    throw new Error(isZh ? '服务端返回的备份内容为空。' : 'Server returned an empty snapshot payload.');
   }
 
   // Verify JSON parses cleanly before touching local SQLite
   try {
     JSON.parse(snapshotJson);
   } catch {
-    throw new Error('Server returned malformed JSON snapshot data.');
+    throw new Error(isZh ? '服务端返回的 JSON 快照格式损坏。' : 'Server returned malformed JSON snapshot data.');
   }
 
   const revHeader = res.headers.get('X-OpenRunner-Revision');

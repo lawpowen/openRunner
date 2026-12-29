@@ -998,10 +998,15 @@ export async function sendChatCompletion(
     // Brief realistic thinking delay so UI loading transitions feel crisp
     await new Promise((resolve) => setTimeout(resolve, 260));
     const content = buildOfflineMockResponse(messages, options);
+    const isZh = options.locale === 'zh-CN';
     return {
       content,
       model: 'openrunner-offline-mock-v1',
-      providerName: provider ? `${provider.name} (Offline Mock)` : 'Offline Mock Coach',
+      providerName: provider
+        ? `${provider.name}${isZh ? '（离线模拟）' : ' (Offline Mock)'}`
+        : isZh
+          ? '离线模拟教练'
+          : 'Offline Mock Coach',
       isMock: true,
       latencyMs: Date.now() - startedMs,
     };
@@ -1029,7 +1034,9 @@ export async function sendChatCompletion(
 
 export async function testProviderConnection(
   provider: AiProviderConfig,
+  locale: Locale = 'en',
 ): Promise<ProviderTestResult> {
+  const isZh = locale === 'zh-CN';
   const startedMs = Date.now();
   const resolvedKey = provider.apiKey?.trim() || (await getProviderApiKey(provider.id));
   const isLocal = provider.providerType === 'openai_compat' && isLocalNetworkUrl(provider.baseUrl);
@@ -1039,7 +1046,9 @@ export async function testProviderConnection(
       ok: true,
       isMock: true,
       latencyMs: Date.now() - startedMs,
-      message: 'No API key set — Offline Mock Coach mode is active and ready.',
+      message: isZh
+        ? '未填写 API Key — 当前处于离线模拟教练模式。'
+        : 'No API key set — Offline Mock Coach mode is active and ready.',
     };
   }
 
@@ -1052,19 +1061,26 @@ export async function testProviderConnection(
         temperature: 0,
         timeoutMs: isLocal ? 90000 : 15000,
         allowReasoningFallback: true,
+        locale,
       },
     );
     return {
       ok: true,
       isMock: res.isMock,
       latencyMs: res.latencyMs,
-      message: `Connected to ${provider.modelId}`,
+      message: isZh
+        ? `已成功连接模型 ${provider.modelId}`
+        : `Connected to ${provider.modelId}`,
     };
   } catch (error) {
     return {
       ok: false,
-      latencyMs: Date.now() - startedMs,
+      latencyMs: Date.now() - startedAtFallback(startedMs),
       message: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+function startedAtFallback(startedMs: number): number {
+  return startedMs;
 }

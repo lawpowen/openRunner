@@ -91,7 +91,9 @@ export function SettingsScreen(): React.ReactElement {
   const providerSummary = (() => {
     if (!activeAiProvider) return isZh ? '未配置' : 'Not configured';
     const shortName = /ollama/i.test(activeAiProvider.name)
-      ? 'Ollama LAN'
+      ? isZh
+        ? '本地模型'
+        : 'Ollama LAN'
       : activeAiProvider.name.length > 14
         ? activeAiProvider.name.slice(0, 14)
         : activeAiProvider.name;
@@ -287,7 +289,13 @@ export function SettingsScreen(): React.ReactElement {
                 {isZh ? '距离与配速单位' : 'Units'}
               </Text>
               <Text style={[styles.prefValue, { color: colors.accent }]}>
-                {unitSystem === 'metric' ? 'Metric (min/km)' : 'Imperial (min/mi)'}
+                {unitSystem === 'metric'
+                  ? isZh
+                    ? '公制 (分/公里)'
+                    : 'Metric (min/km)'
+                  : isZh
+                    ? '英制 (分/英里)'
+                    : 'Imperial (min/mi)'}
               </Text>
             </Pressable>
 
@@ -341,7 +349,13 @@ export function SettingsScreen(): React.ReactElement {
                   },
                 ]}
               >
-                {coachingSettings.autoPause ? 'ON · < 0.7 m/s' : 'OFF'}
+                {coachingSettings.autoPause
+                  ? isZh
+                    ? '开启 · <0.7 m/s'
+                    : 'ON · < 0.7 m/s'
+                  : isZh
+                    ? '关闭'
+                    : 'OFF'}
               </Text>
             </Pressable>
 
@@ -372,7 +386,7 @@ export function SettingsScreen(): React.ReactElement {
                   },
                 ]}
               >
-                {coachingSettings.useGapAlerts ? 'ON' : 'OFF'}
+                {coachingSettings.useGapAlerts ? (isZh ? '开启' : 'ON') : isZh ? '关闭' : 'OFF'}
               </Text>
             </Pressable>
 
@@ -404,7 +418,7 @@ export function SettingsScreen(): React.ReactElement {
                     },
                   ]}
                 >
-                  {coachingSettings.voiceEnabled ? 'ON' : 'OFF'}
+                  {coachingSettings.voiceEnabled ? (isZh ? '开启' : 'ON') : isZh ? '关闭' : 'OFF'}
                 </Text>
                 <Pressable
                   onPress={(e) => {
@@ -452,7 +466,7 @@ export function SettingsScreen(): React.ReactElement {
                       },
                     ]}
                   >
-                    {coachingSettings.hapticsEnabled ? 'ON' : 'OFF'}
+                    {coachingSettings.hapticsEnabled ? (isZh ? '开启' : 'ON') : isZh ? '关闭' : 'OFF'}
                   </Text>
                 </Pressable>
 

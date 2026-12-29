@@ -492,7 +492,9 @@ export function ShareRunCardModal({
                 {/* Secondary Chips */}
                 <View style={styles.subTelemetryRow}>
                   <View style={styles.subStatChip}>
-                    <Text style={[typography.micro, { color: '#64748B' }]}>TIME</Text>
+                    <Text style={[typography.micro, { color: '#64748B' }]}>
+                      {locale === 'zh-CN' ? '用时' : 'TIME'}
+                    </Text>
                     <Text style={[typography.monoStrong, { color: '#F8FAFC' }]}>
                       {formatDuration(activity.movingSec || activity.elapsedSec)}
                     </Text>
@@ -506,13 +508,17 @@ export function ShareRunCardModal({
                     </Text>
                   </View>
                   <View style={styles.subStatChip}>
-                    <Text style={[typography.micro, { color: '#64748B' }]}>HR</Text>
+                    <Text style={[typography.micro, { color: '#64748B' }]}>
+                      {locale === 'zh-CN' ? '心率' : 'HR'}
+                    </Text>
                     <Text style={[typography.monoStrong, { color: '#F87171' }]}>
                       {activity.avgHr ? `${activity.avgHr}` : '--'}
                     </Text>
                   </View>
                   <View style={styles.subStatChip}>
-                    <Text style={[typography.micro, { color: '#64748B' }]}>ELEV</Text>
+                    <Text style={[typography.micro, { color: '#64748B' }]}>
+                      {locale === 'zh-CN' ? '爬升' : 'ELEV'}
+                    </Text>
                     <Text style={[typography.monoStrong, { color: '#7DD3FC' }]}>
                       +{formatElevation(activity.elevationGainMeters, unitSystem)}
                     </Text>

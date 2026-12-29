@@ -6,6 +6,7 @@ import type {
   DailyFitnessMetric,
   HrMergeSource,
   LapSplit,
+  Locale,
   OpenRunnerPatchV1,
   OpenRunnerPlanV1,
   PersonalRecord,
@@ -13,6 +14,7 @@ import type {
   PlanWeek,
   ShoeRecord,
   TrackPoint,
+  UnitSystem,
 } from '@openrunner/core';
 
 export interface StoredTrainingPlan {
@@ -287,6 +289,85 @@ export function computeDailyFitnessSeries(
   }
 
   return series;
+}
+
+export interface CleanStateOptions {
+  displayName?: string;
+  locale?: Locale;
+  unitSystem?: UnitSystem;
+  fitnessVdot?: number;
+  thresholdPaceSecPerKm?: number;
+  maxHr?: number;
+  restingHr?: number;
+  allowOsAiDirectWrite?: boolean;
+}
+
+/**
+ * Detects whether the runtime defaults to Chinese (zh-CN) or English (en).
+ */
+export function detectDefaultLocale(): Locale {
+  try {
+    const resolved = Intl.DateTimeFormat().resolvedOptions().locale ?? '';
+    if (/^en\b/i.test(resolved)) {
+      return 'en';
+    }
+  } catch {
+    // Fallback to zh-CN
+  }
+  return 'zh-CN';
+}
+
+/**
+ * Creates a completely clean, production-ready initial state with zero demo runs,
+ * zero demo plans, zero fake PRs, zero demo shoes, and zeroed CTL/ATL/TSB baseline.
+ */
+export function createCleanState(options: CleanStateOptions = {}): AppStateSnapshot {
+  const now = new Date();
+  const nowIso = now.toISOString();
+  const todayIso = formatIsoDate(now);
+  const locale: Locale = options.locale ?? detectDefaultLocale();
+  const unitSystem: UnitSystem = options.unitSystem ?? 'metric';
+
+  const profile: AthleteProfile = {
+    id: 'athlete-primary',
+    displayName:
+      options.displayName?.trim() || (locale === 'zh-CN' ? '跑者' : 'Runner'),
+    unitSystem,
+    locale,
+    fitnessVdot:
+      typeof options.fitnessVdot === 'number' && Number.isFinite(options.fitnessVdot)
+        ? Math.round(Math.max(20, Math.min(85, options.fitnessVdot)) * 10) / 10
+        : 45.0,
+    thresholdPaceSecPerKm: options.thresholdPaceSecPerKm,
+    maxHr: options.maxHr,
+    restingHr: options.restingHr,
+    allowOsAiDirectWrite: options.allowOsAiDirectWrite ?? false,
+    updatedAt: nowIso,
+  };
+
+  return {
+    profile,
+    plans: [],
+    activities: [],
+    prs: [],
+    shoes: [],
+    dailyFitness: computeDailyFitnessSeries([], todayIso, 28, 0, 0),
+    aiProviders: [],
+    proposals: [],
+  };
+}
+
+/**
+ * Detects whether an existing install still holds the untouched legacy demo seed
+ * so upgrading users are cleanly routed into the first-run onboarding wizard.
+ */
+export function isUntouchedDemoState(state: AppStateSnapshot): boolean {
+  if (state.profile.id !== 'athlete-01' || state.profile.displayName !== 'Alex Chen') {
+    return false;
+  }
+  const hasSeedPlan = state.plans.length === 1 && state.plans[0]?.id === 'plan-hm-sub92';
+  const onlySeedActivities = state.activities.every((act) => /^act-0[1-9]$/.test(act.id));
+  return hasSeedPlan && onlySeedActivities;
 }
 
 export function createSeedState(referenceDate: Date = new Date()): AppStateSnapshot {

@@ -161,7 +161,7 @@ export function ProviderManagerModal({
     setTestResult(null);
     try {
       const candidateId = selectedExistingId ?? `provider-test-${Date.now()}`;
-      const result = await testProviderConnection(buildDraftConfig(candidateId));
+      const result = await testProviderConnection(buildDraftConfig(candidateId), locale);
       setTestResult(result);
     } finally {
       setIsTesting(false);
@@ -221,7 +221,7 @@ export function ProviderManagerModal({
           <View style={[styles.header, { borderBottomColor: hairlineColor }]}>
             <View style={{ flex: 1, marginRight: 10 }}>
               <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
-                BYO AI / LOCAL LLM
+                {isZh ? '自备 AI / 本地大模型' : 'BYO AI / LOCAL LLM'}
               </Text>
               <Text
                 style={[
@@ -390,7 +390,7 @@ export function ProviderManagerModal({
               <TextInput
                 value={name}
                 onChangeText={setName}
-                placeholder="Home Ollama / Claude"
+                placeholder={isZh ? '如：Desktop Qwen4 Strata / Claude' : 'Home Ollama / Claude'}
                 placeholderTextColor={colors.textMuted}
                 style={[
                   styles.input,

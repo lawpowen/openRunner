@@ -76,10 +76,10 @@ export function AiCoachScreen({
 
   const shortProviderName = (() => {
     if (isMockActive) {
-      return 'Demo Coach';
+      return isZh ? '离线模拟教练' : 'Demo Coach';
     }
-    const raw = activeAiProvider?.name ?? 'Ollama LAN';
-    if (/ollama/i.test(raw)) return 'Ollama LAN';
+    const raw = activeAiProvider?.name ?? (isZh ? '本地模型' : 'Local LLM');
+    if (/ollama/i.test(raw)) return isZh ? '本地模型' : 'Ollama LAN';
     return raw.length > 18 ? `${raw.slice(0, 17)}…` : raw;
   })();
 
@@ -95,7 +95,7 @@ export function AiCoachScreen({
 
   const tabs: Array<{ key: AiCoachTab; label: string }> = [
     { key: 'chat', label: isZh ? '对话调课' : 'Chat' },
-    { key: 'prompt', label: isZh ? 'Prompt/JSON' : 'Prompt' },
+    { key: 'prompt', label: isZh ? '提示词/导入' : 'Prompt' },
     {
       key: 'proposals',
       label: `${isZh ? '提案' : 'Inbox'}${
@@ -111,7 +111,7 @@ export function AiCoachScreen({
         <View style={styles.titleRow}>
           <View style={styles.titleCol}>
             <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
-              BYO AI / LOCAL LLM
+              {isZh ? '自备 AI / 本地大模型' : 'BYO AI / LOCAL LLM'}
             </Text>
             <Text
               style={[
@@ -230,7 +230,7 @@ export function AiCoachScreen({
             >
               <View style={{ flex: 1 }}>
                 <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
-                  BYO AI PROVIDER
+                  {isZh ? 'AI 模型接口' : 'BYO AI PROVIDER'}
                 </Text>
                 <Text
                   style={[

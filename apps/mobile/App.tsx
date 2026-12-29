@@ -23,6 +23,7 @@ import { RunScreen } from './src/screens/RunScreen';
 import { StatsScreen } from './src/screens/StatsScreen';
 import { AiCoachScreen } from './src/screens/AiCoachScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
+import { OnboardingWizard } from './src/components/onboarding/OnboardingWizard';
 import { SPACING, THEME_SKINS, TYPOGRAPHY } from './src/theme/tokens';
 
 type TabKey = 'plan' | 'run' | 'stats' | 'ai' | 'settings';
@@ -31,6 +32,7 @@ type AiSubTab = 'chat' | 'prompt' | 'proposals';
 function OpenRunnerShell(): React.ReactElement {
   const {
     isReady,
+    needsOnboarding,
     t,
     locale,
     pendingProposals,
@@ -64,7 +66,9 @@ function OpenRunnerShell(): React.ReactElement {
             origin: 'manual_import',
             proposalType: 'plan_patch',
             targetPlanId: activePlan?.id ?? patchResult.data.planId,
-            summary: patchResult.data.rationale || 'Incoming plan adjustment via deep link',
+            summary:
+              patchResult.data.rationale ||
+              (locale === 'zh-CN' ? '通过深链导入的计划微调建议' : 'Incoming plan adjustment via deep link'),
             payloadJson: JSON.stringify(patchResult.data),
             status: 'pending',
             createdAt: new Date().toISOString(),
@@ -80,7 +84,10 @@ function OpenRunnerShell(): React.ReactElement {
             id: `dl_plan_${Date.now()}`,
             origin: 'manual_import',
             proposalType: 'full_plan',
-            summary: `Import plan: ${planResult.data.meta.title}`,
+            summary:
+              locale === 'zh-CN'
+                ? `导入训练计划：${planResult.data.meta.title}`
+                : `Import plan: ${planResult.data.meta.title}`,
             payloadJson: JSON.stringify(planResult.data),
             status: 'pending',
             createdAt: new Date().toISOString(),
@@ -134,6 +141,16 @@ function OpenRunnerShell(): React.ReactElement {
           openRunner
         </Text>
       </View>
+    );
+  }
+
+  if (needsOnboarding) {
+    return (
+      <OnboardingWizard
+        onFinished={(targetTab) => {
+          setActiveTab(targetTab);
+        }}
+      />
     );
   }
 
@@ -211,7 +228,7 @@ function OpenRunnerShell(): React.ReactElement {
             <Pressable
               onPress={() => setSkinDrawerOpen((v) => !v)}
               accessibilityRole="button"
-              accessibilityLabel="Switch UI skin"
+              accessibilityLabel={locale === 'zh-CN' ? '切换界面皮肤' : 'Switch UI skin'}
               style={({ pressed }) => [
                 styles.skinTrigger,
                 {

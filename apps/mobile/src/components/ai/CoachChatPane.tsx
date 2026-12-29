@@ -124,9 +124,9 @@ function getProposalOriginTitle(
 ): string {
   switch (origin) {
     case 'android_appfunction':
-      return 'Android Gemini AppFunction';
+      return isZh ? 'Android Gemini 系统调用' : 'Android Gemini AppFunction';
     case 'ios_app_intent':
-      return 'iOS App Intent';
+      return isZh ? 'iOS 系统快捷指令' : 'iOS App Intent';
     case 'manual_import':
       return isZh ? '外部 JSON 提案' : 'External JSON Proposal';
     default:

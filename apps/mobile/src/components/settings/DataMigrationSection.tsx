@@ -172,7 +172,9 @@ export function DataMigrationSection(): React.ReactElement {
     updateWorkoutStatus,
     exportFullJsonBackup,
     importFullJsonBackup,
+    resetToCleanState,
     resetToSeedData,
+    restartOnboarding,
     theme,
     unitSystem,
     locale,
@@ -193,7 +195,7 @@ export function DataMigrationSection(): React.ReactElement {
 
   const [restoreModalVisible, setRestoreModalVisible] = useState(false);
   const [restoreJsonText, setRestoreJsonText] = useState('');
-  const [confirmingReset, setConfirmingReset] = useState(false);
+  const [confirmAction, setConfirmAction] = useState<'clear_all' | 'load_demo' | null>(null);
 
   const buildPrMap = (): Partial<Record<DistanceCategory, PersonalRecord>> => {
     const map: Partial<Record<DistanceCategory, PersonalRecord>> = {};
@@ -634,15 +636,32 @@ export function DataMigrationSection(): React.ReactElement {
     }
   };
 
+  const handleClearAllAndRestart = async (): Promise<void> => {
+    setBusyAction('clear-all');
+    setStatusBanner(null);
+    try {
+      await resetToCleanState({ locale, unitSystem });
+      setConfirmAction(null);
+      restartOnboarding();
+    } catch (err) {
+      setStatusBanner({
+        kind: 'error',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
   const handleResetDemo = async (): Promise<void> => {
     setBusyAction('reset');
     setStatusBanner(null);
     try {
       await resetToSeedData();
-      setConfirmingReset(false);
+      setConfirmAction(null);
       setStatusBanner({
         kind: 'success',
-        text: t('settings.resetDemoDone'),
+        text: isZh ? '已载入示例演示数据。' : t('settings.resetDemoDone'),
       });
     } catch (err) {
       setStatusBanner({
@@ -923,7 +942,7 @@ export function DataMigrationSection(): React.ReactElement {
         </View>
       </View>
 
-      {/* CLEAN QUIET SINGLE-ROW RESET DEMO DATA CARD */}
+      {/* CLEAN SETUP & DATA RESET CARD */}
       <View style={surface.cardStyle}>
         <View
           style={{
@@ -931,22 +950,42 @@ export function DataMigrationSection(): React.ReactElement {
             overflow: 'hidden',
           }}
         >
-          {confirmingReset ? (
-            <View style={styles.resetConfirmBox}>
+          {/* Row 1: Re-run Setup Wizard (keeps current data) */}
+          <Pressable
+            onPress={() => restartOnboarding()}
+            disabled={busyAction !== null}
+            style={({ pressed }) => [
+              styles.row,
+              { opacity: pressed ? 0.65 : 1 },
+            ]}
+          >
+            <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>
+              {isZh ? '重新打开配置引导' : 'Re-run Setup Wizard'}
+            </Text>
+            <Text style={[styles.headerHint, { color: colors.accent }]}>
+              {isZh ? '修改初始配置 →' : 'Configure →'}
+            </Text>
+          </Pressable>
+
+          {/* Row 2: Clear All Data & Clean Restart */}
+          {confirmAction === 'clear_all' ? (
+            <View
+              style={[
+                styles.resetConfirmBox,
+                { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: lineColor },
+              ]}
+            >
               <Text style={[styles.resetConfirmText, { color: colors.danger }]}>
                 {isZh
-                  ? '确认恢复出厂演示数据？当前本地修改将被覆盖。'
-                  : 'Reset local database back to the seeded demo dataset?'}
+                  ? '确认清空所有本地训练计划、跑步记录、PR 与跑鞋，并重新进入首次配置引导？'
+                  : 'Erase all local plans, runs, PRs and shoes and restart the onboarding wizard?'}
               </Text>
               <View style={styles.resetActions}>
                 <Pressable
-                  onPress={() => setConfirmingReset(false)}
+                  onPress={() => setConfirmAction(null)}
                   style={[
                     styles.resetBtn,
-                    {
-                      backgroundColor: colors.surfaceMuted,
-                      borderRadius: blockRadius,
-                    },
+                    { backgroundColor: colors.surfaceMuted, borderRadius: blockRadius },
                   ]}
                 >
                   <Text style={[styles.resetBtnText, { color: colors.textPrimary }]}>
@@ -954,16 +993,76 @@ export function DataMigrationSection(): React.ReactElement {
                   </Text>
                 </Pressable>
                 <Pressable
-                  onPress={() => {
-                    void handleResetDemo();
-                  }}
+                  onPress={() => void handleClearAllAndRestart()}
+                  disabled={busyAction === 'clear-all'}
+                  style={[
+                    styles.resetBtn,
+                    { backgroundColor: colors.danger, borderRadius: blockRadius },
+                  ]}
+                >
+                  {busyAction === 'clear-all' ? (
+                    <ActivityIndicator size="small" color={colors.textInverse} />
+                  ) : (
+                    <Text style={[styles.resetBtnText, { color: colors.textInverse }]}>
+                      {isZh ? '确认清空' : t('common.confirm')}
+                    </Text>
+                  )}
+                </Pressable>
+              </View>
+            </View>
+          ) : (
+            <Pressable
+              onPress={() => setConfirmAction('clear_all')}
+              disabled={busyAction !== null}
+              style={({ pressed }) => [
+                styles.row,
+                {
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: lineColor,
+                  opacity: pressed ? 0.65 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.resetLabel, { color: colors.danger }]}>
+                {isZh ? '清空全部数据并重新引导' : 'Clear All Data & Restart Setup'}
+              </Text>
+              <Text style={[styles.headerHint, { color: colors.textMuted }]}>
+                {isZh ? '恢复空白状态' : 'Clean slate'}
+              </Text>
+            </Pressable>
+          )}
+
+          {/* Row 3: Optional Load Demo Dataset */}
+          {confirmAction === 'load_demo' ? (
+            <View
+              style={[
+                styles.resetConfirmBox,
+                { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: lineColor },
+              ]}
+            >
+              <Text style={[styles.resetConfirmText, { color: colors.warning }]}>
+                {isZh
+                  ? '确认载入示例演示数据？当前本地数据将被替换为示例记录。'
+                  : 'Load the sample demo dataset? Current local data will be replaced.'}
+              </Text>
+              <View style={styles.resetActions}>
+                <Pressable
+                  onPress={() => setConfirmAction(null)}
+                  style={[
+                    styles.resetBtn,
+                    { backgroundColor: colors.surfaceMuted, borderRadius: blockRadius },
+                  ]}
+                >
+                  <Text style={[styles.resetBtnText, { color: colors.textPrimary }]}>
+                    {t('common.cancel')}
+                  </Text>
+                </Pressable>
+                <Pressable
+                  onPress={() => void handleResetDemo()}
                   disabled={busyAction === 'reset'}
                   style={[
                     styles.resetBtn,
-                    {
-                      backgroundColor: colors.danger,
-                      borderRadius: blockRadius,
-                    },
+                    { backgroundColor: colors.warning, borderRadius: blockRadius },
                   ]}
                 >
                   {busyAction === 'reset' ? (
@@ -978,18 +1077,22 @@ export function DataMigrationSection(): React.ReactElement {
             </View>
           ) : (
             <Pressable
-              onPress={() => setConfirmingReset(true)}
+              onPress={() => setConfirmAction('load_demo')}
               disabled={busyAction !== null}
               style={({ pressed }) => [
                 styles.row,
-                { opacity: pressed ? 0.65 : 1 },
+                {
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: lineColor,
+                  opacity: pressed ? 0.65 : 1,
+                },
               ]}
             >
-              <Text style={[styles.resetLabel, { color: colors.danger }]}>
-                {isZh ? '重置演示数据' : 'Reset Demo Data'}
+              <Text style={[styles.rowLabel, { color: colors.textSecondary }]}>
+                {isZh ? '载入示例演示数据' : 'Load Demo Dataset'}
               </Text>
               <Text style={[styles.headerHint, { color: colors.textMuted }]}>
-                {isZh ? '恢复初始示例' : 'Restore seed'}
+                {isZh ? '仅供功能预览' : 'Preview only'}
               </Text>
             </Pressable>
           )}
