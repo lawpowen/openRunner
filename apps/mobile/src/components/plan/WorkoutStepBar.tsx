@@ -11,12 +11,12 @@ export interface WorkoutStepBarProps {
 }
 
 /**
- * Intensity-scaled horizontal workout profile bar.
- * Each block's width reflects relative duration/distance and its height & color reflect its resolved PaceZone.
+ * Minimalist intensity-scaled horizontal workout profile bar.
+ * Width reflects relative duration/distance; height & color reflect resolved PaceZone.
  */
 export function WorkoutStepBar({
   steps,
-  height = 18,
+  height = 14,
   maxSegments = 28,
 }: WorkoutStepBarProps): React.ReactElement | null {
   const { theme } = useTheme();
@@ -25,7 +25,6 @@ export function WorkoutStepBar({
     return null;
   }
 
-  // Cap very large step counts gracefully while preserving visual rhythm
   const visibleSteps = steps.length > maxSegments ? steps.slice(0, maxSegments) : steps;
 
   const rawWeights = visibleSteps.map((step) => {
@@ -35,8 +34,11 @@ export function WorkoutStepBar({
   });
 
   const totalWeight = rawWeights.reduce((acc, w) => acc + w, 0) || 1;
-  // Give very short strides/recoveries a minimum visual weight so they remain clearly visible
   const minWeight = totalWeight * 0.035;
+
+  const isSharpSkin = theme.skinId === 'zine' || theme.skinId === 'chrono';
+  const containerRadius = isSharpSkin ? 3 : Math.max(4, Math.min(8, Math.round(height / 3)));
+  const segRadius = isSharpSkin ? 1 : 2.5;
 
   return (
     <View
@@ -45,7 +47,7 @@ export function WorkoutStepBar({
         {
           height,
           backgroundColor: theme.colors.surfaceMuted,
-          borderRadius: Math.max(4, Math.min(8, Math.round(height / 3))),
+          borderRadius: containerRadius,
         },
       ]}
     >
@@ -54,7 +56,7 @@ export function WorkoutStepBar({
         const zoneColor = theme.colors.paceZones[zone];
         const weight = Math.max(rawWeights[idx] ?? minWeight, minWeight);
         const ratio = getStepIntensityHeightRatio(step);
-        const barHeight = Math.max(4, Math.round((height - 4) * ratio));
+        const barHeight = Math.max(3, Math.round((height - 4) * ratio));
 
         return (
           <View
@@ -64,8 +66,9 @@ export function WorkoutStepBar({
               {
                 flex: weight,
                 height: barHeight,
+                borderRadius: segRadius,
                 backgroundColor: zoneColor.solid,
-                opacity: step.role === 'recovery' || step.role === 'rest' ? 0.72 : 0.95,
+                opacity: step.role === 'recovery' || step.role === 'rest' ? 0.52 : 0.94,
               },
             ]}
           />
@@ -86,7 +89,6 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
   },
   segment: {
-    borderRadius: 2,
     minWidth: 3,
   },
 });

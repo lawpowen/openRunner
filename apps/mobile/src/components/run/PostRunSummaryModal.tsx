@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -29,6 +29,7 @@ import {
   type TrackPoint,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
+import type { ThemeColors } from '../../theme/tokens';
 import type { RunExecutionMode } from './StepProgressPanel';
 
 export interface CompletedRunDraft {
@@ -62,12 +63,12 @@ export interface PostRunSummaryModalProps {
 
 const RPE_LEVELS = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10] as const;
 
-function getRpeColor(level: number): string {
-  if (level <= 3) return '#10B981';
-  if (level <= 5) return '#38BDF8';
-  if (level <= 7) return '#F59E0B';
-  if (level <= 8) return '#FF5A1F';
-  return '#EF4444';
+function getRpeColor(level: number, colors: ThemeColors): string {
+  if (level <= 3) return colors.emerald;
+  if (level <= 5) return colors.sky;
+  if (level <= 7) return colors.amber;
+  if (level <= 8) return colors.accent;
+  return colors.danger;
 }
 
 function getRpeDescription(level: number, locale: 'en' | 'zh-CN'): string {
@@ -104,7 +105,9 @@ export function PostRunSummaryModal({
     upsertPr,
     updateProfile,
   } = useApp();
-  const { colors, spacing, radius, typography, shadows } = theme;
+  const { colors, surface, spacing, typography, shadows, skinId } = theme;
+  const isZine = skinId === 'zine';
+  const dividerWidth = isZine ? 1.5 : StyleSheet.hairlineWidth;
 
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
 
@@ -122,8 +125,16 @@ export function PostRunSummaryModal({
   const [confirmDiscard, setConfirmDiscard] = useState(false);
   const [saveError, setSaveError] = useState<string | null>(null);
 
+  const lastInitializedDraftRef = useRef<CompletedRunDraft | null>(null);
+
   useEffect(() => {
-    if (!draft) return;
+    if (!draft) {
+      lastInitializedDraftRef.current = null;
+      return;
+    }
+    if (lastInitializedDraftRef.current === draft) return;
+    lastInitializedDraftRef.current = draft;
+
     setTitle(draft.defaultTitle);
     setRpe(
       draft.linkedWorkout?.type === 'recovery' || draft.linkedWorkout?.type === 'easy'
@@ -149,7 +160,7 @@ export function PostRunSummaryModal({
     setShowLaps(false);
     setConfirmDiscard(false);
     setSaveError(null);
-  }, [draft, activeShoes, unitSystem]);
+  }, [draft, activeShoes, unitSystem, profile.fitnessVdot]);
 
   const isTreadmill = draft?.mode === 'treadmill';
 
@@ -288,6 +299,8 @@ export function PostRunSummaryModal({
   const newPrs = draft.prEvaluation.newPrs;
   const primaryNewPr = newPrs[0];
   const hasPausedGap = Math.abs(draft.elapsedSec - draft.movingSec) >= 2;
+  const prBadgeFg = isZine ? colors.textPrimary : colors.amber;
+  const activeRpeColor = getRpeColor(rpe, colors);
 
   return (
     <Modal
@@ -308,6 +321,7 @@ export function PostRunSummaryModal({
             {
               backgroundColor: colors.surface,
               borderBottomColor: colors.border,
+              borderBottomWidth: dividerWidth,
               paddingHorizontal: spacing.lg,
               paddingVertical: spacing.md,
             },
@@ -318,15 +332,15 @@ export function PostRunSummaryModal({
               style={[
                 styles.headerIconBadge,
                 {
-                  backgroundColor: newPrs.length > 0 ? 'rgba(245, 158, 11, 0.20)' : colors.emeraldSoft,
-                  borderRadius: radius.pill,
+                  backgroundColor: newPrs.length > 0 ? colors.amberSoft : colors.emeraldSoft,
+                  borderRadius: surface.pillRadius,
                 },
               ]}
             >
               <Ionicons
                 name={newPrs.length > 0 ? 'trophy' : 'checkmark-done'}
-                size={20}
-                color={newPrs.length > 0 ? '#F59E0B' : colors.emerald}
+                size={19}
+                color={newPrs.length > 0 ? prBadgeFg : colors.emerald}
               />
             </View>
             <View>
@@ -358,52 +372,44 @@ export function PostRunSummaryModal({
           contentContainerStyle={[styles.scrollContent, { padding: spacing.lg, gap: spacing.lg }]}
           showsVerticalScrollIndicator={false}
         >
-          {/* GOLD PR CELEBRATION BANNER */}
+          {/* PR CELEBRATION CARD (Zero Rainbow Borders) */}
           {newPrs.length > 0 && (
-            <View
-              style={[
-                styles.prCard,
-                {
-                  backgroundColor:
-                    theme.mode === 'dark' ? 'rgba(245, 158, 11, 0.14)' : '#FFFBEB',
-                  borderColor: '#F59E0B',
-                  borderRadius: radius.lg,
-                  padding: spacing.lg,
-                },
-              ]}
-            >
+            <View style={[surface.cardStyle, styles.cardBody, { padding: spacing.lg }]}>
               <View style={styles.prHeader}>
-                <Ionicons name="trophy" size={22} color="#F59E0B" />
-                <Text style={[typography.h2, { color: '#F59E0B', flex: 1 }]}>
-                  {locale === 'zh-CN'
-                    ? `恭喜解锁 ${newPrs.length} 项历史最佳 PR！`
-                    : `${newPrs.length} New All-Time PR${newPrs.length > 1 ? 's' : ''} Unlocked!`}
-                </Text>
+                <View
+                  style={[
+                    styles.prMedalIcon,
+                    {
+                      backgroundColor: colors.amberSoft,
+                      borderRadius: surface.pillRadius,
+                    },
+                  ]}
+                >
+                  <Ionicons name="trophy" size={16} color={prBadgeFg} />
+                </View>
+                <View style={{ flex: 1 }}>
+                  <Text style={[typography.h2, { color: colors.textPrimary }]}>
+                    {locale === 'zh-CN'
+                      ? `恭喜解锁 ${newPrs.length} 项历史最佳 PR`
+                      : `${newPrs.length} New All-Time PR${newPrs.length > 1 ? 's' : ''} Unlocked`}
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    {locale === 'zh-CN'
+                      ? '基于严格总耗时（含暂停时间）的 GPS 最佳分段校验。'
+                      : 'Verified via strict wall-clock elapsed time (pauses included).'}
+                  </Text>
+                </View>
               </View>
-
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {locale === 'zh-CN'
-                  ? '基于严格总耗时（含暂停时间）的 GPS 最佳分段校验。'
-                  : 'Verified via strict wall-clock elapsed time (pauses included).'}
-              </Text>
 
               <View style={styles.prBadgesWrap}>
                 {newPrs.map((pr) => (
                   <View
                     key={pr.distanceCategory}
-                    style={[
-                      styles.goldBadge,
-                      {
-                        backgroundColor:
-                          theme.mode === 'dark' ? 'rgba(251, 191, 36, 0.20)' : '#FEF3C7',
-                        borderColor: '#FBBF24',
-                        borderRadius: radius.md,
-                      },
-                    ]}
+                    style={[surface.subtleWellStyle, styles.prWellTile]}
                   >
-                    <View style={styles.goldBadgeTop}>
-                      <Ionicons name="medal" size={14} color="#D97706" />
-                      <Text style={[typography.label, { color: '#D97706' }]}>
+                    <View style={styles.prWellTop}>
+                      <Ionicons name="medal-outline" size={13} color={colors.amber} />
+                      <Text style={[typography.label, { color: colors.amber }]}>
                         {pr.distanceCategory} PR
                       </Text>
                     </View>
@@ -423,17 +429,13 @@ export function PostRunSummaryModal({
                 primaryNewPr && (
                   <View
                     style={[
+                      surface.subtleWellStyle,
                       styles.anchorPromptBox,
-                      {
-                        backgroundColor: colors.surface,
-                        borderColor: '#F59E0B',
-                        borderRadius: radius.md,
-                        padding: spacing.md,
-                      },
+                      { padding: spacing.md },
                     ]}
                   >
                     <View style={styles.anchorTitleRow}>
-                      <Ionicons name="trending-up" size={18} color="#F59E0B" />
+                      <Ionicons name="trending-up" size={16} color={colors.accent} />
                       <Text style={[typography.h3, { color: colors.textPrimary, flex: 1 }]}>
                         {t('stats.anchorPromptTitle')}
                       </Text>
@@ -454,8 +456,10 @@ export function PostRunSummaryModal({
                           style={({ pressed }) => [
                             styles.anchorBtnSecondary,
                             {
-                              borderColor: colors.borderStrong,
-                              borderRadius: radius.sm,
+                              backgroundColor: colors.surface,
+                              borderRadius: surface.buttonRadius,
+                              borderWidth: isZine ? 1.5 : 0,
+                              borderColor: isZine ? colors.border : 'transparent',
                               opacity: pressed ? 0.75 : 1,
                             },
                           ]}
@@ -463,7 +467,7 @@ export function PostRunSummaryModal({
                           <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
                             {locale === 'zh-CN'
                               ? `保持 VDOT ${initialAnchorVdot.toFixed(1)}`
-                              : `Keep Current VDOT`}
+                              : 'Keep Current VDOT'}
                           </Text>
                         </Pressable>
 
@@ -473,16 +477,16 @@ export function PostRunSummaryModal({
                           style={({ pressed }) => [
                             styles.anchorBtnPrimary,
                             {
-                              backgroundColor: '#F59E0B',
-                              borderRadius: radius.sm,
+                              backgroundColor: colors.accent,
+                              borderRadius: surface.buttonRadius,
                               opacity: pressed || isUpdatingAnchor ? 0.8 : 1,
                             },
                           ]}
                         >
-                          <Text style={[typography.captionStrong, { color: '#090D16' }]}>
+                          <Text style={[typography.captionStrong, { color: colors.accentText }]}>
                             {locale === 'zh-CN'
-                              ? `更新锚点至 VDOT ${draft.prEvaluation.suggestedVdot.toFixed(1)}`
-                              : `Update Anchor to VDOT ${draft.prEvaluation.suggestedVdot.toFixed(1)}`}
+                              ? `更新至 VDOT ${draft.prEvaluation.suggestedVdot.toFixed(1)}`
+                              : `Update to VDOT ${draft.prEvaluation.suggestedVdot.toFixed(1)}`}
                           </Text>
                         </Pressable>
                       </View>
@@ -492,8 +496,8 @@ export function PostRunSummaryModal({
                           styles.anchorFeedback,
                           {
                             backgroundColor:
-                              anchorChoice === 'updated' ? colors.emeraldSoft : colors.surfaceMuted,
-                            borderRadius: radius.sm,
+                              anchorChoice === 'updated' ? colors.emeraldSoft : colors.surface,
+                            borderRadius: surface.buttonRadius,
                           },
                         ]}
                       >
@@ -508,6 +512,7 @@ export function PostRunSummaryModal({
                             {
                               color:
                                 anchorChoice === 'updated' ? colors.emerald : colors.textSecondary,
+                              flex: 1,
                             },
                           ]}
                         >
@@ -528,19 +533,9 @@ export function PostRunSummaryModal({
 
           {/* TREADMILL ACTUAL DISTANCE EDITOR */}
           {isTreadmill && (
-            <View
-              style={[
-                styles.card,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.purple,
-                  borderRadius: radius.md,
-                  padding: spacing.md,
-                },
-              ]}
-            >
+            <View style={[surface.cardStyle, styles.cardBody, { padding: spacing.md }]}>
               <View style={styles.sectionLabelRow}>
-                <Ionicons name="fitness-outline" size={16} color={colors.purple} />
+                <Ionicons name="fitness-outline" size={16} color={colors.accent} />
                 <Text style={[typography.h3, { color: colors.textPrimary }]}>
                   {t('run.treadmillFinalDistance', { unit: distanceUnitLabel(unitSystem) })}
                 </Text>
@@ -557,13 +552,12 @@ export function PostRunSummaryModal({
                   placeholder="0.00"
                   placeholderTextColor={colors.textMuted}
                   style={[
+                    surface.subtleWellStyle,
                     styles.treadmillInput,
                     typography.hudSubMetric,
                     {
                       color: colors.textPrimary,
-                      backgroundColor: colors.surfaceMuted,
-                      borderColor: colors.borderStrong,
-                      borderRadius: radius.sm,
+                      borderRadius: surface.buttonRadius,
                     },
                   ]}
                 />
@@ -574,34 +568,38 @@ export function PostRunSummaryModal({
             </View>
           )}
 
-          {/* SUMMARY TELEMETRY GRID */}
-          <View
-            style={[
-              styles.card,
-              shadows.card,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-                borderRadius: radius.lg,
-                padding: spacing.md,
-              },
-            ]}
-          >
-            <View style={styles.metricsGrid}>
-              <View style={[styles.metricCell, { backgroundColor: colors.surfaceMuted, borderRadius: radius.sm }]}>
-                <Text style={[typography.label, { color: colors.textMuted }]}>
+          {/* SUMMARY TELEMETRY LEDGER (3-Col Typographic Strip + Recessed Secondary Strip) */}
+          <View style={[surface.cardStyle, styles.cardBody, { padding: spacing.lg }]}>
+            <View style={styles.primarySummaryStrip}>
+              <View style={styles.summaryCol}>
+                <Text style={[typography.label, { color: colors.textMuted, fontSize: 10 }]}>
                   {t('common.distance')}
                 </Text>
-                <Text style={[typography.hudSubMetric, { color: colors.textPrimary }]}>
+                <Text
+                  style={[typography.hudSubMetric, { color: colors.textPrimary }]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
                   {formatDistance(effectiveDistanceMeters, unitSystem, 2)}
                 </Text>
               </View>
 
-              <View style={[styles.metricCell, { backgroundColor: colors.surfaceMuted, borderRadius: radius.sm }]}>
-                <Text style={[typography.label, { color: colors.textMuted }]}>
+              <View
+                style={[
+                  styles.summaryDivider,
+                  { width: dividerWidth, backgroundColor: colors.border },
+                ]}
+              />
+
+              <View style={styles.summaryCol}>
+                <Text style={[typography.label, { color: colors.textMuted, fontSize: 10 }]}>
                   {t('run.movingTime')}
                 </Text>
-                <Text style={[typography.hudSubMetric, { color: colors.textPrimary }]}>
+                <Text
+                  style={[typography.hudSubMetric, { color: colors.textPrimary }]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
                   {formatDuration(draft.movingSec)}
                 </Text>
                 {hasPausedGap && (
@@ -611,42 +609,55 @@ export function PostRunSummaryModal({
                 )}
               </View>
 
-              <View style={[styles.metricCell, { backgroundColor: colors.surfaceMuted, borderRadius: radius.sm }]}>
-                <Text style={[typography.label, { color: colors.textMuted }]}>
+              <View
+                style={[
+                  styles.summaryDivider,
+                  { width: dividerWidth, backgroundColor: colors.border },
+                ]}
+              />
+
+              <View style={styles.summaryCol}>
+                <Text style={[typography.label, { color: colors.textMuted, fontSize: 10 }]}>
                   {t('run.avgPace')}
                 </Text>
-                <Text style={[typography.hudSubMetric, { color: colors.sky }]}>
-                  {formatPace(effectiveAvgPaceSecPerKm, unitSystem)}
+                <Text
+                  style={[typography.hudSubMetric, { color: colors.textPrimary }]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
+                  {formatPace(effectiveAvgPaceSecPerKm, unitSystem, false)}
                 </Text>
               </View>
+            </View>
 
-              <View style={[styles.metricCell, { backgroundColor: colors.surfaceMuted, borderRadius: radius.sm }]}>
-                <Text style={[typography.label, { color: colors.textMuted }]}>
+            <View style={[surface.subtleWellStyle, styles.secondarySummaryWell]}>
+              <View style={styles.secondarySummaryItem}>
+                <Text style={[typography.label, { color: colors.textMuted, fontSize: 9 }]}>
                   {t('common.gap')}
                 </Text>
-                <Text style={[typography.hudSubMetric, { color: colors.emerald }]}>
+                <Text style={[typography.monoStrong, { color: colors.emerald }]}>
                   {draft.avgGapSecPerKm && !isTreadmill
-                    ? formatPace(draft.avgGapSecPerKm, unitSystem)
+                    ? formatPace(draft.avgGapSecPerKm, unitSystem, false)
                     : '--:--'}
                 </Text>
               </View>
 
-              <View style={[styles.metricCell, { backgroundColor: colors.surfaceMuted, borderRadius: radius.sm }]}>
-                <Text style={[typography.label, { color: colors.textMuted }]}>
+              <View style={styles.secondarySummaryItem}>
+                <Text style={[typography.label, { color: colors.textMuted, fontSize: 9 }]}>
                   {t('common.elevation')}
                 </Text>
-                <Text style={[typography.hudSubMetric, { color: colors.textPrimary }]}>
+                <Text style={[typography.monoStrong, { color: colors.textPrimary }]}>
                   {unitSystem === 'imperial'
                     ? `+${Math.round(draft.elevationGainMeters * 3.28084)} ft`
                     : `+${Math.round(draft.elevationGainMeters)} m`}
                 </Text>
               </View>
 
-              <View style={[styles.metricCell, { backgroundColor: colors.surfaceMuted, borderRadius: radius.sm }]}>
-                <Text style={[typography.label, { color: colors.textMuted }]}>
+              <View style={styles.secondarySummaryItem}>
+                <Text style={[typography.label, { color: colors.textMuted, fontSize: 9 }]}>
                   r{t('common.tss')}
                 </Text>
-                <Text style={[typography.hudSubMetric, { color: colors.accentText }]}>
+                <Text style={[typography.monoStrong, { color: colors.accent }]}>
                   {computedRtss.toFixed(1)}
                 </Text>
               </View>
@@ -665,35 +676,24 @@ export function PostRunSummaryModal({
               placeholder={draft.defaultTitle}
               placeholderTextColor={colors.textMuted}
               style={[
+                surface.cardStyle,
                 styles.textInput,
                 typography.bodyStrong,
                 {
                   color: colors.textPrimary,
-                  backgroundColor: colors.surface,
-                  borderColor: colors.border,
-                  borderRadius: radius.sm,
+                  borderRadius: surface.buttonRadius,
                 },
               ]}
             />
           </View>
 
           {/* EDITABLE RPE 1-10 PILL SELECTOR */}
-          <View
-            style={[
-              styles.card,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-                borderRadius: radius.md,
-                padding: spacing.md,
-              },
-            ]}
-          >
+          <View style={[surface.cardStyle, styles.cardBody, { padding: spacing.md }]}>
             <View style={styles.rpeHeader}>
               <Text style={[typography.h3, { color: colors.textPrimary }]}>
                 {t('run.rateEffort')}
               </Text>
-              <Text style={[typography.captionStrong, { color: getRpeColor(rpe) }]}>
+              <Text style={[typography.captionStrong, { color: activeRpeColor }]}>
                 RPE {rpe}/10
               </Text>
             </View>
@@ -701,18 +701,22 @@ export function PostRunSummaryModal({
             <View style={styles.rpePillRow}>
               {RPE_LEVELS.map((level) => {
                 const selected = rpe === level;
-                const pillColor = getRpeColor(level);
+                const pillColor = getRpeColor(level, colors);
+                const selectedFg =
+                  pillColor === colors.accent ? colors.accentText : colors.textInverse;
                 return (
                   <Pressable
                     key={level}
                     onPress={() => !savedActivityId && setRpe(level)}
                     accessibilityRole="button"
                     style={[
+                      !selected && surface.subtleWellStyle,
                       styles.rpePill,
                       {
-                        backgroundColor: selected ? pillColor : colors.surfaceMuted,
-                        borderColor: selected ? pillColor : colors.border,
-                        borderRadius: radius.sm,
+                        backgroundColor: selected
+                          ? pillColor
+                          : surface.subtleWellStyle.backgroundColor,
+                        borderRadius: surface.buttonRadius,
                       },
                     ]}
                   >
@@ -720,7 +724,7 @@ export function PostRunSummaryModal({
                       style={[
                         typography.monoStrong,
                         {
-                          color: selected ? '#090D16' : colors.textPrimary,
+                          color: selected ? selectedFg : colors.textPrimary,
                           fontSize: 13,
                         },
                       ]}
@@ -738,7 +742,7 @@ export function PostRunSummaryModal({
 
           {/* SHOE SELECTOR */}
           {activeShoes.length > 0 && (
-            <View style={styles.fieldGroup}>
+            <View style={[surface.cardStyle, styles.cardBody, { padding: spacing.md }]}>
               <Text style={[typography.label, { color: colors.textSecondary }]}>
                 {t('run.selectShoe')}
               </Text>
@@ -755,11 +759,13 @@ export function PostRunSummaryModal({
                       key={shoe.id}
                       onPress={() => !savedActivityId && setSelectedShoeId(shoe.id)}
                       style={[
+                        !selected && surface.subtleWellStyle,
                         styles.shoeChip,
                         {
-                          backgroundColor: selected ? colors.accentSoft : colors.surface,
-                          borderColor: selected ? colors.accent : colors.border,
-                          borderRadius: radius.md,
+                          backgroundColor: selected
+                            ? colors.accent
+                            : surface.subtleWellStyle.backgroundColor,
+                          borderRadius: surface.buttonRadius,
                         },
                       ]}
                     >
@@ -777,7 +783,15 @@ export function PostRunSummaryModal({
                         >
                           {shoe.name}
                         </Text>
-                        <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        <Text
+                          style={[
+                            typography.micro,
+                            {
+                              color: selected ? colors.accentText : colors.textMuted,
+                              opacity: selected ? 0.82 : 1,
+                            },
+                          ]}
+                        >
                           {formatDistance(usedDist, unitSystem, 0)} /{' '}
                           {formatDistance(shoe.maxDistanceMeters, unitSystem, 0)}
                         </Text>
@@ -803,13 +817,12 @@ export function PostRunSummaryModal({
               placeholder={t('run.notesPlaceholder')}
               placeholderTextColor={colors.textMuted}
               style={[
+                surface.cardStyle,
                 styles.notesInput,
                 typography.body,
                 {
                   color: colors.textPrimary,
-                  backgroundColor: colors.surface,
-                  borderColor: colors.border,
-                  borderRadius: radius.sm,
+                  borderRadius: surface.buttonRadius,
                 },
               ]}
             />
@@ -817,17 +830,7 @@ export function PostRunSummaryModal({
 
           {/* COLLAPSIBLE LAPS / SPLITS */}
           {draft.laps.length > 0 && (
-            <View
-              style={[
-                styles.card,
-                {
-                  backgroundColor: colors.surface,
-                  borderColor: colors.border,
-                  borderRadius: radius.md,
-                  padding: spacing.md,
-                },
-              ]}
-            >
+            <View style={[surface.cardStyle, styles.cardBody, { padding: spacing.md }]}>
               <Pressable
                 onPress={() => setShowLaps((prev) => !prev)}
                 style={styles.lapsHeaderBtn}
@@ -847,7 +850,10 @@ export function PostRunSummaryModal({
                   {draft.laps.map((lap) => (
                     <View
                       key={`${lap.lapIndex}-${lap.label}`}
-                      style={[styles.lapRow, { borderTopColor: colors.border }]}
+                      style={[
+                        styles.lapRow,
+                        { borderTopColor: colors.border, borderTopWidth: dividerWidth },
+                      ]}
                     >
                       <Text
                         style={[typography.captionStrong, { color: colors.textPrimary, flex: 1 }]}
@@ -855,13 +861,28 @@ export function PostRunSummaryModal({
                       >
                         {lap.label}
                       </Text>
-                      <Text style={[typography.mono, { color: colors.textSecondary, width: 68, textAlign: 'right' }]}>
+                      <Text
+                        style={[
+                          typography.mono,
+                          { color: colors.textSecondary, width: 68, textAlign: 'right' },
+                        ]}
+                      >
                         {formatDistance(lap.distanceMeters, unitSystem, 2)}
                       </Text>
-                      <Text style={[typography.mono, { color: colors.textSecondary, width: 58, textAlign: 'right' }]}>
+                      <Text
+                        style={[
+                          typography.mono,
+                          { color: colors.textSecondary, width: 58, textAlign: 'right' },
+                        ]}
+                      >
                         {formatDuration(lap.movingSec)}
                       </Text>
-                      <Text style={[typography.monoStrong, { color: colors.sky, width: 72, textAlign: 'right' }]}>
+                      <Text
+                        style={[
+                          typography.monoStrong,
+                          { color: colors.accent, width: 72, textAlign: 'right' },
+                        ]}
+                      >
                         {formatPace(lap.avgPaceSecPerKm, unitSystem, false)}
                       </Text>
                     </View>
@@ -875,7 +896,10 @@ export function PostRunSummaryModal({
             <View
               style={[
                 styles.errorBanner,
-                { backgroundColor: colors.dangerSoft, borderColor: colors.danger, borderRadius: radius.sm },
+                {
+                  backgroundColor: colors.dangerSoft,
+                  borderRadius: surface.buttonRadius,
+                },
               ]}
             >
               <Text style={[typography.captionStrong, { color: colors.danger }]}>{saveError}</Text>
@@ -890,6 +914,7 @@ export function PostRunSummaryModal({
             {
               backgroundColor: colors.surface,
               borderTopColor: colors.border,
+              borderTopWidth: dividerWidth,
               padding: spacing.lg,
             },
           ]}
@@ -908,10 +933,10 @@ export function PostRunSummaryModal({
                 <Pressable
                   onPress={onSavedAndDone}
                   style={({ pressed }) => [
+                    surface.subtleWellStyle,
                     styles.secondaryCta,
                     {
-                      borderColor: colors.borderStrong,
-                      borderRadius: radius.md,
+                      borderRadius: surface.buttonRadius,
                       opacity: pressed ? 0.75 : 1,
                     },
                   ]}
@@ -925,16 +950,18 @@ export function PostRunSummaryModal({
                   onPress={() => onSavedAndViewStats(savedActivityId)}
                   style={({ pressed }) => [
                     styles.primaryCta,
-                    shadows.accentGlow,
+                    isZine ? shadows.card : shadows.accentGlow,
                     {
                       backgroundColor: colors.accent,
-                      borderRadius: radius.md,
+                      borderRadius: surface.buttonRadius,
+                      borderWidth: isZine ? 2 : 0,
+                      borderColor: isZine ? colors.border : 'transparent',
                       opacity: pressed ? 0.85 : 1,
                     },
                   ]}
                 >
-                  <Ionicons name="share-social-outline" size={18} color="#FFFFFF" />
-                  <Text style={[typography.bodyStrong, { color: '#FFFFFF' }]}>
+                  <Ionicons name="share-social-outline" size={18} color={colors.accentText} />
+                  <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
                     {locale === 'zh-CN' ? '查看详情与分享卡片' : 'View Details & Share Card'}
                   </Text>
                 </Pressable>
@@ -947,16 +974,15 @@ export function PostRunSummaryModal({
                   onPress={() => void handleSaveOnly()}
                   disabled={isSaving}
                   style={({ pressed }) => [
+                    surface.subtleWellStyle,
                     styles.secondaryCta,
                     {
-                      borderColor: colors.accent,
-                      backgroundColor: colors.accentSoft,
-                      borderRadius: radius.md,
+                      borderRadius: surface.buttonRadius,
                       opacity: pressed || isSaving ? 0.75 : 1,
                     },
                   ]}
                 >
-                  <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
+                  <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
                     {isSaving ? t('common.loading') : t('run.saveActivity')}
                   </Text>
                 </Pressable>
@@ -966,26 +992,25 @@ export function PostRunSummaryModal({
                   disabled={isSaving}
                   style={({ pressed }) => [
                     styles.primaryCta,
-                    shadows.accentGlow,
+                    isZine ? shadows.card : shadows.accentGlow,
                     {
                       backgroundColor: colors.accent,
-                      borderRadius: radius.md,
+                      borderRadius: surface.buttonRadius,
+                      borderWidth: isZine ? 2 : 0,
+                      borderColor: isZine ? colors.border : 'transparent',
                       opacity: pressed || isSaving ? 0.85 : 1,
                     },
                   ]}
                 >
-                  <Ionicons name="stats-chart" size={17} color="#FFFFFF" />
-                  <Text style={[typography.bodyStrong, { color: '#FFFFFF' }]}>
+                  <Ionicons name="stats-chart" size={17} color={colors.accentText} />
+                  <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
                     {locale === 'zh-CN' ? '保存并查看分享卡' : 'Save & Share Card'}
                   </Text>
                 </Pressable>
               </View>
 
               {!confirmDiscard ? (
-                <Pressable
-                  onPress={() => setConfirmDiscard(true)}
-                  style={styles.discardLink}
-                >
+                <Pressable onPress={() => setConfirmDiscard(true)} style={styles.discardLink}>
                   <Text style={[typography.captionStrong, { color: colors.textMuted }]}>
                     {t('run.discard')}
                   </Text>
@@ -1023,7 +1048,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderBottomWidth: 1,
   },
   headerTitleCluster: {
     flexDirection: 'row',
@@ -1031,8 +1055,8 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   headerIconBadge: {
-    width: 40,
-    height: 40,
+    width: 38,
+    height: 38,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1042,37 +1066,40 @@ const styles = StyleSheet.create({
   scrollContent: {
     paddingBottom: 32,
   },
-  prCard: {
-    borderWidth: 1.5,
-    gap: 10,
+  cardBody: {
+    gap: 12,
   },
   prHeader: {
     flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 10,
+  },
+  prMedalIcon: {
+    width: 34,
+    height: 34,
     alignItems: 'center',
-    gap: 8,
+    justifyContent: 'center',
   },
   prBadgesWrap: {
     flexDirection: 'row',
     flexWrap: 'wrap',
     gap: 8,
   },
-  goldBadge: {
-    borderWidth: 1,
+  prWellTile: {
     paddingHorizontal: 12,
     paddingVertical: 10,
     minWidth: 140,
     flexGrow: 1,
     gap: 2,
   },
-  goldBadgeTop: {
+  prWellTop: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
   },
   anchorPromptBox: {
-    borderWidth: 1,
     gap: 10,
-    marginTop: 4,
+    marginTop: 2,
   },
   anchorTitleRow: {
     flexDirection: 'row',
@@ -1085,7 +1112,6 @@ const styles = StyleSheet.create({
   },
   anchorBtnSecondary: {
     flex: 1,
-    borderWidth: 1,
     paddingVertical: 10,
     paddingHorizontal: 8,
     alignItems: 'center',
@@ -1104,10 +1130,6 @@ const styles = StyleSheet.create({
     gap: 8,
     padding: 10,
   },
-  card: {
-    borderWidth: 1,
-    gap: 10,
-  },
   sectionLabelRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -1120,32 +1142,43 @@ const styles = StyleSheet.create({
   },
   treadmillInput: {
     flex: 1,
-    borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 10,
   },
-  metricsGrid: {
+  primarySummaryStrip: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
+    alignItems: 'center',
   },
-  metricCell: {
-    width: '31%',
-    flexGrow: 1,
-    minWidth: 100,
-    padding: 10,
+  summaryCol: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 4,
+  },
+  summaryDivider: {
+    alignSelf: 'stretch',
+    marginVertical: 4,
+  },
+  secondarySummaryWell: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingVertical: 10,
+    paddingHorizontal: 10,
+  },
+  secondarySummaryItem: {
+    alignItems: 'center',
     gap: 2,
+    flex: 1,
   },
   fieldGroup: {
     gap: 6,
   },
   textInput: {
-    borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 11,
   },
   notesInput: {
-    borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 10,
     minHeight: 76,
@@ -1166,7 +1199,6 @@ const styles = StyleSheet.create({
     flexGrow: 1,
     minWidth: 32,
     paddingVertical: 9,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1178,7 +1210,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 9,
   },
@@ -1194,15 +1225,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingTop: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
   },
   errorBanner: {
-    borderWidth: 1,
     padding: 10,
   },
-  footer: {
-    borderTopWidth: 1,
-  },
+  footer: {},
   savedFooterCol: {
     gap: 10,
   },
@@ -1218,7 +1245,6 @@ const styles = StyleSheet.create({
   },
   secondaryCta: {
     flex: 1,
-    borderWidth: 1.5,
     paddingVertical: 14,
     paddingHorizontal: 12,
     alignItems: 'center',

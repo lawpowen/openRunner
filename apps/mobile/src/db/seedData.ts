@@ -1228,7 +1228,7 @@ export function createSeedState(referenceDate: Date = new Date()): AppStateSnaps
       hilliness: 0.3,
       rpe: 8,
       rtss: 81,
-      notes: 'Phone GPS voice pacing was spot-on — ready to merge Xiaomi Watch HR.',
+      notes: 'Phone GPS voice pacing was spot-on — ready to merge external .gpx/.fit HR.',
     },
     {
       id: 'act-09',
@@ -1262,7 +1262,7 @@ export function createSeedState(referenceDate: Date = new Date()): AppStateSnaps
       hilliness: 1.3,
       rpe: 7,
       rtss: 99,
-      notes: 'Closed final 4km at 4:28/km marathon pace. Recorded HR on Xiaomi Watch — tap Merge Watch HR!',
+      notes: 'Closed final 4km at 4:28/km marathon pace — ready to merge .gpx/.fit HR & cadence.',
     },
     {
       id: 'act-11',

@@ -142,24 +142,41 @@ export function projectTrackpointsToSvg(
   };
 }
 
-function getPaceSegmentColor(paceSecPerKm: number, minPace: number, maxPace: number): string {
-  const span = Math.max(12, maxPace - minPace);
-  // ratio 0 = fastest (hot orange/red), ratio 1 = slowest (emerald/sky)
-  const ratio = Math.max(0, Math.min(1, (paceSecPerKm - minPace) / span));
-  if (ratio < 0.25) return '#FF5A1F';
-  if (ratio < 0.5) return '#F59E0B';
-  if (ratio < 0.75) return '#38BDF8';
-  return '#10B981';
+interface SegmentPalette {
+  fast: string;
+  tempo: string;
+  steady: string;
+  easy: string;
 }
 
-function getElevationSegmentColor(eleM: number, minEle: number, maxEle: number): string {
+function getPaceSegmentColor(
+  paceSecPerKm: number,
+  minPace: number,
+  maxPace: number,
+  palette: SegmentPalette,
+): string {
+  const span = Math.max(12, maxPace - minPace);
+  // ratio 0 = fastest (accent), ratio 1 = slowest (emerald)
+  const ratio = Math.max(0, Math.min(1, (paceSecPerKm - minPace) / span));
+  if (ratio < 0.25) return palette.fast;
+  if (ratio < 0.5) return palette.tempo;
+  if (ratio < 0.75) return palette.steady;
+  return palette.easy;
+}
+
+function getElevationSegmentColor(
+  eleM: number,
+  minEle: number,
+  maxEle: number,
+  palette: SegmentPalette,
+): string {
   const span = Math.max(5, maxEle - minEle);
-  // ratio 0 = low (teal/emerald), ratio 1 = summit (amber/orange)
+  // ratio 0 = low (emerald), ratio 1 = summit (accent)
   const ratio = Math.max(0, Math.min(1, (eleM - minEle) / span));
-  if (ratio < 0.3) return '#10B981';
-  if (ratio < 0.6) return '#38BDF8';
-  if (ratio < 0.85) return '#F59E0B';
-  return '#FF5A1F';
+  if (ratio < 0.3) return palette.easy;
+  if (ratio < 0.6) return palette.steady;
+  if (ratio < 0.85) return palette.tempo;
+  return palette.fast;
 }
 
 export interface RouteSvgProps {
@@ -190,6 +207,15 @@ export function RouteSvg({
   const { theme } = useTheme();
   const resolvedStroke = strokeColor ?? theme.colors.charts.routeStroke;
   const resolvedGlow = glowColor ?? theme.colors.charts.routeGlow;
+  const segmentPalette = useMemo<SegmentPalette>(
+    () => ({
+      fast: theme.colors.accent,
+      tempo: theme.colors.amber,
+      steady: theme.colors.sky,
+      easy: theme.colors.emerald,
+    }),
+    [theme.colors.accent, theme.colors.amber, theme.colors.sky, theme.colors.emerald],
+  );
 
   const projected = useMemo(
     () => projectTrackpointsToSvg(trackpoints, width, height, padding),
@@ -204,8 +230,7 @@ export function RouteSvg({
           {
             width,
             height,
-            borderColor: theme.colors.border,
-            backgroundColor: theme.colors.surfaceMuted,
+            backgroundColor: 'transparent',
           },
         ]}
       >
@@ -305,11 +330,13 @@ export function RouteSvg({
                   pt.pace ?? prev.pace ?? projected.minPace,
                   projected.minPace,
                   projected.maxPace,
+                  segmentPalette,
                 )
               : getElevationSegmentColor(
                   pt.elevationM ?? prev.elevationM ?? projected.minEle,
                   projected.minEle,
                   projected.maxEle,
+                  segmentPalette,
                 );
           return (
             <Line
@@ -527,8 +554,6 @@ export function ElevationProfileSvg({
 
 const styles = StyleSheet.create({
   emptyRoute: {
-    borderRadius: 10,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',

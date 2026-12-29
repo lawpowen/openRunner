@@ -37,8 +37,10 @@ export function AiCoachScreen({
     locale,
     t,
   } = useApp();
-  const { colors, spacing, radius, typography } = theme;
+  const { colors, surface, spacing, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
+  const isZine = skinId === 'zine';
+  const amberSoftFg = isZine ? colors.textPrimary : colors.amber;
 
   const [activeTab, setActiveTab] = useState<AiCoachTab>(initialTab ?? 'chat');
   const [pickerVisible, setPickerVisible] = useState(false);
@@ -101,11 +103,11 @@ export function AiCoachScreen({
         style={[
           styles.topBar,
           {
-            backgroundColor: colors.surface,
+            backgroundColor: colors.bg,
             borderBottomColor: colors.border,
             paddingHorizontal: spacing.lg,
-            paddingTop: spacing.md,
-            paddingBottom: spacing.sm,
+            paddingTop: spacing.sm,
+            paddingBottom: spacing.md,
           },
         ]}
       >
@@ -120,21 +122,18 @@ export function AiCoachScreen({
             onPress={() => setPickerVisible(true)}
             style={({ pressed }) => [
               styles.providerPill,
+              surface.subtleWellStyle,
               {
-                backgroundColor: pressed
-                  ? colors.surfaceElevated
-                  : isMockActive
-                    ? colors.amberSoft
-                    : colors.emeraldSoft,
-                borderColor: isMockActive ? colors.amber : colors.emerald,
-                borderRadius: radius.pill,
+                backgroundColor: isMockActive ? colors.amberSoft : colors.emeraldSoft,
+                borderRadius: surface.pillRadius,
+                opacity: pressed ? 0.78 : 1,
               },
             ]}
           >
             <View
               style={[
                 styles.statusDot,
-                { backgroundColor: isMockActive ? colors.amber : colors.emerald },
+                { backgroundColor: isMockActive ? amberSoftFg : colors.emerald },
               ]}
             />
             <Text
@@ -142,7 +141,7 @@ export function AiCoachScreen({
               style={[
                 typography.captionStrong,
                 {
-                  color: isMockActive ? colors.amber : colors.emerald,
+                  color: isMockActive ? amberSoftFg : colors.emerald,
                   maxWidth: 155,
                 },
               ]}
@@ -152,7 +151,7 @@ export function AiCoachScreen({
             <Ionicons
               name="chevron-down"
               size={14}
-              color={isMockActive ? colors.amber : colors.emerald}
+              color={isMockActive ? amberSoftFg : colors.emerald}
               style={{ marginLeft: 4 }}
             />
           </Pressable>
@@ -162,10 +161,9 @@ export function AiCoachScreen({
         <View
           style={[
             styles.segmentTrack,
+            surface.subtleWellStyle,
             {
-              backgroundColor: colors.surfaceMuted,
-              borderColor: colors.border,
-              borderRadius: radius.md,
+              borderRadius: surface.buttonRadius,
               marginTop: spacing.md,
             },
           ]}
@@ -179,10 +177,16 @@ export function AiCoachScreen({
                 style={[
                   styles.segmentBtn,
                   {
-                    backgroundColor: isActive ? colors.surface : 'transparent',
-                    borderColor: isActive ? colors.borderStrong : 'transparent',
-                    borderRadius: radius.sm,
+                    backgroundColor: isActive
+                      ? theme.mode === 'dark'
+                        ? colors.surface
+                        : colors.surfaceElevated
+                      : 'transparent',
+                    borderRadius: Math.max(4, surface.buttonRadius - 3),
+                    borderWidth: isActive && isZine ? 1.5 : 0,
+                    borderColor: isZine ? colors.border : 'transparent',
                   },
+                  isActive && theme.mode === 'light' && !isZine ? theme.shadows.card : null,
                 ]}
               >
                 <Ionicons
@@ -206,10 +210,10 @@ export function AiCoachScreen({
                   <View
                     style={[
                       styles.badgePill,
-                      { backgroundColor: colors.accent, borderRadius: radius.pill },
+                      { backgroundColor: colors.accent, borderRadius: surface.pillRadius },
                     ]}
                   >
-                    <Text style={[typography.micro, { color: colors.textInverse, fontSize: 10 }]}>
+                    <Text style={[typography.micro, { color: colors.accentText, fontSize: 10 }]}>
                       {tab.badge}
                     </Text>
                   </View>
@@ -245,13 +249,9 @@ export function AiCoachScreen({
           <Pressable
             onPress={() => {}}
             style={[
+              surface.cardStyle,
               styles.pickerSheet,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.borderStrong,
-                borderRadius: radius.lg,
-                padding: spacing.lg,
-              },
+              { padding: spacing.lg },
               theme.shadows.elevated,
             ]}
           >
@@ -271,8 +271,8 @@ export function AiCoachScreen({
             </Text>
 
             <ScrollView style={{ maxHeight: 340, marginTop: spacing.md }}>
-              <View style={{ gap: spacing.sm }}>
-                {aiProviders.map((provider) => {
+              <View style={[surface.subtleWellStyle, styles.providerListWell]}>
+                {aiProviders.map((provider, idx) => {
                   const isSelected = activeAiProvider?.id === provider.id;
                   const hasKey = Boolean(keyPresenceMap[provider.id]);
                   const isLan =
@@ -288,14 +288,18 @@ export function AiCoachScreen({
                       }}
                       style={({ pressed }) => [
                         styles.providerOption,
+                        idx < aiProviders.length - 1
+                          ? {
+                              borderBottomWidth: StyleSheet.hairlineWidth,
+                              borderBottomColor: colors.border,
+                            }
+                          : null,
                         {
                           backgroundColor: isSelected
                             ? colors.accentSoft
                             : pressed
-                              ? colors.surfaceMuted
-                              : colors.surfaceMuted,
-                          borderColor: isSelected ? colors.accent : colors.border,
-                          borderRadius: radius.md,
+                              ? colors.surfaceElevated
+                              : 'transparent',
                         },
                       ]}
                     >
@@ -311,13 +315,14 @@ export function AiCoachScreen({
                                 backgroundColor: liveReady
                                   ? colors.emeraldSoft
                                   : colors.amberSoft,
+                                borderRadius: surface.pillRadius,
                               },
                             ]}
                           >
                             <Text
                               style={[
                                 typography.micro,
-                                { color: liveReady ? colors.emerald : colors.amber },
+                                { color: liveReady ? colors.emerald : amberSoftFg },
                               ]}
                             >
                               {isLan
@@ -332,7 +337,10 @@ export function AiCoachScreen({
                         </View>
                         <Text
                           numberOfLines={1}
-                          style={[typography.mono, { color: colors.textSecondary, fontSize: 11, marginTop: 2 }]}
+                          style={[
+                            typography.mono,
+                            { color: colors.textSecondary, fontSize: 11, marginTop: 2 },
+                          ]}
                         >
                           {provider.modelId} · {provider.baseUrl}
                         </Text>
@@ -341,7 +349,13 @@ export function AiCoachScreen({
                       <Ionicons
                         name={isSelected ? 'radio-button-on' : 'radio-button-off'}
                         size={20}
-                        color={isSelected ? colors.accent : colors.textMuted}
+                        color={
+                          isSelected
+                            ? isZine
+                              ? colors.textPrimary
+                              : colors.accent
+                            : colors.textMuted
+                        }
                         style={{ marginLeft: 10 }}
                       />
                     </Pressable>
@@ -361,7 +375,7 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   topBar: {
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   titleRow: {
     flexDirection: 'row',
@@ -376,8 +390,7 @@ const styles = StyleSheet.create({
   providerPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 6,
   },
   statusDot: {
@@ -388,7 +401,6 @@ const styles = StyleSheet.create({
   },
   segmentTrack: {
     flexDirection: 'row',
-    borderWidth: 1,
     padding: 3,
     gap: 3,
   },
@@ -399,11 +411,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingVertical: 8,
     paddingHorizontal: 6,
-    borderWidth: 1,
   },
   badgePill: {
     marginLeft: 5,
-    paddingHorizontal: 5,
+    paddingHorizontal: 6,
     paddingVertical: 1,
     minWidth: 18,
     alignItems: 'center',
@@ -417,7 +428,6 @@ const styles = StyleSheet.create({
     padding: 20,
   },
   pickerSheet: {
-    borderWidth: 1,
     maxWidth: 480,
     width: '100%',
     alignSelf: 'center',
@@ -427,11 +437,14 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
   },
+  providerListWell: {
+    overflow: 'hidden',
+  },
   providerOption: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    padding: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 12,
   },
   providerOptionTop: {
     flexDirection: 'row',
@@ -439,8 +452,7 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   modeTag: {
-    paddingHorizontal: 6,
+    paddingHorizontal: 7,
     paddingVertical: 2,
-    borderRadius: 6,
   },
 });

@@ -93,7 +93,9 @@ export function PlanScreen({
   }, [activePlan, selectedWeekNumber]);
 
   // Sorted workouts for selected week + live expanded metadata
-  const expandedWorkouts = useMemo<Array<{ workout: PlannedWorkout; expanded: ExpandedWorkout }>>(() => {
+  const expandedWorkouts = useMemo<
+    Array<{ workout: PlannedWorkout; expanded: ExpandedWorkout }>
+  >(() => {
     if (!selectedWeek || !paceZones) return [];
     const sorted = [...selectedWeek.workouts].sort((a, b) => a.dayOfWeek - b.dayOfWeek);
     return sorted.map((workout) => ({
@@ -156,44 +158,24 @@ export function PlanScreen({
         <View style={styles.innerContainer}>
           {/* Screen Top Bar */}
           <View style={styles.topBar}>
-            <View style={styles.topBarLeft}>
-              <Text style={[theme.typography.h1, { color: theme.colors.textPrimary }]}>
-                {t('plan.title')}
-              </Text>
-              <View
-                style={[
-                  styles.vdotChip,
-                  {
-                    backgroundColor: theme.colors.surface,
-                    borderColor: theme.colors.border,
-                  },
-                ]}
-              >
-                <Text
-                  style={[
-                    theme.typography.monoStrong,
-                    { color: theme.colors.emerald, fontSize: 12 },
-                  ]}
-                >
-                  VDOT {profile.fitnessVdot.toFixed(1)}
-                </Text>
-              </View>
-            </View>
+            <Text style={[theme.typography.h1, { color: theme.colors.textPrimary }]}>
+              {t('plan.title')}
+            </Text>
 
             <Pressable
               onPress={() => setImportModalVisible(true)}
               style={({ pressed }) => [
                 styles.importHeaderBtn,
+                theme.surface.cardStyle,
                 {
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.borderStrong,
+                  borderRadius: theme.surface.buttonRadius,
                   opacity: pressed ? 0.8 : 1,
                 },
               ]}
               accessibilityRole="button"
               accessibilityLabel={pl(locale, 'Import JSON', '导入 JSON')}
             >
-              <Ionicons name="code-slash" size={14} color={theme.colors.accentText} />
+              <Ionicons name="code-slash" size={14} color={theme.colors.accent} />
               <Text
                 style={[
                   theme.typography.captionStrong,
@@ -205,19 +187,14 @@ export function PlanScreen({
             </Pressable>
           </View>
 
-          {/* Pending AI / Gemini Proposals Interactive Banner */}
+          {/* Pending AI / Gemini Proposals Interactive Banner (Clean Card, Zero Neon Outline) */}
           {pendingProposals.length > 0 && (
             <Pressable
               onPress={onOpenAiProposals}
               style={({ pressed }) => [
                 styles.proposalBanner,
-                theme.shadows.accentGlow,
-                {
-                  backgroundColor: theme.colors.accentSoft,
-                  borderColor: theme.colors.accent,
-                  borderRadius: theme.radius.lg,
-                  opacity: pressed ? 0.88 : 1,
-                },
+                theme.surface.cardStyle,
+                { opacity: pressed ? 0.86 : 1 },
               ]}
               accessibilityRole="button"
               accessibilityLabel={t('coach.pendingProposals', {
@@ -227,33 +204,34 @@ export function PlanScreen({
               <View
                 style={[
                   styles.proposalIconBox,
-                  { backgroundColor: theme.colors.accent },
+                  {
+                    backgroundColor: theme.colors.accent,
+                    borderRadius: Math.max(6, theme.surface.buttonRadius - 2),
+                  },
                 ]}
               >
-                <Ionicons name="sparkles" size={16} color="#FFFFFF" />
+                <Ionicons name="sparkles" size={15} color={theme.colors.accentText} />
               </View>
 
               <View style={styles.proposalBody}>
-                <View style={styles.proposalHeadlineRow}>
-                  <Text
-                    style={[
-                      theme.typography.bodyStrong,
-                      { color: theme.colors.textPrimary, flexShrink: 1 },
-                    ]}
-                  >
-                    {pendingProposals.length === 1
-                      ? pl(
-                          locale,
-                          '1 pending AI/Gemini proposal — Review',
-                          '1 条待审核的 AI / Gemini 计划建议 — 去审核',
-                        )
-                      : pl(
-                          locale,
-                          `${pendingProposals.length} pending AI/Gemini proposals — Review`,
-                          `${pendingProposals.length} 条待审核的 AI / Gemini 计划建议 — 去审核`,
-                        )}
-                  </Text>
-                </View>
+                <Text
+                  style={[
+                    theme.typography.bodyStrong,
+                    { color: theme.colors.textPrimary },
+                  ]}
+                >
+                  {pendingProposals.length === 1
+                    ? pl(
+                        locale,
+                        '1 pending AI/Gemini proposal',
+                        '1 条待审核的 AI / Gemini 计划建议',
+                      )
+                    : pl(
+                        locale,
+                        `${pendingProposals.length} pending AI/Gemini proposals`,
+                        `${pendingProposals.length} 条待审核的 AI / Gemini 计划建议`,
+                      )}
+                </Text>
 
                 {latestProposal && (
                   <Text
@@ -271,31 +249,28 @@ export function PlanScreen({
               <View
                 style={[
                   styles.reviewPill,
-                  { backgroundColor: theme.colors.accent },
+                  {
+                    backgroundColor: theme.colors.accent,
+                    borderRadius: theme.surface.pillRadius,
+                  },
                 ]}
               >
-                <Text style={[theme.typography.micro, { color: '#FFFFFF' }]}>
+                <Text style={[theme.typography.micro, { color: theme.colors.accentText }]}>
                   {pl(locale, 'Review', '审核')}
                 </Text>
-                <Ionicons name="arrow-forward" size={12} color="#FFFFFF" />
+                <Ionicons
+                  name="arrow-forward"
+                  size={11}
+                  color={theme.colors.accentText}
+                />
               </View>
             </Pressable>
           )}
 
           {/* Empty State if no Active Plan */}
           {!activePlan || !selectedWeek || !weeklySummary ? (
-            <View
-              style={[
-                styles.emptyCard,
-                theme.shadows.card,
-                {
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.border,
-                  borderRadius: theme.radius.lg,
-                },
-              ]}
-            >
-              <Ionicons name="calendar-outline" size={36} color={theme.colors.textMuted} />
+            <View style={[styles.emptyCard, theme.surface.cardStyle]}>
+              <Ionicons name="calendar-outline" size={34} color={theme.colors.textMuted} />
               <Text style={[theme.typography.h3, { color: theme.colors.textPrimary }]}>
                 {t('plan.noActivePlan')}
               </Text>
@@ -316,11 +291,19 @@ export function PlanScreen({
                   onPress={() => setImportModalVisible(true)}
                   style={[
                     styles.emptyPrimaryBtn,
-                    { backgroundColor: theme.colors.accent, borderRadius: theme.radius.md },
+                    {
+                      backgroundColor: theme.colors.accent,
+                      borderRadius: theme.surface.buttonRadius,
+                    },
                   ]}
                 >
-                  <Ionicons name="code-slash" size={15} color="#FFFFFF" />
-                  <Text style={[theme.typography.bodyStrong, { color: '#FFFFFF' }]}>
+                  <Ionicons name="code-slash" size={15} color={theme.colors.accentText} />
+                  <Text
+                    style={[
+                      theme.typography.bodyStrong,
+                      { color: theme.colors.accentText },
+                    ]}
+                  >
                     {pl(locale, 'Import JSON', '导入 JSON')}
                   </Text>
                 </Pressable>
@@ -328,14 +311,11 @@ export function PlanScreen({
                   onPress={onOpenAiProposals}
                   style={[
                     styles.emptySecondaryBtn,
-                    {
-                      backgroundColor: theme.colors.surfaceMuted,
-                      borderColor: theme.colors.border,
-                      borderRadius: theme.radius.md,
-                    },
+                    theme.surface.subtleWellStyle,
+                    { borderRadius: theme.surface.buttonRadius },
                   ]}
                 >
-                  <Ionicons name="sparkles-outline" size={15} color={theme.colors.accentText} />
+                  <Ionicons name="sparkles-outline" size={15} color={theme.colors.accent} />
                   <Text
                     style={[
                       theme.typography.bodyStrong,
@@ -349,7 +329,7 @@ export function PlanScreen({
             </View>
           ) : (
             <>
-              {/* Plan Header, Periodization Phases, Week Selector & Volume / TSS Bar */}
+              {/* Skin-Distinct Plan Hero + Compact Phase & Week Selector */}
               <PhaseTimelineBar
                 plans={plans}
                 activePlan={activePlan}
@@ -358,32 +338,26 @@ export function PlanScreen({
                 weeklySummary={weeklySummary}
                 scheduledExpandedDistanceMeters={scheduledExpandedTotals.distanceMeters}
                 scheduledExpandedTss={scheduledExpandedTotals.tss}
+                paceZones={paceZones}
                 onSelectPlan={(planId) => {
                   void setActivePlan(planId);
                 }}
                 onSelectWeek={(weekNum) => setSelectedWeekNumber(weekNum)}
               />
 
-              {/* Expandable Pace Zones Strip (Dynamic vs Locked) */}
+              {/* Collapsible Pace Zones Strip (Borderless Dot + Monospace Chips) */}
               <PaceZonesBanner plan={activePlan.plan} />
 
-              {/* Weekly Schedule Header */}
+              {/* Weekly Schedule Section Header */}
               <View style={styles.scheduleHeader}>
-                <View style={styles.scheduleHeaderLeft}>
-                  <Ionicons
-                    name="calendar-outline"
-                    size={15}
-                    color={theme.colors.accentText}
-                  />
-                  <Text style={[theme.typography.h3, { color: theme.colors.textPrimary }]}>
-                    {t('plan.calendar')} · {t('common.week', { num: selectedWeek.weekNumber })}
-                  </Text>
-                </View>
+                <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
+                  {t('plan.calendar')} · {t('common.week', { num: selectedWeek.weekNumber })}
+                </Text>
 
                 <Text
                   style={[
-                    theme.typography.caption,
-                    { color: theme.colors.textSecondary, fontVariant: ['tabular-nums'] },
+                    theme.typography.mono,
+                    { color: theme.colors.textSecondary, fontSize: 12 },
                   ]}
                 >
                   {t('plan.completedOf', {
@@ -412,7 +386,7 @@ export function PlanScreen({
         </View>
       </ScrollView>
 
-      {/* Workout Expansion Detail Modal */}
+      {/* Workout Expansion Detail Modal (Vertical Transit-Rail Timeline) */}
       <WorkoutDetailModal
         visible={selectedWorkout !== null}
         workout={selectedWorkout}
@@ -466,18 +440,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 10,
-    flexWrap: 'wrap',
-  },
-  topBarLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  vdotChip: {
-    paddingHorizontal: 9,
-    paddingVertical: 4,
-    borderRadius: 999,
-    borderWidth: 1,
   },
   importHeaderBtn: {
     flexDirection: 'row',
@@ -485,20 +447,16 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: 12,
     paddingVertical: 7,
-    borderRadius: 10,
-    borderWidth: 1,
   },
   proposalBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
     padding: 12,
-    borderWidth: 1.5,
   },
   proposalIconBox: {
-    width: 34,
-    height: 34,
-    borderRadius: 10,
+    width: 32,
+    height: 32,
     alignItems: 'center',
     justifyContent: 'center',
     flexShrink: 0,
@@ -508,22 +466,15 @@ const styles = StyleSheet.create({
     flexShrink: 1,
     gap: 2,
   },
-  proposalHeadlineRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-  },
   reviewPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 999,
     flexShrink: 0,
   },
   emptyCard: {
-    borderWidth: 1,
     padding: 24,
     alignItems: 'center',
     gap: 10,
@@ -548,7 +499,6 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingHorizontal: 16,
     paddingVertical: 10,
-    borderWidth: 1,
   },
   scheduleHeader: {
     flexDirection: 'row',
@@ -556,11 +506,6 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingTop: 4,
     paddingHorizontal: 2,
-  },
-  scheduleHeaderLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
   },
   workoutsList: {
     gap: 10,

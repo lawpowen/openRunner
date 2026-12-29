@@ -45,7 +45,7 @@ import {
 } from '../db/repository';
 import { createSeedState } from '../db/seedData';
 import { translate, type TranslationKey, type TranslationVars } from '../i18n';
-import { getTheme, type ThemeMode, type ThemeTokens } from '../theme/tokens';
+import { getSkinTheme, type ThemeMode, type ThemeSkinId, type ThemeTokens } from '../theme/tokens';
 import { audioCoach } from '../services/audioCoach';
 
 export type { AppStateSnapshot, SensorMergePayload, StoredTrainingPlan };
@@ -68,9 +68,10 @@ const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
   alertCooldownSec: 45,
 };
 
-const PREFS_STORAGE_KEY = 'openrunner_ui_prefs_v1';
+const PREFS_STORAGE_KEY = 'openrunner_ui_prefs_v2';
 
 interface StoredUiPrefs {
+  skinId?: ThemeSkinId;
   themeMode?: ThemeMode;
   coachingSettings?: Partial<CoachingSettings>;
 }
@@ -121,6 +122,7 @@ export interface AppContextValue {
   // UI & Coaching preferences
   locale: Locale;
   unitSystem: UnitSystem;
+  skinId: ThemeSkinId;
   themeMode: ThemeMode;
   theme: ThemeTokens;
   coachingSettings: CoachingSettings;
@@ -134,6 +136,7 @@ export interface AppContextValue {
   updateProfile: (patch: Partial<AthleteProfile>) => Promise<AthleteProfile>;
   setLocale: (locale: Locale) => Promise<void>;
   setUnitSystem: (unitSystem: UnitSystem) => Promise<void>;
+  setSkinId: (skin: ThemeSkinId) => void;
   setThemeMode: (mode: ThemeMode) => void;
   toggleThemeMode: () => void;
   updateCoachingSettings: (patch: Partial<CoachingSettings>) => void;
@@ -191,11 +194,13 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const [isReady, setIsReady] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [themeMode, setThemeModeState] = useState<ThemeMode>(initialPrefs.themeMode ?? 'dark');
+  const [skinId, setSkinIdState] = useState<ThemeSkinId>(initialPrefs.skinId ?? 'ekiden');
   const [coachingSettings, setCoachingSettings] = useState<CoachingSettings>({
     ...DEFAULT_COACHING_SETTINGS,
     ...(initialPrefs.coachingSettings ?? {}),
   });
+  const theme = useMemo(() => getSkinTheme(skinId), [skinId]);
+  const themeMode: ThemeMode = theme.mode;
 
   const refreshState = useCallback(async () => {
     setIsLoading(true);
@@ -229,19 +234,28 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     coachingSettings.hapticsEnabled,
   ]);
 
+  const setSkinId = useCallback(
+    (skin: ThemeSkinId) => {
+      setSkinIdState(skin);
+      writeUiPrefs({ skinId: skin, themeMode: getSkinTheme(skin).mode, coachingSettings });
+    },
+    [coachingSettings],
+  );
+
   const setThemeMode = useCallback(
     (mode: ThemeMode) => {
-      setThemeModeState(mode);
-      writeUiPrefs({ themeMode: mode, coachingSettings });
+      const nextSkin: ThemeSkinId = mode === 'dark' ? 'volt' : 'ekiden';
+      setSkinIdState(nextSkin);
+      writeUiPrefs({ skinId: nextSkin, themeMode: mode, coachingSettings });
     },
     [coachingSettings],
   );
 
   const toggleThemeMode = useCallback(() => {
-    setThemeModeState((prev) => {
-      const next: ThemeMode = prev === 'dark' ? 'light' : 'dark';
-      writeUiPrefs({ themeMode: next, coachingSettings });
-      return next;
+    setSkinIdState((prev) => {
+      const nextSkin: ThemeSkinId = prev === 'volt' ? 'ekiden' : 'volt';
+      writeUiPrefs({ skinId: nextSkin, themeMode: getSkinTheme(nextSkin).mode, coachingSettings });
+      return nextSkin;
     });
   }, [coachingSettings]);
 
@@ -249,11 +263,11 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     (patch: Partial<CoachingSettings>) => {
       setCoachingSettings((prev) => {
         const next = { ...prev, ...patch };
-        writeUiPrefs({ themeMode, coachingSettings: next });
+        writeUiPrefs({ skinId, themeMode, coachingSettings: next });
         return next;
       });
     },
-    [themeMode],
+    [skinId, themeMode],
   );
 
   const saveProfile = useCallback(async (profile: AthleteProfile) => {
@@ -428,7 +442,6 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const locale = snapshot.profile.locale;
   const unitSystem = snapshot.profile.unitSystem;
-  const theme = useMemo(() => getTheme(themeMode), [themeMode]);
 
   const activePlan = useMemo(
     () => snapshot.plans.find((p) => p.status === 'active') ?? snapshot.plans[0] ?? null,
@@ -468,6 +481,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       pendingProposals,
       locale,
       unitSystem,
+      skinId,
       themeMode,
       theme,
       coachingSettings,
@@ -477,6 +491,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       updateProfile,
       setLocale,
       setUnitSystem,
+      setSkinId,
       setThemeMode,
       toggleThemeMode,
       updateCoachingSettings,
@@ -507,6 +522,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       pendingProposals,
       locale,
       unitSystem,
+      skinId,
       themeMode,
       theme,
       coachingSettings,
@@ -516,6 +532,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       updateProfile,
       setLocale,
       setUnitSystem,
+      setSkinId,
       setThemeMode,
       toggleThemeMode,
       updateCoachingSettings,
@@ -551,12 +568,14 @@ export function useApp(): AppContextValue {
 
 export function useTheme(): {
   theme: ThemeTokens;
+  skinId: ThemeSkinId;
+  setSkinId: (skin: ThemeSkinId) => void;
   themeMode: ThemeMode;
   setThemeMode: (mode: ThemeMode) => void;
   toggleThemeMode: () => void;
 } {
-  const { theme, themeMode, setThemeMode, toggleThemeMode } = useApp();
-  return { theme, themeMode, setThemeMode, toggleThemeMode };
+  const { theme, skinId, setSkinId, themeMode, setThemeMode, toggleThemeMode } = useApp();
+  return { theme, skinId, setSkinId, themeMode, setThemeMode, toggleThemeMode };
 }
 
 export function useI18n(): {

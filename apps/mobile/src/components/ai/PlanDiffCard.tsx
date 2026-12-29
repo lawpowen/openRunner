@@ -20,16 +20,25 @@ export interface PlanDiffCardProps {
 function getOpBadgeStyle(
   op: PatchOperation['op'],
   colors: ReturnType<typeof useApp>['theme']['colors'],
+  isZine: boolean,
 ): { label: string; fg: string; bg: string } {
   switch (op) {
     case 'swap_variant':
       return { label: 'PLAN A/B', fg: colors.sky, bg: colors.skySoft };
     case 'scale_week_volume':
-      return { label: 'VOLUME', fg: colors.amber, bg: colors.amberSoft };
+      return {
+        label: 'VOLUME',
+        fg: isZine ? colors.textPrimary : colors.amber,
+        bg: colors.amberSoft,
+      };
     case 'reschedule':
       return { label: 'RESCHEDULE', fg: colors.purple, bg: colors.purpleSoft };
     case 'replace_workout':
-      return { label: 'REPLACE', fg: colors.accentText, bg: colors.accentSoft };
+      return {
+        label: 'REPLACE',
+        fg: isZine ? colors.textPrimary : colors.accent,
+        bg: colors.accentSoft,
+      };
     case 'set_status':
       return { label: 'STATUS', fg: colors.danger, bg: colors.dangerSoft };
   }
@@ -48,8 +57,10 @@ export function PlanDiffCard({
   applyLabel,
 }: PlanDiffCardProps): React.ReactElement {
   const { theme, locale, t } = useApp();
-  const { colors, spacing, radius, typography } = theme;
+  const { colors, surface, spacing, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
+  const isZine = skinId === 'zine';
+  const amberSoftFg = isZine ? colors.textPrimary : colors.amber;
 
   const statusMeta =
     status === 'applied'
@@ -70,24 +81,13 @@ export function PlanDiffCard({
           ? {
               icon: 'arrow-undo-circle' as const,
               label: isZh ? '已撤销' : 'Reverted',
-              color: colors.amber,
+              color: amberSoftFg,
               bg: colors.amberSoft,
             }
           : null;
 
   return (
-    <View
-      style={[
-        styles.card,
-        {
-          backgroundColor: colors.surface,
-          borderColor: status === 'applied' ? colors.emerald : colors.borderStrong,
-          borderRadius: radius.md,
-          padding: spacing.md,
-        },
-        theme.shadows.card,
-      ]}
-    >
+    <View style={[surface.cardStyle, { padding: spacing.md }]}>
       {/* Header */}
       <View style={styles.headerRow}>
         <View style={styles.titleGroup}>
@@ -102,8 +102,7 @@ export function PlanDiffCard({
               styles.originPill,
               {
                 backgroundColor: colors.purpleSoft,
-                borderColor: colors.purple,
-                borderRadius: radius.pill,
+                borderRadius: surface.pillRadius,
               },
             ]}
           >
@@ -118,113 +117,115 @@ export function PlanDiffCard({
           style={[
             styles.rationaleBox,
             {
-              backgroundColor: colors.surfaceMuted,
               borderLeftColor: colors.accent,
-              borderRadius: radius.xs,
               marginTop: spacing.sm,
             },
           ]}
         >
-          <Text style={[typography.label, { color: colors.accentText, marginBottom: 3 }]}>
+          <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 3 }]}>
             {t('coach.diffRationale')}
           </Text>
           <Text style={[typography.body, { color: colors.textPrimary }]}>{patch.rationale}</Text>
         </View>
       ) : null}
 
-      {/* Diffs List */}
-      <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-        {diffs.map((diff, idx) => {
-          const badge = getOpBadgeStyle(diff.op, colors);
-          return (
-            <View
-              key={`${diff.targetId}-${idx}`}
-              style={[
-                styles.diffItem,
-                {
-                  backgroundColor: colors.surfaceMuted,
-                  borderColor: colors.border,
-                  borderRadius: radius.sm,
-                },
-              ]}
-            >
-              <View style={styles.diffTopRow}>
-                <View style={[styles.opBadge, { backgroundColor: badge.bg }]}>
-                  <Text style={[typography.micro, { color: badge.fg }]}>{badge.label}</Text>
+      {/* Unified Before -> After Diff Block inside a SINGLE subtleWellStyle */}
+      <View style={[surface.subtleWellStyle, styles.diffWell, { marginTop: spacing.md }]}>
+        {diffs.length > 0 ? (
+          diffs.map((diff, idx) => {
+            const badge = getOpBadgeStyle(diff.op, colors, isZine);
+            return (
+              <View
+                key={`${diff.targetId}-${idx}`}
+                style={[
+                  styles.diffRow,
+                  idx < diffs.length - 1
+                    ? {
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                        borderBottomColor: colors.border,
+                      }
+                    : null,
+                ]}
+              >
+                <View style={styles.diffTopRow}>
+                  <View
+                    style={[
+                      styles.opBadge,
+                      { backgroundColor: badge.bg, borderRadius: surface.pillRadius },
+                    ]}
+                  >
+                    <Text style={[typography.micro, { color: badge.fg, fontSize: 9 }]}>
+                      {badge.label}
+                    </Text>
+                  </View>
+                  <Text
+                    style={[
+                      typography.captionStrong,
+                      { color: colors.textPrimary, flex: 1, marginLeft: 8 },
+                    ]}
+                  >
+                    {diff.description}
+                  </Text>
                 </View>
-                <Text
-                  style={[typography.captionStrong, { color: colors.textPrimary, flex: 1, marginLeft: 8 }]}
-                >
-                  {diff.description}
-                </Text>
+
+                {/* Crisp Monospace Before -> After lines */}
+                <View style={styles.diffLinesWrap}>
+                  <View
+                    style={[
+                      styles.diffLine,
+                      {
+                        backgroundColor: colors.dangerSoft,
+                        borderRadius: Math.max(4, surface.buttonRadius - 4),
+                      },
+                    ]}
+                  >
+                    <Text style={[typography.monoStrong, { color: colors.danger, fontSize: 11, width: 52 }]}>
+                      − {t('coach.diffBefore')}
+                    </Text>
+                    <Text
+                      style={[
+                        typography.mono,
+                        { color: colors.textSecondary, fontSize: 11.5, flex: 1 },
+                      ]}
+                    >
+                      {diff.beforeSummary}
+                    </Text>
+                  </View>
+
+                  <View
+                    style={[
+                      styles.diffLine,
+                      {
+                        backgroundColor: colors.emeraldSoft,
+                        borderRadius: Math.max(4, surface.buttonRadius - 4),
+                      },
+                    ]}
+                  >
+                    <Text style={[typography.monoStrong, { color: colors.emerald, fontSize: 11, width: 52 }]}>
+                      + {t('coach.diffAfter')}
+                    </Text>
+                    <Text
+                      style={[
+                        typography.monoStrong,
+                        { color: colors.textPrimary, fontSize: 11.5, flex: 1 },
+                      ]}
+                    >
+                      {diff.afterSummary}
+                    </Text>
+                  </View>
+                </View>
               </View>
-
-              <View style={styles.beforeAfterContainer}>
-                <View
-                  style={[
-                    styles.stateBox,
-                    {
-                      backgroundColor: colors.dangerSoft,
-                      borderColor: colors.border,
-                      borderRadius: radius.xs,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.micro, { color: colors.danger, marginBottom: 2 }]}>
-                    {t('coach.diffBefore').toUpperCase()}
-                  </Text>
-                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    {diff.beforeSummary}
-                  </Text>
-                </View>
-
-                <Ionicons
-                  name="arrow-forward"
-                  size={15}
-                  color={colors.textMuted}
-                  style={{ marginHorizontal: 4 }}
-                />
-
-                <View
-                  style={[
-                    styles.stateBox,
-                    {
-                      backgroundColor: colors.emeraldSoft,
-                      borderColor: colors.emerald,
-                      borderRadius: radius.xs,
-                    },
-                  ]}
-                >
-                  <Text style={[typography.micro, { color: colors.emerald, marginBottom: 2 }]}>
-                    {t('coach.diffAfter').toUpperCase()}
-                  </Text>
-                  <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
-                    {diff.afterSummary}
-                  </Text>
-                </View>
-              </View>
-            </View>
-          );
-        })}
-
-        {diffs.length === 0 ? (
-          <View
-            style={[
-              styles.emptyBox,
-              {
-                backgroundColor: colors.surfaceMuted,
-                borderColor: colors.border,
-                borderRadius: radius.sm,
-              },
-            ]}
-          >
+            );
+          })
+        ) : (
+          <View style={styles.emptyBox}>
             <Text style={[typography.caption, { color: colors.textSecondary }]}>
               {isZh
                 ? '没有可匹配当前活跃计划的课表变更。'
                 : 'No applicable changes matched workouts in the active plan.'}
             </Text>
           </View>
-        ) : null}
+        )}
       </View>
 
       {/* Non-fatal patch preview errors/warnings */}
@@ -234,16 +235,15 @@ export function PlanDiffCard({
             styles.warningBox,
             {
               backgroundColor: colors.amberSoft,
-              borderColor: colors.amber,
-              borderRadius: radius.sm,
+              borderRadius: surface.buttonRadius,
               marginTop: spacing.sm,
             },
           ]}
         >
-          <Ionicons name="warning-outline" size={15} color={colors.amber} />
+          <Ionicons name="warning-outline" size={15} color={amberSoftFg} />
           <View style={{ flex: 1, marginLeft: 8, gap: 2 }}>
             {errors.map((err, i) => (
-              <Text key={i} style={[typography.caption, { color: colors.amber }]}>
+              <Text key={i} style={[typography.caption, { color: amberSoftFg }]}>
                 • {err}
               </Text>
             ))}
@@ -251,15 +251,14 @@ export function PlanDiffCard({
         </View>
       ) : null}
 
-      {/* Status Banner OR Action Buttons */}
+      {/* Status Banner OR Clean Primary/Secondary Action Buttons */}
       {statusMeta ? (
         <View
           style={[
             styles.statusBanner,
             {
               backgroundColor: statusMeta.bg,
-              borderColor: statusMeta.color,
-              borderRadius: radius.sm,
+              borderRadius: surface.buttonRadius,
               marginTop: spacing.md,
             },
           ]}
@@ -277,11 +276,10 @@ export function PlanDiffCard({
               disabled={isApplying}
               style={({ pressed }) => [
                 styles.rejectBtn,
+                surface.subtleWellStyle,
                 {
-                  borderColor: colors.borderStrong,
-                  backgroundColor: pressed ? colors.surfaceMuted : 'transparent',
-                  borderRadius: radius.sm,
-                  opacity: isApplying ? 0.5 : 1,
+                  borderRadius: surface.buttonRadius,
+                  opacity: isApplying ? 0.5 : pressed ? 0.72 : 1,
                 },
               ]}
             >
@@ -304,26 +302,26 @@ export function PlanDiffCard({
                       ? colors.surfaceMuted
                       : pressed
                         ? colors.accentPressed
-                        : colors.emerald,
-                  borderRadius: radius.sm,
+                        : colors.accent,
+                  borderRadius: surface.buttonRadius,
                   opacity: isApplying ? 0.8 : 1,
                 },
               ]}
             >
               {isApplying ? (
-                <ActivityIndicator size="small" color={colors.textInverse} />
+                <ActivityIndicator size="small" color={colors.accentText} />
               ) : (
                 <Ionicons
                   name="checkmark-done"
                   size={16}
-                  color={diffs.length === 0 ? colors.textMuted : colors.textInverse}
+                  color={diffs.length === 0 ? colors.textMuted : colors.accentText}
                 />
               )}
               <Text
                 style={[
                   typography.bodyStrong,
                   {
-                    color: diffs.length === 0 ? colors.textMuted : colors.textInverse,
+                    color: diffs.length === 0 ? colors.textMuted : colors.accentText,
                     marginLeft: 6,
                   },
                 ]}
@@ -339,9 +337,6 @@ export function PlanDiffCard({
 }
 
 const styles = StyleSheet.create({
-  card: {
-    borderWidth: 1,
-  },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -354,18 +349,19 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   originPill: {
-    borderWidth: 1,
     paddingHorizontal: 8,
-    paddingVertical: 2,
+    paddingVertical: 3,
   },
   rationaleBox: {
-    borderLeftWidth: 3,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    borderLeftWidth: 2,
+    paddingLeft: 10,
+    paddingVertical: 2,
   },
-  diffItem: {
-    borderWidth: 1,
-    padding: 10,
+  diffWell: {
+    paddingHorizontal: 12,
+  },
+  diffRow: {
+    paddingVertical: 10,
     gap: 8,
   },
   diffTopRow: {
@@ -375,35 +371,31 @@ const styles = StyleSheet.create({
   opBadge: {
     paddingHorizontal: 7,
     paddingVertical: 2,
-    borderRadius: 6,
   },
-  beforeAfterContainer: {
+  diffLinesWrap: {
+    gap: 4,
+  },
+  diffLine: {
     flexDirection: 'row',
-    alignItems: 'center',
-  },
-  stateBox: {
-    flex: 1,
-    borderWidth: 1,
+    alignItems: 'flex-start',
     paddingHorizontal: 8,
-    paddingVertical: 6,
+    paddingVertical: 5,
+    gap: 6,
   },
   emptyBox: {
-    borderWidth: 1,
-    padding: 12,
+    paddingVertical: 14,
     alignItems: 'center',
   },
   warningBox: {
     flexDirection: 'row',
     alignItems: 'flex-start',
-    borderWidth: 1,
     padding: 10,
   },
   statusBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1,
-    paddingVertical: 8,
+    paddingVertical: 9,
     paddingHorizontal: 12,
   },
   actionsRow: {
@@ -415,7 +407,6 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 10,
   },

@@ -47,8 +47,10 @@ export function ProviderManagerModal({
   onSaved,
 }: ProviderManagerModalProps): React.ReactElement {
   const { saveAiProvider, theme, locale, t } = useApp();
-  const { colors, spacing, radius, typography } = theme;
+  const { colors, surface, spacing, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
+  const isZine = skinId === 'zine';
+  const accentSoftFg = isZine ? colors.textPrimary : colors.accent;
 
   const [name, setName] = useState('');
   const [providerType, setProviderType] =
@@ -180,6 +182,8 @@ export function ProviderManagerModal({
   };
 
   const isLanEndpoint = providerType === 'openai_compat' && isLocalNetworkUrl(baseUrl);
+  const switchThumbColor =
+    theme.mode === 'dark' ? (isDefault ? '#09090B' : '#E4E4E7') : '#FFFFFF';
 
   return (
     <Modal
@@ -191,12 +195,8 @@ export function ProviderManagerModal({
       <View style={[styles.overlay, { backgroundColor: colors.overlay }]}>
         <View
           style={[
+            surface.cardStyle,
             styles.sheet,
-            {
-              backgroundColor: colors.surface,
-              borderColor: colors.borderStrong,
-              borderRadius: radius.xl,
-            },
             theme.shadows.elevated,
           ]}
         >
@@ -211,7 +211,7 @@ export function ProviderManagerModal({
               },
             ]}
           >
-            <View>
+            <View style={{ flex: 1, marginRight: 10 }}>
               <Text style={[typography.h2, { color: colors.textPrimary }]}>
                 {editingProvider
                   ? isZh
@@ -249,14 +249,20 @@ export function ProviderManagerModal({
                       onPress={() => applyPreset(preset)}
                       style={({ pressed }) => [
                         styles.presetChip,
+                        surface.subtleWellStyle,
                         {
                           backgroundColor: selected
                             ? colors.accentSoft
                             : pressed
                               ? colors.surfaceElevated
-                              : colors.surfaceMuted,
-                          borderColor: selected ? colors.accent : colors.border,
-                          borderRadius: radius.sm,
+                              : surface.subtleWellStyle.backgroundColor,
+                          borderColor: selected
+                            ? isZine
+                              ? colors.textPrimary
+                              : colors.accent
+                            : surface.subtleWellStyle.borderColor ?? 'transparent',
+                          borderWidth: selected ? 1.5 : surface.subtleWellStyle.borderWidth ?? 0,
+                          borderRadius: surface.buttonRadius,
                         },
                       ]}
                     >
@@ -265,7 +271,7 @@ export function ProviderManagerModal({
                           numberOfLines={1}
                           style={[
                             typography.captionStrong,
-                            { color: selected ? colors.accentText : colors.textPrimary, flex: 1 },
+                            { color: selected ? accentSoftFg : colors.textPrimary, flex: 1 },
                           ]}
                         >
                           {preset.label}
@@ -274,7 +280,10 @@ export function ProviderManagerModal({
                           <View
                             style={[
                               styles.lanPill,
-                              { backgroundColor: colors.emeraldSoft },
+                              {
+                                backgroundColor: colors.emeraldSoft,
+                                borderRadius: surface.pillRadius,
+                              },
                             ]}
                           >
                             <Text style={[typography.micro, { color: colors.emerald, fontSize: 9 }]}>
@@ -307,13 +316,9 @@ export function ProviderManagerModal({
                 placeholderTextColor={colors.textMuted}
                 style={[
                   styles.input,
+                  surface.subtleWellStyle,
                   typography.body,
-                  {
-                    backgroundColor: colors.surfaceMuted,
-                    borderColor: colors.borderStrong,
-                    color: colors.textPrimary,
-                    borderRadius: radius.sm,
-                  },
+                  { color: colors.textPrimary },
                 ]}
               />
             </View>
@@ -323,7 +328,7 @@ export function ProviderManagerModal({
               <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 6 }]}>
                 {t('coach.providerType')}
               </Text>
-              <View style={styles.protocolRow}>
+              <View style={[styles.protocolTrack, surface.subtleWellStyle]}>
                 {PROTOCOL_OPTIONS.map((opt) => {
                   const active = providerType === opt.key;
                   return (
@@ -333,16 +338,15 @@ export function ProviderManagerModal({
                       style={[
                         styles.protocolBtn,
                         {
-                          backgroundColor: active ? colors.accent : colors.surfaceMuted,
-                          borderColor: active ? colors.accent : colors.border,
-                          borderRadius: radius.sm,
+                          backgroundColor: active ? colors.accent : 'transparent',
+                          borderRadius: Math.max(4, surface.buttonRadius - 3),
                         },
                       ]}
                     >
                       <Text
                         style={[
                           typography.captionStrong,
-                          { color: active ? colors.textInverse : colors.textPrimary },
+                          { color: active ? colors.accentText : colors.textPrimary },
                         ]}
                       >
                         {opt.label}
@@ -367,13 +371,9 @@ export function ProviderManagerModal({
                 autoCorrect={false}
                 style={[
                   styles.input,
+                  surface.subtleWellStyle,
                   typography.mono,
-                  {
-                    backgroundColor: colors.surfaceMuted,
-                    borderColor: colors.borderStrong,
-                    color: colors.textPrimary,
-                    borderRadius: radius.sm,
-                  },
+                  { color: colors.textPrimary },
                 ]}
               />
               {isLanEndpoint ? (
@@ -382,8 +382,7 @@ export function ProviderManagerModal({
                     styles.hintRow,
                     {
                       backgroundColor: colors.emeraldSoft,
-                      borderColor: colors.emerald,
-                      borderRadius: radius.xs,
+                      borderRadius: surface.buttonRadius,
                       marginTop: 6,
                     },
                   ]}
@@ -410,13 +409,9 @@ export function ProviderManagerModal({
                 autoCorrect={false}
                 style={[
                   styles.input,
+                  surface.subtleWellStyle,
                   typography.mono,
-                  {
-                    backgroundColor: colors.surfaceMuted,
-                    borderColor: colors.borderStrong,
-                    color: colors.textPrimary,
-                    borderRadius: radius.sm,
-                  },
+                  { color: colors.textPrimary },
                 ]}
               />
             </View>
@@ -452,13 +447,11 @@ export function ProviderManagerModal({
                   autoCorrect={false}
                   style={[
                     styles.input,
+                    surface.subtleWellStyle,
                     typography.mono,
                     {
                       flex: 1,
-                      backgroundColor: colors.surfaceMuted,
-                      borderColor: colors.borderStrong,
                       color: colors.textPrimary,
-                      borderRadius: radius.sm,
                       paddingRight: 40,
                     },
                   ]}
@@ -481,11 +474,7 @@ export function ProviderManagerModal({
             <View
               style={[
                 styles.switchRow,
-                {
-                  backgroundColor: colors.surfaceMuted,
-                  borderColor: colors.border,
-                  borderRadius: radius.sm,
-                },
+                { borderTopColor: colors.border },
               ]}
             >
               <View style={{ flex: 1, marginRight: 12 }}>
@@ -501,8 +490,8 @@ export function ProviderManagerModal({
               <Switch
                 value={isDefault}
                 onValueChange={setIsDefault}
-                trackColor={{ false: colors.border, true: colors.accent }}
-                thumbColor={colors.textPrimary}
+                trackColor={{ false: colors.borderStrong, true: colors.accent }}
+                thumbColor={switchThumbColor}
               />
             </View>
 
@@ -513,8 +502,7 @@ export function ProviderManagerModal({
                   styles.feedbackBox,
                   {
                     backgroundColor: colors.dangerSoft,
-                    borderColor: colors.danger,
-                    borderRadius: radius.sm,
+                    borderRadius: surface.buttonRadius,
                   },
                 ]}
               >
@@ -531,8 +519,7 @@ export function ProviderManagerModal({
                   styles.feedbackBox,
                   {
                     backgroundColor: testResult.ok ? colors.emeraldSoft : colors.dangerSoft,
-                    borderColor: testResult.ok ? colors.emerald : colors.danger,
-                    borderRadius: radius.sm,
+                    borderRadius: surface.buttonRadius,
                   },
                 ]}
               >
@@ -577,10 +564,10 @@ export function ProviderManagerModal({
               disabled={isTesting || isSaving}
               style={({ pressed }) => [
                 styles.testBtn,
+                surface.subtleWellStyle,
                 {
-                  borderColor: colors.sky,
-                  backgroundColor: pressed ? colors.skySoft : 'transparent',
-                  borderRadius: radius.sm,
+                  borderRadius: surface.buttonRadius,
+                  opacity: pressed ? 0.72 : 1,
                 },
               ]}
             >
@@ -603,16 +590,16 @@ export function ProviderManagerModal({
                 styles.saveBtn,
                 {
                   backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                  borderRadius: radius.sm,
+                  borderRadius: surface.buttonRadius,
                 },
               ]}
             >
               {isSaving ? (
-                <ActivityIndicator size="small" color={colors.textInverse} />
+                <ActivityIndicator size="small" color={colors.accentText} />
               ) : (
-                <Ionicons name="save-outline" size={15} color={colors.textInverse} />
+                <Ionicons name="save-outline" size={15} color={colors.accentText} />
               )}
-              <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 6 }]}>
+              <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}>
                 {t('common.save')}
               </Text>
             </Pressable>
@@ -630,7 +617,6 @@ const styles = StyleSheet.create({
     padding: 16,
   },
   sheet: {
-    borderWidth: 1,
     maxHeight: '90%',
     maxWidth: 540,
     width: '100%',
@@ -641,7 +627,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   scrollBody: {
     flexShrink: 1,
@@ -654,9 +640,8 @@ const styles = StyleSheet.create({
   presetChip: {
     width: '48%',
     flexGrow: 1,
-    borderWidth: 1,
     paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingVertical: 9,
   },
   presetTop: {
     flexDirection: 'row',
@@ -664,31 +649,28 @@ const styles = StyleSheet.create({
     gap: 4,
   },
   lanPill: {
-    paddingHorizontal: 5,
+    paddingHorizontal: 6,
     paddingVertical: 1,
-    borderRadius: 4,
   },
   input: {
-    borderWidth: 1,
     paddingHorizontal: 11,
-    paddingVertical: 9,
+    paddingVertical: 10,
   },
-  protocolRow: {
+  protocolTrack: {
     flexDirection: 'row',
-    gap: 8,
+    padding: 3,
+    gap: 3,
   },
   protocolBtn: {
     flex: 1,
-    borderWidth: 1,
-    paddingVertical: 9,
+    paddingVertical: 8,
     alignItems: 'center',
   },
   hintRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    paddingHorizontal: 9,
-    paddingVertical: 6,
+    paddingHorizontal: 10,
+    paddingVertical: 7,
   },
   keyLabelRow: {
     flexDirection: 'row',
@@ -709,26 +691,24 @@ const styles = StyleSheet.create({
   switchRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    padding: 12,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   feedbackBox: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
     padding: 10,
   },
   footer: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 10,
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   testBtn: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 11,
   },

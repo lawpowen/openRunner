@@ -10,7 +10,7 @@ import {
   type WorkoutRunnerSnapshot,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
-import { DARK_PACE_ZONES } from '../../theme/tokens';
+import { getHudSemanticPalette, getHudZoneToken } from './hudPalette';
 
 export type RunExecutionMode = 'gps_live' | 'sim_hills' | 'sim_track' | 'treadmill';
 
@@ -28,12 +28,20 @@ export interface StepProgressPanelProps {
   workoutTitle: string;
 }
 
-function formatStepTargetBadge(step: ExpandedStep, unitSystem: UnitSystem, lapButtonLabel: string): string {
+function formatStepTargetBadge(
+  step: ExpandedStep,
+  unitSystem: UnitSystem,
+  lapButtonLabel: string,
+): string {
   if (step.duration.kind === 'distance') {
     if (step.duration.meters < 1000 && unitSystem === 'metric') {
       return `${Math.round(step.duration.meters)}m`;
     }
-    return formatDistance(step.duration.meters, unitSystem, step.duration.meters % 1000 === 0 ? 1 : 2);
+    return formatDistance(
+      step.duration.meters,
+      unitSystem,
+      step.duration.meters % 1000 === 0 ? 1 : 2,
+    );
   }
   if (step.duration.kind === 'time') {
     return formatDuration(step.duration.seconds);
@@ -55,12 +63,13 @@ export function StepProgressPanel({
   workoutTitle,
 }: StepProgressPanelProps): React.ReactElement {
   const { theme, t, locale } = useApp();
-  const { colors, spacing, radius, typography } = theme;
+  const { colors, surface, typography } = theme;
+  const hud = getHudSemanticPalette(theme);
 
   const currentStep = snapshot.currentStep;
   const nextStep = snapshot.nextStep;
   const activeZone = currentStep?.target?.paceZone ?? 'FREE';
-  const zoneColors = DARK_PACE_ZONES[activeZone];
+  const zoneColors = getHudZoneToken(theme, activeZone);
 
   const modeBadgeLabel =
     runMode === 'gps_live'
@@ -75,10 +84,10 @@ export function StepProgressPanel({
 
   const modeBadgeColor =
     runMode === 'gps_live'
-      ? colors.emerald
+      ? hud.good
       : runMode === 'treadmill'
-        ? colors.purple
-        : colors.sky;
+        ? colors.hudAccent
+        : hud.info;
 
   const stepHeaderParts: string[] = [];
   if (!snapshot.isFreeRun && snapshot.totalSteps > 0) {
@@ -109,7 +118,7 @@ export function StepProgressPanel({
     if (!currentStep) return null;
     if (snapshot.stepRemainingMeters !== undefined) {
       if (snapshot.stepRemainingMeters < 1000 && unitSystem === 'metric') {
-        return `${Math.round(snapshot.stepRemainingMeters)}m`;
+        return `${Math.round(snapshot.stepRemainingMeters)} m`;
       }
       return formatDistance(snapshot.stepRemainingMeters, unitSystem, 2);
     }
@@ -123,21 +132,25 @@ export function StepProgressPanel({
 
   return (
     <View style={styles.wrapper}>
-      {/* Top Status Bar: Mode Pill + Auto-Pause Indicator + Quick Audio/GAP Controls */}
+      {/* Top Status Strip: Mode Pill + Pause State + Quick GAP/Voice Toggles */}
       <View style={styles.topRow}>
         <View style={styles.statusLeft}>
           <View
             style={[
               styles.modePill,
               {
-                backgroundColor: 'rgba(15, 23, 42, 0.92)',
-                borderColor: colors.hudBorder,
-                borderRadius: radius.pill,
+                backgroundColor: colors.hudSurface,
+                borderRadius: surface.pillRadius,
+                borderWidth: hud.isZine ? 1.5 : 0,
+                borderColor: hud.isZine ? colors.hudBorder : 'transparent',
               },
             ]}
           >
             <View style={[styles.signalDot, { backgroundColor: modeBadgeColor }]} />
-            <Text style={[typography.captionStrong, { color: colors.hudTextPrimary, fontSize: 11 }]}>
+            <Text
+              style={[typography.captionStrong, { color: colors.hudTextPrimary, fontSize: 11 }]}
+              numberOfLines={1}
+            >
               {modeBadgeLabel}
             </Text>
           </View>
@@ -147,14 +160,13 @@ export function StepProgressPanel({
               style={[
                 styles.pausePill,
                 {
-                  backgroundColor: 'rgba(245, 158, 11, 0.24)',
-                  borderColor: colors.amber,
-                  borderRadius: radius.pill,
+                  backgroundColor: hud.warnBg,
+                  borderRadius: surface.pillRadius,
                 },
               ]}
             >
-              <Ionicons name="pause-circle" size={13} color={colors.amber} />
-              <Text style={[typography.label, { color: colors.amber, fontSize: 10 }]}>
+              <Ionicons name="pause-circle" size={12} color={hud.warnPillFg} />
+              <Text style={[typography.label, { color: hud.warnPillFg, fontSize: 10 }]}>
                 {t('run.autoPaused')}
               </Text>
             </View>
@@ -165,14 +177,13 @@ export function StepProgressPanel({
               style={[
                 styles.pausePill,
                 {
-                  backgroundColor: 'rgba(239, 68, 68, 0.24)',
-                  borderColor: colors.danger,
-                  borderRadius: radius.pill,
+                  backgroundColor: hud.dangerBg,
+                  borderRadius: surface.pillRadius,
                 },
               ]}
             >
-              <Ionicons name="pause" size={12} color={colors.danger} />
-              <Text style={[typography.label, { color: colors.danger, fontSize: 10 }]}>
+              <Ionicons name="pause" size={11} color={hud.dangerPillFg} />
+              <Text style={[typography.label, { color: hud.dangerPillFg, fontSize: 10 }]}>
                 {locale === 'zh-CN' ? '已暂停' : 'PAUSED'}
               </Text>
             </View>
@@ -187,9 +198,10 @@ export function StepProgressPanel({
               style={({ pressed }) => [
                 styles.iconToggle,
                 {
-                  backgroundColor: useGapAlerts ? 'rgba(16, 185, 129, 0.20)' : colors.hudSurface,
-                  borderColor: useGapAlerts ? colors.emerald : colors.hudBorder,
-                  borderRadius: radius.pill,
+                  backgroundColor: useGapAlerts ? colors.hudAccent : colors.hudSurface,
+                  borderRadius: surface.pillRadius,
+                  borderWidth: hud.isZine ? 1.5 : 0,
+                  borderColor: hud.isZine ? colors.hudBorder : 'transparent',
                   opacity: pressed ? 0.75 : 1,
                 },
               ]}
@@ -198,7 +210,7 @@ export function StepProgressPanel({
                 style={[
                   typography.label,
                   {
-                    color: useGapAlerts ? colors.emerald : colors.hudTextSecondary,
+                    color: useGapAlerts ? colors.hudAccentFg : colors.hudTextSecondary,
                     fontSize: 10,
                   },
                 ]}
@@ -214,103 +226,107 @@ export function StepProgressPanel({
             style={({ pressed }) => [
               styles.iconToggle,
               {
-                backgroundColor: voiceEnabled ? 'rgba(255, 90, 31, 0.20)' : colors.hudSurface,
-                borderColor: voiceEnabled ? colors.accent : colors.hudBorder,
-                borderRadius: radius.pill,
+                backgroundColor: voiceEnabled ? colors.hudAccent : colors.hudSurface,
+                borderRadius: surface.pillRadius,
+                borderWidth: hud.isZine ? 1.5 : 0,
+                borderColor: hud.isZine ? colors.hudBorder : 'transparent',
                 opacity: pressed ? 0.75 : 1,
               },
             ]}
           >
             <Ionicons
               name={voiceEnabled ? 'volume-high' : 'volume-mute'}
-              size={15}
-              color={voiceEnabled ? colors.accentText : colors.hudTextSecondary}
+              size={14}
+              color={voiceEnabled ? colors.hudAccentFg : colors.hudTextSecondary}
             />
           </Pressable>
         </View>
       </View>
 
-      {/* Active Step Execution Card */}
+      {/* Borderless Active Step Band */}
       <View
         style={[
-          styles.stepCard,
+          styles.stepBand,
           {
-            backgroundColor: colors.hudSurface,
-            borderColor: currentStep ? zoneColors.border : colors.hudBorder,
-            borderRadius: radius.md,
-            padding: spacing.md,
+            borderBottomColor: colors.hudBorder,
+            borderBottomWidth: hud.dividerWidth,
           },
         ]}
       >
-        <View style={styles.stepHeaderRow}>
+        <View style={styles.stepEyebrowRow}>
           <View style={styles.stepBadgeCluster}>
             <View
               style={[
                 styles.zoneChip,
                 {
                   backgroundColor: zoneColors.bg,
-                  borderColor: zoneColors.border,
-                  borderRadius: radius.xs,
+                  borderRadius: surface.pillRadius,
                 },
               ]}
             >
-              <Text style={[typography.label, { color: zoneColors.fg, fontSize: 10 }]}>
+              <Text style={[typography.label, { color: zoneColors.fg, fontSize: 9 }]}>
                 {activeZone === 'RECOVERY' ? 'REC' : activeZone}
               </Text>
             </View>
-            <Text style={[typography.captionStrong, { color: colors.hudTextSecondary }]}>
+            <Text style={[typography.caption, { color: colors.hudTextSecondary }]} numberOfLines={1}>
               {stepHeaderParts.join(' · ')}
             </Text>
           </View>
 
-          {remainingText && (
-            <View style={styles.remainingChip}>
-              <Text style={[typography.monoStrong, { color: zoneColors.fg, fontSize: 13 }]}>
-                {remainingText}
-              </Text>
-            </View>
+          {currentStep?.resolvedPaceRangeSecPerKm && (
+            <Text style={[typography.mono, { color: colors.hudTextSecondary, fontSize: 11 }]}>
+              {formatPaceRange(currentStep.resolvedPaceRangeSecPerKm, unitSystem)}
+            </Text>
           )}
         </View>
 
-        {/* Active Step Main Label & Target */}
-        <View style={styles.stepTitleRow}>
+        {/* Step Title + Remaining Distance/Time */}
+        <View style={styles.stepMainRow}>
           <Text
             style={[typography.h2, { color: colors.hudTextPrimary, flex: 1 }]}
             numberOfLines={1}
           >
             {stepTitle}
           </Text>
-          {currentStep?.resolvedPaceRangeSecPerKm && (
-            <Text style={[typography.mono, { color: zoneColors.fg, fontSize: 12 }]}>
-              {formatPaceRange(currentStep.resolvedPaceRangeSecPerKm, unitSystem)}
+          {remainingText && (
+            <Text style={[typography.hudSubMetric, { color: colors.hudAccent }]}>
+              {remainingText}
             </Text>
           )}
         </View>
 
-        {/* Live Step Progress Bar */}
+        {/* Slim 4px Accent Progress Bar */}
         {!snapshot.isFreeRun && currentStep && (
-          <View style={styles.progressSection}>
-            <View style={styles.progressTrack}>
-              <View
-                style={[
-                  styles.progressFill,
-                  {
-                    width: `${progressPct}%`,
-                    backgroundColor: zoneColors.solid,
-                  },
-                ]}
-              />
-            </View>
-            <Text style={[typography.mono, { color: colors.hudTextSecondary, fontSize: 11 }]}>
-              {progressPct}%
-            </Text>
+          <View
+            style={[
+              styles.progressTrack,
+              {
+                backgroundColor: hud.trackBg,
+                borderRadius: surface.pillRadius,
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.progressFill,
+                {
+                  width: `${progressPct}%`,
+                  backgroundColor: colors.hudAccent,
+                  borderRadius: surface.pillRadius,
+                },
+              ]}
+            />
           </View>
         )}
 
-        {/* Next Step Preview */}
+        {/* Subtle Next-Step Whisper */}
         {!snapshot.isFreeRun && (
-          <View style={[styles.nextRow, { borderTopColor: colors.hudBorder }]}>
-            <Ionicons name="arrow-forward-circle-outline" size={14} color={colors.hudTextSecondary} />
+          <View style={styles.nextWhisperRow}>
+            <Ionicons
+              name="return-down-forward-outline"
+              size={13}
+              color={colors.hudTextSecondary}
+            />
             {nextStep ? (
               <Text
                 style={[typography.caption, { color: colors.hudTextSecondary, flex: 1 }]}
@@ -328,8 +344,10 @@ export function StepProgressPanel({
                   : ''}
               </Text>
             ) : (
-              <Text style={[typography.caption, { color: colors.emerald, flex: 1 }]}>
-                {locale === 'zh-CN' ? '最后一段课表，冲刺完成！' : 'Final step of workout — finish strong!'}
+              <Text style={[typography.caption, { color: hud.good, flex: 1 }]}>
+                {locale === 'zh-CN'
+                  ? '最后一段课表，保持节奏完赛'
+                  : 'Final step of workout — finish strong'}
               </Text>
             )}
           </View>
@@ -359,21 +377,19 @@ const styles = StyleSheet.create({
   modePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
     paddingHorizontal: 10,
     paddingVertical: 5,
     gap: 6,
   },
   signalDot: {
-    width: 7,
-    height: 7,
-    borderRadius: 4,
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   pausePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    paddingHorizontal: 9,
+    paddingHorizontal: 8,
     paddingVertical: 4,
     gap: 4,
   },
@@ -383,18 +399,17 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   iconToggle: {
-    borderWidth: 1,
     paddingHorizontal: 10,
     paddingVertical: 6,
-    minHeight: 30,
+    minHeight: 28,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  stepCard: {
-    borderWidth: 1,
-    gap: 8,
+  stepBand: {
+    paddingBottom: 12,
+    gap: 6,
   },
-  stepHeaderRow: {
+  stepEyebrowRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
@@ -403,44 +418,32 @@ const styles = StyleSheet.create({
   stepBadgeCluster: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 8,
+    gap: 6,
     flex: 1,
   },
   zoneChip: {
-    borderWidth: 1,
     paddingHorizontal: 7,
     paddingVertical: 2,
   },
-  remainingChip: {
-    paddingLeft: 8,
-  },
-  stepTitleRow: {
+  stepMainRow: {
     flexDirection: 'row',
     alignItems: 'baseline',
     justifyContent: 'space-between',
-    gap: 8,
-  },
-  progressSection: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 8,
+    gap: 10,
   },
   progressTrack: {
-    flex: 1,
-    height: 7,
-    borderRadius: 999,
-    backgroundColor: '#1E293B',
+    height: 4,
+    width: '100%',
     overflow: 'hidden',
+    marginTop: 2,
   },
   progressFill: {
     height: '100%',
-    borderRadius: 999,
   },
-  nextRow: {
+  nextWhisperRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 6,
-    paddingTop: 8,
-    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 5,
+    marginTop: 1,
   },
 });

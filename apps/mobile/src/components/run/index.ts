@@ -14,3 +14,8 @@ export {
   type CompletedRunDraft,
   type PostRunSummaryModalProps,
 } from './PostRunSummaryModal';
+export {
+  getHudSemanticPalette,
+  getHudZoneToken,
+  type HudSemanticPalette,
+} from './hudPalette';

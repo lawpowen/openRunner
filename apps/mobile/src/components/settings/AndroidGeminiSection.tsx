@@ -74,8 +74,9 @@ export function AndroidGeminiSection(): React.ReactElement {
     locale,
     t,
   } = useApp();
-  const { colors, spacing, radius, typography } = theme;
+  const { colors, surface, spacing, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
+  const isZine = skinId === 'zine';
 
   const [isSimulating, setIsSimulating] = useState(false);
   const [simFeedback, setSimFeedback] = useState<string | null>(null);
@@ -102,7 +103,6 @@ export function AndroidGeminiSection(): React.ReactElement {
         w.workouts.map((wo) => ({ weekNumber: w.weekNumber, workout: wo })),
       );
 
-      // Prefer an upcoming uncompleted workout with a Plan B alternative
       const candidateAlt =
         allEntries.find(
           (e) =>
@@ -205,22 +205,23 @@ export function AndroidGeminiSection(): React.ReactElement {
     }
   };
 
+  const switchThumbColor =
+    theme.mode === 'dark'
+      ? profile.allowOsAiDirectWrite
+        ? '#09090B'
+        : '#E4E4E7'
+      : '#FFFFFF';
+
   return (
-    <View
-      style={[
-        styles.card,
-        {
-          backgroundColor: colors.surface,
-          borderColor: colors.border,
-          borderRadius: radius.lg,
-          padding: spacing.lg,
-        },
-        theme.shadows.card,
-      ]}
-    >
+    <View style={[surface.cardStyle, { padding: spacing.lg }]}>
       {/* Header */}
       <View style={styles.headerRow}>
-        <View style={[styles.iconBox, { backgroundColor: colors.purpleSoft }]}>
+        <View
+          style={[
+            styles.iconBox,
+            { backgroundColor: colors.purpleSoft, borderRadius: surface.buttonRadius },
+          ]}
+        >
           <Ionicons name="sparkles" size={18} color={colors.purple} />
         </View>
         <View style={{ flex: 1, marginLeft: 10 }}>
@@ -233,44 +234,13 @@ export function AndroidGeminiSection(): React.ReactElement {
         </View>
       </View>
 
-      {/* Direct Write Safety Toggle */}
-      <View
-        style={[
-          styles.toggleBox,
-          {
-            backgroundColor: colors.surfaceMuted,
-            borderColor: profile.allowOsAiDirectWrite ? colors.amber : colors.border,
-            borderRadius: radius.md,
-            marginTop: spacing.md,
-          },
-        ]}
-      >
-        <View style={{ flex: 1, marginRight: 12 }}>
-          <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
-            {isZh
-              ? '允许 Gemini 跳过确认直接写入计划'
-              : 'Allow Gemini Direct Apply without confirmation'}
-          </Text>
-          <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 3 }]}>
-            {t('settings.allowOsAiDirectWriteDesc')}
-          </Text>
-        </View>
-        <Switch
-          value={profile.allowOsAiDirectWrite}
-          onValueChange={(val) => {
-            void handleToggleDirectWrite(val);
-          }}
-          trackColor={{ false: colors.border, true: colors.amber }}
-          thumbColor={colors.textPrimary}
-        />
-      </View>
-
-      {/* Deep Link & WAL Pill */}
-      <View style={[styles.metaBar, { marginTop: spacing.sm }]}>
+      {/* Deep Link & WAL Metadata Pills */}
+      <View style={[styles.metaBar, { marginTop: spacing.md }]}>
         <View
           style={[
             styles.metaPill,
-            { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
+            surface.subtleWellStyle,
+            { borderRadius: surface.pillRadius },
           ]}
         >
           <Ionicons name="link-outline" size={13} color={colors.sky} />
@@ -281,7 +251,8 @@ export function AndroidGeminiSection(): React.ReactElement {
         <View
           style={[
             styles.metaPill,
-            { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
+            surface.subtleWellStyle,
+            { borderRadius: surface.pillRadius },
           ]}
         >
           <Ionicons name="server-outline" size={13} color={colors.emerald} />
@@ -291,20 +262,53 @@ export function AndroidGeminiSection(): React.ReactElement {
         </View>
       </View>
 
-      {/* 6 Exposed androidx.appfunctions Tools */}
+      {/* Direct Write Safety Toggle (clean hairline-separated row) */}
+      <View
+        style={[
+          styles.toggleRow,
+          {
+            borderTopColor: colors.border,
+            borderBottomColor: colors.border,
+            marginTop: spacing.md,
+          },
+        ]}
+      >
+        <View style={{ flex: 1, marginRight: 12 }}>
+          <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
+            {isZh
+              ? '允许 Gemini 跳过确认直接写入计划'
+              : 'Allow Gemini Direct Apply without confirmation'}
+          </Text>
+          <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
+            {t('settings.allowOsAiDirectWriteDesc')}
+          </Text>
+        </View>
+        <Switch
+          value={profile.allowOsAiDirectWrite}
+          onValueChange={(val) => {
+            void handleToggleDirectWrite(val);
+          }}
+          trackColor={{ false: colors.borderStrong, true: colors.amber }}
+          thumbColor={switchThumbColor}
+        />
+      </View>
+
+      {/* 6 Exposed androidx.appfunctions Tools inside ONE clean subtleWellStyle container */}
       <View style={{ marginTop: spacing.md }}>
         <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 8 }]}>
           {isZh
             ? '已暴露的 6 项 ANDROIDX.APPFUNCTIONS 工具'
             : 'EXPOSED ANDROIDX.APPFUNCTIONS TOOLS (6)'}
         </Text>
-        <View style={{ gap: 6 }}>
-          {ANDROID_APPFUNCTIONS.map((fn) => {
+        <View style={[surface.subtleWellStyle, styles.catalogWell]}>
+          {ANDROID_APPFUNCTIONS.map((fn, idx) => {
             const isRead = fn.mode === 'read';
             const badgeColor = isRead
               ? colors.sky
               : profile.allowOsAiDirectWrite
-                ? colors.amber
+                ? isZine
+                  ? colors.textPrimary
+                  : colors.amber
                 : colors.purple;
             const badgeBg = isRead
               ? colors.skySoft
@@ -322,18 +326,29 @@ export function AndroidGeminiSection(): React.ReactElement {
                 key={fn.name}
                 style={[
                   styles.fnRow,
-                  {
-                    backgroundColor: colors.surfaceMuted,
-                    borderColor: colors.border,
-                    borderRadius: radius.sm,
-                  },
+                  idx < ANDROID_APPFUNCTIONS.length - 1
+                    ? {
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                        borderBottomColor: colors.border,
+                      }
+                    : null,
                 ]}
               >
                 <View style={styles.fnTop}>
-                  <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12, flex: 1 }]}>
+                  <Text
+                    style={[
+                      typography.monoStrong,
+                      { color: colors.textPrimary, fontSize: 12, flex: 1 },
+                    ]}
+                  >
                     {fn.name}()
                   </Text>
-                  <View style={[styles.fnBadge, { backgroundColor: badgeBg }]}>
+                  <View
+                    style={[
+                      styles.fnBadge,
+                      { backgroundColor: badgeBg, borderRadius: surface.pillRadius },
+                    ]}
+                  >
                     <Text style={[typography.micro, { color: badgeColor, fontSize: 10 }]}>
                       {badgeLabel}
                     </Text>
@@ -358,7 +373,7 @@ export function AndroidGeminiSection(): React.ReactElement {
           styles.simBtn,
           {
             backgroundColor: pressed ? colors.accentPressed : colors.purple,
-            borderRadius: radius.md,
+            borderRadius: surface.buttonRadius,
             marginTop: spacing.md,
           },
         ]}
@@ -366,7 +381,7 @@ export function AndroidGeminiSection(): React.ReactElement {
         {isSimulating ? (
           <ActivityIndicator size="small" color={colors.textInverse} />
         ) : (
-          <Ionicons name="flash-outline" size={17} color={colors.textInverse} />
+          <Ionicons name="flash-outline" size={16} color={colors.textInverse} />
         )}
         <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 8 }]}>
           {isZh
@@ -381,8 +396,7 @@ export function AndroidGeminiSection(): React.ReactElement {
             styles.feedbackBanner,
             {
               backgroundColor: colors.emeraldSoft,
-              borderColor: colors.emerald,
-              borderRadius: radius.sm,
+              borderRadius: surface.buttonRadius,
               marginTop: spacing.sm,
             },
           ]}
@@ -398,9 +412,6 @@ export function AndroidGeminiSection(): React.ReactElement {
 }
 
 const styles = StyleSheet.create({
-  card: {
-    borderWidth: 1,
-  },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'flex-start',
@@ -408,15 +419,8 @@ const styles = StyleSheet.create({
   iconBox: {
     width: 36,
     height: 36,
-    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
-  },
-  toggleBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    borderWidth: 1,
-    padding: 12,
   },
   metaBar: {
     flexDirection: 'row',
@@ -426,15 +430,21 @@ const styles = StyleSheet.create({
   metaPill: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    borderRadius: 999,
     paddingHorizontal: 10,
-    paddingVertical: 4,
+    paddingVertical: 5,
+  },
+  toggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  catalogWell: {
+    paddingHorizontal: 12,
   },
   fnRow: {
-    borderWidth: 1,
-    paddingHorizontal: 10,
-    paddingVertical: 8,
+    paddingVertical: 10,
   },
   fnTop: {
     flexDirection: 'row',
@@ -442,9 +452,8 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   fnBadge: {
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 2,
-    borderRadius: 6,
   },
   simBtn: {
     flexDirection: 'row',
@@ -456,7 +465,6 @@ const styles = StyleSheet.create({
   feedbackBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
     padding: 10,
   },
 });

@@ -141,17 +141,17 @@ export function formatHrSourceLabel(source: HrMergeSource, locale: Locale = 'en'
   const zh = locale === 'zh-CN';
   switch (source) {
     case 'ble_hr':
-      return zh ? '蓝牙心率带' : 'BLE HR Strap';
+      return zh ? '蓝牙心率传感器' : 'BLE HR Sensor';
     case 'fit_merge':
-      return zh ? '手表 FIT 合并' : 'Watch FIT Merged';
+      return zh ? '.fit 心率已融合' : '.fit HR Merged';
     case 'tcx_merge':
-      return zh ? '手表 TCX 合并' : 'Watch TCX Merged';
+      return zh ? '.tcx 心率已融合' : '.tcx HR Merged';
     case 'gpx_merge':
-      return zh ? '手表 GPX 合并' : 'Watch GPX Merged';
+      return zh ? '.gpx 心率已融合' : '.gpx HR Merged';
     case 'health_connect_merge':
-      return zh ? 'Health Connect 合并' : 'Health Connect HR';
+      return zh ? 'Health Connect 心率' : 'Health Connect HR';
     case 'healthkit_merge':
-      return zh ? 'HealthKit 合并' : 'HealthKit HR';
+      return zh ? 'HealthKit 心率' : 'HealthKit HR';
     default:
       return source;
   }

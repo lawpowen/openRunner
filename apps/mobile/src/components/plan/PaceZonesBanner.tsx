@@ -32,19 +32,11 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
     ? t('plan.pacePolicyLocked', { vdot: effectiveVdot })
     : t('plan.pacePolicyDynamic', { vdot: effectiveVdot });
 
+  const chipRadius = Math.max(6, theme.surface.buttonRadius - 4);
+
   return (
-    <View
-      style={[
-        styles.card,
-        theme.shadows.card,
-        {
-          backgroundColor: theme.colors.surface,
-          borderColor: theme.colors.border,
-          borderRadius: theme.radius.lg,
-        },
-      ]}
-    >
-      {/* Header Pressable */}
+    <View style={[styles.card, theme.surface.cardStyle]}>
+      {/* Collapsible Header & Compact Borderless Zone Chips */}
       <Pressable
         onPress={() => setExpanded((prev) => !prev)}
         style={({ pressed }) => [
@@ -56,17 +48,7 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
       >
         <View style={styles.headerTopRow}>
           <View style={styles.titleCluster}>
-            <Ionicons
-              name="speedometer-outline"
-              size={16}
-              color={theme.colors.accentText}
-            />
-            <Text
-              style={[
-                theme.typography.h3,
-                { color: theme.colors.textPrimary },
-              ]}
-            >
+            <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
               {t('plan.paceZones')}
             </Text>
           </View>
@@ -76,44 +58,35 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
               style={[
                 styles.policyPill,
                 {
-                  backgroundColor: isLocked ? theme.colors.amberSoft : theme.colors.emeraldSoft,
-                  borderColor: isLocked ? theme.colors.amber : theme.colors.emerald,
+                  backgroundColor: theme.colors.surfaceMuted,
+                  borderRadius: theme.surface.pillRadius,
                 },
               ]}
             >
               <Ionicons
                 name={isLocked ? 'lock-closed' : 'flash'}
-                size={11}
+                size={10}
                 color={isLocked ? theme.colors.amber : theme.colors.emerald}
               />
               <Text
                 style={[
                   theme.typography.micro,
-                  {
-                    color: isLocked ? theme.colors.amber : theme.colors.emerald,
-                  },
+                  { color: theme.colors.textSecondary },
                 ]}
               >
                 {policyLabel}
               </Text>
             </View>
 
-            <View
-              style={[
-                styles.chevronCircle,
-                { backgroundColor: theme.colors.surfaceMuted },
-              ]}
-            >
-              <Ionicons
-                name={expanded ? 'chevron-up' : 'chevron-down'}
-                size={14}
-                color={theme.colors.textSecondary}
-              />
-            </View>
+            <Ionicons
+              name={expanded ? 'chevron-up' : 'chevron-down'}
+              size={15}
+              color={theme.colors.textMuted}
+            />
           </View>
         </View>
 
-        {/* Compact E / M / T / I / R preview strip always visible */}
+        {/* Compact borderless E / M / T / I / R chips: tiny colored dot + bold monospace pace */}
         <View style={styles.compactStrip}>
           {PRIMARY_ZONES.map((zone) => {
             const token = theme.colors.paceZones[zone];
@@ -124,9 +97,8 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
                 style={[
                   styles.compactChip,
                   {
-                    backgroundColor: token.bg,
-                    borderColor: token.border,
-                    borderRadius: theme.radius.sm,
+                    backgroundColor: theme.colors.surfaceMuted,
+                    borderRadius: chipRadius,
                   },
                 ]}
               >
@@ -135,7 +107,7 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
                   <Text
                     style={[
                       theme.typography.label,
-                      { color: token.fg, letterSpacing: 0.4 },
+                      { color: theme.colors.textSecondary, letterSpacing: 0.6 },
                     ]}
                   >
                     {zone}
@@ -144,7 +116,7 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
                 <Text
                   numberOfLines={1}
                   style={[
-                    theme.typography.mono,
+                    theme.typography.monoStrong,
                     styles.compactPaceText,
                     { color: theme.colors.textPrimary },
                   ]}
@@ -165,12 +137,7 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
             { borderTopColor: theme.colors.border },
           ]}
         >
-          <View
-            style={[
-              styles.policyMetaRow,
-              { backgroundColor: theme.colors.surfaceMuted, borderRadius: theme.radius.sm },
-            ]}
-          >
+          <View style={[styles.policyMetaRow, theme.surface.subtleWellStyle]}>
             <View style={styles.policyMetaLeft}>
               <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
                 {isLocked
@@ -190,38 +157,35 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
               <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
                 {pl(locale, 'THRESHOLD', '乳酸阈')}
               </Text>
-              <Text style={[theme.typography.monoStrong, { color: theme.colors.amber }]}>
+              <Text style={[theme.typography.monoStrong, { color: theme.colors.textPrimary }]}>
                 {formatPace(paceZones.thresholdPaceSecPerKm, unitSystem)}
               </Text>
             </View>
           </View>
 
           <View style={styles.zoneList}>
-            {EXPANDED_ZONES.map((zone) => {
+            {EXPANDED_ZONES.map((zone, idx) => {
               const token = theme.colors.paceZones[zone];
               const range = paceZones.zones[zone];
               const isShortKey = zone !== 'RECOVERY';
+              const isLast = idx === EXPANDED_ZONES.length - 1;
               return (
                 <View
                   key={zone}
                   style={[
                     styles.zoneRow,
-                    { borderBottomColor: theme.colors.border },
+                    !isLast && {
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                      borderBottomColor: theme.colors.border,
+                    },
                   ]}
                 >
-                  <View
-                    style={[
-                      styles.zoneBadge,
-                      {
-                        backgroundColor: token.bg,
-                        borderColor: token.border,
-                      },
-                    ]}
-                  >
+                  <View style={styles.zoneCodeCol}>
+                    <View style={[styles.zoneRowDot, { backgroundColor: token.solid }]} />
                     <Text
                       style={[
-                        theme.typography.captionStrong,
-                        { color: token.fg },
+                        theme.typography.monoStrong,
+                        { color: theme.colors.textPrimary, fontSize: 12 },
                       ]}
                     >
                       {isShortKey ? zone : 'REC'}
@@ -252,7 +216,7 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
                     <Text
                       style={[
                         theme.typography.monoStrong,
-                        { color: token.fg },
+                        { color: theme.colors.textPrimary },
                       ]}
                     >
                       {formatPaceRange(range, unitSystem)}
@@ -270,7 +234,6 @@ export function PaceZonesBanner({ plan }: PaceZonesBannerProps): React.ReactElem
 
 const styles = StyleSheet.create({
   card: {
-    borderWidth: 1,
     overflow: 'hidden',
   },
   headerButton: {
@@ -300,15 +263,6 @@ const styles = StyleSheet.create({
     gap: 4,
     paddingHorizontal: 8,
     paddingVertical: 3,
-    borderRadius: 999,
-    borderWidth: 1,
-  },
-  chevronCircle: {
-    width: 24,
-    height: 24,
-    borderRadius: 12,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
   compactStrip: {
     flexDirection: 'row',
@@ -317,17 +271,16 @@ const styles = StyleSheet.create({
   },
   compactChip: {
     flexGrow: 1,
-    flexBasis: '18%',
-    minWidth: 96,
-    borderWidth: 1,
-    paddingHorizontal: 8,
-    paddingVertical: 6,
+    flexBasis: '17%',
+    minWidth: 90,
+    paddingHorizontal: 9,
+    paddingVertical: 7,
     gap: 2,
   },
   compactChipTop: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 4,
+    gap: 5,
   },
   zoneDot: {
     width: 6,
@@ -337,10 +290,9 @@ const styles = StyleSheet.create({
   compactPaceText: {
     fontSize: 11,
     lineHeight: 15,
-    fontWeight: '700',
   },
   expandedBody: {
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 14,
     paddingBottom: 12,
     paddingTop: 12,
@@ -361,22 +313,24 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
   },
   zoneList: {
-    gap: 2,
+    gap: 0,
   },
   zoneRow: {
     flexDirection: 'row',
     alignItems: 'center',
     paddingVertical: 9,
-    borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 10,
   },
-  zoneBadge: {
-    width: 40,
-    height: 28,
-    borderRadius: 8,
-    borderWidth: 1,
+  zoneCodeCol: {
+    width: 44,
+    flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'center',
+    gap: 6,
+  },
+  zoneRowDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
   },
   zoneInfo: {
     flex: 1,

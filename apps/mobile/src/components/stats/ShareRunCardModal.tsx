@@ -187,6 +187,8 @@ export function ShareRunCardModal({
   onClose,
 }: ShareRunCardModalProps): React.ReactElement | null {
   const { prs, shoes, unitSystem, locale, theme, t } = useApp();
+  const { colors, surface, typography } = theme;
+
   const [variant, setVariant] = useState<CardVariant>('dark_card');
   const [stickerPalette, setStickerPalette] = useState<StickerPalette>('white_orange');
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
@@ -323,30 +325,20 @@ export function ShareRunCardModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={[styles.backdrop, { backgroundColor: theme.colors.overlay }]}>
-        <View
-          style={[
-            styles.sheet,
-            theme.shadows.elevated,
-            {
-              backgroundColor: theme.colors.surface,
-              borderColor: theme.colors.borderStrong,
-              borderRadius: theme.radius.xl,
-            },
-          ]}
-        >
+      <View style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
+        <View style={[surface.cardStyle, styles.sheet]}>
           {/* Header */}
-          <View style={[styles.header, { borderBottomColor: theme.colors.border }]}>
-            <View style={{ flex: 1 }}>
-              <Text style={[theme.typography.h2, { color: theme.colors.textPrimary }]}>
+          <View style={[styles.header, { borderBottomColor: colors.border }]}>
+            <View style={{ flex: 1, gap: 2 }}>
+              <Text style={[typography.h2, { color: colors.textPrimary }]}>
                 {t('stats.shareCardTitle')}
               </Text>
-              <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
                 {t('stats.shareCardDesc')}
               </Text>
             </View>
             <Pressable onPress={onClose} hitSlop={10}>
-              <Ionicons name="close" size={22} color={theme.colors.textSecondary} />
+              <Ionicons name="close" size={22} color={colors.textSecondary} />
             </Pressable>
           </View>
 
@@ -354,31 +346,31 @@ export function ShareRunCardModal({
             {/* Mode Toggle: Dark Telemetry Card vs Transparent Sticker */}
             <View
               style={[
+                surface.subtleWellStyle,
                 styles.segmentBar,
-                { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
+                { borderRadius: surface.buttonRadius },
               ]}
             >
               <Pressable
                 onPress={() => setVariant('dark_card')}
                 style={[
                   styles.segmentBtn,
-                  variant === 'dark_card' && {
-                    backgroundColor: theme.colors.surfaceElevated,
-                    borderColor: theme.colors.borderStrong,
+                  {
+                    borderRadius: Math.max(4, surface.buttonRadius - 2),
+                    backgroundColor: variant === 'dark_card' ? colors.accent : 'transparent',
                   },
                 ]}
               >
                 <Ionicons
                   name="card-outline"
                   size={15}
-                  color={variant === 'dark_card' ? theme.colors.accentText : theme.colors.textMuted}
+                  color={variant === 'dark_card' ? colors.accentText : colors.textSecondary}
                 />
                 <Text
                   style={[
-                    theme.typography.captionStrong,
+                    typography.captionStrong,
                     {
-                      color:
-                        variant === 'dark_card' ? theme.colors.textPrimary : theme.colors.textMuted,
+                      color: variant === 'dark_card' ? colors.accentText : colors.textSecondary,
                     },
                   ]}
                 >
@@ -390,9 +382,10 @@ export function ShareRunCardModal({
                 onPress={() => setVariant('transparent_sticker')}
                 style={[
                   styles.segmentBtn,
-                  variant === 'transparent_sticker' && {
-                    backgroundColor: theme.colors.surfaceElevated,
-                    borderColor: theme.colors.borderStrong,
+                  {
+                    borderRadius: Math.max(4, surface.buttonRadius - 2),
+                    backgroundColor:
+                      variant === 'transparent_sticker' ? colors.accent : 'transparent',
                   },
                 ]}
               >
@@ -400,19 +393,17 @@ export function ShareRunCardModal({
                   name="layers-outline"
                   size={15}
                   color={
-                    variant === 'transparent_sticker'
-                      ? theme.colors.accentText
-                      : theme.colors.textMuted
+                    variant === 'transparent_sticker' ? colors.accentText : colors.textSecondary
                   }
                 />
                 <Text
                   style={[
-                    theme.typography.captionStrong,
+                    typography.captionStrong,
                     {
                       color:
                         variant === 'transparent_sticker'
-                          ? theme.colors.textPrimary
-                          : theme.colors.textMuted,
+                          ? colors.accentText
+                          : colors.textSecondary,
                     },
                   ]}
                 >
@@ -427,12 +418,12 @@ export function ShareRunCardModal({
                 <View style={styles.cardAccentStrip} />
                 <View style={styles.cardTopMeta}>
                   <View style={{ flex: 1 }}>
-                    <Text style={[theme.typography.micro, { color: '#94A3B8' }]}>
+                    <Text style={[typography.micro, { color: '#94A3B8' }]}>
                       {formatShortDate(activity.startedAt, locale)}
                     </Text>
                     <Text
                       numberOfLines={1}
-                      style={[theme.typography.h2, { color: '#F8FAFC', marginTop: 2 }]}
+                      style={[typography.h2, { color: '#F8FAFC', marginTop: 2 }]}
                     >
                       {activity.title || 'openRunner Run'}
                     </Text>
@@ -440,7 +431,7 @@ export function ShareRunCardModal({
                   {matchedPr && (
                     <View style={styles.prMedalPill}>
                       <Ionicons name="trophy" size={12} color="#34D399" />
-                      <Text style={[theme.typography.micro, { color: '#34D399' }]}>
+                      <Text style={[typography.micro, { color: '#34D399' }]}>
                         PR · {matchedPr.distanceCategory}
                       </Text>
                     </View>
@@ -463,12 +454,12 @@ export function ShareRunCardModal({
                 {/* Hero Metrics */}
                 <View style={styles.heroStatsRow}>
                   <View style={{ flex: 1 }}>
-                    <Text style={[theme.typography.micro, { color: '#94A3B8' }]}>
+                    <Text style={[typography.micro, { color: '#94A3B8' }]}>
                       {t('common.distance').toUpperCase()}
                     </Text>
                     <Text
                       style={[
-                        theme.typography.h1,
+                        typography.h1,
                         { color: '#F8FAFC', fontVariant: ['tabular-nums'] },
                       ]}
                     >
@@ -476,12 +467,12 @@ export function ShareRunCardModal({
                     </Text>
                   </View>
                   <View style={{ flex: 1 }}>
-                    <Text style={[theme.typography.micro, { color: '#94A3B8' }]}>
+                    <Text style={[typography.micro, { color: '#94A3B8' }]}>
                       {t('run.avgPace').toUpperCase()}
                     </Text>
                     <Text
                       style={[
-                        theme.typography.h1,
+                        typography.h1,
                         { color: '#FF7A47', fontVariant: ['tabular-nums'] },
                       ]}
                     >
@@ -493,28 +484,28 @@ export function ShareRunCardModal({
                 {/* Secondary Chips */}
                 <View style={styles.subTelemetryRow}>
                   <View style={styles.subStatChip}>
-                    <Text style={[theme.typography.micro, { color: '#64748B' }]}>TIME</Text>
-                    <Text style={[theme.typography.monoStrong, { color: '#F8FAFC' }]}>
+                    <Text style={[typography.micro, { color: '#64748B' }]}>TIME</Text>
+                    <Text style={[typography.monoStrong, { color: '#F8FAFC' }]}>
                       {formatDuration(activity.movingSec || activity.elapsedSec)}
                     </Text>
                   </View>
                   <View style={styles.subStatChip}>
-                    <Text style={[theme.typography.micro, { color: '#64748B' }]}>GAP</Text>
-                    <Text style={[theme.typography.monoStrong, { color: '#34D399' }]}>
+                    <Text style={[typography.micro, { color: '#64748B' }]}>GAP</Text>
+                    <Text style={[typography.monoStrong, { color: '#34D399' }]}>
                       {activity.avgGapSecPerKm
                         ? formatPace(activity.avgGapSecPerKm, unitSystem, false)
                         : '--'}
                     </Text>
                   </View>
                   <View style={styles.subStatChip}>
-                    <Text style={[theme.typography.micro, { color: '#64748B' }]}>HR</Text>
-                    <Text style={[theme.typography.monoStrong, { color: '#F87171' }]}>
+                    <Text style={[typography.micro, { color: '#64748B' }]}>HR</Text>
+                    <Text style={[typography.monoStrong, { color: '#F87171' }]}>
                       {activity.avgHr ? `${activity.avgHr}` : '--'}
                     </Text>
                   </View>
                   <View style={styles.subStatChip}>
-                    <Text style={[theme.typography.micro, { color: '#64748B' }]}>ELEV</Text>
-                    <Text style={[theme.typography.monoStrong, { color: '#7DD3FC' }]}>
+                    <Text style={[typography.micro, { color: '#64748B' }]}>ELEV</Text>
+                    <Text style={[typography.monoStrong, { color: '#7DD3FC' }]}>
                       +{formatElevation(activity.elevationGainMeters, unitSystem)}
                     </Text>
                   </View>
@@ -522,17 +513,17 @@ export function ShareRunCardModal({
 
                 {/* Watermark Footer */}
                 <View style={styles.cardFooter}>
-                  <Text style={[theme.typography.bodyStrong, { color: '#FF5A1F' }]}>
+                  <Text style={[typography.bodyStrong, { color: '#FF5A1F' }]}>
                     openRunner
                   </Text>
-                  <Text numberOfLines={1} style={[theme.typography.micro, { color: '#64748B' }]}>
+                  <Text numberOfLines={1} style={[typography.micro, { color: '#64748B' }]}>
                     {shoe ? shoe.name : t('common.tagline')}
                   </Text>
                 </View>
               </View>
             ) : (
               <View style={{ gap: 10 }}>
-                {/* Transparent Overlay Sticker Checkerboard Preview */}
+                {/* Transparent Overlay Sticker Edge-to-Edge Checkerboard Preview */}
                 <View style={styles.stickerPreviewFrame}>
                   <CheckerboardBackdrop width={340} height={276} />
                   <View style={styles.stickerContent}>
@@ -548,25 +539,20 @@ export function ShareRunCardModal({
                     />
                     <Text
                       style={[
-                        theme.typography.display,
+                        typography.display,
                         { color: stickerText, fontVariant: ['tabular-nums'] },
                       ]}
                     >
                       {formatDistance(activity.distanceMeters, unitSystem, 2)}
                     </Text>
-                    <Text
-                      style={[
-                        theme.typography.monoStrong,
-                        { color: stickerSubText },
-                      ]}
-                    >
+                    <Text style={[typography.monoStrong, { color: stickerSubText }]}>
                       {formatPace(activity.avgPaceSecPerKm, unitSystem)} ·{' '}
                       {formatDuration(activity.movingSec || activity.elapsedSec)}
                       {activity.avgHr ? ` · ${activity.avgHr} bpm` : ''}
                     </Text>
                     <Text
                       style={[
-                        theme.typography.label,
+                        typography.label,
                         { color: stickerSubText, letterSpacing: 2.2, marginTop: 4 },
                       ]}
                     >
@@ -590,19 +576,20 @@ export function ShareRunCardModal({
                         key={opt.id}
                         onPress={() => setStickerPalette(opt.id)}
                         style={[
+                          surface.subtleWellStyle,
                           styles.palettePill,
                           {
+                            borderRadius: surface.pillRadius,
                             backgroundColor: active
-                              ? theme.colors.accentSoft
-                              : theme.colors.surfaceMuted,
-                            borderColor: active ? theme.colors.accent : theme.colors.border,
+                              ? colors.accent
+                              : surface.subtleWellStyle.backgroundColor,
                           },
                         ]}
                       >
                         <Text
                           style={[
-                            theme.typography.captionStrong,
-                            { color: active ? theme.colors.accentText : theme.colors.textSecondary },
+                            typography.captionStrong,
+                            { color: active ? colors.accentText : colors.textSecondary },
                           ]}
                         >
                           {opt.label}
@@ -619,11 +606,14 @@ export function ShareRunCardModal({
               <View
                 style={[
                   styles.feedbackPill,
-                  { backgroundColor: theme.colors.emeraldSoft, borderColor: theme.colors.emerald },
+                  {
+                    backgroundColor: colors.emeraldSoft,
+                    borderRadius: surface.buttonRadius,
+                  },
                 ]}
               >
-                <Ionicons name="checkmark-circle" size={16} color={theme.colors.emerald} />
-                <Text style={[theme.typography.captionStrong, { color: theme.colors.emerald }]}>
+                <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
+                <Text style={[typography.captionStrong, { color: colors.emerald }]}>
                   {statusFeedback}
                 </Text>
               </View>
@@ -635,11 +625,14 @@ export function ShareRunCardModal({
                 onPress={() => void handleExportSvg()}
                 style={({ pressed }) => [
                   styles.primaryExportBtn,
-                  { backgroundColor: pressed ? theme.colors.accentPressed : theme.colors.accent },
+                  {
+                    backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                    borderRadius: surface.buttonRadius,
+                  },
                 ]}
               >
-                <Ionicons name="share-outline" size={18} color="#FFFFFF" />
-                <Text style={[theme.typography.bodyStrong, { color: '#FFFFFF' }]}>
+                <Ionicons name="share-outline" size={18} color={colors.accentText} />
+                <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
                   {variant === 'transparent_sticker'
                     ? locale === 'zh-CN'
                       ? '导出透明矢量贴纸 (.SVG)'
@@ -653,39 +646,42 @@ export function ShareRunCardModal({
               <View style={styles.secondaryExportsRow}>
                 <Pressable
                   onPress={() => void handleExportGpx()}
-                  style={[
+                  style={({ pressed }) => [
+                    surface.subtleWellStyle,
                     styles.miniExportBtn,
-                    { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.borderStrong },
+                    { borderRadius: surface.buttonRadius, opacity: pressed ? 0.78 : 1 },
                   ]}
                 >
-                  <Ionicons name="map-outline" size={15} color={theme.colors.sky} />
-                  <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
+                  <Ionicons name="map-outline" size={15} color={colors.sky} />
+                  <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
                     {t('stats.exportGpx')}
                   </Text>
                 </Pressable>
 
                 <Pressable
                   onPress={() => void handleExportJson()}
-                  style={[
+                  style={({ pressed }) => [
+                    surface.subtleWellStyle,
                     styles.miniExportBtn,
-                    { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.borderStrong },
+                    { borderRadius: surface.buttonRadius, opacity: pressed ? 0.78 : 1 },
                   ]}
                 >
-                  <Ionicons name="code-download-outline" size={15} color={theme.colors.emerald} />
-                  <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
+                  <Ionicons name="code-download-outline" size={15} color={colors.emerald} />
+                  <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
                     JSON
                   </Text>
                 </Pressable>
 
                 <Pressable
                   onPress={() => void handleCopySummary()}
-                  style={[
+                  style={({ pressed }) => [
+                    surface.subtleWellStyle,
                     styles.miniExportBtn,
-                    { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.borderStrong },
+                    { borderRadius: surface.buttonRadius, opacity: pressed ? 0.78 : 1 },
                   ]}
                 >
-                  <Ionicons name="copy-outline" size={15} color={theme.colors.amber} />
-                  <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
+                  <Ionicons name="copy-outline" size={15} color={colors.amber} />
+                  <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
                     {t('common.copy')}
                   </Text>
                 </Pressable>
@@ -705,7 +701,6 @@ const styles = StyleSheet.create({
     padding: 12,
   },
   sheet: {
-    borderWidth: 1,
     maxHeight: '92%',
     overflow: 'hidden',
   },
@@ -715,7 +710,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 18,
     paddingVertical: 14,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 10,
   },
   body: {
@@ -724,8 +719,6 @@ const styles = StyleSheet.create({
   },
   segmentBar: {
     flexDirection: 'row',
-    borderRadius: 12,
-    borderWidth: 1,
     padding: 3,
     gap: 4,
   },
@@ -736,13 +729,10 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     paddingVertical: 9,
-    borderRadius: 9,
-    borderWidth: 1,
-    borderColor: 'transparent',
   },
   darkTelemetryCard: {
     backgroundColor: '#070B14',
-    borderRadius: 20,
+    borderRadius: 18,
     borderWidth: 1,
     borderColor: '#23314A',
     overflow: 'hidden',
@@ -818,7 +808,7 @@ const styles = StyleSheet.create({
   },
   stickerPreviewFrame: {
     height: 276,
-    borderRadius: 18,
+    borderRadius: 16,
     overflow: 'hidden',
     borderWidth: 1,
     borderColor: '#33486B',
@@ -838,8 +828,6 @@ const styles = StyleSheet.create({
   palettePill: {
     flex: 1,
     paddingVertical: 8,
-    borderRadius: 10,
-    borderWidth: 1,
     alignItems: 'center',
   },
   feedbackPill: {
@@ -847,8 +835,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 6,
-    borderWidth: 1,
-    borderRadius: 10,
     paddingVertical: 8,
     paddingHorizontal: 12,
   },
@@ -861,7 +847,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     paddingVertical: 13,
-    borderRadius: 13,
   },
   secondaryExportsRow: {
     flexDirection: 'row',
@@ -874,7 +859,5 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     paddingVertical: 10,
-    borderRadius: 11,
-    borderWidth: 1,
   },
 });

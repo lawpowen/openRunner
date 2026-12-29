@@ -8,7 +8,6 @@ import {
   type PlanPhase,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
-import { getPhaseTypeToken } from '../../theme/tokens';
 
 export interface MacroOutlineCardProps {
   outline: MacroOutline;
@@ -25,8 +24,8 @@ export function MacroOutlineCard({
   isExpanding = false,
   isExpanded = false,
 }: MacroOutlineCardProps): React.ReactElement {
-  const { theme, themeMode, unitSystem, locale, t } = useApp();
-  const { colors, spacing, radius, typography } = theme;
+  const { theme, unitSystem, locale, t } = useApp();
+  const { colors, surface, spacing, typography } = theme;
   const isZh = locale === 'zh-CN';
 
   const phaseById = useMemo(() => {
@@ -51,18 +50,7 @@ export function MacroOutlineCard({
   );
 
   return (
-    <View
-      style={[
-        styles.card,
-        {
-          backgroundColor: colors.surface,
-          borderColor: colors.borderStrong,
-          borderRadius: radius.md,
-          padding: spacing.md,
-        },
-        theme.shadows.card,
-      ]}
-    >
+    <View style={[surface.cardStyle, { padding: spacing.md }]}>
       {/* Header badge */}
       <View style={styles.headerRow}>
         <View
@@ -70,8 +58,7 @@ export function MacroOutlineCard({
             styles.stagePill,
             {
               backgroundColor: colors.skySoft,
-              borderColor: colors.sky,
-              borderRadius: radius.pill,
+              borderRadius: surface.pillRadius,
             },
           ]}
         >
@@ -80,7 +67,7 @@ export function MacroOutlineCard({
             {isZh ? '阶段 1 · 宏观周期蓝图' : 'STAGE 1 · MACRO BLUEPRINT'}
           </Text>
         </View>
-        <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 11 }]}>
+        <Text style={[typography.monoStrong, { color: colors.textSecondary, fontSize: 11 }]}>
           {outline.weekOutlines.length}w · {formatDistance(totalMeters, unitSystem, 0)}
         </Text>
       </View>
@@ -90,7 +77,7 @@ export function MacroOutlineCard({
         {outline.meta.title}
       </Text>
       {outline.meta.description ? (
-        <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 4 }]}>
+        <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 3 }]}>
           {outline.meta.description}
         </Text>
       ) : null}
@@ -100,12 +87,8 @@ export function MacroOutlineCard({
         <View
           style={[
             styles.metaStrip,
-            {
-              backgroundColor: colors.surfaceMuted,
-              borderColor: colors.border,
-              borderRadius: radius.sm,
-              marginTop: spacing.sm,
-            },
+            surface.subtleWellStyle,
+            { marginTop: spacing.sm },
           ]}
         >
           <Ionicons name="flag-outline" size={14} color={colors.accent} />
@@ -121,7 +104,7 @@ export function MacroOutlineCard({
             </Text>
           ) : null}
           {outline.meta.goalRace.targetTimeSec ? (
-            <Text style={[typography.monoStrong, { color: colors.accentText, fontSize: 11, marginLeft: 6 }]}>
+            <Text style={[typography.monoStrong, { color: colors.accent, fontSize: 11, marginLeft: 8 }]}>
               {formatDuration(outline.meta.goalRace.targetTimeSec)}
             </Text>
           ) : null}
@@ -129,9 +112,9 @@ export function MacroOutlineCard({
       ) : null}
 
       {/* Periodization Phase Chips */}
-      <View style={[styles.phaseChipsWrap, { marginTop: spacing.md }]}>
+      <View style={[styles.phaseChipsWrap, { marginTop: spacing.sm }]}>
         {outline.phases.map((phase) => {
-          const token = getPhaseTypeToken(phase.type, themeMode);
+          const token = colors.phases[phase.type];
           const weekRange =
             phase.startWeek === phase.endWeek
               ? `W${phase.startWeek}`
@@ -143,8 +126,7 @@ export function MacroOutlineCard({
                 styles.phaseChip,
                 {
                   backgroundColor: token.bg,
-                  borderColor: token.border,
-                  borderRadius: radius.pill,
+                  borderRadius: surface.pillRadius,
                 },
               ]}
             >
@@ -152,7 +134,7 @@ export function MacroOutlineCard({
               <Text style={[typography.captionStrong, { color: token.fg }]}>
                 {phase.name}
               </Text>
-              <Text style={[typography.micro, { color: token.fg, opacity: 0.85, marginLeft: 4 }]}>
+              <Text style={[typography.mono, { color: token.fg, fontSize: 10, opacity: 0.85, marginLeft: 5 }]}>
                 {weekRange}
               </Text>
             </View>
@@ -160,14 +142,20 @@ export function MacroOutlineCard({
         })}
       </View>
 
-      {/* Weekly Mileage Target Bars */}
-      <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-        {outline.weekOutlines.map((wk) => {
+      {/* Weekly Progression inside ONE unified subtleWellStyle block */}
+      <View style={[surface.subtleWellStyle, styles.weeksWell, { marginTop: spacing.md }]}>
+        {outline.weekOutlines.map((wk, idx) => {
           const phase = phaseById.get(wk.phaseId);
-          const token = getPhaseTypeToken(phase?.type ?? 'build', themeMode);
-          const targetPct = Math.max(8, Math.min(100, Math.round((wk.targetDistanceMeters / peakMeters) * 100)));
+          const token = colors.phases[phase?.type ?? 'build'];
+          const targetPct = Math.max(
+            8,
+            Math.min(100, Math.round((wk.targetDistanceMeters / peakMeters) * 100)),
+          );
           const capPct = wk.maxDistanceMeters
-            ? Math.max(targetPct, Math.min(100, Math.round((wk.maxDistanceMeters / peakMeters) * 100)))
+            ? Math.max(
+                targetPct,
+                Math.min(100, Math.round((wk.maxDistanceMeters / peakMeters) * 100)),
+              )
             : targetPct;
 
           return (
@@ -175,11 +163,12 @@ export function MacroOutlineCard({
               key={wk.weekNumber}
               style={[
                 styles.weekRow,
-                {
-                  backgroundColor: colors.surfaceMuted,
-                  borderColor: colors.border,
-                  borderRadius: radius.sm,
-                },
+                idx < outline.weekOutlines.length - 1
+                  ? {
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                      borderBottomColor: colors.border,
+                    }
+                  : null,
               ]}
             >
               <View style={styles.weekTopLine}>
@@ -205,21 +194,14 @@ export function MacroOutlineCard({
                     </Text>
                   ) : null}
                   {wk.targetTss !== undefined ? (
-                    <View
-                      style={[
-                        styles.tssBadge,
-                        { backgroundColor: colors.surface, borderColor: colors.border },
-                      ]}
-                    >
-                      <Text style={[typography.micro, { color: colors.textSecondary }]}>
-                        {Math.round(wk.targetTss)} TSS
-                      </Text>
-                    </View>
+                    <Text style={[typography.mono, { color: colors.textSecondary, fontSize: 10, marginLeft: 8 }]}>
+                      {Math.round(wk.targetTss)} TSS
+                    </Text>
                   ) : null}
                 </View>
               </View>
 
-              {/* Mileage Bar Track */}
+              {/* Sleek Mileage Progress Track */}
               <View style={[styles.barTrack, { backgroundColor: colors.border }]}>
                 {capPct > targetPct ? (
                   <View
@@ -228,7 +210,6 @@ export function MacroOutlineCard({
                       {
                         width: `${capPct}%`,
                         backgroundColor: token.bg,
-                        borderColor: token.border,
                       },
                     ]}
                   />
@@ -244,7 +225,7 @@ export function MacroOutlineCard({
                 />
               </View>
 
-              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 4 }]}>
+              <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 5 }]}>
                 {wk.keySessionsSummary}
               </Text>
             </View>
@@ -259,8 +240,7 @@ export function MacroOutlineCard({
             styles.expandedBanner,
             {
               backgroundColor: colors.emeraldSoft,
-              borderColor: colors.emerald,
-              borderRadius: radius.sm,
+              borderRadius: surface.buttonRadius,
               marginTop: spacing.md,
             },
           ]}
@@ -278,11 +258,10 @@ export function MacroOutlineCard({
               disabled={isExpanding}
               style={({ pressed }) => [
                 styles.secondaryBtn,
+                surface.subtleWellStyle,
                 {
-                  borderColor: colors.borderStrong,
-                  backgroundColor: pressed ? colors.surfaceMuted : 'transparent',
-                  borderRadius: radius.sm,
-                  opacity: isExpanding ? 0.5 : 1,
+                  borderRadius: surface.buttonRadius,
+                  opacity: isExpanding ? 0.5 : pressed ? 0.72 : 1,
                 },
               ]}
             >
@@ -299,17 +278,17 @@ export function MacroOutlineCard({
               styles.primaryBtn,
               {
                 backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                borderRadius: radius.sm,
+                borderRadius: surface.buttonRadius,
                 opacity: isExpanding ? 0.85 : 1,
               },
             ]}
           >
             {isExpanding ? (
-              <ActivityIndicator size="small" color={colors.textInverse} />
+              <ActivityIndicator size="small" color={colors.accentText} />
             ) : (
-              <Ionicons name="sparkles" size={15} color={colors.textInverse} />
+              <Ionicons name="sparkles" size={15} color={colors.accentText} />
             )}
-            <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 6 }]}>
+            <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}>
               {isExpanding
                 ? isZh
                   ? '正在展开结构化课表...'
@@ -324,9 +303,6 @@ export function MacroOutlineCard({
 }
 
 const styles = StyleSheet.create({
-  card: {
-    borderWidth: 1,
-  },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -336,16 +312,14 @@ const styles = StyleSheet.create({
   stagePill: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
   },
   metaStrip: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
     paddingHorizontal: 10,
-    paddingVertical: 7,
+    paddingVertical: 8,
   },
   phaseChipsWrap: {
     flexDirection: 'row',
@@ -355,7 +329,6 @@ const styles = StyleSheet.create({
   phaseChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
     paddingHorizontal: 9,
     paddingVertical: 4,
   },
@@ -365,9 +338,11 @@ const styles = StyleSheet.create({
     borderRadius: 4,
     marginRight: 6,
   },
+  weeksWell: {
+    paddingHorizontal: 12,
+  },
   weekRow: {
-    borderWidth: 1,
-    padding: 10,
+    paddingVertical: 10,
   },
   weekTopLine: {
     flexDirection: 'row',
@@ -385,16 +360,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
   },
-  tssBadge: {
-    borderWidth: 1,
-    borderRadius: 6,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
-    marginLeft: 6,
-  },
   barTrack: {
-    height: 8,
-    borderRadius: 4,
+    height: 6,
+    borderRadius: 3,
     overflow: 'hidden',
     position: 'relative',
   },
@@ -403,23 +371,21 @@ const styles = StyleSheet.create({
     top: 0,
     bottom: 0,
     left: 0,
-    borderRadius: 4,
-    borderRightWidth: 1,
+    borderRadius: 3,
   },
   barFill: {
     position: 'absolute',
     top: 0,
     bottom: 0,
     left: 0,
-    borderRadius: 4,
+    borderRadius: 3,
   },
   expandedBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1,
-    paddingVertical: 8,
-    paddingHorizontal: 10,
+    paddingVertical: 9,
+    paddingHorizontal: 12,
   },
   actionsRow: {
     flexDirection: 'row',
@@ -427,7 +393,6 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   secondaryBtn: {
-    borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 10,
     alignItems: 'center',

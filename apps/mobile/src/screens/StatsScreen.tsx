@@ -32,6 +32,9 @@ export function StatsScreen({
   onClearInitialActivity?: () => void;
 }): React.ReactElement {
   const { activities, prs, profile, unitSystem, locale, theme, t } = useApp();
+  const { colors, surface, typography } = theme;
+  const isZine = theme.skinId === 'zine';
+  const softAccentFg = isZine ? colors.textPrimary : colors.accent;
 
   const [activityFilter, setActivityFilter] = useState<ActivityFilter>('all');
   const [selectedActivityId, setSelectedActivityId] = useState<string | null>(
@@ -87,7 +90,7 @@ export function StatsScreen({
     onClearInitialActivity?.();
   }, [onClearInitialActivity]);
 
-  const handleOpenWatchHrMerge = useCallback((activity: ActivityRecord) => {
+  const handleOpenSensorHrMerge = useCallback((activity: ActivityRecord) => {
     setMergeActivityId(activity.id);
   }, []);
 
@@ -118,18 +121,18 @@ export function StatsScreen({
   );
 
   return (
-    <View style={[styles.screen, { backgroundColor: theme.colors.bg }]}>
+    <View style={[styles.screen, { backgroundColor: colors.bg }]}>
       <ScrollView
         contentContainerStyle={styles.scrollContent}
         showsVerticalScrollIndicator={false}
       >
         {/* Top Athletic Header */}
         <View style={styles.screenHeader}>
-          <View style={{ flex: 1, gap: 2 }}>
-            <Text style={[theme.typography.h1, { color: theme.colors.textPrimary }]}>
+          <View style={styles.headerTitleBlock}>
+            <Text style={[typography.h1, { color: colors.textPrimary }]}>
               {t('stats.title')}
             </Text>
-            <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
               {profile.displayName} · {activities.length}{' '}
               {locale === 'zh-CN' ? '次记录' : 'runs'} ·{' '}
               {formatDistance(totalDistanceMeters, unitSystem, 1)}
@@ -141,17 +144,30 @@ export function StatsScreen({
               onPress={() =>
                 setActivityFilter((prev) => (prev === 'missing_hr' ? 'all' : 'missing_hr'))
               }
-              style={[
+              style={({ pressed }) => [
                 styles.missingHrHeaderPill,
                 {
-                  backgroundColor: theme.colors.amberSoft,
-                  borderColor: theme.colors.amber,
+                  backgroundColor:
+                    activityFilter === 'missing_hr' ? colors.accent : colors.accentSoft,
+                  borderRadius: surface.pillRadius,
+                  opacity: pressed ? 0.8 : 1,
                 },
               ]}
             >
-              <Ionicons name="watch-outline" size={14} color={theme.colors.amber} />
-              <Text style={[theme.typography.captionStrong, { color: theme.colors.amber }]}>
-                {missingHrCount} {locale === 'zh-CN' ? '待合并心率' : 'HR Merge'}
+              <Ionicons
+                name="pulse-outline"
+                size={13}
+                color={activityFilter === 'missing_hr' ? colors.accentText : softAccentFg}
+              />
+              <Text
+                style={[
+                  typography.captionStrong,
+                  {
+                    color: activityFilter === 'missing_hr' ? colors.accentText : softAccentFg,
+                  },
+                ]}
+              >
+                {missingHrCount} {locale === 'zh-CN' ? '待融合心率' : 'No HR'}
               </Text>
             </Pressable>
           )}
@@ -163,13 +179,13 @@ export function StatsScreen({
             style={[
               styles.toastBanner,
               {
-                backgroundColor: theme.colors.emeraldSoft,
-                borderColor: theme.colors.emerald,
+                backgroundColor: colors.emeraldSoft,
+                borderRadius: surface.buttonRadius,
               },
             ]}
           >
-            <Ionicons name="checkmark-circle" size={18} color={theme.colors.emerald} />
-            <Text style={[theme.typography.captionStrong, { color: theme.colors.emerald, flex: 1 }]}>
+            <Ionicons name="checkmark-circle" size={18} color={colors.emerald} />
+            <Text style={[typography.captionStrong, { color: colors.emerald, flex: 1 }]}>
               {mergeToast}
             </Text>
           </View>
@@ -184,41 +200,40 @@ export function StatsScreen({
         {/* 3. Recent Activities Feed */}
         <View style={styles.sectionBlock}>
           <View style={styles.feedHeaderRow}>
-            <View style={{ flex: 1 }}>
-              <Text style={[theme.typography.h2, { color: theme.colors.textPrimary }]}>
+            <View style={styles.feedTitleBlock}>
+              <Text style={[typography.h2, { color: colors.textPrimary }]}>
                 {t('stats.recentActivities')}
               </Text>
-              <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
                 {locale === 'zh-CN'
-                  ? '点击查看轨迹、分段、手表心率回填与分享卡片'
-                  : 'Tap any run for route map, splits, Watch HR merge & share cards'}
+                  ? '点击查看轨迹、分段、.gpx/.fit 心率融合与分享卡片'
+                  : 'Tap any run for route map, splits, .gpx/.fit HR merge & share cards'}
               </Text>
             </View>
 
             <View
               style={[
+                surface.subtleWellStyle,
                 styles.filterBar,
-                { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
+                { borderRadius: surface.buttonRadius },
               ]}
             >
               <Pressable
                 onPress={() => setActivityFilter('all')}
                 style={[
                   styles.filterBtn,
-                  activityFilter === 'all' && {
-                    backgroundColor: theme.colors.surfaceElevated,
-                    borderColor: theme.colors.borderStrong,
+                  {
+                    borderRadius: Math.max(4, surface.buttonRadius - 2),
+                    backgroundColor: activityFilter === 'all' ? colors.accent : 'transparent',
                   },
                 ]}
               >
                 <Text
                   style={[
-                    theme.typography.micro,
+                    typography.micro,
                     {
                       color:
-                        activityFilter === 'all'
-                          ? theme.colors.textPrimary
-                          : theme.colors.textMuted,
+                        activityFilter === 'all' ? colors.accentText : colors.textSecondary,
                     },
                   ]}
                 >
@@ -230,22 +245,21 @@ export function StatsScreen({
                 onPress={() => setActivityFilter('missing_hr')}
                 style={[
                   styles.filterBtn,
-                  activityFilter === 'missing_hr' && {
-                    backgroundColor: theme.colors.amberSoft,
-                    borderColor: theme.colors.amber,
+                  {
+                    borderRadius: Math.max(4, surface.buttonRadius - 2),
+                    backgroundColor:
+                      activityFilter === 'missing_hr' ? colors.accent : 'transparent',
                   },
                 ]}
               >
                 <Text
                   style={[
-                    theme.typography.micro,
+                    typography.micro,
                     {
                       color:
                         activityFilter === 'missing_hr'
-                          ? theme.colors.amber
-                          : missingHrCount > 0
-                            ? theme.colors.amber
-                            : theme.colors.textMuted,
+                          ? colors.accentText
+                          : colors.textSecondary,
                     },
                   ]}
                 >
@@ -258,14 +272,9 @@ export function StatsScreen({
           </View>
 
           {filteredActivities.length === 0 ? (
-            <View
-              style={[
-                styles.emptyCard,
-                { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
-              ]}
-            >
-              <Ionicons name="checkmark-done-circle-outline" size={24} color={theme.colors.emerald} />
-              <Text style={[theme.typography.body, { color: theme.colors.textSecondary }]}>
+            <View style={[surface.cardStyle, styles.emptyCard]}>
+              <Ionicons name="checkmark-done-circle-outline" size={24} color={colors.emerald} />
+              <Text style={[typography.body, { color: colors.textSecondary }]}>
                 {activityFilter === 'missing_hr'
                   ? locale === 'zh-CN'
                     ? '所有跑步记录均已包含心率数据！'
@@ -283,26 +292,13 @@ export function StatsScreen({
                   key={act.id}
                   onPress={() => setSelectedActivityId(act.id)}
                   style={({ pressed }) => [
+                    surface.cardStyle,
                     styles.activityRow,
-                    theme.shadows.card,
-                    {
-                      backgroundColor: theme.colors.surface,
-                      borderColor: !hasHr ? theme.colors.amber : theme.colors.border,
-                      borderRadius: theme.radius.md,
-                      opacity: pressed ? 0.9 : 1,
-                    },
+                    { opacity: pressed ? 0.88 : 1 },
                   ]}
                 >
-                  {/* Mini Route SVG Outline */}
-                  <View
-                    style={[
-                      styles.miniRouteBox,
-                      {
-                        backgroundColor: theme.colors.surfaceMuted,
-                        borderColor: theme.colors.border,
-                      },
-                    ]}
-                  >
+                  {/* Compact Route SVG Preview */}
+                  <View style={[surface.subtleWellStyle, styles.miniRouteBox]}>
                     <RouteSvg
                       trackpoints={act.trackpoints}
                       width={66}
@@ -313,59 +309,48 @@ export function StatsScreen({
                     />
                   </View>
 
-                  {/* Center Info & Telemetry Pills */}
+                  {/* Center Info & Telemetry */}
                   <View style={styles.activityBody}>
                     <View style={styles.activityTopLine}>
                       <Text
                         numberOfLines={1}
-                        style={[theme.typography.h3, { color: theme.colors.textPrimary, flex: 1 }]}
+                        style={[typography.h3, { color: colors.textPrimary, flex: 1 }]}
                       >
                         {act.title || (locale === 'zh-CN' ? '户外跑步' : 'Outdoor Run')}
                       </Text>
-                      <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
                         {formatShortDate(act.startedAt, locale)}
                       </Text>
                     </View>
 
                     {/* Primary Distance + Pace + Elev */}
                     <View style={styles.activityPrimaryStats}>
-                      <Text
-                        style={[
-                          theme.typography.monoStrong,
-                          { color: theme.colors.textPrimary },
-                        ]}
-                      >
+                      <Text style={[typography.monoStrong, { color: colors.textPrimary }]}>
                         {formatDistance(act.distanceMeters, unitSystem, 2)}
                       </Text>
-                      <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                        ·
-                      </Text>
-                      <Text
-                        style={[
-                          theme.typography.monoStrong,
-                          { color: theme.colors.accentText },
-                        ]}
-                      >
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>·</Text>
+                      <Text style={[typography.monoStrong, { color: colors.accent }]}>
                         {formatPace(act.avgPaceSecPerKm, unitSystem)}
                       </Text>
-                      <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                        ·
-                      </Text>
-                      <Text style={[theme.typography.micro, { color: theme.colors.sky }]}>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>·</Text>
+                      <Text style={[typography.micro, { color: colors.textSecondary }]}>
                         ▲ {formatElevation(act.elevationGainMeters, unitSystem)}
                       </Text>
                     </View>
 
-                    {/* Bottom Pills Row: GAP, HR or Amber Merge Watch HR Badge, PR */}
+                    {/* Compact Metadata & Merge Action Pill Row */}
                     <View style={styles.pillsRow}>
                       {act.avgGapSecPerKm !== undefined && (
                         <View
                           style={[
                             styles.miniPill,
-                            { backgroundColor: theme.colors.emeraldSoft },
+                            {
+                              backgroundColor: colors.emeraldSoft,
+                              borderRadius: surface.pillRadius,
+                            },
                           ]}
                         >
-                          <Text style={[theme.typography.micro, { color: theme.colors.emerald }]}>
+                          <Text style={[typography.micro, { color: colors.emerald }]}>
                             GAP {formatPace(act.avgGapSecPerKm, unitSystem, false)}
                           </Text>
                         </View>
@@ -376,12 +361,13 @@ export function StatsScreen({
                           style={[
                             styles.miniPill,
                             {
-                              backgroundColor: theme.colors.dangerSoft,
+                              backgroundColor: colors.dangerSoft,
+                              borderRadius: surface.pillRadius,
                             },
                           ]}
                         >
-                          <Ionicons name="heart" size={10} color={theme.colors.danger} />
-                          <Text style={[theme.typography.micro, { color: theme.colors.danger }]}>
+                          <Ionicons name="heart" size={10} color={colors.danger} />
+                          <Text style={[typography.micro, { color: colors.danger }]}>
                             {act.avgHr} {t('common.bpm')}
                           </Text>
                         </View>
@@ -389,22 +375,35 @@ export function StatsScreen({
                         <Pressable
                           onPress={(e) => {
                             e.stopPropagation();
-                            handleOpenWatchHrMerge(act);
+                            handleOpenSensorHrMerge(act);
                           }}
                           style={({ pressed }) => [
-                            styles.mergeBadgePill,
+                            styles.mergeActionPill,
                             {
-                              backgroundColor: pressed
-                                ? theme.colors.amber
-                                : theme.colors.amberSoft,
-                              borderColor: theme.colors.amber,
+                              backgroundColor: pressed ? colors.accent : colors.accentSoft,
+                              borderRadius: surface.pillRadius,
                             },
                           ]}
                         >
-                          <Ionicons name="watch-outline" size={11} color={theme.colors.amber} />
-                          <Text style={[theme.typography.micro, { color: theme.colors.amber }]}>
-                            {t('stats.watchHrMergeAction')}
-                          </Text>
+                          {({ pressed }) => (
+                            <>
+                              <Ionicons
+                                name="pulse-outline"
+                                size={11}
+                                color={pressed ? colors.accentText : softAccentFg}
+                              />
+                              <Text
+                                style={[
+                                  typography.micro,
+                                  { color: pressed ? colors.accentText : softAccentFg },
+                                ]}
+                              >
+                                {locale === 'zh-CN'
+                                  ? '融合 .gpx / .fit 心率'
+                                  : 'Merge .gpx / .fit HR'}
+                              </Text>
+                            </>
+                          )}
                         </Pressable>
                       )}
 
@@ -412,11 +411,14 @@ export function StatsScreen({
                         <View
                           style={[
                             styles.miniPill,
-                            { backgroundColor: theme.colors.purpleSoft },
+                            {
+                              backgroundColor: colors.purpleSoft,
+                              borderRadius: surface.pillRadius,
+                            },
                           ]}
                         >
-                          <Ionicons name="trophy" size={10} color={theme.colors.purple} />
-                          <Text style={[theme.typography.micro, { color: theme.colors.purple }]}>
+                          <Ionicons name="trophy" size={10} color={colors.purple} />
+                          <Text style={[typography.micro, { color: colors.purple }]}>
                             PR
                           </Text>
                         </View>
@@ -424,7 +426,7 @@ export function StatsScreen({
                     </View>
                   </View>
 
-                  <Ionicons name="chevron-forward" size={16} color={theme.colors.textMuted} />
+                  <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
                 </Pressable>
               );
             })
@@ -440,7 +442,7 @@ export function StatsScreen({
         visible={selectedActivity !== null && mergeActivity === null && shareActivity === null}
         activity={selectedActivity}
         onClose={handleCloseDetail}
-        onOpenWatchHrMerge={handleOpenWatchHrMerge}
+        onOpenWatchHrMerge={handleOpenSensorHrMerge}
         onOpenShareCard={handleOpenShareCard}
       />
 
@@ -475,26 +477,26 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 10,
   },
+  headerTitleBlock: {
+    flex: 1,
+    gap: 2,
+  },
   missingHrHeaderPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 9999,
-    borderWidth: 1,
   },
   toastBanner: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    borderWidth: 1,
-    borderRadius: 12,
     paddingHorizontal: 12,
     paddingVertical: 10,
   },
   sectionBlock: {
-    gap: 11,
+    gap: 10,
   },
   feedHeaderRow: {
     flexDirection: 'row',
@@ -503,23 +505,21 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
     gap: 10,
   },
+  feedTitleBlock: {
+    flex: 1,
+    minWidth: 180,
+    gap: 2,
+  },
   filterBar: {
     flexDirection: 'row',
-    borderRadius: 10,
-    borderWidth: 1,
-    padding: 2,
+    padding: 3,
     gap: 2,
   },
   filterBtn: {
     paddingHorizontal: 9,
     paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: 'transparent',
   },
   emptyCard: {
-    borderWidth: 1,
-    borderRadius: 14,
     padding: 20,
     alignItems: 'center',
     gap: 6,
@@ -527,15 +527,12 @@ const styles = StyleSheet.create({
   activityRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    padding: 11,
-    gap: 11,
+    padding: 12,
+    gap: 12,
   },
   miniRouteBox: {
     width: 68,
     height: 56,
-    borderRadius: 11,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
@@ -567,17 +564,14 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 3,
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 3,
-    borderRadius: 9999,
   },
-  mergeBadgePill: {
+  mergeActionPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
-    borderRadius: 9999,
-    borderWidth: 1,
   },
 });

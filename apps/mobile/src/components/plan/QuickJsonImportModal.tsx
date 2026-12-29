@@ -134,6 +134,10 @@ export function QuickJsonImportModal({
         })()
       : null;
 
+  const btnRadius = theme.surface.buttonRadius;
+  const hasInput = rawJson.trim().length > 0;
+  const canSave = Boolean(result && result.ok && !isSaving);
+
   return (
     <Modal
       visible={visible}
@@ -150,12 +154,8 @@ export function QuickJsonImportModal({
         <View
           style={[
             styles.sheet,
+            theme.surface.cardStyle,
             theme.shadows.elevated,
-            {
-              backgroundColor: theme.colors.surface,
-              borderColor: theme.colors.borderStrong,
-              borderRadius: theme.radius.xl,
-            },
           ]}
         >
           {/* Header */}
@@ -167,7 +167,7 @@ export function QuickJsonImportModal({
           >
             <View style={styles.headerTextCol}>
               <View style={styles.headerTitleRow}>
-                <Ionicons name="code-slash" size={18} color={theme.colors.accent} />
+                <Ionicons name="code-slash" size={17} color={theme.colors.accent} />
                 <Text style={[theme.typography.h2, { color: theme.colors.textPrimary }]}>
                   {t('coach.jsonImportTitle')}
                 </Text>
@@ -183,7 +183,7 @@ export function QuickJsonImportModal({
 
             <Pressable
               onPress={onClose}
-              style={[styles.closeBtn, { backgroundColor: theme.colors.surfaceMuted }]}
+              style={[styles.closeBtn, theme.surface.subtleWellStyle]}
               accessibilityRole="button"
               accessibilityLabel={t('common.close')}
             >
@@ -203,15 +203,15 @@ export function QuickJsonImportModal({
                 onPress={handleLoadSample}
                 style={({ pressed }) => [
                   styles.toolBtn,
+                  theme.surface.subtleWellStyle,
                   {
-                    backgroundColor: theme.colors.accentSoft,
-                    borderColor: theme.colors.accentBorder,
+                    borderRadius: btnRadius,
                     opacity: pressed ? 0.8 : 1,
                   },
                 ]}
               >
-                <Ionicons name="document-text-outline" size={13} color={theme.colors.accentText} />
-                <Text style={[theme.typography.captionStrong, { color: theme.colors.accentText }]}>
+                <Ionicons name="document-text-outline" size={13} color={theme.colors.accent} />
+                <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
                   {pl(locale, 'Load Sample', '载入示例模板')}
                 </Text>
               </Pressable>
@@ -222,14 +222,14 @@ export function QuickJsonImportModal({
                 }}
                 style={({ pressed }) => [
                   styles.toolBtn,
+                  theme.surface.subtleWellStyle,
                   {
-                    backgroundColor: theme.colors.surfaceMuted,
-                    borderColor: theme.colors.border,
+                    borderRadius: btnRadius,
                     opacity: pressed ? 0.8 : 1,
                   },
                 ]}
               >
-                <Ionicons name="clipboard-outline" size={13} color={theme.colors.textPrimary} />
+                <Ionicons name="clipboard-outline" size={13} color={theme.colors.textSecondary} />
                 <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
                   {pl(locale, 'Paste', '粘贴')}
                 </Text>
@@ -240,14 +240,14 @@ export function QuickJsonImportModal({
                   onPress={handleClear}
                   style={({ pressed }) => [
                     styles.toolBtn,
+                    theme.surface.subtleWellStyle,
                     {
-                      backgroundColor: theme.colors.surfaceMuted,
-                      borderColor: theme.colors.border,
+                      borderRadius: btnRadius,
                       opacity: pressed ? 0.8 : 1,
                     },
                   ]}
                 >
-                  <Ionicons name="trash-outline" size={13} color={theme.colors.textSecondary} />
+                  <Ionicons name="trash-outline" size={13} color={theme.colors.textMuted} />
                   <Text
                     style={[
                       theme.typography.captionStrong,
@@ -277,16 +277,16 @@ export function QuickJsonImportModal({
               style={[
                 styles.jsonInput,
                 theme.typography.mono,
+                theme.surface.subtleWellStyle,
                 {
-                  backgroundColor: theme.colors.surfaceMuted,
+                  color: theme.colors.textPrimary,
+                  borderWidth: result === null ? StyleSheet.hairlineWidth : 1.5,
                   borderColor:
                     result === null
                       ? theme.colors.border
                       : result.ok
                         ? theme.colors.emerald
                         : theme.colors.danger,
-                  borderRadius: theme.radius.md,
-                  color: theme.colors.textPrimary,
                 },
               ]}
             />
@@ -294,15 +294,14 @@ export function QuickJsonImportModal({
             {/* Validate Action Button */}
             <Pressable
               onPress={() => handleValidate()}
-              disabled={rawJson.trim().length === 0}
+              disabled={!hasInput}
               style={({ pressed }) => [
                 styles.validateBtn,
                 {
-                  backgroundColor:
-                    rawJson.trim().length === 0
-                      ? theme.colors.surfaceMuted
-                      : theme.colors.sky,
-                  borderRadius: theme.radius.sm,
+                  backgroundColor: hasInput
+                    ? theme.colors.textPrimary
+                    : theme.colors.surfaceMuted,
+                  borderRadius: btnRadius,
                   opacity: pressed ? 0.85 : 1,
                 },
               ]}
@@ -310,13 +309,13 @@ export function QuickJsonImportModal({
               <Ionicons
                 name="shield-checkmark-outline"
                 size={16}
-                color={rawJson.trim().length === 0 ? theme.colors.textMuted : '#04070E'}
+                color={hasInput ? theme.colors.textInverse : theme.colors.textMuted}
               />
               <Text
                 style={[
                   theme.typography.bodyStrong,
                   {
-                    color: rawJson.trim().length === 0 ? theme.colors.textMuted : '#04070E',
+                    color: hasInput ? theme.colors.textInverse : theme.colors.textMuted,
                   },
                 ]}
               >
@@ -328,11 +327,11 @@ export function QuickJsonImportModal({
             {result && !result.ok && (
               <View
                 style={[
-                  styles.feedbackBox,
+                  styles.feedbackStrip,
                   {
                     backgroundColor: theme.colors.dangerSoft,
-                    borderColor: theme.colors.danger,
-                    borderRadius: theme.radius.md,
+                    borderLeftColor: theme.colors.danger,
+                    borderRadius: btnRadius,
                   },
                 ]}
               >
@@ -375,7 +374,7 @@ export function QuickJsonImportModal({
                     styles.copyRepairBtn,
                     {
                       backgroundColor: theme.colors.surface,
-                      borderColor: theme.colors.danger,
+                      borderRadius: btnRadius,
                     },
                   ]}
                 >
@@ -393,17 +392,17 @@ export function QuickJsonImportModal({
             {result && result.ok && result.warnings.length > 0 && (
               <View
                 style={[
-                  styles.feedbackBox,
+                  styles.feedbackStrip,
                   {
                     backgroundColor: theme.colors.amberSoft,
-                    borderColor: theme.colors.amber,
-                    borderRadius: theme.radius.md,
+                    borderLeftColor: theme.colors.amber,
+                    borderRadius: btnRadius,
                   },
                 ]}
               >
                 <View style={styles.feedbackHeader}>
                   <Ionicons name="construct-outline" size={15} color={theme.colors.amber} />
-                  <Text style={[theme.typography.captionStrong, { color: theme.colors.amber }]}>
+                  <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
                     {t('coach.repairApplied')} ({result.warnings.length})
                   </Text>
                 </View>
@@ -422,16 +421,16 @@ export function QuickJsonImportModal({
             {previewSummary && (
               <View
                 style={[
-                  styles.previewCard,
+                  styles.feedbackStrip,
                   {
                     backgroundColor: theme.colors.emeraldSoft,
-                    borderColor: theme.colors.emerald,
-                    borderRadius: theme.radius.md,
+                    borderLeftColor: theme.colors.emerald,
+                    borderRadius: btnRadius,
                   },
                 ]}
               >
                 <View style={styles.previewHeaderRow}>
-                  <Ionicons name="checkmark-circle" size={18} color={theme.colors.emerald} />
+                  <Ionicons name="checkmark-circle" size={17} color={theme.colors.emerald} />
                   <Text
                     style={[
                       theme.typography.bodyStrong,
@@ -456,40 +455,72 @@ export function QuickJsonImportModal({
                   <View
                     style={[
                       styles.previewStatPill,
-                      { backgroundColor: theme.colors.surface },
+                      {
+                        backgroundColor: theme.colors.surface,
+                        borderRadius: Math.max(4, btnRadius - 4),
+                      },
                     ]}
                   >
-                    <Text style={[theme.typography.monoStrong, { color: theme.colors.textPrimary, fontSize: 12 }]}>
+                    <Text
+                      style={[
+                        theme.typography.monoStrong,
+                        { color: theme.colors.textPrimary, fontSize: 12 },
+                      ]}
+                    >
                       {previewSummary.weekCount} {pl(locale, 'Weeks', '周')}
                     </Text>
                   </View>
                   <View
                     style={[
                       styles.previewStatPill,
-                      { backgroundColor: theme.colors.surface },
+                      {
+                        backgroundColor: theme.colors.surface,
+                        borderRadius: Math.max(4, btnRadius - 4),
+                      },
                     ]}
                   >
-                    <Text style={[theme.typography.monoStrong, { color: theme.colors.textPrimary, fontSize: 12 }]}>
+                    <Text
+                      style={[
+                        theme.typography.monoStrong,
+                        { color: theme.colors.textPrimary, fontSize: 12 },
+                      ]}
+                    >
                       {previewSummary.totalWorkouts} {pl(locale, 'Runs', '次训练')}
                     </Text>
                   </View>
                   <View
                     style={[
                       styles.previewStatPill,
-                      { backgroundColor: theme.colors.surface },
+                      {
+                        backgroundColor: theme.colors.surface,
+                        borderRadius: Math.max(4, btnRadius - 4),
+                      },
                     ]}
                   >
-                    <Text style={[theme.typography.monoStrong, { color: theme.colors.emerald, fontSize: 12 }]}>
+                    <Text
+                      style={[
+                        theme.typography.monoStrong,
+                        { color: theme.colors.emerald, fontSize: 12 },
+                      ]}
+                    >
                       {formatDistance(previewSummary.totalDistanceMeters, unitSystem, 0)}
                     </Text>
                   </View>
                   <View
                     style={[
                       styles.previewStatPill,
-                      { backgroundColor: theme.colors.surface },
+                      {
+                        backgroundColor: theme.colors.surface,
+                        borderRadius: Math.max(4, btnRadius - 4),
+                      },
                     ]}
                   >
-                    <Text style={[theme.typography.captionStrong, { color: theme.colors.textSecondary, fontSize: 11 }]}>
+                    <Text
+                      style={[
+                        theme.typography.captionStrong,
+                        { color: theme.colors.textSecondary, fontSize: 11 },
+                      ]}
+                    >
                       {(previewSummary.plan.meta.pacePolicy ?? 'dynamic') === 'locked'
                         ? pl(locale, 'Locked Paces', '锁定配速')
                         : pl(locale, 'Dynamic Paces', '动态配速')}
@@ -500,7 +531,7 @@ export function QuickJsonImportModal({
                 {/* Goal Race & Phases */}
                 {previewSummary.plan.meta.goalRace?.name && (
                   <View style={styles.previewGoalLine}>
-                    <Ionicons name="trophy-outline" size={13} color={theme.colors.accentText} />
+                    <Ionicons name="trophy-outline" size={13} color={theme.colors.accent} />
                     <Text style={[theme.typography.caption, { color: theme.colors.textPrimary }]}>
                       {previewSummary.plan.meta.goalRace.name}
                       {previewSummary.plan.meta.goalRace.date
@@ -521,10 +552,24 @@ export function QuickJsonImportModal({
                         key={phase.id}
                         style={[
                           styles.previewPhaseChip,
-                          { backgroundColor: token.bg, borderColor: token.border },
+                          {
+                            backgroundColor: theme.colors.surface,
+                            borderRadius: theme.surface.pillRadius,
+                          },
                         ]}
                       >
-                        <Text style={[theme.typography.micro, { color: token.fg }]}>
+                        <View
+                          style={[
+                            styles.previewPhaseDot,
+                            { backgroundColor: token.solid },
+                          ]}
+                        />
+                        <Text
+                          style={[
+                            theme.typography.micro,
+                            { color: theme.colors.textSecondary },
+                          ]}
+                        >
                           {getPhaseTypeLabel(phase.type, t)} (W{phase.startWeek}
                           {phase.endWeek !== phase.startWeek ? `–${phase.endWeek}` : ''})
                         </Text>
@@ -547,11 +592,8 @@ export function QuickJsonImportModal({
               onPress={onClose}
               style={[
                 styles.cancelBtn,
-                {
-                  backgroundColor: theme.colors.surfaceMuted,
-                  borderColor: theme.colors.border,
-                  borderRadius: theme.radius.sm,
-                },
+                theme.surface.subtleWellStyle,
+                { borderRadius: btnRadius },
               ]}
             >
               <Text style={[theme.typography.bodyStrong, { color: theme.colors.textSecondary }]}>
@@ -563,29 +605,30 @@ export function QuickJsonImportModal({
               onPress={() => {
                 void handleSavePlan();
               }}
-              disabled={!result || !result.ok || isSaving}
+              disabled={!canSave}
               style={({ pressed }) => [
                 styles.importBtn,
                 {
-                  backgroundColor:
-                    !result || !result.ok
-                      ? theme.colors.surfaceMuted
-                      : pressed
-                        ? theme.colors.accentPressed
-                        : theme.colors.accent,
-                  borderRadius: theme.radius.sm,
+                  backgroundColor: !canSave
+                    ? theme.colors.surfaceMuted
+                    : pressed
+                      ? theme.colors.accentPressed
+                      : theme.colors.accent,
+                  borderRadius: btnRadius,
                 },
               ]}
             >
               <Ionicons
                 name="checkmark-done"
                 size={16}
-                color={!result || !result.ok ? theme.colors.textMuted : '#FFFFFF'}
+                color={!canSave ? theme.colors.textMuted : theme.colors.accentText}
               />
               <Text
                 style={[
                   theme.typography.bodyStrong,
-                  { color: !result || !result.ok ? theme.colors.textMuted : '#FFFFFF' },
+                  {
+                    color: !canSave ? theme.colors.textMuted : theme.colors.accentText,
+                  },
                 ]}
               >
                 {isSaving
@@ -611,7 +654,6 @@ const styles = StyleSheet.create({
     width: '100%',
     maxWidth: 640,
     maxHeight: '90%',
-    borderWidth: 1,
     overflow: 'hidden',
   },
   header: {
@@ -621,7 +663,7 @@ const styles = StyleSheet.create({
     gap: 12,
     paddingHorizontal: 16,
     paddingVertical: 14,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   headerTextCol: {
     flex: 1,
@@ -656,15 +698,12 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
-    paddingHorizontal: 10,
-    paddingVertical: 6,
-    borderRadius: 8,
-    borderWidth: 1,
+    paddingHorizontal: 11,
+    paddingVertical: 7,
   },
   jsonInput: {
     minHeight: 160,
     maxHeight: 240,
-    borderWidth: 1,
     padding: 12,
     fontSize: 12,
     lineHeight: 17,
@@ -674,10 +713,10 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 7,
-    paddingVertical: 10,
+    paddingVertical: 11,
   },
-  feedbackBox: {
-    borderWidth: 1,
+  feedbackStrip: {
+    borderLeftWidth: 3,
     padding: 12,
     gap: 8,
   },
@@ -699,13 +738,6 @@ const styles = StyleSheet.create({
     gap: 6,
     paddingVertical: 8,
     paddingHorizontal: 10,
-    borderRadius: 8,
-    borderWidth: 1,
-  },
-  previewCard: {
-    borderWidth: 1,
-    padding: 12,
-    gap: 9,
   },
   previewHeaderRow: {
     flexDirection: 'row',
@@ -720,7 +752,6 @@ const styles = StyleSheet.create({
   previewStatPill: {
     paddingHorizontal: 9,
     paddingVertical: 4,
-    borderRadius: 8,
   },
   previewGoalLine: {
     flexDirection: 'row',
@@ -733,22 +764,27 @@ const styles = StyleSheet.create({
     flexWrap: 'wrap',
   },
   previewPhaseChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
     paddingHorizontal: 8,
     paddingVertical: 3,
-    borderRadius: 999,
-    borderWidth: 1,
+  },
+  previewPhaseDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
   },
   footer: {
     flexDirection: 'row',
     gap: 10,
     paddingHorizontal: 16,
     paddingVertical: 12,
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   cancelBtn: {
     paddingHorizontal: 16,
     paddingVertical: 11,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },

@@ -28,11 +28,16 @@ type RangeDays = 28 | 42 | 90;
 interface FormStatusInfo {
   label: string;
   color: string;
+  textColor: string;
   softBg: string;
 }
 
 export function FitnessCurveChart(): React.ReactElement {
   const { activities, dailyFitness: storedFitness, theme, unitSystem, locale, t } = useApp();
+  const { colors, surface, typography } = theme;
+  const isZine = theme.skinId === 'zine';
+  const softAccentFg = isZine ? colors.textPrimary : colors.accent;
+
   const [rangeDays, setRangeDays] = useState<RangeDays>(28);
   const [chartWidth, setChartWidth] = useState(320);
   const [selectedIndex, setSelectedIndex] = useState<number | null>(null);
@@ -85,30 +90,34 @@ export function FitnessCurveChart(): React.ReactElement {
     if (tsb >= 5) {
       return {
         label: t('stats.formFresh'),
-        color: theme.colors.emerald,
-        softBg: theme.colors.emeraldSoft,
+        color: colors.emerald,
+        textColor: colors.emerald,
+        softBg: colors.emeraldSoft,
       };
     }
     if (tsb >= -10) {
       return {
         label: t('stats.formOptimal'),
-        color: theme.colors.sky,
-        softBg: theme.colors.skySoft,
+        color: colors.sky,
+        textColor: colors.sky,
+        softBg: colors.skySoft,
       };
     }
     if (tsb >= -20) {
       return {
         label: t('stats.formFatigued'),
-        color: theme.colors.amber,
-        softBg: theme.colors.amberSoft,
+        color: colors.amber,
+        textColor: isZine ? colors.textPrimary : colors.amber,
+        softBg: colors.amberSoft,
       };
     }
     return {
       label: t('stats.formOverreaching'),
-      color: theme.colors.danger,
-      softBg: theme.colors.dangerSoft,
+      color: colors.danger,
+      textColor: colors.danger,
+      softBg: colors.dangerSoft,
     };
-  }, [activePoint?.tsb, t, theme.colors]);
+  }, [activePoint?.tsb, t, colors, isZine]);
 
   // 7-day rolling distance vs previous 7-day distance
   const rolling7d = useMemo(() => {
@@ -120,7 +129,7 @@ export function FitnessCurveChart(): React.ReactElement {
     return { currentM, prevM };
   }, [series]);
 
-  const chartHeight = 192;
+  const chartHeight = 190;
   const padL = 30;
   const padR = 12;
   const padT = 14;
@@ -252,25 +261,18 @@ export function FitnessCurveChart(): React.ReactElement {
   const selectedX =
     geometry && activeIndex >= 0 ? geometry.xAt(activeIndex) : undefined;
 
+  const tsbColor =
+    (activePoint?.tsb ?? 0) >= 0 ? colors.charts.tsbPositive : colors.charts.tsbNegative;
+
   return (
-    <View
-      style={[
-        styles.card,
-        theme.shadows.card,
-        {
-          backgroundColor: theme.colors.surface,
-          borderColor: theme.colors.border,
-          borderRadius: theme.radius.lg,
-        },
-      ]}
-    >
+    <View style={[surface.cardStyle, styles.card]}>
       {/* Header Row */}
       <View style={styles.headerRow}>
         <View style={styles.titleWrap}>
-          <Text style={[theme.typography.h2, { color: theme.colors.textPrimary }]}>
+          <Text style={[typography.h2, { color: colors.textPrimary }]}>
             {t('stats.fitnessCurveTitle')}
           </Text>
-          <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>
             {locale === 'zh-CN'
               ? `近7天跑量 ${formatDistance(rolling7d.currentM, unitSystem, 1)}`
               : `7d Volume ${formatDistance(rolling7d.currentM, unitSystem, 1)}`}
@@ -282,14 +284,12 @@ export function FitnessCurveChart(): React.ReactElement {
           </Text>
         </View>
 
-        {/* Window Range Selector */}
+        {/* Window Range Selector (28d / 42d / 90d) */}
         <View
           style={[
+            surface.subtleWellStyle,
             styles.rangeToggle,
-            {
-              backgroundColor: theme.colors.surfaceMuted,
-              borderColor: theme.colors.border,
-            },
+            { borderRadius: surface.buttonRadius },
           ]}
         >
           {([28, 42, 90] as const).map((days) => {
@@ -303,16 +303,16 @@ export function FitnessCurveChart(): React.ReactElement {
                 }}
                 style={[
                   styles.rangeBtn,
-                  active && {
-                    backgroundColor: theme.colors.surfaceElevated,
-                    borderColor: theme.colors.borderStrong,
+                  {
+                    borderRadius: Math.max(4, surface.buttonRadius - 2),
+                    backgroundColor: active ? colors.accent : 'transparent',
                   },
                 ]}
               >
                 <Text
                   style={[
-                    theme.typography.captionStrong,
-                    { color: active ? theme.colors.textPrimary : theme.colors.textMuted },
+                    typography.captionStrong,
+                    { color: active ? colors.accentText : colors.textSecondary },
                   ]}
                 >
                   {days}d
@@ -323,16 +323,24 @@ export function FitnessCurveChart(): React.ReactElement {
         </View>
       </View>
 
-      {/* Form Status Banner + Selected Date Indicator */}
+      {/* Form Status Pill + Inspected Date */}
       <View style={styles.statusRow}>
-        <View style={[styles.statusBadge, { backgroundColor: formStatus.softBg }]}>
+        <View
+          style={[
+            styles.statusBadge,
+            {
+              backgroundColor: formStatus.softBg,
+              borderRadius: surface.pillRadius,
+            },
+          ]}
+        >
           <View style={[styles.statusDot, { backgroundColor: formStatus.color }]} />
-          <Text style={[theme.typography.captionStrong, { color: formStatus.color }]}>
+          <Text style={[typography.captionStrong, { color: formStatus.textColor }]}>
             {formStatus.label}
           </Text>
         </View>
         {activePoint && (
-          <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+          <Text style={[typography.mono, { color: colors.textSecondary }]}>
             {formatShortDate(activePoint.date, locale)}
             {activePoint.dailyLoad > 0
               ? ` · ${Math.round(activePoint.dailyLoad)} ${t('common.tss')}`
@@ -341,76 +349,52 @@ export function FitnessCurveChart(): React.ReactElement {
         )}
       </View>
 
-      {/* KPI Pills Row */}
-      <View style={styles.kpiRow}>
-        <View
-          style={[
-            styles.kpiPill,
-            { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
-          ]}
-        >
+      {/* Clean 3-Column Typographic KPI Strip (CTL | ATL | TSB) Directly Above Chart */}
+      <View
+        style={[
+          styles.kpiStrip,
+          {
+            borderTopColor: colors.border,
+            borderBottomColor: colors.border,
+          },
+        ]}
+      >
+        <View style={styles.kpiCol}>
           <View style={styles.kpiLabelRow}>
-            <View style={[styles.legendDot, { backgroundColor: theme.colors.charts.ctl }]} />
-            <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
-              {locale === 'zh-CN' ? 'CTL 体能' : 'FITNESS CTL'}
+            <View style={[styles.legendDot, { backgroundColor: colors.charts.ctl }]} />
+            <Text style={[typography.micro, { color: colors.textSecondary }]}>
+              {locale === 'zh-CN' ? 'CTL 体能' : 'CTL FITNESS'}
             </Text>
           </View>
-          <Text style={[theme.typography.h2, styles.kpiValue, { color: theme.colors.charts.ctl }]}>
+          <Text style={[typography.hudSubMetric, styles.kpiValue, { color: colors.charts.ctl }]}>
             {activePoint ? activePoint.ctl.toFixed(1) : '0.0'}
           </Text>
         </View>
 
-        <View
-          style={[
-            styles.kpiPill,
-            { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
-          ]}
-        >
+        <View style={[styles.kpiDivider, { backgroundColor: colors.border }]} />
+
+        <View style={styles.kpiCol}>
           <View style={styles.kpiLabelRow}>
-            <View style={[styles.legendDot, { backgroundColor: theme.colors.charts.atl }]} />
-            <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
-              {locale === 'zh-CN' ? 'ATL 疲劳' : 'FATIGUE ATL'}
+            <View style={[styles.legendDot, { backgroundColor: colors.charts.atl }]} />
+            <Text style={[typography.micro, { color: colors.textSecondary }]}>
+              {locale === 'zh-CN' ? 'ATL 疲劳' : 'ATL FATIGUE'}
             </Text>
           </View>
-          <Text style={[theme.typography.h2, styles.kpiValue, { color: theme.colors.charts.atl }]}>
+          <Text style={[typography.hudSubMetric, styles.kpiValue, { color: colors.charts.atl }]}>
             {activePoint ? activePoint.atl.toFixed(1) : '0.0'}
           </Text>
         </View>
 
-        <View
-          style={[
-            styles.kpiPill,
-            { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
-          ]}
-        >
+        <View style={[styles.kpiDivider, { backgroundColor: colors.border }]} />
+
+        <View style={styles.kpiCol}>
           <View style={styles.kpiLabelRow}>
-            <View
-              style={[
-                styles.legendDot,
-                {
-                  backgroundColor:
-                    (activePoint?.tsb ?? 0) >= 0
-                      ? theme.colors.charts.tsbPositive
-                      : theme.colors.charts.tsbNegative,
-                },
-              ]}
-            />
-            <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
-              {locale === 'zh-CN' ? 'TSB 状态' : 'FORM TSB'}
+            <View style={[styles.legendDot, { backgroundColor: tsbColor }]} />
+            <Text style={[typography.micro, { color: colors.textSecondary }]}>
+              {locale === 'zh-CN' ? 'TSB 状态' : 'TSB FORM'}
             </Text>
           </View>
-          <Text
-            style={[
-              theme.typography.h2,
-              styles.kpiValue,
-              {
-                color:
-                  (activePoint?.tsb ?? 0) >= 0
-                    ? theme.colors.charts.tsbPositive
-                    : theme.colors.charts.tsbNegative,
-              },
-            ]}
-          >
+          <Text style={[typography.hudSubMetric, styles.kpiValue, { color: tsbColor }]}>
             {activePoint ? formatSigned(activePoint.tsb) : '0.0'}
           </Text>
         </View>
@@ -433,8 +417,8 @@ export function FitnessCurveChart(): React.ReactElement {
             <Svg width={chartWidth} height={chartHeight} viewBox={`0 0 ${chartWidth} ${chartHeight}`}>
               <Defs>
                 <LinearGradient id="ctlAreaGrad" x1="0" y1="0" x2="0" y2="1">
-                  <Stop offset="0" stopColor={theme.colors.charts.ctl} stopOpacity="0.22" />
-                  <Stop offset="1" stopColor={theme.colors.charts.ctl} stopOpacity="0.01" />
+                  <Stop offset="0" stopColor={colors.charts.ctl} stopOpacity="0.20" />
+                  <Stop offset="1" stopColor={colors.charts.ctl} stopOpacity="0.01" />
                 </LinearGradient>
               </Defs>
 
@@ -449,7 +433,7 @@ export function FitnessCurveChart(): React.ReactElement {
                     y1={y}
                     x2={chartWidth - padR}
                     y2={y}
-                    stroke={isZero ? theme.colors.borderStrong : theme.colors.charts.gridLine}
+                    stroke={isZero ? colors.borderStrong : colors.charts.gridLine}
                     strokeWidth={isZero ? 1.2 : 1}
                     strokeDasharray={isZero ? undefined : '3 3'}
                   />
@@ -469,10 +453,10 @@ export function FitnessCurveChart(): React.ReactElement {
                     rx={1.5}
                     fill={
                       bar.positive
-                        ? theme.colors.charts.tsbPositive
-                        : theme.colors.charts.tsbNegative
+                        ? colors.charts.tsbPositive
+                        : colors.charts.tsbNegative
                     }
-                    fillOpacity={isSelected ? 0.92 : 0.44}
+                    fillOpacity={isSelected ? 0.92 : 0.42}
                   />
                 );
               })}
@@ -487,7 +471,7 @@ export function FitnessCurveChart(): React.ReactElement {
                 <Path
                   d={geometry.ctlPath}
                   fill="none"
-                  stroke={theme.colors.charts.ctl}
+                  stroke={colors.charts.ctl}
                   strokeWidth={2.5}
                   strokeLinecap="round"
                   strokeLinejoin="round"
@@ -499,7 +483,7 @@ export function FitnessCurveChart(): React.ReactElement {
                 <Path
                   d={geometry.atlPath}
                   fill="none"
-                  stroke={theme.colors.charts.atl}
+                  stroke={colors.charts.atl}
                   strokeWidth={2.2}
                   strokeLinecap="round"
                   strokeLinejoin="round"
@@ -513,7 +497,7 @@ export function FitnessCurveChart(): React.ReactElement {
                   y1={padT}
                   x2={selectedX}
                   y2={padT + plotH}
-                  stroke={theme.colors.textSecondary}
+                  stroke={colors.textSecondary}
                   strokeWidth={1}
                   strokeDasharray="3 3"
                 />
@@ -523,8 +507,8 @@ export function FitnessCurveChart(): React.ReactElement {
                   cx={selectedCtlPt.x}
                   cy={selectedCtlPt.y}
                   r={4.5}
-                  fill={theme.colors.charts.ctl}
-                  stroke={theme.colors.surface}
+                  fill={colors.charts.ctl}
+                  stroke={colors.surface}
                   strokeWidth={2}
                 />
               )}
@@ -533,8 +517,8 @@ export function FitnessCurveChart(): React.ReactElement {
                   cx={selectedAtlPt.x}
                   cy={selectedAtlPt.y}
                   r={4.5}
-                  fill={theme.colors.charts.atl}
-                  stroke={theme.colors.surface}
+                  fill={colors.charts.atl}
+                  stroke={colors.surface}
                   strokeWidth={2}
                 />
               )}
@@ -550,10 +534,10 @@ export function FitnessCurveChart(): React.ReactElement {
               pointerEvents="none"
               style={[
                 styles.yTickLabel,
-                theme.typography.micro,
+                typography.micro,
                 {
                   top: Math.max(0, geometry.yAt(tick) - 7),
-                  color: theme.colors.textMuted,
+                  color: colors.textMuted,
                 },
               ]}
             >
@@ -570,7 +554,7 @@ export function FitnessCurveChart(): React.ReactElement {
               return (
                 <Text
                   key={`xtick-${item.date}`}
-                  style={[theme.typography.micro, { color: theme.colors.textMuted }]}
+                  style={[typography.micro, { color: colors.textMuted }]}
                 >
                   {formatShortDate(item.date, locale)}
                 </Text>
@@ -582,7 +566,7 @@ export function FitnessCurveChart(): React.ReactElement {
 
       {/* Interactive Scrubber Controls + Hint Footer */}
       <View style={styles.footerRow}>
-        <Text style={[theme.typography.micro, { color: theme.colors.textMuted, flex: 1 }]}>
+        <Text style={[typography.micro, { color: colors.textMuted, flex: 1 }]}>
           {locale === 'zh-CN'
             ? '点击图表或切换日期查看当日负荷'
             : 'Tap chart or step days to inspect load'}
@@ -592,15 +576,15 @@ export function FitnessCurveChart(): React.ReactElement {
             onPress={() => stepSelectedDay(-1)}
             disabled={activeIndex <= 0}
             style={[
+              surface.subtleWellStyle,
               styles.dayStepBtn,
               {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surfaceMuted,
-                opacity: activeIndex <= 0 ? 0.4 : 1,
+                borderRadius: surface.buttonRadius,
+                opacity: activeIndex <= 0 ? 0.35 : 1,
               },
             ]}
           >
-            <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
+            <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
               ‹
             </Text>
           </Pressable>
@@ -609,10 +593,13 @@ export function FitnessCurveChart(): React.ReactElement {
               onPress={() => setSelectedIndex(null)}
               style={[
                 styles.todayResetBtn,
-                { backgroundColor: theme.colors.accentSoft, borderColor: theme.colors.accentBorder },
+                {
+                  backgroundColor: colors.accentSoft,
+                  borderRadius: surface.pillRadius,
+                },
               ]}
             >
-              <Text style={[theme.typography.micro, { color: theme.colors.accentText }]}>
+              <Text style={[typography.micro, { color: softAccentFg }]}>
                 {t('common.today')}
               </Text>
             </Pressable>
@@ -621,15 +608,15 @@ export function FitnessCurveChart(): React.ReactElement {
             onPress={() => stepSelectedDay(1)}
             disabled={activeIndex >= series.length - 1}
             style={[
+              surface.subtleWellStyle,
               styles.dayStepBtn,
               {
-                borderColor: theme.colors.border,
-                backgroundColor: theme.colors.surfaceMuted,
-                opacity: activeIndex >= series.length - 1 ? 0.4 : 1,
+                borderRadius: surface.buttonRadius,
+                opacity: activeIndex >= series.length - 1 ? 0.35 : 1,
               },
             ]}
           >
-            <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
+            <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
               ›
             </Text>
           </Pressable>
@@ -641,7 +628,6 @@ export function FitnessCurveChart(): React.ReactElement {
 
 const styles = StyleSheet.create({
   card: {
-    borderWidth: 1,
     padding: 16,
     gap: 12,
   },
@@ -657,17 +643,12 @@ const styles = StyleSheet.create({
   },
   rangeToggle: {
     flexDirection: 'row',
-    borderRadius: 10,
-    borderWidth: 1,
-    padding: 2,
+    padding: 3,
     gap: 2,
   },
   rangeBtn: {
     paddingHorizontal: 9,
     paddingVertical: 4,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: 'transparent',
   },
   statusRow: {
     flexDirection: 'row',
@@ -680,26 +661,31 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 10,
-    paddingVertical: 5,
-    borderRadius: 9999,
+    paddingVertical: 4,
     gap: 6,
   },
   statusDot: {
-    width: 7,
-    height: 7,
+    width: 6,
+    height: 6,
     borderRadius: 9999,
   },
-  kpiRow: {
+  kpiStrip: {
     flexDirection: 'row',
-    gap: 8,
+    alignItems: 'stretch',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 11,
   },
-  kpiPill: {
+  kpiCol: {
     flex: 1,
-    borderRadius: 12,
-    borderWidth: 1,
-    paddingVertical: 9,
-    paddingHorizontal: 10,
+    alignItems: 'flex-start',
+    paddingHorizontal: 4,
     gap: 3,
+  },
+  kpiDivider: {
+    width: StyleSheet.hairlineWidth,
+    marginHorizontal: 8,
+    marginVertical: 2,
   },
   kpiLabelRow: {
     flexDirection: 'row',
@@ -707,11 +693,13 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   legendDot: {
-    width: 7,
-    height: 7,
+    width: 6,
+    height: 6,
     borderRadius: 9999,
   },
   kpiValue: {
+    fontSize: 22,
+    lineHeight: 26,
     fontVariant: ['tabular-nums'],
   },
   chartWrap: {
@@ -743,17 +731,13 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   dayStepBtn: {
-    width: 26,
-    height: 24,
-    borderRadius: 7,
-    borderWidth: 1,
+    width: 28,
+    height: 26,
     alignItems: 'center',
     justifyContent: 'center',
   },
   todayResetBtn: {
-    paddingHorizontal: 8,
-    paddingVertical: 4,
-    borderRadius: 7,
-    borderWidth: 1,
+    paddingHorizontal: 9,
+    paddingVertical: 5,
   },
 });

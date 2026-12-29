@@ -44,12 +44,12 @@ interface PreviewBundle {
 }
 
 /**
- * Builds a realistic Xiaomi Watch / Mi Fitness optical HR & cadence telemetry stream
- * covering the activity's [startedAt, endedAt] window with a simulated +3s watch clock drift
+ * Builds a realistic optical HR & cadence telemetry stream (.fit simulation)
+ * covering the activity's [startedAt, endedAt] window with a simulated +3s clock drift
  * so the real `mergeWatchSensorsIntoActivity` auto-offset detector & linear interpolator
  * are exercised end-to-end.
  */
-function buildDemoXiaomiWatchSamples(
+function buildDemoOpticalHrSamples(
   activity: ActivityRecord,
   restingHr: number,
   maxHr: number,
@@ -57,7 +57,7 @@ function buildDemoXiaomiWatchSamples(
   const startMs = Date.parse(activity.startedAt);
   const endMs = Date.parse(activity.endedAt);
   const totalMs = Math.max(60_000, endMs - startMs);
-  const simulatedClockShiftMs = -3000; // Watch clock lags phone by 3s -> auto-detector yields +3s
+  const simulatedClockShiftMs = -3000; // Sensor clock lags phone by 3s -> auto-detector yields +3s
 
   // Estimate effort intensity from pace (faster pace -> higher HR reserve)
   const pace = activity.avgPaceSecPerKm || 300;
@@ -127,6 +127,7 @@ export function WatchHrMergeModal({
   onMerged,
 }: WatchHrMergeModalProps): React.ReactElement | null {
   const { profile, unitSystem, locale, theme, t, mergeActivitySensors } = useApp();
+  const { colors, surface, typography } = theme;
 
   const [preview, setPreview] = useState<PreviewBundle | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
@@ -152,11 +153,11 @@ export function WatchHrMergeModal({
   const maxHr = profile.maxHr ?? 190;
 
   const buildPreviewFromInput = (
-    watchInput: ActivityRecord | ReadonlyArray<WatchSensorSample>,
+    sensorInput: ActivityRecord | ReadonlyArray<WatchSensorSample>,
     sourceLabel: string,
     hrSource: HrMergeSource,
   ) => {
-    const mergeResult = mergeWatchSensorsIntoActivity(activity, watchInput, {
+    const mergeResult = mergeWatchSensorsIntoActivity(activity, sensorInput, {
       source: hrSource,
       autoDetectOffset: true,
       maxOffsetSearchSec: 60,
@@ -167,8 +168,8 @@ export function WatchHrMergeModal({
     if (mergeResult.matchedHrPoints === 0 && !mergeResult.activity.avgHr) {
       setErrorMsg(
         locale === 'zh-CN'
-          ? '未能匹配到重叠时间段的心率样本，请确认手表文件对应本次跑步时间。'
-          : 'No overlapping heart-rate timestamps matched this activity window. Verify the watch file matches this run.',
+          ? '未能匹配到重叠时间段的心率样本，请确认传感器文件对应本次跑步时间。'
+          : 'No overlapping heart-rate timestamps matched this activity window. Verify the .gpx / .fit / .tcx file matches this run.',
       );
       setPreview(null);
       return;
@@ -189,16 +190,16 @@ export function WatchHrMergeModal({
     });
   };
 
-  const handleRunDemoXiaomiMerge = () => {
+  const handleRunDemoOpticalHrMerge = () => {
     setIsProcessing(true);
     setErrorMsg(null);
     try {
-      const samples = buildDemoXiaomiWatchSamples(activity, restingHr, maxHr);
+      const samples = buildDemoOpticalHrSamples(activity, restingHr, maxHr);
       buildPreviewFromInput(
         samples,
         locale === 'zh-CN'
-          ? '小米手表 S3 / 小米运动健康 (模拟心率流)'
-          : 'Xiaomi Watch S3 / Mi Fitness (Demo Stream)',
+          ? '光学心率与步频传感器 (.fit 模拟流)'
+          : 'Optical HR & Cadence Sensor (.fit Demo Stream)',
         'fit_merge',
       );
     } catch (err) {
@@ -208,7 +209,7 @@ export function WatchHrMergeModal({
     }
   };
 
-  const handlePickWatchFile = async () => {
+  const handlePickSensorFile = async () => {
     setIsProcessing(true);
     setErrorMsg(null);
     try {
@@ -233,7 +234,7 @@ export function WatchHrMergeModal({
       const isFit = lowerName.endsWith('.fit');
       const isTcx = lowerName.endsWith('.tcx');
 
-      let parsedWatchActivity: ActivityRecord;
+      let parsedSensorActivity: ActivityRecord;
       let hrSource: HrMergeSource;
 
       if (isFit) {
@@ -251,7 +252,7 @@ export function WatchHrMergeModal({
           const nativeFile = new ExpoFile(asset.uri);
           bytes = await nativeFile.bytes();
         }
-        parsedWatchActivity = parseFitActivity(bytes, { ignoreCrc: false });
+        parsedSensorActivity = parseFitActivity(bytes, { ignoreCrc: false });
         hrSource = 'fit_merge';
       } else {
         let text: string;
@@ -271,22 +272,22 @@ export function WatchHrMergeModal({
         }
 
         if (isTcx || /<TrainingCenterDatabase\b/i.test(text)) {
-          parsedWatchActivity = parseTcxActivity(text);
+          parsedSensorActivity = parseTcxActivity(text);
           hrSource = 'tcx_merge';
         } else {
-          parsedWatchActivity = parseGpxActivity(text);
+          parsedSensorActivity = parseGpxActivity(text);
           hrSource = 'gpx_merge';
         }
       }
 
-      buildPreviewFromInput(parsedWatchActivity, asset.name || 'Watch Export', hrSource);
+      buildPreviewFromInput(parsedSensorActivity, asset.name || 'Sensor Export', hrSource);
     } catch (err) {
       setErrorMsg(
         err instanceof Error
           ? err.message
           : locale === 'zh-CN'
-            ? '文件解析失败，请确认格式为 GPX / TCX / FIT。'
-            : 'Failed to parse file. Please select a valid .gpx, .tcx, or .fit watch export.',
+            ? '文件解析失败，请确认格式为 .gpx / .fit / .tcx。'
+            : 'Failed to parse file. Please select a valid .gpx, .fit, or .tcx sensor export.',
       );
     } finally {
       setIsProcessing(false);
@@ -296,7 +297,7 @@ export function WatchHrMergeModal({
   const handleParsePastedXml = () => {
     const raw = pastedXml.trim();
     if (!raw) {
-      setErrorMsg(locale === 'zh-CN' ? '请先粘贴 GPX 或 TCX 内容' : 'Paste GPX or TCX XML first.');
+      setErrorMsg(locale === 'zh-CN' ? '请先粘贴 .gpx 或 .tcx 内容' : 'Paste .gpx or .tcx XML first.');
       return;
     }
     setIsProcessing(true);
@@ -306,7 +307,7 @@ export function WatchHrMergeModal({
       const parsed = isTcx ? parseTcxActivity(raw) : parseGpxActivity(raw);
       buildPreviewFromInput(
         parsed,
-        isTcx ? 'Pasted TCX Watch XML' : 'Pasted GPX Watch XML',
+        isTcx ? 'Pasted .tcx Sensor XML' : 'Pasted .gpx Sensor XML',
         isTcx ? 'tcx_merge' : 'gpx_merge',
       );
     } catch (err) {
@@ -348,104 +349,107 @@ export function WatchHrMergeModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={[styles.backdrop, { backgroundColor: theme.colors.overlay }]}>
-        <View
-          style={[
-            styles.sheet,
-            theme.shadows.elevated,
-            {
-              backgroundColor: theme.colors.surface,
-              borderColor: theme.colors.borderStrong,
-              borderRadius: theme.radius.xl,
-            },
-          ]}
-        >
+      <View style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
+        <View style={[surface.cardStyle, styles.sheet]}>
           {/* Header */}
-          <View style={[styles.header, { borderBottomColor: theme.colors.border }]}>
+          <View style={[styles.header, { borderBottomColor: colors.border }]}>
             <View style={{ flex: 1, gap: 2 }}>
               <View style={styles.titleLine}>
-                <Ionicons name="watch-outline" size={20} color={theme.colors.amber} />
-                <Text style={[theme.typography.h2, { color: theme.colors.textPrimary }]}>
+                <Ionicons name="pulse-outline" size={20} color={colors.accent} />
+                <Text style={[typography.h2, { color: colors.textPrimary }]}>
                   {t('stats.watchHrMergeTitle')}
                 </Text>
               </View>
-              <Text numberOfLines={1} style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+              <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
                 {activity.title || 'Run'} · {formatDistance(activity.distanceMeters, unitSystem, 2)} ·{' '}
                 {formatPace(activity.avgPaceSecPerKm, unitSystem)}
               </Text>
             </View>
             <Pressable onPress={onClose} hitSlop={10}>
-              <Ionicons name="close" size={22} color={theme.colors.textSecondary} />
+              <Ionicons name="close" size={22} color={colors.textSecondary} />
             </Pressable>
           </View>
 
           <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
-            <Text style={[theme.typography.body, { color: theme.colors.textSecondary }]}>
+            <Text style={[typography.body, { color: colors.textSecondary }]}>
               {t('stats.watchHrMergeDesc')}
             </Text>
 
             {/* Primary Source Actions */}
             <View style={styles.actionsStack}>
-              {/* 1-Tap Demo Xiaomi Watch HR Stream */}
+              {/* 1-Tap Demo .fit Optical HR Stream */}
               <Pressable
-                onPress={handleRunDemoXiaomiMerge}
+                onPress={handleRunDemoOpticalHrMerge}
                 disabled={isProcessing}
                 style={({ pressed }) => [
                   styles.demoBtn,
                   {
-                    backgroundColor: pressed ? theme.colors.accentPressed : theme.colors.accent,
+                    backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                    borderRadius: surface.buttonRadius,
                     opacity: isProcessing ? 0.65 : 1,
                   },
                 ]}
               >
-                <Ionicons name="heart-circle-outline" size={20} color="#FFFFFF" />
-                <View style={{ flex: 1 }}>
-                  <Text style={[theme.typography.bodyStrong, { color: '#FFFFFF' }]}>
+                <Ionicons name="heart-circle-outline" size={20} color={colors.accentText} />
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
                     {locale === 'zh-CN'
-                      ? '演示：合并小米手表心率与步频流'
-                      : 'Demo: Merge Xiaomi Watch HR Stream'}
+                      ? '演示：模拟融合 .fit 心率与步频流'
+                      : 'Demo: Simulate .fit Optical HR Stream'}
                   </Text>
-                  <Text style={[theme.typography.micro, { color: 'rgba(255,255,255,0.84)' }]}>
+                  <Text
+                    style={[
+                      typography.micro,
+                      { color: colors.accentText, opacity: 0.82 },
+                    ]}
+                  >
                     {locale === 'zh-CN'
-                      ? '生成时间戳对齐的心率/步频样本并通过真实传感器合并引擎回填'
-                      : 'Generates timestamp-aligned HR & cadence via real mergeWatchSensorsIntoActivity'}
+                      ? '生成时间戳对齐的心率/步频样本并通过真实传感器融合引擎回填'
+                      : 'Generates timestamp-aligned HR & cadence via real sensor merge engine'}
                   </Text>
                 </View>
               </Pressable>
 
-              {/* Pick Local .FIT / .TCX / .GPX File */}
+              {/* Pick Local .GPX / .FIT / .TCX File */}
               <View style={styles.secondaryActionRow}>
                 <Pressable
-                  onPress={() => void handlePickWatchFile()}
+                  onPress={() => void handlePickSensorFile()}
                   disabled={isProcessing}
-                  style={[
+                  style={({ pressed }) => [
+                    surface.subtleWellStyle,
                     styles.filePickBtn,
                     {
-                      backgroundColor: theme.colors.surfaceElevated,
-                      borderColor: theme.colors.borderStrong,
+                      borderRadius: surface.buttonRadius,
+                      opacity: pressed ? 0.8 : 1,
                     },
                   ]}
                 >
-                  <Ionicons name="document-attach-outline" size={18} color={theme.colors.sky} />
-                  <Text style={[theme.typography.bodyStrong, { color: theme.colors.textPrimary }]}>
-                    {locale === 'zh-CN' ? '导入 .FIT / .TCX / .GPX' : 'Pick .FIT / .TCX / .GPX'}
+                  <Ionicons name="document-attach-outline" size={18} color={colors.sky} />
+                  <Text
+                    numberOfLines={1}
+                    style={[typography.captionStrong, { color: colors.textPrimary, flexShrink: 1 }]}
+                  >
+                    {locale === 'zh-CN'
+                      ? '导入 .gpx / .fit / .tcx 传感器心率与步频'
+                      : 'Import .gpx / .fit / .tcx Sensor Data'}
                   </Text>
                 </Pressable>
 
                 <Pressable
                   onPress={() => setShowPasteBox((prev) => !prev)}
                   style={[
+                    surface.subtleWellStyle,
                     styles.pasteToggleBtn,
                     {
+                      borderRadius: surface.buttonRadius,
                       backgroundColor: showPasteBox
-                        ? theme.colors.skySoft
-                        : theme.colors.surfaceMuted,
-                      borderColor: showPasteBox ? theme.colors.sky : theme.colors.border,
+                        ? colors.skySoft
+                        : surface.subtleWellStyle.backgroundColor,
                     },
                   ]}
                 >
-                  <Ionicons name="code-slash-outline" size={16} color={theme.colors.sky} />
-                  <Text style={[theme.typography.captionStrong, { color: theme.colors.sky }]}>
+                  <Ionicons name="code-slash-outline" size={16} color={colors.sky} />
+                  <Text style={[typography.captionStrong, { color: colors.sky }]}>
                     XML
                   </Text>
                 </Pressable>
@@ -454,14 +458,11 @@ export function WatchHrMergeModal({
 
             {/* Optional Paste GPX/TCX Box */}
             {showPasteBox && (
-              <View
-                style={[
-                  styles.pasteCard,
-                  { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
-                ]}
-              >
-                <Text style={[theme.typography.captionStrong, { color: theme.colors.textSecondary }]}>
-                  {locale === 'zh-CN' ? '粘贴手表 GPX / TCX XML 内容' : 'Paste Watch GPX / TCX XML'}
+              <View style={[surface.subtleWellStyle, styles.pasteCard]}>
+                <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
+                  {locale === 'zh-CN'
+                    ? '粘贴 .gpx / .tcx 传感器 XML 内容'
+                    : 'Paste .gpx / .tcx Sensor XML'}
                 </Text>
                 <TextInput
                   multiline
@@ -469,22 +470,34 @@ export function WatchHrMergeModal({
                   value={pastedXml}
                   onChangeText={setPastedXml}
                   placeholder="<gpx ...> or <TrainingCenterDatabase ...>"
-                  placeholderTextColor={theme.colors.textMuted}
+                  placeholderTextColor={colors.textMuted}
                   style={[
                     styles.xmlInput,
-                    theme.typography.mono,
+                    typography.mono,
                     {
-                      backgroundColor: theme.colors.surface,
-                      borderColor: theme.colors.borderStrong,
-                      color: theme.colors.textPrimary,
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                      borderRadius: surface.buttonRadius,
+                      color: colors.textPrimary,
                     },
                   ]}
                 />
                 <Pressable
                   onPress={handleParsePastedXml}
-                  style={[styles.parseBtn, { backgroundColor: theme.colors.sky }]}
+                  style={[
+                    styles.parseBtn,
+                    {
+                      backgroundColor: colors.sky,
+                      borderRadius: surface.buttonRadius,
+                    },
+                  ]}
                 >
-                  <Text style={[theme.typography.captionStrong, { color: '#FFFFFF' }]}>
+                  <Text
+                    style={[
+                      typography.captionStrong,
+                      { color: theme.mode === 'dark' ? colors.textInverse : '#FFFFFF' },
+                    ]}
+                  >
                     {locale === 'zh-CN' ? '解析并预览对齐结果' : 'Parse & Preview Alignment'}
                   </Text>
                 </Pressable>
@@ -493,8 +506,8 @@ export function WatchHrMergeModal({
 
             {isProcessing && (
               <View style={styles.loadingRow}>
-                <ActivityIndicator color={theme.colors.accent} />
-                <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+                <ActivityIndicator color={colors.accent} />
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>
                   {t('common.loading')}
                 </Text>
               </View>
@@ -504,131 +517,127 @@ export function WatchHrMergeModal({
               <View
                 style={[
                   styles.errorBox,
-                  { backgroundColor: theme.colors.dangerSoft, borderColor: theme.colors.danger },
+                  {
+                    backgroundColor: colors.dangerSoft,
+                    borderRadius: surface.buttonRadius,
+                  },
                 ]}
               >
-                <Ionicons name="alert-circle-outline" size={18} color={theme.colors.danger} />
-                <Text style={[theme.typography.caption, { color: theme.colors.danger, flex: 1 }]}>
+                <Ionicons name="alert-circle-outline" size={18} color={colors.danger} />
+                <Text style={[typography.caption, { color: colors.danger, flex: 1 }]}>
                   {errorMsg}
                 </Text>
               </View>
             )}
 
-            {/* Live Merge Alignment Preview */}
+            {/* Live Merge Alignment Preview (Single Clean Ledger Block) */}
             {preview && (
-              <View
-                style={[
-                  styles.previewCard,
-                  {
-                    backgroundColor: theme.colors.surfaceMuted,
-                    borderColor: theme.colors.emerald,
-                  },
-                ]}
-              >
+              <View style={[surface.subtleWellStyle, styles.previewCard]}>
                 <View style={styles.previewHeader}>
-                  <View style={[styles.previewBadge, { backgroundColor: theme.colors.emeraldSoft }]}>
-                    <Ionicons name="checkmark-circle" size={14} color={theme.colors.emerald} />
-                    <Text style={[theme.typography.captionStrong, { color: theme.colors.emerald }]}>
+                  <View
+                    style={[
+                      styles.previewBadge,
+                      {
+                        backgroundColor: colors.emeraldSoft,
+                        borderRadius: surface.pillRadius,
+                      },
+                    ]}
+                  >
+                    <Ionicons name="checkmark-circle" size={14} color={colors.emerald} />
+                    <Text style={[typography.captionStrong, { color: colors.emerald }]}>
                       {locale === 'zh-CN' ? '时间戳对齐成功' : 'Timestamp Alignment Ready'}
                     </Text>
                   </View>
-                  <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
+                  <Text style={[typography.micro, { color: colors.textSecondary }]}>
                     {formatHrSourceLabel(preview.hrSource, locale)}
                   </Text>
                 </View>
 
-                <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
+                <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
                   {preview.sourceLabel}
                 </Text>
 
-                {/* Alignment Diagnostics */}
-                <View style={styles.diagGrid}>
-                  <View
-                    style={[
-                      styles.diagBox,
-                      { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                {/* Alignment Diagnostics Ledger */}
+                <View
+                  style={[
+                    styles.previewLedgerRow,
+                    {
+                      borderTopWidth: StyleSheet.hairlineWidth,
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                      borderColor: colors.border,
+                    },
+                  ]}
+                >
+                  <View style={styles.previewLedgerCol}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
                       {locale === 'zh-CN' ? '匹配轨迹点' : 'MATCHED POINTS'}
                     </Text>
-                    <Text style={[theme.typography.monoStrong, { color: theme.colors.emerald }]}>
+                    <Text style={[typography.monoStrong, { color: colors.emerald }]}>
                       {preview.mergeResult.matchedHrPoints} / {preview.mergeResult.totalTrackpoints}{' '}
                       ({Math.round(preview.mergeResult.coverageRatio * 100)}%)
                     </Text>
                   </View>
 
-                  <View
-                    style={[
-                      styles.diagBox,
-                      { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                      {locale === 'zh-CN' ? '手表时钟偏移' : 'CLOCK OFFSET'}
+                  <View style={[styles.previewVerticalRule, { backgroundColor: colors.border }]} />
+
+                  <View style={styles.previewLedgerCol}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {locale === 'zh-CN' ? '时钟偏移对齐' : 'CLOCK OFFSET'}
                     </Text>
-                    <Text style={[theme.typography.monoStrong, { color: theme.colors.sky }]}>
+                    <Text style={[typography.monoStrong, { color: colors.sky }]}>
                       {formatOffset(preview.mergeResult.detectedOffsetSec)}
                     </Text>
                   </View>
                 </View>
 
-                {/* Before -> After Telemetry Metrics */}
-                <View style={styles.metricsCompareGrid}>
+                {/* Before -> After Telemetry Metrics (2x2 Ledger) */}
+                <View>
                   <View
                     style={[
-                      styles.metricPill,
-                      { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
+                      styles.previewLedgerRow,
+                      {
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                        borderBottomColor: colors.border,
+                      },
                     ]}
                   >
-                    <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                      AVG HR
-                    </Text>
-                    <Text style={[theme.typography.h3, { color: theme.colors.danger }]}>
-                      {preview.mergeResult.activity.avgHr ?? '--'} {t('common.bpm')}
-                    </Text>
+                    <View style={styles.previewLedgerCol}>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>AVG HR</Text>
+                      <Text style={[typography.h3, { color: colors.danger }]}>
+                        {preview.mergeResult.activity.avgHr ?? '--'} {t('common.bpm')}
+                      </Text>
+                    </View>
+
+                    <View style={[styles.previewVerticalRule, { backgroundColor: colors.border }]} />
+
+                    <View style={styles.previewLedgerCol}>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>MAX HR</Text>
+                      <Text style={[typography.h3, { color: colors.textPrimary }]}>
+                        {preview.mergeResult.activity.maxHr ?? '--'} {t('common.bpm')}
+                      </Text>
+                    </View>
                   </View>
 
-                  <View
-                    style={[
-                      styles.metricPill,
-                      { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                      MAX HR
-                    </Text>
-                    <Text style={[theme.typography.h3, { color: theme.colors.textPrimary }]}>
-                      {preview.mergeResult.activity.maxHr ?? '--'} {t('common.bpm')}
-                    </Text>
-                  </View>
+                  <View style={styles.previewLedgerRow}>
+                    <View style={styles.previewLedgerCol}>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        {t('common.cadence').toUpperCase()}
+                      </Text>
+                      <Text style={[typography.h3, { color: colors.sky }]}>
+                        {preview.mergeResult.activity.avgCadenceSpm ?? '--'} {t('common.spm')}
+                      </Text>
+                    </View>
 
-                  <View
-                    style={[
-                      styles.metricPill,
-                      { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                      {t('common.cadence').toUpperCase()}
-                    </Text>
-                    <Text style={[theme.typography.h3, { color: theme.colors.sky }]}>
-                      {preview.mergeResult.activity.avgCadenceSpm ?? '--'} {t('common.spm')}
-                    </Text>
-                  </View>
+                    <View style={[styles.previewVerticalRule, { backgroundColor: colors.border }]} />
 
-                  <View
-                    style={[
-                      styles.metricPill,
-                      { backgroundColor: theme.colors.surface, borderColor: theme.colors.border },
-                    ]}
-                  >
-                    <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                      TRIMP LOAD
-                    </Text>
-                    <Text style={[theme.typography.h3, { color: theme.colors.emerald }]}>
-                      {preview.computedTrimp > 0 ? preview.computedTrimp.toFixed(1) : '--'}
-                    </Text>
+                    <View style={styles.previewLedgerCol}>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        TRIMP LOAD
+                      </Text>
+                      <Text style={[typography.h3, { color: colors.emerald }]}>
+                        {preview.computedTrimp > 0 ? preview.computedTrimp.toFixed(1) : '--'}
+                      </Text>
+                    </View>
                   </View>
                 </View>
 
@@ -638,13 +647,23 @@ export function WatchHrMergeModal({
                   style={({ pressed }) => [
                     styles.commitBtn,
                     {
-                      backgroundColor: pressed ? theme.colors.success : theme.colors.emerald,
+                      backgroundColor: pressed ? colors.success : colors.emerald,
+                      borderRadius: surface.buttonRadius,
                       opacity: isCommitting ? 0.65 : 1,
                     },
                   ]}
                 >
-                  <Ionicons name="checkmark-done" size={18} color="#FFFFFF" />
-                  <Text style={[theme.typography.bodyStrong, { color: '#FFFFFF' }]}>
+                  <Ionicons
+                    name="checkmark-done"
+                    size={18}
+                    color={theme.mode === 'dark' ? colors.textInverse : '#FFFFFF'}
+                  />
+                  <Text
+                    style={[
+                      typography.bodyStrong,
+                      { color: theme.mode === 'dark' ? colors.textInverse : '#FFFFFF' },
+                    ]}
+                  >
                     {isCommitting
                       ? t('common.loading')
                       : locale === 'zh-CN'
@@ -668,7 +687,6 @@ const styles = StyleSheet.create({
     padding: 12,
   },
   sheet: {
-    borderWidth: 1,
     maxHeight: '88%',
     overflow: 'hidden',
   },
@@ -678,7 +696,7 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     paddingHorizontal: 18,
     paddingVertical: 14,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 10,
   },
   titleLine: {
@@ -699,7 +717,6 @@ const styles = StyleSheet.create({
     gap: 12,
     paddingHorizontal: 14,
     paddingVertical: 13,
-    borderRadius: 14,
   },
   secondaryActionRow: {
     flexDirection: 'row',
@@ -712,9 +729,7 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     paddingVertical: 12,
-    paddingHorizontal: 14,
-    borderRadius: 12,
-    borderWidth: 1,
+    paddingHorizontal: 12,
   },
   pasteToggleBtn: {
     flexDirection: 'row',
@@ -722,25 +737,19 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 5,
     paddingHorizontal: 14,
-    borderRadius: 12,
-    borderWidth: 1,
   },
   pasteCard: {
-    borderWidth: 1,
-    borderRadius: 12,
     padding: 12,
     gap: 8,
   },
   xmlInput: {
-    borderWidth: 1,
-    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
     padding: 10,
     minHeight: 84,
     textAlignVertical: 'top',
   },
   parseBtn: {
     paddingVertical: 10,
-    borderRadius: 10,
     alignItems: 'center',
   },
   loadingRow: {
@@ -754,13 +763,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 8,
-    borderWidth: 1,
-    borderRadius: 12,
     padding: 12,
   },
   previewCard: {
-    borderWidth: 1.5,
-    borderRadius: 16,
     padding: 14,
     gap: 12,
   },
@@ -776,31 +781,20 @@ const styles = StyleSheet.create({
     gap: 5,
     paddingHorizontal: 9,
     paddingVertical: 4,
-    borderRadius: 9999,
   },
-  diagGrid: {
+  previewLedgerRow: {
     flexDirection: 'row',
-    gap: 8,
+    alignItems: 'stretch',
+    paddingVertical: 8,
   },
-  diagBox: {
+  previewLedgerCol: {
     flex: 1,
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 10,
-    gap: 3,
-  },
-  metricsCompareGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
-  },
-  metricPill: {
-    width: '48.2%',
-    flexGrow: 1,
-    borderWidth: 1,
-    borderRadius: 10,
-    padding: 10,
+    paddingHorizontal: 4,
     gap: 2,
+  },
+  previewVerticalRule: {
+    width: StyleSheet.hairlineWidth,
+    marginHorizontal: 8,
   },
   commitBtn: {
     flexDirection: 'row',
@@ -809,6 +803,5 @@ const styles = StyleSheet.create({
     gap: 8,
     paddingVertical: 13,
     paddingHorizontal: 16,
-    borderRadius: 12,
   },
 });

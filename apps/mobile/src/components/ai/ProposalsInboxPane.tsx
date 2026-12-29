@@ -16,7 +16,6 @@ import {
   type AiProposal,
 } from '@openrunner/core';
 import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
-import { getPhaseTypeToken } from '../../theme/tokens';
 import { estimatePlanStats } from './athleteContext';
 import { PlanDiffCard } from './PlanDiffCard';
 
@@ -61,12 +60,11 @@ export function ProposalsInboxPane({
     savePlan,
     resolveProposal,
     theme,
-    themeMode,
     unitSystem,
     locale,
     t,
   } = useApp();
-  const { colors, spacing, radius, typography } = theme;
+  const { colors, surface, spacing, typography } = theme;
   const isZh = locale === 'zh-CN';
 
   const [busyId, setBusyId] = useState<string | null>(null);
@@ -196,20 +194,8 @@ export function ProposalsInboxPane({
         );
       }
 
-      // Fallback error card if patch JSON invalid or no target plan exists
       return (
-        <View
-          key={proposal.id}
-          style={[
-            styles.fallbackCard,
-            {
-              backgroundColor: colors.surface,
-              borderColor: colors.danger,
-              borderRadius: radius.md,
-              padding: spacing.md,
-            },
-          ]}
-        >
+        <View key={proposal.id} style={[surface.cardStyle, { padding: spacing.md }]}>
           <Text style={[typography.h3, { color: colors.textPrimary }]}>{proposal.summary}</Text>
           <Text style={[typography.caption, { color: colors.danger, marginTop: 4 }]}>
             {!targetPlan
@@ -227,7 +213,8 @@ export function ProposalsInboxPane({
               }}
               style={[
                 styles.smallRejectBtn,
-                { borderColor: colors.borderStrong, borderRadius: radius.sm, marginTop: 10 },
+                surface.subtleWellStyle,
+                { borderRadius: surface.buttonRadius, marginTop: 10 },
               ]}
             >
               <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
@@ -244,19 +231,7 @@ export function ProposalsInboxPane({
     if (parsedPlan.ok) {
       const stats = estimatePlanStats(parsedPlan.data);
       return (
-        <View
-          key={proposal.id}
-          style={[
-            styles.planCard,
-            {
-              backgroundColor: colors.surface,
-              borderColor: proposal.status === 'applied' ? colors.emerald : colors.borderStrong,
-              borderRadius: radius.md,
-              padding: spacing.md,
-            },
-            theme.shadows.card,
-          ]}
-        >
+        <View key={proposal.id} style={[surface.cardStyle, { padding: spacing.md }]}>
           <View style={styles.proposalMetaRow}>
             <View style={styles.originRow}>
               <Ionicons name={originMeta.icon} size={14} color={colors.purple} />
@@ -276,36 +251,33 @@ export function ProposalsInboxPane({
             {proposal.summary}
           </Text>
 
-          <View style={[styles.planStatsRow, { marginTop: spacing.sm }]}>
-            <View
-              style={[
-                styles.statPill,
-                { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
-              ]}
-            >
-              <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
-                {stats.totalWeeks}w · {stats.totalWorkouts} {isZh ? '课表' : 'runs'}
-              </Text>
-            </View>
-            <View
-              style={[
-                styles.statPill,
-                { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
-              ]}
-            >
-              <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
-                {formatDistance(stats.totalDistanceMeters, unitSystem, 0)}
-              </Text>
-            </View>
+          {/* Unified subtleWellStyle metrics strip */}
+          <View
+            style={[
+              surface.subtleWellStyle,
+              styles.planStatsWell,
+              { marginTop: spacing.sm },
+            ]}
+          >
+            <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
+              {stats.totalWeeks}w · {stats.totalWorkouts} {isZh ? '课表' : 'runs'}
+            </Text>
+            <View style={[styles.statDivider, { backgroundColor: colors.border }]} />
+            <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
+              {formatDistance(stats.totalDistanceMeters, unitSystem, 0)}
+            </Text>
           </View>
 
           <View style={styles.phaseWrap}>
             {parsedPlan.data.phases.map((phase) => {
-              const tok = getPhaseTypeToken(phase.type, themeMode);
+              const tok = colors.phases[phase.type];
               return (
                 <View
                   key={phase.id}
-                  style={[styles.phaseChip, { backgroundColor: tok.bg, borderColor: tok.border }]}
+                  style={[
+                    styles.phaseChip,
+                    { backgroundColor: tok.bg, borderRadius: surface.pillRadius },
+                  ]}
                 >
                   <Text style={[typography.micro, { color: tok.fg }]}>
                     {phase.name} (W{phase.startWeek}–W{phase.endWeek})
@@ -322,9 +294,13 @@ export function ProposalsInboxPane({
                   void handleReject(proposal.id);
                 }}
                 disabled={busyId === proposal.id}
-                style={[
+                style={({ pressed }) => [
                   styles.rejectBtn,
-                  { borderColor: colors.borderStrong, borderRadius: radius.sm },
+                  surface.subtleWellStyle,
+                  {
+                    borderRadius: surface.buttonRadius,
+                    opacity: pressed ? 0.72 : 1,
+                  },
                 ]}
               >
                 <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
@@ -339,17 +315,17 @@ export function ProposalsInboxPane({
                 style={({ pressed }) => [
                   styles.approveBtn,
                   {
-                    backgroundColor: pressed ? colors.accentPressed : colors.emerald,
-                    borderRadius: radius.sm,
+                    backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                    borderRadius: surface.buttonRadius,
                   },
                 ]}
               >
                 {busyId === proposal.id ? (
-                  <ActivityIndicator size="small" color={colors.textInverse} />
+                  <ActivityIndicator size="small" color={colors.accentText} />
                 ) : (
-                  <Ionicons name="checkmark-done" size={16} color={colors.textInverse} />
+                  <Ionicons name="checkmark-done" size={16} color={colors.accentText} />
                 )}
-                <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 6 }]}>
+                <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}>
                   {isZh ? '批准并激活计划' : 'Approve & Apply'}
                 </Text>
               </Pressable>
@@ -361,9 +337,7 @@ export function ProposalsInboxPane({
                 {
                   backgroundColor:
                     proposal.status === 'applied' ? colors.emeraldSoft : colors.surfaceMuted,
-                  borderColor:
-                    proposal.status === 'applied' ? colors.emerald : colors.border,
-                  borderRadius: radius.sm,
+                  borderRadius: surface.buttonRadius,
                   marginTop: spacing.md,
                 },
               ]}
@@ -386,18 +360,7 @@ export function ProposalsInboxPane({
     }
 
     return (
-      <View
-        key={proposal.id}
-        style={[
-          styles.fallbackCard,
-          {
-            backgroundColor: colors.surface,
-            borderColor: colors.danger,
-            borderRadius: radius.md,
-            padding: spacing.md,
-          },
-        ]}
-      >
+      <View key={proposal.id} style={[surface.cardStyle, { padding: spacing.md }]}>
         <Text style={[typography.h3, { color: colors.textPrimary }]}>{proposal.summary}</Text>
         <Text style={[typography.caption, { color: colors.danger, marginTop: 4 }]}>
           {isZh ? '无法解析该计划提案 JSON。' : 'Unable to parse proposal plan JSON.'}
@@ -412,7 +375,7 @@ export function ProposalsInboxPane({
       contentContainerStyle={{ padding: spacing.lg, gap: spacing.lg, paddingBottom: 48 }}
     >
       {/* Pending Section Header */}
-      <View style={styles.headerBlock}>
+      <View>
         <Text style={[typography.h2, { color: colors.textPrimary }]}>
           {t('coach.pendingProposals', { count: pendingList.length })}
         </Text>
@@ -426,13 +389,9 @@ export function ProposalsInboxPane({
       {pendingList.length === 0 ? (
         <View
           style={[
+            surface.cardStyle,
             styles.emptyCard,
-            {
-              backgroundColor: colors.surface,
-              borderColor: colors.border,
-              borderRadius: radius.lg,
-              padding: spacing.xxl,
-            },
+            { padding: spacing.xxl },
           ]}
         >
           <View style={[styles.emptyIcon, { backgroundColor: colors.emeraldSoft }]}>
@@ -465,11 +424,8 @@ export function ProposalsInboxPane({
             onPress={() => setShowResolved((v) => !v)}
             style={[
               styles.historyHeader,
-              {
-                borderColor: colors.border,
-                backgroundColor: colors.surfaceMuted,
-                borderRadius: radius.sm,
-              },
+              surface.subtleWellStyle,
+              { borderRadius: surface.buttonRadius },
             ]}
           >
             <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
@@ -499,7 +455,6 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
-  headerBlock: {},
   proposalMetaRow: {
     flexDirection: 'row',
     alignItems: 'center',
@@ -510,7 +465,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   emptyCard: {
-    borderWidth: 1,
     alignItems: 'center',
   },
   emptyIcon: {
@@ -520,27 +474,21 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  fallbackCard: {
-    borderWidth: 1,
-  },
   smallRejectBtn: {
     alignSelf: 'flex-start',
-    borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 7,
   },
-  planCard: {
-    borderWidth: 1,
-  },
-  planStatsRow: {
+  planStatsWell: {
     flexDirection: 'row',
-    gap: 8,
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingVertical: 8,
+    paddingHorizontal: 12,
   },
-  statPill: {
-    borderWidth: 1,
-    borderRadius: 8,
-    paddingHorizontal: 10,
-    paddingVertical: 5,
+  statDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 16,
   },
   phaseWrap: {
     flexDirection: 'row',
@@ -549,9 +497,7 @@ const styles = StyleSheet.create({
     marginTop: 10,
   },
   phaseChip: {
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
   },
   actionRow: {
@@ -559,7 +505,6 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   rejectBtn: {
-    borderWidth: 1,
     paddingHorizontal: 14,
     paddingVertical: 10,
     alignItems: 'center',
@@ -573,15 +518,13 @@ const styles = StyleSheet.create({
     paddingVertical: 10,
   },
   resolvedPill: {
-    borderWidth: 1,
-    paddingVertical: 7,
+    paddingVertical: 8,
     alignItems: 'center',
   },
   historyHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 10,
   },

@@ -26,7 +26,6 @@ import {
 } from '@openrunner/core';
 import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
 import { addDaysIso, formatIsoDate } from '../../db/seedData';
-import { getPhaseTypeToken } from '../../theme/tokens';
 import {
   buildActivePlanSummary,
   buildAthleteContextSnapshot,
@@ -70,7 +69,6 @@ function buildSampleFencedPlanJson(): string {
   const today = formatIsoDate(new Date());
   const startDate = addDaysIso(today, 3);
   const raceDate = addDaysIso(startDate, 13);
-  // Intentionally includes markdown fences + "4:15" pace strings + trailing comma to showcase deterministic auto-repair!
   return [
     '```json',
     '{',
@@ -203,15 +201,16 @@ export function PromptExportImportPane({
     activePlan,
     savePlan,
     theme,
-    themeMode,
     unitSystem,
     locale,
     t,
   } = useApp();
-  const { colors, spacing, radius, typography } = theme;
+  const { colors, surface, spacing, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
+  const isZine = skinId === 'zine';
+  const accentSoftFg = isZine ? colors.textPrimary : colors.accent;
+  const amberSoftFg = isZine ? colors.textPrimary : colors.amber;
 
-  // Section 1: Zero-Config Prompt Export Form State
   const defaultGoalDate = useMemo(() => addDaysIso(formatIsoDate(new Date()), 84), []);
   const [raceName, setRaceName] = useState('Autumn Waterfront Half Marathon');
   const [raceDate, setRaceDate] = useState(defaultGoalDate);
@@ -222,7 +221,6 @@ export function PromptExportImportPane({
   const [showPromptPreview, setShowPromptPreview] = useState(false);
   const [copiedBanner, setCopiedBanner] = useState<string | null>(null);
 
-  // Section 2: Bulk JSON Paste & Import State
   const [rawJsonInput, setRawJsonInput] = useState('');
   const [previewState, setPreviewState] = useState<ParsedPreviewState>({ kind: 'idle' });
   const [isImporting, setIsImporting] = useState(false);
@@ -309,7 +307,6 @@ export function PromptExportImportPane({
       return;
     }
 
-    // Detect if user pasted an OpenRunnerPatchV1 (contains "operations" and not "weeks")
     const looksLikePatch =
       /"operations"\s*:/.test(trimmed) && !/"weeks"\s*:/.test(trimmed);
 
@@ -391,7 +388,9 @@ export function PromptExportImportPane({
         { setActive: true },
       );
       setImportSuccessText(
-        isZh ? '已成功应用 JSON 调整补丁到当前训练计划' : 'Applied JSON patch to active training plan',
+        isZh
+          ? '已成功应用 JSON 调整补丁到当前训练计划'
+          : 'Applied JSON patch to active training plan',
       );
       setPreviewState({ kind: 'idle' });
       onPlanApplied?.();
@@ -402,7 +401,11 @@ export function PromptExportImportPane({
 
   const handleCopyRepairPrompt = async (repairPrompt: string): Promise<void> => {
     await Clipboard.setStringAsync(repairPrompt);
-    flashCopied(isZh ? '已复制自动修复提示词，粘贴给任意 AI 即可修正' : 'Copied repair prompt — paste back to your LLM to auto-fix');
+    flashCopied(
+      isZh
+        ? '已复制自动修复提示词，粘贴给任意 AI 即可修正'
+        : 'Copied repair prompt — paste back to your LLM to auto-fix',
+    );
   };
 
   return (
@@ -418,8 +421,7 @@ export function PromptExportImportPane({
             styles.toastBanner,
             {
               backgroundColor: colors.emeraldSoft,
-              borderColor: colors.emerald,
-              borderRadius: radius.sm,
+              borderRadius: surface.buttonRadius,
             },
           ]}
         >
@@ -431,21 +433,15 @@ export function PromptExportImportPane({
       ) : null}
 
       {/* SECTION 1: ZERO-CONFIG PROMPT EXPORT */}
-      <View
-        style={[
-          styles.sectionCard,
-          {
-            backgroundColor: colors.surface,
-            borderColor: colors.border,
-            borderRadius: radius.lg,
-            padding: spacing.lg,
-          },
-          theme.shadows.card,
-        ]}
-      >
+      <View style={[surface.cardStyle, { padding: spacing.lg }]}>
         <View style={styles.sectionHeader}>
-          <View style={[styles.iconBadge, { backgroundColor: colors.accentSoft }]}>
-            <Ionicons name="copy-outline" size={18} color={colors.accent} />
+          <View
+            style={[
+              styles.iconBadge,
+              { backgroundColor: colors.accentSoft, borderRadius: surface.buttonRadius },
+            ]}
+          >
+            <Ionicons name="copy-outline" size={18} color={accentSoftFg} />
           </View>
           <View style={{ flex: 1, marginLeft: 10 }}>
             <Text style={[typography.h2, { color: colors.textPrimary }]}>
@@ -459,8 +455,8 @@ export function PromptExportImportPane({
 
         {/* Goal Race Inputs */}
         <View style={{ marginTop: spacing.md, gap: spacing.sm }}>
-          <View style={styles.fieldGroup}>
-            <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 4 }]}>
+          <View>
+            <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
               {isZh ? '目标赛事名称' : 'RACE NAME'}
             </Text>
             <TextInput
@@ -470,23 +466,19 @@ export function PromptExportImportPane({
               placeholderTextColor={colors.textMuted}
               style={[
                 styles.textInput,
+                surface.subtleWellStyle,
                 typography.body,
-                {
-                  backgroundColor: colors.surfaceMuted,
-                  borderColor: colors.border,
-                  color: colors.textPrimary,
-                  borderRadius: radius.sm,
-                },
+                { color: colors.textPrimary },
               ]}
             />
           </View>
 
           {/* Distance Chips */}
-          <View style={styles.fieldGroup}>
+          <View>
             <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 6 }]}>
               {isZh ? '比赛距离' : 'DISTANCE'}
             </Text>
-            <View style={styles.chipRow}>
+            <View style={[styles.segmentTrack, surface.subtleWellStyle]}>
               {DISTANCE_PRESETS.map((preset) => {
                 const active = preset.key === distanceKey;
                 return (
@@ -497,18 +489,17 @@ export function PromptExportImportPane({
                       setTargetTimeStr(preset.defaultTime);
                     }}
                     style={[
-                      styles.selectChip,
+                      styles.segmentBtn,
                       {
-                        backgroundColor: active ? colors.accent : colors.surfaceMuted,
-                        borderColor: active ? colors.accent : colors.border,
-                        borderRadius: radius.sm,
+                        backgroundColor: active ? colors.accent : 'transparent',
+                        borderRadius: Math.max(4, surface.buttonRadius - 3),
                       },
                     ]}
                   >
                     <Text
                       style={[
                         typography.captionStrong,
-                        { color: active ? colors.textInverse : colors.textPrimary },
+                        { color: active ? colors.accentText : colors.textPrimary },
                       ]}
                     >
                       {preset.key}
@@ -522,7 +513,7 @@ export function PromptExportImportPane({
           {/* Date + Target Time Row */}
           <View style={styles.twoCol}>
             <View style={{ flex: 1 }}>
-              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 4 }]}>
+              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
                 {isZh ? '比赛日期' : 'RACE DATE'}
               </Text>
               <TextInput
@@ -532,18 +523,14 @@ export function PromptExportImportPane({
                 placeholderTextColor={colors.textMuted}
                 style={[
                   styles.textInput,
+                  surface.subtleWellStyle,
                   typography.mono,
-                  {
-                    backgroundColor: colors.surfaceMuted,
-                    borderColor: colors.border,
-                    color: colors.textPrimary,
-                    borderRadius: radius.sm,
-                  },
+                  { color: colors.textPrimary },
                 ]}
               />
             </View>
             <View style={{ flex: 1 }}>
-              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 4 }]}>
+              <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
                 {isZh ? '目标完赛时间' : 'TARGET TIME'}
               </Text>
               <TextInput
@@ -553,24 +540,20 @@ export function PromptExportImportPane({
                 placeholderTextColor={colors.textMuted}
                 style={[
                   styles.textInput,
+                  surface.subtleWellStyle,
                   typography.mono,
-                  {
-                    backgroundColor: colors.surfaceMuted,
-                    borderColor: colors.border,
-                    color: colors.textPrimary,
-                    borderRadius: radius.sm,
-                  },
+                  { color: colors.textPrimary },
                 ]}
               />
             </View>
           </View>
 
           {/* Days / Week */}
-          <View style={styles.fieldGroup}>
+          <View>
             <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 6 }]}>
               {isZh ? '每周可训练天数' : 'DAYS / WEEK'}
             </Text>
-            <View style={styles.chipRow}>
+            <View style={[styles.segmentTrack, surface.subtleWellStyle]}>
               {DAYS_OPTIONS.map((d) => {
                 const active = daysPerWeek === d;
                 return (
@@ -578,18 +561,17 @@ export function PromptExportImportPane({
                     key={d}
                     onPress={() => setDaysPerWeek(d)}
                     style={[
-                      styles.dayChip,
+                      styles.segmentBtn,
                       {
-                        backgroundColor: active ? colors.skySoft : colors.surfaceMuted,
-                        borderColor: active ? colors.sky : colors.border,
-                        borderRadius: radius.sm,
+                        backgroundColor: active ? colors.accent : 'transparent',
+                        borderRadius: Math.max(4, surface.buttonRadius - 3),
                       },
                     ]}
                   >
                     <Text
                       style={[
                         typography.monoStrong,
-                        { color: active ? colors.sky : colors.textSecondary },
+                        { color: active ? colors.accentText : colors.textSecondary },
                       ]}
                     >
                       {d}d
@@ -601,8 +583,8 @@ export function PromptExportImportPane({
           </View>
 
           {/* Notes */}
-          <View style={styles.fieldGroup}>
-            <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 4 }]}>
+          <View>
+            <Text style={[typography.label, { color: colors.textSecondary, marginBottom: 5 }]}>
               {isZh ? '偏好与伤病备注' : 'CONSTRAINTS / NOTES'}
             </Text>
             <TextInput
@@ -613,12 +595,10 @@ export function PromptExportImportPane({
               multiline
               style={[
                 styles.textInput,
+                surface.subtleWellStyle,
                 typography.body,
                 {
-                  backgroundColor: colors.surfaceMuted,
-                  borderColor: colors.border,
                   color: colors.textPrimary,
-                  borderRadius: radius.sm,
                   minHeight: 56,
                   textAlignVertical: 'top',
                 },
@@ -636,29 +616,29 @@ export function PromptExportImportPane({
             styles.primaryBtn,
             {
               backgroundColor: pressed ? colors.accentPressed : colors.accent,
-              borderRadius: radius.md,
+              borderRadius: surface.buttonRadius,
               marginTop: spacing.md,
             },
           ]}
         >
-          <Ionicons name="clipboard-outline" size={17} color={colors.textInverse} />
-          <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 8 }]}>
+          <Ionicons name="clipboard-outline" size={17} color={colors.accentText} />
+          <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 8 }]}>
             {isZh ? '一键复制提示词（含 PR / VDOT / Schema）' : 'Copy Prompt (PRs + VDOT + Schema)'}
           </Text>
         </Pressable>
 
-        {/* Secondary Copy Actions + Prompt Preview Toggle */}
+        {/* Secondary Copy Actions */}
         <View style={[styles.secondaryRow, { marginTop: spacing.sm }]}>
           <Pressable
             onPress={() => {
               void handleCopyPatchPrompt();
             }}
             style={({ pressed }) => [
-              styles.outlineBtn,
+              styles.secondaryBtn,
+              surface.subtleWellStyle,
               {
-                borderColor: colors.borderStrong,
-                backgroundColor: pressed ? colors.surfaceMuted : 'transparent',
-                borderRadius: radius.sm,
+                borderRadius: surface.buttonRadius,
+                opacity: pressed ? 0.72 : 1,
               },
             ]}
           >
@@ -671,11 +651,11 @@ export function PromptExportImportPane({
               void handleCopyContextJson();
             }}
             style={({ pressed }) => [
-              styles.outlineBtn,
+              styles.secondaryBtn,
+              surface.subtleWellStyle,
               {
-                borderColor: colors.borderStrong,
-                backgroundColor: pressed ? colors.surfaceMuted : 'transparent',
-                borderRadius: radius.sm,
+                borderRadius: surface.buttonRadius,
+                opacity: pressed ? 0.72 : 1,
               },
             ]}
           >
@@ -710,12 +690,8 @@ export function PromptExportImportPane({
           <View
             style={[
               styles.promptPreviewBox,
-              {
-                backgroundColor: colors.surfaceMuted,
-                borderColor: colors.border,
-                borderRadius: radius.sm,
-                marginTop: spacing.sm,
-              },
+              surface.subtleWellStyle,
+              { marginTop: spacing.sm },
             ]}
           >
             <Text
@@ -729,20 +705,14 @@ export function PromptExportImportPane({
       </View>
 
       {/* SECTION 2: BULK JSON PASTE & IMPORT VALIDATOR */}
-      <View
-        style={[
-          styles.sectionCard,
-          {
-            backgroundColor: colors.surface,
-            borderColor: colors.border,
-            borderRadius: radius.lg,
-            padding: spacing.lg,
-          },
-          theme.shadows.card,
-        ]}
-      >
+      <View style={[surface.cardStyle, { padding: spacing.lg }]}>
         <View style={styles.sectionHeader}>
-          <View style={[styles.iconBadge, { backgroundColor: colors.skySoft }]}>
+          <View
+            style={[
+              styles.iconBadge,
+              { backgroundColor: colors.skySoft, borderRadius: surface.buttonRadius },
+            ]}
+          >
             <Ionicons name="code-slash-outline" size={18} color={colors.sky} />
           </View>
           <View style={{ flex: 1, marginLeft: 10 }}>
@@ -763,10 +733,10 @@ export function PromptExportImportPane({
             }}
             style={({ pressed }) => [
               styles.toolChip,
+              surface.subtleWellStyle,
               {
-                backgroundColor: pressed ? colors.accentSoft : colors.surfaceMuted,
-                borderColor: colors.borderStrong,
-                borderRadius: radius.sm,
+                borderRadius: surface.pillRadius,
+                opacity: pressed ? 0.72 : 1,
               },
             ]}
           >
@@ -784,10 +754,10 @@ export function PromptExportImportPane({
             }}
             style={({ pressed }) => [
               styles.toolChip,
+              surface.subtleWellStyle,
               {
-                backgroundColor: pressed ? colors.skySoft : colors.surfaceMuted,
-                borderColor: colors.borderStrong,
-                borderRadius: radius.sm,
+                borderRadius: surface.pillRadius,
+                opacity: pressed ? 0.72 : 1,
               },
             ]}
           >
@@ -806,11 +776,8 @@ export function PromptExportImportPane({
               }}
               style={[
                 styles.toolChip,
-                {
-                  backgroundColor: colors.surfaceMuted,
-                  borderColor: colors.border,
-                  borderRadius: radius.sm,
-                },
+                surface.subtleWellStyle,
+                { borderRadius: surface.pillRadius },
               ]}
             >
               <Text style={[typography.caption, { color: colors.textMuted }]}>
@@ -836,12 +803,10 @@ export function PromptExportImportPane({
           autoCorrect={false}
           style={[
             styles.jsonInput,
+            surface.subtleWellStyle,
             typography.mono,
             {
-              backgroundColor: colors.surfaceMuted,
-              borderColor: colors.borderStrong,
               color: colors.textPrimary,
-              borderRadius: radius.sm,
               marginTop: spacing.sm,
             },
           ]}
@@ -859,8 +824,8 @@ export function PromptExportImportPane({
                   ? colors.surfaceMuted
                   : pressed
                     ? colors.accentPressed
-                    : colors.sky,
-              borderRadius: radius.md,
+                    : colors.accent,
+              borderRadius: surface.buttonRadius,
               marginTop: spacing.sm,
             },
           ]}
@@ -868,13 +833,13 @@ export function PromptExportImportPane({
           <Ionicons
             name="shield-checkmark-outline"
             size={16}
-            color={rawJsonInput.trim().length === 0 ? colors.textMuted : colors.textInverse}
+            color={rawJsonInput.trim().length === 0 ? colors.textMuted : colors.accentText}
           />
           <Text
             style={[
               typography.bodyStrong,
               {
-                color: rawJsonInput.trim().length === 0 ? colors.textMuted : colors.textInverse,
+                color: rawJsonInput.trim().length === 0 ? colors.textMuted : colors.accentText,
                 marginLeft: 6,
               },
             ]}
@@ -890,8 +855,7 @@ export function PromptExportImportPane({
               styles.toastBanner,
               {
                 backgroundColor: colors.emeraldSoft,
-                borderColor: colors.emerald,
-                borderRadius: radius.sm,
+                borderRadius: surface.buttonRadius,
                 marginTop: spacing.md,
               },
             ]}
@@ -910,8 +874,7 @@ export function PromptExportImportPane({
               styles.resultBox,
               {
                 backgroundColor: colors.dangerSoft,
-                borderColor: colors.danger,
-                borderRadius: radius.md,
+                borderRadius: surface.buttonRadius,
                 marginTop: spacing.md,
               },
             ]}
@@ -923,13 +886,18 @@ export function PromptExportImportPane({
               </Text>
             </View>
 
-            <View style={{ marginTop: spacing.sm, gap: 6 }}>
+            <View style={[surface.subtleWellStyle, styles.errorsWell, { marginTop: spacing.sm }]}>
               {previewState.errors.slice(0, 12).map((err, idx) => (
                 <View
                   key={`${err.path}-${idx}`}
                   style={[
-                    styles.errorItem,
-                    { backgroundColor: colors.surface, borderColor: colors.border },
+                    styles.errorRow,
+                    idx < Math.min(previewState.errors.length, 12) - 1
+                      ? {
+                          borderBottomWidth: StyleSheet.hairlineWidth,
+                          borderBottomColor: colors.border,
+                        }
+                      : null,
                   ]}
                 >
                   <Text style={[typography.monoStrong, { color: colors.danger, fontSize: 11 }]}>
@@ -950,13 +918,13 @@ export function PromptExportImportPane({
                 styles.repairCopyBtn,
                 {
                   backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                  borderRadius: radius.sm,
+                  borderRadius: surface.buttonRadius,
                   marginTop: spacing.md,
                 },
               ]}
             >
-              <Ionicons name="construct-outline" size={16} color={colors.textInverse} />
-              <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 6 }]}>
+              <Ionicons name="construct-outline" size={16} color={colors.accentText} />
+              <Text style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}>
                 {isZh ? '复制自动修复提示词（发回 AI 修正）' : 'Copy Repair Prompt'}
               </Text>
             </Pressable>
@@ -964,133 +932,148 @@ export function PromptExportImportPane({
         ) : null}
 
         {/* VALID PLAN PREVIEW + IMPORT */}
-        {previewState.kind === 'valid_plan' ? (() => {
-          const stats = estimatePlanStats(previewState.plan);
-          return (
-            <View
-              style={[
-                styles.resultBox,
-                {
-                  backgroundColor: colors.surfaceMuted,
-                  borderColor: colors.emerald,
-                  borderRadius: radius.md,
-                  marginTop: spacing.md,
-                },
-              ]}
-            >
-              <View style={styles.resultHeaderRow}>
-                <Ionicons name="checkmark-circle" size={18} color={colors.emerald} />
-                <Text style={[typography.bodyStrong, { color: colors.emerald, marginLeft: 6, flex: 1 }]}>
-                  {isZh ? '计划校验通过，可立即激活！' : 'Valid OpenRunnerPlanV1 — Ready to Import'}
-                </Text>
-              </View>
-
-              <Text style={[typography.h3, { color: colors.textPrimary, marginTop: 8 }]}>
-                {previewState.plan.meta.title}
-              </Text>
-              {previewState.plan.meta.description ? (
-                <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
-                  {previewState.plan.meta.description}
-                </Text>
-              ) : null}
-
-              <View style={[styles.summaryGrid, { marginTop: spacing.sm }]}>
-                <View style={[styles.summaryCell, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-                  <Text style={[typography.micro, { color: colors.textMuted }]}>
-                    {isZh ? '开始日期' : 'START'}
-                  </Text>
-                  <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
-                    {previewState.plan.meta.startDate}
-                  </Text>
-                </View>
-                <View style={[styles.summaryCell, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-                  <Text style={[typography.micro, { color: colors.textMuted }]}>
-                    {isZh ? '周数 / 课表' : 'WEEKS / RUNS'}
-                  </Text>
-                  <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
-                    {stats.totalWeeks}w · {stats.totalWorkouts}
-                  </Text>
-                </View>
-                <View style={[styles.summaryCell, { backgroundColor: colors.surface, borderColor: colors.border }]}>
-                  <Text style={[typography.micro, { color: colors.textMuted }]}>
-                    {isZh ? '总跑量' : 'TOTAL VOL'}
-                  </Text>
-                  <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12 }]}>
-                    {formatDistance(stats.totalDistanceMeters, unitSystem, 0)}
-                  </Text>
-                </View>
-              </View>
-
-              {/* Phases */}
-              <View style={[styles.chipRow, { marginTop: spacing.sm }]}>
-                {previewState.plan.phases.map((p) => {
-                  const tok = getPhaseTypeToken(p.type, themeMode);
-                  return (
-                    <View
-                      key={p.id}
-                      style={[
-                        styles.phaseTag,
-                        { backgroundColor: tok.bg, borderColor: tok.border },
-                      ]}
-                    >
-                      <Text style={[typography.micro, { color: tok.fg }]}>
-                        {p.name} · W{p.startWeek}–W{p.endWeek}
-                      </Text>
-                    </View>
-                  );
-                })}
-              </View>
-
-              {/* Deterministic Repair Warnings */}
-              {previewState.warnings.length > 0 ? (
+        {previewState.kind === 'valid_plan'
+          ? (() => {
+              const stats = estimatePlanStats(previewState.plan);
+              return (
                 <View
                   style={[
-                    styles.repairNotesBox,
-                    {
-                      backgroundColor: colors.amberSoft,
-                      borderColor: colors.amber,
-                      borderRadius: radius.xs,
-                      marginTop: spacing.sm,
-                    },
+                    surface.subtleWellStyle,
+                    styles.resultBox,
+                    { marginTop: spacing.md },
                   ]}
                 >
-                  <Text style={[typography.captionStrong, { color: colors.amber, marginBottom: 3 }]}>
-                    {t('coach.repairApplied')}
-                  </Text>
-                  {previewState.warnings.slice(0, 5).map((w, idx) => (
-                    <Text key={idx} style={[typography.micro, { color: colors.textPrimary }]}>
-                      • {w}
+                  <View style={styles.resultHeaderRow}>
+                    <Ionicons name="checkmark-circle" size={18} color={colors.emerald} />
+                    <Text
+                      style={[
+                        typography.bodyStrong,
+                        { color: colors.emerald, marginLeft: 6, flex: 1 },
+                      ]}
+                    >
+                      {isZh
+                        ? '计划校验通过，可立即激活！'
+                        : 'Valid OpenRunnerPlanV1 — Ready to Import'}
                     </Text>
-                  ))}
-                </View>
-              ) : null}
+                  </View>
 
-              <Pressable
-                onPress={() => {
-                  void handleImportPlan(previewState.plan);
-                }}
-                disabled={isImporting}
-                style={({ pressed }) => [
-                  styles.importActivateBtn,
-                  {
-                    backgroundColor: pressed ? colors.accentPressed : colors.emerald,
-                    borderRadius: radius.md,
-                    marginTop: spacing.md,
-                  },
-                ]}
-              >
-                {isImporting ? (
-                  <ActivityIndicator size="small" color={colors.textInverse} />
-                ) : (
-                  <Ionicons name="download-outline" size={17} color={colors.textInverse} />
-                )}
-                <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 8 }]}>
-                  {isZh ? '导入并激活该训练计划' : 'Import & Activate Plan'}
-                </Text>
-              </Pressable>
-            </View>
-          );
-        })() : null}
+                  <Text style={[typography.h3, { color: colors.textPrimary, marginTop: 8 }]}>
+                    {previewState.plan.meta.title}
+                  </Text>
+                  {previewState.plan.meta.description ? (
+                    <Text style={[typography.caption, { color: colors.textSecondary, marginTop: 2 }]}>
+                      {previewState.plan.meta.description}
+                    </Text>
+                  ) : null}
+
+                  <View
+                    style={[
+                      styles.summaryStrip,
+                      {
+                        backgroundColor: colors.surface,
+                        borderRadius: surface.buttonRadius,
+                        marginTop: spacing.sm,
+                      },
+                    ]}
+                  >
+                    <View style={styles.summaryCell}>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        {isZh ? '开始日期' : 'START'}
+                      </Text>
+                      <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12, marginTop: 2 }]}>
+                        {previewState.plan.meta.startDate}
+                      </Text>
+                    </View>
+                    <View style={[styles.summaryDivider, { backgroundColor: colors.border }]} />
+                    <View style={styles.summaryCell}>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        {isZh ? '周数 / 课表' : 'WEEKS / RUNS'}
+                      </Text>
+                      <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12, marginTop: 2 }]}>
+                        {stats.totalWeeks}w · {stats.totalWorkouts}
+                      </Text>
+                    </View>
+                    <View style={[styles.summaryDivider, { backgroundColor: colors.border }]} />
+                    <View style={styles.summaryCell}>
+                      <Text style={[typography.micro, { color: colors.textMuted }]}>
+                        {isZh ? '总跑量' : 'TOTAL VOL'}
+                      </Text>
+                      <Text style={[typography.monoStrong, { color: colors.textPrimary, fontSize: 12, marginTop: 2 }]}>
+                        {formatDistance(stats.totalDistanceMeters, unitSystem, 0)}
+                      </Text>
+                    </View>
+                  </View>
+
+                  {/* Phases */}
+                  <View style={[styles.chipRow, { marginTop: spacing.sm }]}>
+                    {previewState.plan.phases.map((p) => {
+                      const tok = colors.phases[p.type];
+                      return (
+                        <View
+                          key={p.id}
+                          style={[
+                            styles.phaseTag,
+                            { backgroundColor: tok.bg, borderRadius: surface.pillRadius },
+                          ]}
+                        >
+                          <Text style={[typography.micro, { color: tok.fg }]}>
+                            {p.name} · W{p.startWeek}–W{p.endWeek}
+                          </Text>
+                        </View>
+                      );
+                    })}
+                  </View>
+
+                  {/* Deterministic Repair Warnings */}
+                  {previewState.warnings.length > 0 ? (
+                    <View
+                      style={[
+                        styles.repairNotesBox,
+                        {
+                          backgroundColor: colors.amberSoft,
+                          borderRadius: surface.buttonRadius,
+                          marginTop: spacing.sm,
+                        },
+                      ]}
+                    >
+                      <Text style={[typography.captionStrong, { color: amberSoftFg, marginBottom: 3 }]}>
+                        {t('coach.repairApplied')}
+                      </Text>
+                      {previewState.warnings.slice(0, 5).map((w, idx) => (
+                        <Text key={idx} style={[typography.micro, { color: colors.textPrimary }]}>
+                          • {w}
+                        </Text>
+                      ))}
+                    </View>
+                  ) : null}
+
+                  <Pressable
+                    onPress={() => {
+                      void handleImportPlan(previewState.plan);
+                    }}
+                    disabled={isImporting}
+                    style={({ pressed }) => [
+                      styles.importActivateBtn,
+                      {
+                        backgroundColor: pressed ? colors.accentPressed : colors.emerald,
+                        borderRadius: surface.buttonRadius,
+                        marginTop: spacing.md,
+                      },
+                    ]}
+                  >
+                    {isImporting ? (
+                      <ActivityIndicator size="small" color={colors.textInverse} />
+                    ) : (
+                      <Ionicons name="download-outline" size={17} color={colors.textInverse} />
+                    )}
+                    <Text style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 8 }]}>
+                      {isZh ? '导入并激活该训练计划' : 'Import & Activate Plan'}
+                    </Text>
+                  </Pressable>
+                </View>
+              );
+            })()
+          : null}
 
         {/* VALID PATCH PREVIEW */}
         {previewState.kind === 'valid_patch' ? (
@@ -1120,12 +1103,8 @@ const styles = StyleSheet.create({
   toastBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 10,
-  },
-  sectionCard: {
-    borderWidth: 1,
   },
   sectionHeader: {
     flexDirection: 'row',
@@ -1134,13 +1113,10 @@ const styles = StyleSheet.create({
   iconBadge: {
     width: 36,
     height: 36,
-    borderRadius: 10,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  fieldGroup: {},
   textInput: {
-    borderWidth: 1,
     paddingHorizontal: 11,
     paddingVertical: 9,
   },
@@ -1148,23 +1124,20 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 10,
   },
+  segmentTrack: {
+    flexDirection: 'row',
+    padding: 3,
+    gap: 3,
+  },
+  segmentBtn: {
+    flex: 1,
+    paddingVertical: 8,
+    alignItems: 'center',
+  },
   chipRow: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 8,
-  },
-  selectChip: {
-    flex: 1,
-    minWidth: 64,
-    borderWidth: 1,
-    paddingVertical: 8,
-    alignItems: 'center',
-  },
-  dayChip: {
-    flex: 1,
-    borderWidth: 1,
-    paddingVertical: 8,
-    alignItems: 'center',
+    gap: 6,
   },
   primaryBtn: {
     flexDirection: 'row',
@@ -1177,10 +1150,9 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     gap: 8,
   },
-  outlineBtn: {
+  secondaryBtn: {
     flex: 1,
-    borderWidth: 1,
-    paddingVertical: 9,
+    paddingVertical: 10,
     paddingHorizontal: 10,
     alignItems: 'center',
     justifyContent: 'center',
@@ -1192,7 +1164,6 @@ const styles = StyleSheet.create({
     paddingVertical: 4,
   },
   promptPreviewBox: {
-    borderWidth: 1,
     padding: 10,
     maxHeight: 240,
   },
@@ -1204,12 +1175,10 @@ const styles = StyleSheet.create({
   toolChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    paddingHorizontal: 10,
+    paddingHorizontal: 11,
     paddingVertical: 6,
   },
   jsonInput: {
-    borderWidth: 1,
     padding: 10,
     minHeight: 150,
     maxHeight: 260,
@@ -1223,17 +1192,17 @@ const styles = StyleSheet.create({
     paddingVertical: 11,
   },
   resultBox: {
-    borderWidth: 1,
     padding: 12,
   },
   resultHeaderRow: {
     flexDirection: 'row',
     alignItems: 'center',
   },
-  errorItem: {
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 8,
+  errorsWell: {
+    paddingHorizontal: 10,
+  },
+  errorRow: {
+    paddingVertical: 8,
   },
   repairCopyBtn: {
     flexDirection: 'row',
@@ -1241,26 +1210,25 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     paddingVertical: 10,
   },
-  summaryGrid: {
+  summaryStrip: {
     flexDirection: 'row',
-    gap: 8,
+    alignItems: 'center',
+    paddingVertical: 10,
   },
   summaryCell: {
     flex: 1,
-    borderWidth: 1,
-    borderRadius: 8,
-    padding: 8,
     alignItems: 'center',
   },
+  summaryDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 24,
+  },
   phaseTag: {
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
   },
   repairNotesBox: {
-    borderWidth: 1,
-    padding: 8,
+    padding: 9,
   },
   importActivateBtn: {
     flexDirection: 'row',

@@ -34,7 +34,6 @@ import {
   type AiChatMessage,
 } from '../../services/aiClient';
 import { addDaysIso, formatIsoDate } from '../../db/seedData';
-import { getPhaseTypeToken } from '../../theme/tokens';
 import {
   buildActivePlanSummary,
   buildAthleteContextSnapshot,
@@ -130,13 +129,14 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
     activeAiProvider,
     savePlan,
     theme,
-    themeMode,
     unitSystem,
     locale,
     t,
   } = useApp();
-  const { colors, spacing, radius, typography } = theme;
+  const { colors, surface, spacing, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
+  const isZine = skinId === 'zine';
+  const amberSoftFg = isZine ? colors.textPrimary : colors.amber;
 
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
   const [inputText, setInputText] = useState('');
@@ -295,7 +295,9 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           latestFit
             ? `Current Load: CTL=${latestFit.ctl.toFixed(1)}, ATL=${latestFit.atl.toFixed(1)}, TSB=${latestFit.tsb.toFixed(1)}.`
             : 'No fitness history yet.',
-          activePlan ? `Active Plan: ${activePlan.plan.meta.title} (${activePlan.plan.weeks.length} weeks).` : 'No active plan.',
+          activePlan
+            ? `Active Plan: ${activePlan.plan.meta.title} (${activePlan.plan.weeks.length} weeks).`
+            : 'No active plan.',
         ].join(' ');
 
         const recentHistory: AiChatMessage[] = messages
@@ -327,7 +329,6 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         isMock: completion.isMock,
       };
 
-      // Parse structured payloads cleanly based on mode or detected JSON
       const candidateJson = extractJsonCandidate(completion.content);
 
       if (mode === 'stage1' && candidateJson) {
@@ -341,7 +342,6 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
               ? '阶段 1 宏观周期蓝图已生成。确认每周跑量与阶段分布后，点击下方按钮展开每日课表。'
               : 'Stage 1 macro periodization blueprint is ready. Review the phases and weekly mileage targets below, then approve to expand individual workouts.');
         } else {
-          // Fallback: maybe LLM returned a full OpenRunnerPlanV1 directly
           const fullRes = parseAndRepairPlanJson(candidateJson);
           if (fullRes.ok) {
             assistantItem.generatedPlan = fullRes.data;
@@ -355,7 +355,6 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           }
         }
       } else if (candidateJson) {
-        // Check patch first when activePlan exists
         const patchRes = parseAndRepairPatchJson(candidateJson);
         if (patchRes.ok && activePlan) {
           const preview = previewPlanPatch(activePlan.plan, patchRes.data);
@@ -373,7 +372,6 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
               ? '已生成课表微调补丁，请核对下方变更对比（Diff）后确认应用：'
               : 'Prepared a surgical plan adjustment patch. Review the before/after diff below before applying:');
         } else {
-          // Otherwise check full plan
           const planRes = parseAndRepairPlanJson(candidateJson);
           if (planRes.ok) {
             assistantItem.generatedPlan = planRes.data;
@@ -442,7 +440,6 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
       let combinedRaw = tryCombineStage2Output(res.content, outline);
       let validated = parseAndRepairPlanJson(combinedRaw);
 
-      // Single automatic AI repair round if the model produced minor schema errors
       if (!validated.ok && !res.isMock) {
         const repairPrompt = buildAutoRepairPrompt(combinedRaw, validated.errors);
         const repairRes = await sendChatCompletion(
@@ -616,11 +613,11 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
               backgroundColor: colors.amberSoft,
               borderBottomColor: colors.border,
               paddingHorizontal: spacing.lg,
-              paddingVertical: 7,
+              paddingVertical: 8,
             },
           ]}
         >
-          <Ionicons name="sparkles-outline" size={14} color={colors.amber} />
+          <Ionicons name="sparkles-outline" size={14} color={amberSoftFg} />
           <Text style={[typography.caption, { color: colors.textPrimary, flex: 1, marginLeft: 8 }]}>
             {t('coach.offlineMockBanner')}
           </Text>
@@ -655,19 +652,24 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                 <View
                   style={[
                     styles.bubble,
+                    isUser
+                      ? {
+                          backgroundColor: colors.accent,
+                          borderRadius: surface.cardRadius,
+                          borderWidth: isZine ? 2 : 0,
+                          borderColor: '#0D0D0D',
+                        }
+                      : surface.cardStyle,
                     {
-                      backgroundColor: isUser ? colors.accent : colors.surface,
-                      borderColor: isUser ? colors.accent : colors.border,
-                      borderRadius: radius.md,
                       paddingHorizontal: spacing.md,
-                      paddingVertical: 10,
+                      paddingVertical: 11,
                     },
                   ]}
                 >
                   <Text
                     style={[
                       typography.body,
-                      { color: isUser ? colors.textInverse : colors.textPrimary },
+                      { color: isUser ? colors.accentText : colors.textPrimary },
                     ]}
                   >
                     {item.text}
@@ -679,8 +681,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                         styles.errorInline,
                         {
                           backgroundColor: colors.dangerSoft,
-                          borderColor: colors.danger,
-                          borderRadius: radius.xs,
+                          borderRadius: surface.buttonRadius,
                           marginTop: 8,
                         },
                       ]}
@@ -739,22 +740,15 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                 <View
                   style={[
                     styles.cardWrap,
-                    styles.planApplyCard,
-                    {
-                      backgroundColor: colors.surface,
-                      borderColor:
-                        item.planStatus === 'applied' ? colors.emerald : colors.accentBorder,
-                      borderRadius: radius.md,
-                      padding: spacing.md,
-                    },
-                    theme.shadows.card,
+                    surface.cardStyle,
+                    { padding: spacing.md },
                   ]}
                 >
                   <View style={styles.planCardHeader}>
                     <View
                       style={[
                         styles.stageBadge,
-                        { backgroundColor: colors.emeraldSoft, borderRadius: radius.pill },
+                        { backgroundColor: colors.emeraldSoft, borderRadius: surface.pillRadius },
                       ]}
                     >
                       <Ionicons name="shield-checkmark-outline" size={12} color={colors.emerald} />
@@ -776,43 +770,37 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                     </Text>
                   ) : null}
 
-                  <View style={[styles.planMetricsRow, { marginTop: spacing.sm }]}>
-                    <View
-                      style={[
-                        styles.metricChip,
-                        { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
-                      ]}
-                    >
+                  {/* Single unified subtleWellStyle metrics strip */}
+                  <View
+                    style={[
+                      surface.subtleWellStyle,
+                      styles.planMetricsWell,
+                      { marginTop: spacing.sm },
+                    ]}
+                  >
+                    <View style={styles.metricCell}>
                       <Text style={[typography.micro, { color: colors.textMuted }]}>
                         {isZh ? '周数' : 'WEEKS'}
                       </Text>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary }]}>
+                      <Text style={[typography.monoStrong, { color: colors.textPrimary, marginTop: 2 }]}>
                         {planStats.totalWeeks}
                       </Text>
                     </View>
-                    <View
-                      style={[
-                        styles.metricChip,
-                        { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
-                      ]}
-                    >
+                    <View style={[styles.metricDivider, { backgroundColor: colors.border }]} />
+                    <View style={styles.metricCell}>
                       <Text style={[typography.micro, { color: colors.textMuted }]}>
                         {isZh ? '课表' : 'WORKOUTS'}
                       </Text>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary }]}>
+                      <Text style={[typography.monoStrong, { color: colors.textPrimary, marginTop: 2 }]}>
                         {planStats.totalWorkouts}
                       </Text>
                     </View>
-                    <View
-                      style={[
-                        styles.metricChip,
-                        { backgroundColor: colors.surfaceMuted, borderColor: colors.border },
-                      ]}
-                    >
+                    <View style={[styles.metricDivider, { backgroundColor: colors.border }]} />
+                    <View style={styles.metricCell}>
                       <Text style={[typography.micro, { color: colors.textMuted }]}>
                         {isZh ? '总跑量' : 'VOLUME'}
                       </Text>
-                      <Text style={[typography.monoStrong, { color: colors.textPrimary }]}>
+                      <Text style={[typography.monoStrong, { color: colors.textPrimary, marginTop: 2 }]}>
                         {formatDistance(planStats.totalDistanceMeters, unitSystem, 0)}
                       </Text>
                     </View>
@@ -821,17 +809,17 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                   {/* Phase pills */}
                   <View style={styles.phaseRow}>
                     {item.generatedPlan.phases.map((p) => {
-                      const tok = getPhaseTypeToken(p.type, themeMode);
+                      const tok = colors.phases[p.type];
                       return (
                         <View
                           key={p.id}
                           style={[
                             styles.miniPhase,
-                            { backgroundColor: tok.bg, borderColor: tok.border },
+                            { backgroundColor: tok.bg, borderRadius: surface.pillRadius },
                           ]}
                         >
                           <Text style={[typography.micro, { color: tok.fg }]}>
-                            {p.name} (W{p.startWeek}–{p.endWeek})
+                            {p.name} (W{p.startWeek}–W{p.endWeek})
                           </Text>
                         </View>
                       );
@@ -852,8 +840,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                         styles.appliedPill,
                         {
                           backgroundColor: colors.emeraldSoft,
-                          borderColor: colors.emerald,
-                          borderRadius: radius.sm,
+                          borderRadius: surface.buttonRadius,
                           marginTop: spacing.md,
                         },
                       ]}
@@ -873,18 +860,18 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                         styles.applyPlanBtn,
                         {
                           backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                          borderRadius: radius.sm,
+                          borderRadius: surface.buttonRadius,
                           marginTop: spacing.md,
                         },
                       ]}
                     >
                       {applyingId === item.id ? (
-                        <ActivityIndicator size="small" color={colors.textInverse} />
+                        <ActivityIndicator size="small" color={colors.accentText} />
                       ) : (
-                        <Ionicons name="calendar-outline" size={16} color={colors.textInverse} />
+                        <Ionicons name="calendar-outline" size={16} color={colors.accentText} />
                       )}
                       <Text
-                        style={[typography.bodyStrong, { color: colors.textInverse, marginLeft: 6 }]}
+                        style={[typography.bodyStrong, { color: colors.accentText, marginLeft: 6 }]}
                       >
                         {t('coach.applyGeneratedPlan')}
                       </Text>
@@ -931,11 +918,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           <View
             style={[
               styles.thinkingBubble,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-                borderRadius: radius.md,
-              },
+              surface.cardStyle,
             ]}
           >
             <ActivityIndicator size="small" color={colors.accent} />
@@ -946,7 +929,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         ) : null}
       </ScrollView>
 
-      {/* Quick Prompt Chips */}
+      {/* Quick Prompt Chips & Input Bar */}
       <View
         style={[
           styles.quickWrap,
@@ -970,11 +953,10 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
               }}
               style={({ pressed }) => [
                 styles.quickChip,
+                surface.subtleWellStyle,
                 {
-                  backgroundColor: pressed ? colors.accentSoft : colors.surface,
-                  borderColor: pressed ? colors.accent : colors.borderStrong,
-                  borderRadius: radius.pill,
-                  opacity: isSending ? 0.55 : 1,
+                  borderRadius: surface.pillRadius,
+                  opacity: isSending ? 0.55 : pressed ? 0.76 : 1,
                 },
               ]}
             >
@@ -1010,12 +992,11 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
             }}
             style={[
               styles.input,
+              surface.subtleWellStyle,
               typography.body,
               {
-                backgroundColor: colors.surface,
-                borderColor: colors.borderStrong,
                 color: colors.textPrimary,
-                borderRadius: radius.md,
+                borderRadius: surface.buttonRadius,
               },
             ]}
           />
@@ -1033,7 +1014,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                     : pressed
                       ? colors.accentPressed
                       : colors.accent,
-                borderRadius: radius.md,
+                borderRadius: surface.buttonRadius,
               },
             ]}
           >
@@ -1043,7 +1024,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
               color={
                 isSending || inputText.trim().length === 0
                   ? colors.textMuted
-                  : colors.textInverse
+                  : colors.accentText
               }
             />
           </Pressable>
@@ -1061,7 +1042,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     flexWrap: 'wrap',
     gap: 8,
   },
@@ -1072,7 +1053,7 @@ const styles = StyleSheet.create({
   mockBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   feed: {
     flex: 1,
@@ -1089,17 +1070,12 @@ const styles = StyleSheet.create({
   },
   bubble: {
     maxWidth: '92%',
-    borderWidth: 1,
   },
   errorInline: {
-    borderWidth: 1,
     padding: 8,
   },
   cardWrap: {
     width: '100%',
-  },
-  planApplyCard: {
-    borderWidth: 1,
   },
   planCardHeader: {
     flexDirection: 'row',
@@ -1110,20 +1086,21 @@ const styles = StyleSheet.create({
   stageBadge: {
     flexDirection: 'row',
     alignItems: 'center',
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
   },
-  planMetricsRow: {
+  planMetricsWell: {
     flexDirection: 'row',
-    gap: 8,
-  },
-  metricChip: {
-    flex: 1,
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingVertical: 7,
-    paddingHorizontal: 8,
     alignItems: 'center',
+    paddingVertical: 10,
+  },
+  metricCell: {
+    flex: 1,
+    alignItems: 'center',
+  },
+  metricDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 24,
   },
   phaseRow: {
     flexDirection: 'row',
@@ -1132,16 +1109,13 @@ const styles = StyleSheet.create({
     marginTop: 10,
   },
   miniPhase: {
-    borderWidth: 1,
-    borderRadius: 999,
-    paddingHorizontal: 8,
+    paddingHorizontal: 9,
     paddingVertical: 3,
   },
   appliedPill: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    borderWidth: 1,
     paddingVertical: 9,
   },
   applyPlanBtn: {
@@ -1154,17 +1128,15 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     alignSelf: 'flex-start',
-    borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 9,
   },
   quickWrap: {
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
   },
   quickChip: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 7,
   },
@@ -1174,7 +1146,6 @@ const styles = StyleSheet.create({
   },
   input: {
     flex: 1,
-    borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 9,
     maxHeight: 96,

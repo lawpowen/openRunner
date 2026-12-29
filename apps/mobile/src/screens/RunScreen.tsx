@@ -43,8 +43,9 @@ import {
 import { useApp } from '../store/AppContext';
 import { createGpsTracker, type GpsSample as TrackerGpsSample } from '../services/gpsTracker';
 import { audioCoach, type AudioCueLogEntry } from '../services/audioCoach';
-import { getPaceZoneToken, getWorkoutTypePaceZone } from '../theme/tokens';
+import { getWorkoutTypePaceZone } from '../theme/tokens';
 import {
+  getHudSemanticPalette,
   PaceZoneGauge,
   PostRunSummaryModal,
   SimulatorControlStrip,
@@ -158,7 +159,9 @@ export function RunScreen({
     updateCoachingSettings,
     toggleWorkoutVariant,
   } = useApp();
-  const { colors, spacing, radius, typography, shadows } = theme;
+  const { colors, surface, spacing, typography, shadows, skinId } = theme;
+  const isZine = skinId === 'zine';
+  const dividerWidth = isZine ? 1.5 : StyleSheet.hairlineWidth;
 
   // --- Pre-Run & Selection State ---
   const [phase, setPhase] = useState<RunScreenPhase>('pre_run');
@@ -960,10 +963,11 @@ export function RunScreen({
   }, []);
 
   // ============================================================================
-  // RENDER: LIVE RUN HUD (Always High-Contrast Outdoor Dark Surface)
+  // RENDER: LIVE RUN HUD (Skin-Native Atmosphere Across All 10 Visual Skins)
   // ============================================================================
   if (phase === 'running') {
     const snap = liveTelemetry.snapshot;
+    const hud = getHudSemanticPalette(theme);
     const isManualPaused = snap.status === 'paused';
     const isEffectivelyPaused = isManualPaused || liveTelemetry.isAutoPaused;
 
@@ -992,28 +996,35 @@ export function RunScreen({
 
     const currentLapPaceVal = snap.currentStepPaceSecPerKm ?? snap.overallPaceSecPerKm;
     const hasElapsedGap = Math.abs(snap.totalElapsedSec - snap.totalMovingSec) >= 2;
+    const elevDisplay = isTreadmillMode
+      ? unitSystem === 'imperial'
+        ? '0 ft'
+        : '0 m'
+      : unitSystem === 'imperial'
+        ? `+${Math.round(liveTelemetry.elevationGainM * 3.28084)} ft`
+        : `+${Math.round(liveTelemetry.elevationGainM)} m`;
 
     const cueAccentColor =
       latestCue?.type === 'too_fast'
-        ? colors.danger
+        ? hud.danger
         : latestCue?.type === 'too_slow'
-          ? colors.amber
+          ? hud.warn
           : latestCue?.type === 'countdown' || latestCue?.type === 'countdown_go'
-            ? colors.sky
+            ? hud.info
             : latestCue?.type === 'km_split' || latestCue?.type === 'mile_split'
-              ? colors.emerald
-              : colors.accent;
+              ? hud.good
+              : colors.hudAccent;
 
     return (
       <View style={[styles.hudRoot, { backgroundColor: colors.hudBg }]}>
         <ScrollView
           contentContainerStyle={[
             styles.hudScrollContent,
-            { padding: spacing.md, gap: spacing.md },
+            { paddingHorizontal: spacing.lg, paddingTop: spacing.sm, gap: spacing.md },
           ]}
           showsVerticalScrollIndicator={false}
         >
-          {/* 1. Top Step & Mode Header */}
+          {/* 1. Sleek Borderless Step & Mode Header */}
           <StepProgressPanel
             snapshot={snap}
             runMode={runMode}
@@ -1032,7 +1043,7 @@ export function RunScreen({
             workoutTitle={expandedWorkout?.title ?? t('run.freeRun')}
           />
 
-          {/* 2. Hero Pace & Visual Pace Zone Gauge */}
+          {/* 2. Uncluttered Hero Pace & Borderless Linear Gauge */}
           <PaceZoneGauge
             activePaceSecPerKm={heroPace}
             rawPaceSecPerKm={liveTelemetry.smoothedPaceSecPerKm}
@@ -1048,157 +1059,124 @@ export function RunScreen({
             isTreadmill={isTreadmillMode}
           />
 
-          {/* 3. Secondary Telemetry Grid (6 High-Contrast Cells) */}
-          <View style={styles.telemetryGrid}>
-            {/* Distance */}
+          {/* 3. Primary 3-Column Typographic Divider Strip (Distance | Moving Time | Lap Pace) */}
+          <View style={styles.telemetryStripWrap}>
             <View
               style={[
-                styles.telemetryCell,
+                styles.telemetryDividerStrip,
                 {
-                  backgroundColor: colors.hudSurface,
-                  borderColor: colors.hudBorder,
-                  borderRadius: radius.md,
+                  borderTopColor: colors.hudBorder,
+                  borderBottomColor: colors.hudBorder,
+                  borderTopWidth: hud.dividerWidth,
+                  borderBottomWidth: hud.dividerWidth,
                 },
               ]}
             >
-              <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
-                {t('common.distance')}
-              </Text>
-              <Text style={[typography.hudSubMetric, { color: colors.hudTextPrimary }]}>
-                {formatDistance(snap.totalDistanceMeters, unitSystem, 2)}
-              </Text>
-            </View>
-
-            {/* Moving / Elapsed Time */}
-            <View
-              style={[
-                styles.telemetryCell,
-                {
-                  backgroundColor: colors.hudSurface,
-                  borderColor: colors.hudBorder,
-                  borderRadius: radius.md,
-                },
-              ]}
-            >
-              <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
-                {t('run.movingTime')}
-              </Text>
-              <Text style={[typography.hudSubMetric, { color: colors.hudTextPrimary }]}>
-                {formatDuration(snap.totalMovingSec)}
-              </Text>
-              <Text
-                style={[
-                  typography.micro,
-                  { color: hasElapsedGap ? colors.amber : colors.hudTextSecondary },
-                ]}
-              >
-                {t('run.elapsedTime')} {formatDuration(snap.totalElapsedSec)}
-              </Text>
-            </View>
-
-            {/* Current Step Remaining */}
-            <View
-              style={[
-                styles.telemetryCell,
-                {
-                  backgroundColor: colors.hudSurface,
-                  borderColor: colors.hudBorder,
-                  borderRadius: radius.md,
-                },
-              ]}
-            >
-              <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
-                {t('run.stepRemaining')}
-              </Text>
-              <Text style={[typography.hudSubMetric, { color: colors.accentText }]}>
-                {stepRemainingValue}
-              </Text>
-            </View>
-
-            {/* Current Lap Pace */}
-            <View
-              style={[
-                styles.telemetryCell,
-                {
-                  backgroundColor: colors.hudSurface,
-                  borderColor: colors.hudBorder,
-                  borderRadius: radius.md,
-                },
-              ]}
-            >
-              <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
-                {t('run.stepPace')}
-              </Text>
-              <Text style={[typography.hudSubMetric, { color: colors.sky }]}>
-                {currentLapPaceVal ? formatPace(currentLapPaceVal, unitSystem, false) : '--:--'}
-              </Text>
-            </View>
-
-            {/* GAP (or Raw Pace when GAP is hero) */}
-            <View
-              style={[
-                styles.telemetryCell,
-                {
-                  backgroundColor: colors.hudSurface,
-                  borderColor: colors.hudBorder,
-                  borderRadius: radius.md,
-                },
-              ]}
-            >
-              <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
-                {isTreadmillMode
-                  ? t('run.avgPace')
-                  : useGapForHero
-                    ? locale === 'zh-CN'
-                      ? '平路实时配速'
-                      : 'RAW PACE'
-                    : t('common.gap')}
-              </Text>
-              <Text style={[typography.hudSubMetric, { color: colors.emerald }]}>
-                {isTreadmillMode
-                  ? snap.overallPaceSecPerKm
-                    ? formatPace(snap.overallPaceSecPerKm, unitSystem, false)
-                    : '--:--'
-                  : useGapForHero
-                    ? liveTelemetry.smoothedPaceSecPerKm
-                      ? formatPace(liveTelemetry.smoothedPaceSecPerKm, unitSystem, false)
-                      : '--:--'
-                    : liveTelemetry.currentGapSecPerKm
-                      ? formatPace(liveTelemetry.currentGapSecPerKm, unitSystem, false)
-                      : '--:--'}
-              </Text>
-            </View>
-
-            {/* Elevation Gain */}
-            <View
-              style={[
-                styles.telemetryCell,
-                {
-                  backgroundColor: colors.hudSurface,
-                  borderColor: colors.hudBorder,
-                  borderRadius: radius.md,
-                },
-              ]}
-            >
-              <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
-                {t('common.elevation')}
-              </Text>
-              <Text style={[typography.hudSubMetric, { color: colors.hudTextPrimary }]}>
-                {isTreadmillMode
-                  ? unitSystem === 'imperial'
-                    ? '0 ft'
-                    : '0 m'
-                  : unitSystem === 'imperial'
-                    ? `+${Math.round(liveTelemetry.elevationGainM * 3.28084)} ft`
-                    : `+${Math.round(liveTelemetry.elevationGainM)} m`}
-              </Text>
-              {!isTreadmillMode && liveTelemetry.elevationLossM >= 2 && (
-                <Text style={[typography.micro, { color: colors.hudTextSecondary }]}>
-                  {unitSystem === 'imperial'
-                    ? `-${Math.round(liveTelemetry.elevationLossM * 3.28084)} ft`
-                    : `-${Math.round(liveTelemetry.elevationLossM)} m`}
+              <View style={styles.telemetryCol}>
+                <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
+                  {t('common.distance')}
                 </Text>
-              )}
+                <Text
+                  style={[typography.hudMetric, styles.stripValue, { color: colors.hudTextPrimary }]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
+                  {formatDistance(snap.totalDistanceMeters, unitSystem, 2)}
+                </Text>
+              </View>
+
+              <View
+                style={[
+                  styles.telemetryVertRule,
+                  { width: hud.dividerWidth, backgroundColor: colors.hudBorder },
+                ]}
+              />
+
+              <View style={styles.telemetryCol}>
+                <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
+                  {t('run.movingTime')}
+                </Text>
+                <Text
+                  style={[typography.hudMetric, styles.stripValue, { color: colors.hudTextPrimary }]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
+                  {formatDuration(snap.totalMovingSec)}
+                </Text>
+              </View>
+
+              <View
+                style={[
+                  styles.telemetryVertRule,
+                  { width: hud.dividerWidth, backgroundColor: colors.hudBorder },
+                ]}
+              />
+
+              <View style={styles.telemetryCol}>
+                <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
+                  {t('run.stepPace')}
+                </Text>
+                <Text
+                  style={[typography.hudMetric, styles.stripValue, { color: colors.hudTextPrimary }]}
+                  numberOfLines={1}
+                  adjustsFontSizeToFit
+                >
+                  {currentLapPaceVal ? formatPace(currentLapPaceVal, unitSystem, false) : '--:--'}
+                </Text>
+              </View>
+            </View>
+
+            {/* Compact Secondary Row: Step Rem · Elapsed · Elev */}
+            <View style={styles.secondaryTelemetryRow}>
+              <View style={styles.secondaryTelemetryItem}>
+                <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 9 }]}>
+                  {locale === 'zh-CN' ? '本段剩余' : 'STEP REM'}
+                </Text>
+                <Text
+                  style={[typography.monoStrong, { color: colors.hudAccent, fontSize: 13 }]}
+                  numberOfLines={1}
+                >
+                  {stepRemainingValue}
+                </Text>
+              </View>
+
+              <Text style={[typography.caption, { color: colors.hudTextSecondary, opacity: 0.45 }]}>
+                ·
+              </Text>
+
+              <View style={styles.secondaryTelemetryItem}>
+                <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 9 }]}>
+                  {t('run.elapsedTime')}
+                </Text>
+                <Text
+                  style={[
+                    typography.monoStrong,
+                    {
+                      color: hasElapsedGap ? hud.warn : colors.hudTextPrimary,
+                      fontSize: 13,
+                    },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {formatDuration(snap.totalElapsedSec)}
+                </Text>
+              </View>
+
+              <Text style={[typography.caption, { color: colors.hudTextSecondary, opacity: 0.45 }]}>
+                ·
+              </Text>
+
+              <View style={styles.secondaryTelemetryItem}>
+                <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 9 }]}>
+                  {t('common.elevation')}
+                </Text>
+                <Text
+                  style={[typography.monoStrong, { color: colors.hudTextPrimary, fontSize: 13 }]}
+                  numberOfLines={1}
+                >
+                  {elevDisplay}
+                </Text>
+              </View>
             </View>
           </View>
 
@@ -1209,32 +1187,49 @@ export function RunScreen({
                 styles.treadmillStrip,
                 {
                   backgroundColor: colors.hudSurface,
-                  borderColor: 'rgba(168, 85, 247, 0.45)',
-                  borderRadius: radius.md,
+                  borderColor: colors.hudBorder,
+                  borderWidth: hud.dividerWidth,
+                  borderRadius: surface.cardRadius,
                   padding: spacing.sm,
                 },
               ]}
             >
-              <Text style={[typography.label, { color: colors.purple, fontSize: 10 }]}>
+              <Text style={[typography.label, { color: colors.hudTextSecondary, fontSize: 10 }]}>
                 {locale === 'zh-CN' ? '跑步机表显配速微调' : 'TREADMILL BELT PACE'}
               </Text>
               <View style={styles.treadmillBtnRow}>
                 <Pressable
                   onPress={() => handleAdjustTreadmillPace(5)}
-                  style={[styles.beltBtn, { borderColor: colors.hudBorder, borderRadius: radius.sm }]}
+                  style={({ pressed }) => [
+                    styles.beltBtn,
+                    {
+                      backgroundColor: colors.hudBg,
+                      borderColor: colors.hudBorder,
+                      borderRadius: surface.buttonRadius,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
                 >
-                  <Text style={[typography.captionStrong, { color: colors.amber }]}>
+                  <Text style={[typography.captionStrong, { color: colors.hudTextPrimary }]}>
                     {locale === 'zh-CN' ? '慢 +5s' : 'Slower +5s'}
                   </Text>
                 </Pressable>
-                <Text style={[typography.monoStrong, { color: colors.hudTextPrimary }]}>
+                <Text style={[typography.monoStrong, { color: colors.hudAccent }]}>
                   {formatPace(treadmillBeltPace, unitSystem)}
                 </Text>
                 <Pressable
                   onPress={() => handleAdjustTreadmillPace(-5)}
-                  style={[styles.beltBtn, { borderColor: colors.hudBorder, borderRadius: radius.sm }]}
+                  style={({ pressed }) => [
+                    styles.beltBtn,
+                    {
+                      backgroundColor: colors.hudBg,
+                      borderColor: colors.hudBorder,
+                      borderRadius: surface.buttonRadius,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
                 >
-                  <Text style={[typography.captionStrong, { color: colors.emerald }]}>
+                  <Text style={[typography.captionStrong, { color: colors.hudTextPrimary }]}>
                     {locale === 'zh-CN' ? '快 -5s' : 'Faster -5s'}
                   </Text>
                 </Pressable>
@@ -1242,26 +1237,28 @@ export function RunScreen({
             </View>
           )}
 
-          {/* 5. Live Voice Coach Cue Ticker */}
+          {/* 5. Live Voice Coach Cue Ticker (Quiet Accent Rail) */}
           <View
             style={[
               styles.cueTicker,
               {
                 backgroundColor: colors.hudSurface,
-                borderColor: colors.hudBorder,
                 borderLeftColor: cueAccentColor,
-                borderRadius: radius.md,
-                padding: spacing.md,
+                borderRadius: surface.cardRadius,
+                borderWidth: hud.isZine ? 1.5 : 0,
+                borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+                paddingHorizontal: spacing.md,
+                paddingVertical: spacing.sm + 2,
               },
             ]}
           >
             <View style={styles.cueHeader}>
               <Ionicons
                 name={coachingSettings.voiceEnabled ? 'mic' : 'mic-off-outline'}
-                size={14}
+                size={13}
                 color={cueAccentColor}
               />
-              <Text style={[typography.label, { color: cueAccentColor, fontSize: 10 }]}>
+              <Text style={[typography.label, { color: cueAccentColor, fontSize: 9 }]}>
                 {t('run.latestVoiceCue')}
               </Text>
               {!coachingSettings.voiceEnabled && (
@@ -1271,7 +1268,7 @@ export function RunScreen({
               )}
             </View>
             <Text
-              style={[typography.bodyStrong, { color: colors.hudTextPrimary }]}
+              style={[typography.captionStrong, { color: colors.hudTextPrimary }]}
               numberOfLines={2}
             >
               {latestCue
@@ -1300,21 +1297,30 @@ export function RunScreen({
           )}
         </ScrollView>
 
-        {/* 7. Bottom Action Controls */}
+        {/* 7. Bold Matte Thumb-Friendly Bottom Action Controls */}
         <View
           style={[
             styles.hudControlBar,
             {
-              backgroundColor: colors.hudSurface,
+              backgroundColor: colors.hudBg,
               borderTopColor: colors.hudBorder,
-              padding: spacing.md,
+              borderTopWidth: hud.dividerWidth,
+              paddingHorizontal: spacing.lg,
+              paddingVertical: spacing.md,
             },
           ]}
         >
           {showFinishConfirm ? (
             <View style={styles.confirmFinishBox}>
-              <Text style={[typography.bodyStrong, { color: colors.hudTextPrimary, textAlign: 'center' }]}>
-                {locale === 'zh-CN' ? '结束本次跑步并进入总结？' : 'Finish this run and review summary?'}
+              <Text
+                style={[
+                  typography.bodyStrong,
+                  { color: colors.hudTextPrimary, textAlign: 'center' },
+                ]}
+              >
+                {locale === 'zh-CN'
+                  ? '结束本次跑步并进入总结？'
+                  : 'Finish this run and review summary?'}
               </Text>
               <View style={styles.confirmBtnRow}>
                 <Pressable
@@ -1322,9 +1328,10 @@ export function RunScreen({
                   style={({ pressed }) => [
                     styles.confirmBtn,
                     {
-                      backgroundColor: '#1E293B',
-                      borderColor: colors.hudBorder,
-                      borderRadius: radius.md,
+                      backgroundColor: colors.hudSurface,
+                      borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+                      borderWidth: hud.isZine ? 1.5 : 0,
+                      borderRadius: surface.buttonRadius,
                       opacity: pressed ? 0.75 : 1,
                     },
                   ]}
@@ -1339,14 +1346,15 @@ export function RunScreen({
                   style={({ pressed }) => [
                     styles.confirmBtn,
                     {
-                      backgroundColor: 'rgba(239, 68, 68, 0.16)',
-                      borderColor: colors.danger,
-                      borderRadius: radius.md,
+                      backgroundColor: hud.dangerBg,
+                      borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+                      borderWidth: hud.isZine ? 1.5 : 0,
+                      borderRadius: surface.buttonRadius,
                       opacity: pressed ? 0.75 : 1,
                     },
                   ]}
                 >
-                  <Text style={[typography.captionStrong, { color: '#FCA5A5' }]}>
+                  <Text style={[typography.captionStrong, { color: hud.dangerPillFg }]}>
                     {t('run.discard')}
                   </Text>
                 </Pressable>
@@ -1356,14 +1364,16 @@ export function RunScreen({
                   style={({ pressed }) => [
                     styles.confirmBtnPrimary,
                     {
-                      backgroundColor: colors.emerald,
-                      borderRadius: radius.md,
+                      backgroundColor: colors.hudAccent,
+                      borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+                      borderWidth: hud.isZine ? 2 : 0,
+                      borderRadius: surface.buttonRadius,
                       opacity: pressed ? 0.85 : 1,
                     },
                   ]}
                 >
-                  <Ionicons name="checkmark-circle" size={16} color="#04070E" />
-                  <Text style={[typography.bodyStrong, { color: '#04070E' }]}>
+                  <Ionicons name="checkmark-circle" size={17} color={colors.hudAccentFg} />
+                  <Text style={[typography.bodyStrong, { color: colors.hudAccentFg }]}>
                     {t('run.finish')}
                   </Text>
                 </Pressable>
@@ -1378,28 +1388,31 @@ export function RunScreen({
                 style={({ pressed }) => [
                   styles.hudBtn,
                   {
-                    backgroundColor: '#1E293B',
-                    borderColor: colors.hudBorder,
-                    borderRadius: radius.md,
+                    backgroundColor: colors.hudSurface,
+                    borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+                    borderWidth: hud.isZine ? 2 : 0,
+                    borderRadius: surface.buttonRadius,
                     opacity: pressed ? 0.75 : 1,
                   },
                 ]}
               >
-                <Ionicons name="flag-outline" size={20} color={colors.sky} />
+                <Ionicons name="flag-outline" size={19} color={colors.hudTextPrimary} />
                 <Text style={[typography.captionStrong, { color: colors.hudTextPrimary }]}>
                   {snap.isFreeRun ? (locale === 'zh-CN' ? '计圈' : 'Lap') : t('run.lap')}
                 </Text>
               </Pressable>
 
-              {/* [Pause / Resume] */}
+              {/* [Pause / Resume] — Primary Matte Thumb Control */}
               <Pressable
                 onPress={handleTogglePause}
                 accessibilityRole="button"
                 style={({ pressed }) => [
                   styles.hudBtnMain,
                   {
-                    backgroundColor: isManualPaused ? colors.emerald : colors.amber,
-                    borderRadius: radius.md,
+                    backgroundColor: colors.hudAccent,
+                    borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+                    borderWidth: hud.isZine ? 2 : 0,
+                    borderRadius: surface.buttonRadius,
                     opacity: pressed ? 0.85 : 1,
                   },
                 ]}
@@ -1407,9 +1420,9 @@ export function RunScreen({
                 <Ionicons
                   name={isManualPaused ? 'play' : 'pause'}
                   size={22}
-                  color="#04070E"
+                  color={colors.hudAccentFg}
                 />
-                <Text style={[typography.bodyStrong, { color: '#04070E' }]}>
+                <Text style={[typography.bodyStrong, { color: colors.hudAccentFg }]}>
                   {isManualPaused ? t('run.resume') : t('run.pause')}
                 </Text>
               </Pressable>
@@ -1421,15 +1434,16 @@ export function RunScreen({
                 style={({ pressed }) => [
                   styles.hudBtn,
                   {
-                    backgroundColor: 'rgba(239, 68, 68, 0.20)',
-                    borderColor: colors.danger,
-                    borderRadius: radius.md,
+                    backgroundColor: hud.dangerBg,
+                    borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+                    borderWidth: hud.isZine ? 2 : 0,
+                    borderRadius: surface.buttonRadius,
                     opacity: pressed ? 0.75 : 1,
                   },
                 ]}
               >
-                <Ionicons name="stop-circle-outline" size={20} color="#FCA5A5" />
-                <Text style={[typography.captionStrong, { color: '#FCA5A5' }]}>
+                <Ionicons name="stop-circle-outline" size={19} color={hud.dangerPillFg} />
+                <Text style={[typography.captionStrong, { color: hud.dangerPillFg }]}>
                   {t('run.finish')}
                 </Text>
               </Pressable>
@@ -1450,13 +1464,14 @@ export function RunScreen({
   }
 
   // ============================================================================
-  // RENDER: PRE-RUN LAUNCH VIEW
+  // RENDER: PRE-RUN LAUNCH VIEW (CardStyle + SubtleWellStyle, Zero Rainbow Borders)
   // ============================================================================
   const previewSteps = expandedWorkout?.steps ?? [];
   const visiblePreviewSteps = showAllPreviewSteps ? previewSteps : previewSteps.slice(0, 5);
   const workoutZoneToken = activeWorkout
-    ? getPaceZoneToken(getWorkoutTypePaceZone(activeWorkout.type), theme.mode)
+    ? colors.paceZones[getWorkoutTypePaceZone(activeWorkout.type)]
     : undefined;
+  const accentSoftFg = isZine ? colors.textPrimary : colors.accent;
 
   return (
     <View style={[styles.preRunRoot, { backgroundColor: colors.bg }]}>
@@ -1469,9 +1484,9 @@ export function RunScreen({
       >
         {/* Header */}
         <View style={styles.preRunHeader}>
-          <View>
+          <View style={{ flex: 1 }}>
             <Text style={[typography.h1, { color: colors.textPrimary }]}>{t('run.title')}</Text>
-            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+            <Text style={[typography.caption, { color: colors.textSecondary }]} numberOfLines={1}>
               VDOT {profile.fitnessVdot.toFixed(1)} ·{' '}
               {activePlan ? activePlan.plan.meta.title : t('common.tagline')}
             </Text>
@@ -1483,12 +1498,9 @@ export function RunScreen({
                 setLocalWorkout(null);
               }}
               style={[
+                surface.subtleWellStyle,
                 styles.freeRunSwitchPill,
-                {
-                  backgroundColor: colors.surfaceMuted,
-                  borderColor: colors.border,
-                  borderRadius: radius.pill,
-                },
+                { borderRadius: surface.pillRadius },
               ]}
             >
               <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
@@ -1510,23 +1522,25 @@ export function RunScreen({
                 setPreviewVariant(todayWorkout.activeVariant ?? 'A');
               }}
               style={({ pressed }) => [
+                surface.cardStyle,
                 styles.quickPickCard,
                 {
                   backgroundColor:
-                    activeWorkout?.id === todayWorkout.id ? colors.accentSoft : colors.surface,
-                  borderColor:
-                    activeWorkout?.id === todayWorkout.id ? colors.accent : colors.border,
-                  borderRadius: radius.md,
-                  opacity: pressed ? 0.8 : 1,
+                    activeWorkout?.id === todayWorkout.id
+                      ? colors.accent
+                      : surface.cardStyle.backgroundColor,
+                  opacity: pressed ? 0.82 : 1,
                 },
               ]}
             >
               <View style={styles.quickPickTop}>
                 <Ionicons
                   name="calendar-outline"
-                  size={15}
+                  size={14}
                   color={
-                    activeWorkout?.id === todayWorkout.id ? colors.accentText : colors.textSecondary
+                    activeWorkout?.id === todayWorkout.id
+                      ? colors.accentText
+                      : colors.textSecondary
                   }
                 />
                 <Text
@@ -1538,6 +1552,7 @@ export function RunScreen({
                           ? colors.accentText
                           : colors.textSecondary,
                       fontSize: 10,
+                      opacity: activeWorkout?.id === todayWorkout.id ? 0.85 : 1,
                     },
                   ]}
                 >
@@ -1549,7 +1564,15 @@ export function RunScreen({
                 </Text>
               </View>
               <Text
-                style={[typography.bodyStrong, { color: colors.textPrimary }]}
+                style={[
+                  typography.bodyStrong,
+                  {
+                    color:
+                      activeWorkout?.id === todayWorkout.id
+                        ? colors.accentText
+                        : colors.textPrimary,
+                  },
+                ]}
                 numberOfLines={1}
               >
                 {todayWorkout.primary.title}
@@ -1563,12 +1586,13 @@ export function RunScreen({
               setLocalWorkout(null);
             }}
             style={({ pressed }) => [
+              surface.cardStyle,
               styles.quickPickFreeCard,
               {
-                backgroundColor: !activeWorkout ? colors.accentSoft : colors.surface,
-                borderColor: !activeWorkout ? colors.accent : colors.border,
-                borderRadius: radius.md,
-                opacity: pressed ? 0.8 : 1,
+                backgroundColor: !activeWorkout
+                  ? colors.accent
+                  : surface.cardStyle.backgroundColor,
+                opacity: pressed ? 0.82 : 1,
               },
             ]}
           >
@@ -1590,18 +1614,7 @@ export function RunScreen({
 
         {/* Loaded Workout Card + Expanded Steps Preview */}
         {activeWorkout && expandedWorkout ? (
-          <View
-            style={[
-              styles.sectionCard,
-              shadows.card,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-                borderRadius: radius.lg,
-                padding: spacing.lg,
-              },
-            ]}
-          >
+          <View style={[surface.cardStyle, styles.sectionCard, { padding: spacing.lg }]}>
             <View style={styles.workoutCardHeader}>
               <View style={styles.workoutBadges}>
                 <View
@@ -1609,15 +1622,14 @@ export function RunScreen({
                     styles.typeChip,
                     {
                       backgroundColor: workoutZoneToken?.bg ?? colors.accentSoft,
-                      borderColor: workoutZoneToken?.border ?? colors.accentBorder,
-                      borderRadius: radius.pill,
+                      borderRadius: surface.pillRadius,
                     },
                   ]}
                 >
                   <Text
                     style={[
                       typography.label,
-                      { color: workoutZoneToken?.fg ?? colors.accentText, fontSize: 10 },
+                      { color: workoutZoneToken?.fg ?? accentSoftFg, fontSize: 10 },
                     ]}
                   >
                     {t(`workoutType.${activeWorkout.type}`)}
@@ -1634,16 +1646,13 @@ export function RunScreen({
                       }
                     }}
                     style={[
+                      surface.subtleWellStyle,
                       styles.variantTogglePill,
-                      {
-                        backgroundColor: colors.surfaceMuted,
-                        borderColor: colors.borderStrong,
-                        borderRadius: radius.pill,
-                      },
+                      { borderRadius: surface.pillRadius },
                     ]}
                   >
-                    <Ionicons name="swap-horizontal" size={12} color={colors.sky} />
-                    <Text style={[typography.micro, { color: colors.sky }]}>
+                    <Ionicons name="swap-horizontal" size={12} color={colors.accent} />
+                    <Text style={[typography.micro, { color: colors.textPrimary }]}>
                       {effectiveVariant === 'A' ? t('plan.variantA') : t('plan.variantB')}
                     </Text>
                   </Pressable>
@@ -1674,17 +1683,22 @@ export function RunScreen({
                 </Text>
               </View>
               <View style={styles.workoutMetaItem}>
-                <Ionicons name="flame-outline" size={14} color={colors.accentText} />
-                <Text style={[typography.monoStrong, { color: colors.accentText, fontSize: 13 }]}>
+                <Ionicons name="flame-outline" size={14} color={colors.accent} />
+                <Text style={[typography.monoStrong, { color: colors.accent, fontSize: 13 }]}>
                   {expandedWorkout.estimatedTss} rTSS
                 </Text>
               </View>
             </View>
 
             {/* Expanded Steps Preview via expandWorkout */}
-            <View style={[styles.stepPreviewList, { borderTopColor: colors.border }]}>
+            <View
+              style={[
+                styles.stepPreviewList,
+                { borderTopColor: colors.border, borderTopWidth: dividerWidth },
+              ]}
+            >
               {visiblePreviewSteps.map((step) => {
-                const zToken = getPaceZoneToken(step.target?.paceZone ?? 'FREE', theme.mode);
+                const zToken = colors.paceZones[step.target?.paceZone ?? 'FREE'];
                 return (
                   <View key={step.index} style={styles.stepPreviewRow}>
                     <View style={[styles.stepDot, { backgroundColor: zToken.solid }]} />
@@ -1708,7 +1722,7 @@ export function RunScreen({
                     <View
                       style={[
                         styles.stepZoneMini,
-                        { backgroundColor: zToken.bg, borderRadius: radius.xs },
+                        { backgroundColor: zToken.bg, borderRadius: surface.pillRadius },
                       ]}
                     >
                       <Text style={[typography.micro, { color: zToken.fg }]}>
@@ -1726,7 +1740,7 @@ export function RunScreen({
                   onPress={() => setShowAllPreviewSteps((prev) => !prev)}
                   style={styles.expandStepsBtn}
                 >
-                  <Text style={[typography.captionStrong, { color: colors.accentText }]}>
+                  <Text style={[typography.captionStrong, { color: colors.accent }]}>
                     {showAllPreviewSteps
                       ? locale === 'zh-CN'
                         ? '收起步骤'
@@ -1738,34 +1752,25 @@ export function RunScreen({
                   <Ionicons
                     name={showAllPreviewSteps ? 'chevron-up' : 'chevron-down'}
                     size={15}
-                    color={colors.accentText}
+                    color={colors.accent}
                   />
                 </Pressable>
               )}
             </View>
           </View>
         ) : (
-          <View
-            style={[
-              styles.sectionCard,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-                borderRadius: radius.lg,
-                padding: spacing.lg,
-              },
-            ]}
-          >
+          <View style={[surface.cardStyle, styles.sectionCard, { padding: spacing.lg }]}>
             <View style={styles.freeRunHeroRow}>
               <View
                 style={[
+                  surface.subtleWellStyle,
                   styles.freeRunIcon,
-                  { backgroundColor: colors.skySoft, borderRadius: radius.md },
+                  { borderRadius: surface.buttonRadius },
                 ]}
               >
-                <Ionicons name="navigate" size={22} color={colors.sky} />
+                <Ionicons name="navigate" size={21} color={colors.accent} />
               </View>
-              <View style={{ flex: 1 }}>
+              <View style={{ flex: 1, gap: 2 }}>
                 <Text style={[typography.h2, { color: colors.textPrimary }]}>
                   {t('run.freeRun')}
                 </Text>
@@ -1779,23 +1784,19 @@ export function RunScreen({
           </View>
         )}
 
-        {/* Mode Selector Pills: Outdoor GPS | Simulator (Track / Hills) | Indoor Treadmill */}
-        <View
-          style={[
-            styles.sectionCard,
-            {
-              backgroundColor: colors.surface,
-              borderColor: colors.border,
-              borderRadius: radius.lg,
-              padding: spacing.md,
-            },
-          ]}
-        >
+        {/* Mode Selector Card: Outdoor GPS | Simulator (Track / Hills) | Indoor Treadmill */}
+        <View style={[surface.cardStyle, styles.sectionCard, { padding: spacing.md }]}>
           <Text style={[typography.label, { color: colors.textSecondary }]}>
             {locale === 'zh-CN' ? '追踪模式' : 'TRACKING MODE'}
           </Text>
 
-          <View style={styles.modePillRow}>
+          <View
+            style={[
+              surface.subtleWellStyle,
+              styles.modeSegmentWell,
+              { borderRadius: surface.buttonRadius + 2 },
+            ]}
+          >
             {(
               [
                 { id: 'gps', icon: 'navigate-outline', label: t('run.gpsLive') },
@@ -1823,16 +1824,15 @@ export function RunScreen({
                   style={({ pressed }) => [
                     styles.modePillBtn,
                     {
-                      backgroundColor: active ? colors.accentSoft : colors.surfaceMuted,
-                      borderColor: active ? colors.accent : colors.border,
-                      borderRadius: radius.md,
+                      backgroundColor: active ? colors.accent : 'transparent',
+                      borderRadius: surface.buttonRadius,
                       opacity: pressed ? 0.8 : 1,
                     },
                   ]}
                 >
                   <Ionicons
                     name={opt.icon}
-                    size={16}
+                    size={15}
                     color={active ? colors.accentText : colors.textSecondary}
                   />
                   <Text
@@ -1855,27 +1855,30 @@ export function RunScreen({
               <Pressable
                 onPress={() => setSimTrackKind('simulated_outdoor')}
                 style={[
+                  simTrackKind !== 'simulated_outdoor' && surface.subtleWellStyle,
                   styles.simSubPill,
                   {
                     backgroundColor:
-                      simTrackKind === 'simulated_outdoor' ? colors.skySoft : colors.surfaceMuted,
-                    borderColor:
-                      simTrackKind === 'simulated_outdoor' ? colors.sky : colors.border,
-                    borderRadius: radius.pill,
+                      simTrackKind === 'simulated_outdoor'
+                        ? colors.accentSoft
+                        : surface.subtleWellStyle.backgroundColor,
+                    borderRadius: surface.pillRadius,
                   },
                 ]}
               >
                 <Ionicons
                   name="trending-up"
                   size={13}
-                  color={simTrackKind === 'simulated_outdoor' ? colors.sky : colors.textMuted}
+                  color={simTrackKind === 'simulated_outdoor' ? accentSoftFg : colors.textMuted}
                 />
                 <Text
                   style={[
                     typography.captionStrong,
                     {
                       color:
-                        simTrackKind === 'simulated_outdoor' ? colors.sky : colors.textSecondary,
+                        simTrackKind === 'simulated_outdoor'
+                          ? accentSoftFg
+                          : colors.textSecondary,
                     },
                   ]}
                 >
@@ -1886,27 +1889,28 @@ export function RunScreen({
               <Pressable
                 onPress={() => setSimTrackKind('simulated_track')}
                 style={[
+                  simTrackKind !== 'simulated_track' && surface.subtleWellStyle,
                   styles.simSubPill,
                   {
                     backgroundColor:
-                      simTrackKind === 'simulated_track' ? colors.skySoft : colors.surfaceMuted,
-                    borderColor:
-                      simTrackKind === 'simulated_track' ? colors.sky : colors.border,
-                    borderRadius: radius.pill,
+                      simTrackKind === 'simulated_track'
+                        ? colors.accentSoft
+                        : surface.subtleWellStyle.backgroundColor,
+                    borderRadius: surface.pillRadius,
                   },
                 ]}
               >
                 <Ionicons
                   name="ellipse-outline"
                   size={13}
-                  color={simTrackKind === 'simulated_track' ? colors.sky : colors.textMuted}
+                  color={simTrackKind === 'simulated_track' ? accentSoftFg : colors.textMuted}
                 />
                 <Text
                   style={[
                     typography.captionStrong,
                     {
                       color:
-                        simTrackKind === 'simulated_track' ? colors.sky : colors.textSecondary,
+                        simTrackKind === 'simulated_track' ? accentSoftFg : colors.textSecondary,
                     },
                   ]}
                 >
@@ -1930,17 +1934,7 @@ export function RunScreen({
         </View>
 
         {/* Quick Coaching Toggles synced with coachingSettings */}
-        <View
-          style={[
-            styles.sectionCard,
-            {
-              backgroundColor: colors.surface,
-              borderColor: colors.border,
-              borderRadius: radius.lg,
-              padding: spacing.md,
-            },
-          ]}
-        >
+        <View style={[surface.cardStyle, styles.sectionCard, { padding: spacing.md }]}>
           <Text style={[typography.label, { color: colors.textSecondary }]}>
             {t('settings.coachingSection')}
           </Text>
@@ -1952,48 +1946,72 @@ export function RunScreen({
                   {t('settings.autoPause')}
                 </Text>
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {locale === 'zh-CN' ? '速度低于 0.7m/s 持续 3 秒自动暂停' : 'Pauses when stopped ≥3s (strict PR clock kept)'}
+                  {locale === 'zh-CN'
+                    ? '速度低于 0.7m/s 持续 3 秒自动暂停'
+                    : 'Pauses when stopped ≥3s (strict PR clock kept)'}
                 </Text>
               </View>
               <Switch
                 value={coachingSettings.autoPause}
                 onValueChange={(val) => updateCoachingSettings({ autoPause: val })}
-                trackColor={{ false: colors.border, true: colors.accent }}
-                thumbColor="#FFFFFF"
+                trackColor={{ false: colors.surfaceMuted, true: colors.accent }}
+                thumbColor={
+                  coachingSettings.autoPause ? colors.accentText : colors.surfaceElevated
+                }
               />
             </View>
 
-            <View style={[styles.toggleRow, styles.toggleDivider, { borderTopColor: colors.border }]}>
+            <View
+              style={[
+                styles.toggleRow,
+                styles.toggleDivider,
+                { borderTopColor: colors.border, borderTopWidth: dividerWidth },
+              ]}
+            >
               <View style={styles.toggleLabelCol}>
                 <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
                   {t('settings.gapAlerts')}
                 </Text>
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {locale === 'zh-CN' ? '上坡不乱报偏慢，按等强配速评估' : 'Evaluates hill effort using Minetti GAP'}
+                  {locale === 'zh-CN'
+                    ? '上坡不乱报偏慢，按等强配速评估'
+                    : 'Evaluates hill effort using Minetti GAP'}
                 </Text>
               </View>
               <Switch
                 value={coachingSettings.useGapAlerts}
                 onValueChange={(val) => updateCoachingSettings({ useGapAlerts: val })}
-                trackColor={{ false: colors.border, true: colors.emerald }}
-                thumbColor="#FFFFFF"
+                trackColor={{ false: colors.surfaceMuted, true: colors.emerald }}
+                thumbColor={
+                  coachingSettings.useGapAlerts ? colors.textInverse : colors.surfaceElevated
+                }
               />
             </View>
 
-            <View style={[styles.toggleRow, styles.toggleDivider, { borderTopColor: colors.border }]}>
+            <View
+              style={[
+                styles.toggleRow,
+                styles.toggleDivider,
+                { borderTopColor: colors.border, borderTopWidth: dividerWidth },
+              ]}
+            >
               <View style={styles.toggleLabelCol}>
                 <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
                   {t('settings.voiceCoach')}
                 </Text>
                 <Text style={[typography.caption, { color: colors.textMuted }]}>
-                  {locale === 'zh-CN' ? '双语语音播报与 3-2-1 换段倒计时' : 'Bilingual TTS cues, 3-2-1 countdowns & anti-spam alerts'}
+                  {locale === 'zh-CN'
+                    ? '双语语音播报与 3-2-1 换段倒计时'
+                    : 'Bilingual TTS cues, 3-2-1 countdowns & anti-spam alerts'}
                 </Text>
               </View>
               <Switch
                 value={coachingSettings.voiceEnabled}
                 onValueChange={(val) => updateCoachingSettings({ voiceEnabled: val })}
-                trackColor={{ false: colors.border, true: colors.accent }}
-                thumbColor="#FFFFFF"
+                trackColor={{ false: colors.surfaceMuted, true: colors.accent }}
+                thumbColor={
+                  coachingSettings.voiceEnabled ? colors.accentText : colors.surfaceElevated
+                }
               />
             </View>
           </View>
@@ -2001,17 +2019,7 @@ export function RunScreen({
 
         {/* Auto-Matched Running Shoe Selector */}
         {activeShoes.length > 0 && (
-          <View
-            style={[
-              styles.sectionCard,
-              {
-                backgroundColor: colors.surface,
-                borderColor: colors.border,
-                borderRadius: radius.lg,
-                padding: spacing.md,
-              },
-            ]}
-          >
+          <View style={[surface.cardStyle, styles.sectionCard, { padding: spacing.md }]}>
             <View style={styles.shoeHeaderRow}>
               <Text style={[typography.label, { color: colors.textSecondary }]}>
                 {t('run.selectShoe')}
@@ -2025,7 +2033,7 @@ export function RunScreen({
                   <View
                     style={[
                       styles.autoMatchedBadge,
-                      { backgroundColor: colors.emeraldSoft, borderRadius: radius.pill },
+                      { backgroundColor: colors.emeraldSoft, borderRadius: surface.pillRadius },
                     ]}
                   >
                     <Ionicons name="sparkles" size={11} color={colors.emerald} />
@@ -2046,7 +2054,10 @@ export function RunScreen({
               {activeShoes.map((shoe) => {
                 const isSelected = selectedShoeId === shoe.id;
                 const totalMeters = shoe.initialDistanceMeters + shoe.loggedDistanceMeters;
-                const pctUsed = Math.min(100, Math.round((totalMeters / Math.max(1, shoe.maxDistanceMeters)) * 100));
+                const pctUsed = Math.min(
+                  100,
+                  Math.round((totalMeters / Math.max(1, shoe.maxDistanceMeters)) * 100),
+                );
                 const nearLimit = pctUsed >= 85;
 
                 return (
@@ -2054,11 +2065,13 @@ export function RunScreen({
                     key={shoe.id}
                     onPress={() => setSelectedShoeId(shoe.id)}
                     style={({ pressed }) => [
+                      !isSelected && surface.subtleWellStyle,
                       styles.shoeCard,
                       {
-                        backgroundColor: isSelected ? colors.accentSoft : colors.surfaceMuted,
-                        borderColor: isSelected ? colors.accent : colors.border,
-                        borderRadius: radius.md,
+                        backgroundColor: isSelected
+                          ? colors.accent
+                          : surface.subtleWellStyle.backgroundColor,
+                        borderRadius: surface.buttonRadius,
                         opacity: pressed ? 0.8 : 1,
                       },
                     ]}
@@ -2066,7 +2079,7 @@ export function RunScreen({
                     <View style={styles.shoeCardTop}>
                       <Ionicons
                         name="footsteps"
-                        size={15}
+                        size={14}
                         color={isSelected ? colors.accentText : colors.textSecondary}
                       />
                       <Text
@@ -2079,7 +2092,19 @@ export function RunScreen({
                         {shoe.name}
                       </Text>
                     </View>
-                    <Text style={[typography.micro, { color: nearLimit ? colors.amber : colors.textMuted }]}>
+                    <Text
+                      style={[
+                        typography.micro,
+                        {
+                          color: isSelected
+                            ? colors.accentText
+                            : nearLimit
+                              ? colors.amber
+                              : colors.textMuted,
+                          opacity: isSelected ? 0.82 : 1,
+                        },
+                      ]}
+                    >
                       {formatDistance(totalMeters, unitSystem, 0)} /{' '}
                       {formatDistance(shoe.maxDistanceMeters, unitSystem, 0)} ({pctUsed}%)
                     </Text>
@@ -2097,8 +2122,7 @@ export function RunScreen({
               styles.errorCard,
               {
                 backgroundColor: colors.dangerSoft,
-                borderColor: colors.danger,
-                borderRadius: radius.md,
+                borderRadius: surface.cardRadius,
                 padding: spacing.md,
               },
             ]}
@@ -2113,10 +2137,13 @@ export function RunScreen({
               }}
               style={[
                 styles.switchSimBtn,
-                { backgroundColor: colors.surface, borderColor: colors.sky, borderRadius: radius.sm },
+                {
+                  backgroundColor: colors.surface,
+                  borderRadius: surface.buttonRadius,
+                },
               ]}
             >
-              <Text style={[typography.captionStrong, { color: colors.sky }]}>
+              <Text style={[typography.captionStrong, { color: colors.accent }]}>
                 {locale === 'zh-CN' ? '切换至 GPS 模拟器' : 'Switch to GPS Simulator'}
               </Text>
             </Pressable>
@@ -2129,20 +2156,27 @@ export function RunScreen({
           accessibilityRole="button"
           style={({ pressed }) => [
             styles.startCta,
-            shadows.accentGlow,
+            isZine ? shadows.card : shadows.accentGlow,
             {
               backgroundColor: pressed ? colors.accentPressed : colors.accent,
-              borderRadius: radius.lg,
+              borderRadius: surface.buttonRadius,
+              borderWidth: isZine ? 2 : 0,
+              borderColor: isZine ? colors.border : 'transparent',
             },
           ]}
         >
           <View style={styles.startCtaMainRow}>
-            <Ionicons name="play" size={24} color="#FFFFFF" />
-            <Text style={[typography.h1, { color: '#FFFFFF', letterSpacing: 0.6 }]}>
+            <Ionicons name="play" size={22} color={colors.accentText} />
+            <Text style={[typography.h1, { color: colors.accentText, letterSpacing: 0.6 }]}>
               {t('run.start').toUpperCase()}
             </Text>
           </View>
-          <Text style={[typography.caption, { color: 'rgba(255,255,255,0.88)' }]}>
+          <Text
+            style={[
+              typography.caption,
+              { color: colors.accentText, opacity: 0.85 },
+            ]}
+          >
             {expandedWorkout ? expandedWorkout.title : t('run.freeRun')} ·{' '}
             {runMode === 'gps_live'
               ? t('run.gpsLive')
@@ -2182,7 +2216,6 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   freeRunSwitchPill: {
-    borderWidth: 1,
     paddingHorizontal: 12,
     paddingVertical: 6,
   },
@@ -2192,8 +2225,7 @@ const styles = StyleSheet.create({
   },
   quickPickCard: {
     flex: 1.8,
-    borderWidth: 1.5,
-    padding: 12,
+    padding: 13,
     gap: 4,
   },
   quickPickTop: {
@@ -2203,14 +2235,12 @@ const styles = StyleSheet.create({
   },
   quickPickFreeCard: {
     flex: 1,
-    borderWidth: 1.5,
-    padding: 12,
+    padding: 13,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
   },
   sectionCard: {
-    borderWidth: 1,
     gap: 12,
   },
   workoutCardHeader: {
@@ -2224,17 +2254,15 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   typeChip: {
-    borderWidth: 1,
     paddingHorizontal: 10,
-    paddingVertical: 3,
+    paddingVertical: 4,
   },
   variantTogglePill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 4,
-    borderWidth: 1,
     paddingHorizontal: 9,
-    paddingVertical: 3,
+    paddingVertical: 4,
   },
   workoutMetaRow: {
     flexDirection: 'row',
@@ -2247,7 +2275,6 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   stepPreviewList: {
-    borderTopWidth: StyleSheet.hairlineWidth,
     paddingTop: 10,
     gap: 9,
   },
@@ -2266,7 +2293,7 @@ const styles = StyleSheet.create({
     gap: 1,
   },
   stepZoneMini: {
-    paddingHorizontal: 7,
+    paddingHorizontal: 8,
     paddingVertical: 2,
   },
   expandStepsBtn: {
@@ -2287,19 +2314,19 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
-  modePillRow: {
+  modeSegmentWell: {
     flexDirection: 'row',
-    gap: 8,
+    padding: 4,
+    gap: 4,
   },
   modePillBtn: {
     flex: 1,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
-    borderWidth: 1.5,
-    paddingVertical: 11,
-    paddingHorizontal: 8,
+    gap: 5,
+    paddingVertical: 10,
+    paddingHorizontal: 6,
   },
   simSubRow: {
     flexDirection: 'row',
@@ -2311,7 +2338,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
     gap: 5,
-    borderWidth: 1,
     paddingVertical: 7,
     paddingHorizontal: 10,
   },
@@ -2325,7 +2351,6 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   toggleDivider: {
-    borderTopWidth: StyleSheet.hairlineWidth,
     paddingTop: 10,
   },
   toggleLabelCol: {
@@ -2351,10 +2376,9 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
   },
   shoeCard: {
-    borderWidth: 1.5,
-    paddingHorizontal: 12,
+    paddingHorizontal: 13,
     paddingVertical: 10,
-    minWidth: 160,
+    minWidth: 158,
     gap: 4,
   },
   shoeCardTop: {
@@ -2363,18 +2387,16 @@ const styles = StyleSheet.create({
     gap: 6,
   },
   errorCard: {
-    borderWidth: 1,
     gap: 10,
   },
   switchSimBtn: {
     alignSelf: 'flex-start',
-    borderWidth: 1,
     paddingHorizontal: 12,
-    paddingVertical: 7,
+    paddingVertical: 8,
   },
   startCta: {
-    minHeight: 68,
-    paddingVertical: 16,
+    minHeight: 66,
+    paddingVertical: 15,
     paddingHorizontal: 20,
     alignItems: 'center',
     justifyContent: 'center',
@@ -2393,22 +2415,41 @@ const styles = StyleSheet.create({
   hudScrollContent: {
     paddingBottom: 18,
   },
-  telemetryGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
+  telemetryStripWrap: {
+    gap: 10,
   },
-  telemetryCell: {
-    width: '31%',
-    flexGrow: 1,
-    minWidth: 100,
-    borderWidth: 1,
-    paddingVertical: 11,
-    paddingHorizontal: 10,
-    gap: 3,
+  telemetryDividerStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 14,
+  },
+  telemetryCol: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 4,
+  },
+  stripValue: {
+    fontSize: 26,
+    lineHeight: 31,
+    letterSpacing: -0.6,
+  },
+  telemetryVertRule: {
+    alignSelf: 'stretch',
+    marginVertical: 4,
+  },
+  secondaryTelemetryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    paddingHorizontal: 4,
+  },
+  secondaryTelemetryItem: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 2,
   },
   treadmillStrip: {
-    borderWidth: 1,
     gap: 8,
   },
   treadmillBtnRow: {
@@ -2418,43 +2459,40 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   beltBtn: {
-    borderWidth: 1,
+    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 12,
     paddingVertical: 7,
-    backgroundColor: '#1E293B',
   },
   cueTicker: {
-    borderWidth: 1,
-    borderLeftWidth: 4,
-    gap: 4,
+    borderLeftWidth: 3,
+    gap: 3,
   },
   cueHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 6,
   },
-  hudControlBar: {
-    borderTopWidth: 1,
-  },
+  hudControlBar: {},
   hudBtnRow: {
     flexDirection: 'row',
     gap: 10,
   },
   hudBtn: {
     flex: 1,
-    borderWidth: 1,
-    paddingVertical: 14,
+    minHeight: 56,
+    paddingVertical: 12,
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
   },
   hudBtnMain: {
-    flex: 1.35,
+    flex: 1.5,
+    minHeight: 56,
     flexDirection: 'row',
     paddingVertical: 14,
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    gap: 7,
   },
   confirmFinishBox: {
     gap: 10,
@@ -2465,13 +2503,14 @@ const styles = StyleSheet.create({
   },
   confirmBtn: {
     flex: 1,
-    borderWidth: 1,
+    minHeight: 48,
     paddingVertical: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
   confirmBtnPrimary: {
-    flex: 1.25,
+    flex: 1.3,
+    minHeight: 48,
     flexDirection: 'row',
     paddingVertical: 12,
     alignItems: 'center',

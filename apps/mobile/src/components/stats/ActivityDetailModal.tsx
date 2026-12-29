@@ -43,6 +43,8 @@ export function ActivityDetailModal({
   onOpenShareCard,
 }: ActivityDetailModalProps): React.ReactElement | null {
   const { shoes, prs, unitSystem, locale, theme, t } = useApp();
+  const { colors, surface, typography } = theme;
+
   const [routeMode, setRouteMode] = useState<RouteColorMode>('pace');
   const [mapWidth, setMapWidth] = useState(320);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
@@ -111,32 +113,108 @@ export function ActivityDetailModal({
     setTimeout(() => setExportNotice(null), 2600);
   };
 
+  const telemetryRows: Array<
+    [
+      { label: string; value: string; accentColor: string },
+      { label: string; value: string; accentColor: string },
+    ]
+  > = [
+    [
+      {
+        label: t('common.distance'),
+        value: formatDistance(activity.distanceMeters, unitSystem, 2),
+        accentColor: colors.textPrimary,
+      },
+      {
+        label: t('run.avgPace'),
+        value: formatPace(activity.avgPaceSecPerKm, unitSystem),
+        accentColor: colors.accent,
+      },
+    ],
+    [
+      {
+        label: t('common.gap'),
+        value: activity.avgGapSecPerKm
+          ? formatPace(activity.avgGapSecPerKm, unitSystem)
+          : '--',
+        accentColor: colors.emerald,
+      },
+      {
+        label: `${t('run.movingTime')} / ${t('run.elapsedTime')}`,
+        value: `${formatDuration(activity.movingSec)} / ${formatDuration(activity.elapsedSec)}`,
+        accentColor: colors.textPrimary,
+      },
+    ],
+    [
+      {
+        label: t('common.heartRate'),
+        value: hasHr
+          ? `${activity.avgHr} / ${activity.maxHr ?? '--'} ${t('common.bpm')}`
+          : locale === 'zh-CN'
+            ? '待融合'
+            : 'Missing',
+        accentColor: hasHr ? colors.danger : colors.textMuted,
+      },
+      {
+        label: t('common.cadence'),
+        value: activity.avgCadenceSpm
+          ? `${activity.avgCadenceSpm} ${t('common.spm')}`
+          : '--',
+        accentColor: colors.sky,
+      },
+    ],
+    [
+      {
+        label: t('common.elevation'),
+        value: `+${formatElevation(activity.elevationGainMeters, unitSystem)} / -${formatElevation(activity.elevationLossMeters, unitSystem)}`,
+        accentColor: colors.sky,
+      },
+      {
+        label: t('common.tss'),
+        value:
+          activity.computedTrimp !== undefined && activity.computedRtss !== undefined
+            ? `TRIMP ${Math.round(activity.computedTrimp)} · rTSS ${Math.round(activity.computedRtss)}`
+            : primaryLoadLabel,
+        accentColor: colors.purple,
+      },
+    ],
+  ];
+
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <View style={[styles.container, { backgroundColor: theme.colors.bg }]}>
+      <View style={[styles.container, { backgroundColor: colors.bg }]}>
         {/* Top Bar */}
         <View
           style={[
             styles.topBar,
-            { backgroundColor: theme.colors.surface, borderBottomColor: theme.colors.border },
+            {
+              backgroundColor: colors.surface,
+              borderBottomColor: colors.border,
+            },
           ]}
         >
           <View style={{ flex: 1, gap: 2 }}>
-            <Text numberOfLines={1} style={[theme.typography.h2, { color: theme.colors.textPrimary }]}>
+            <Text numberOfLines={1} style={[typography.h2, { color: colors.textPrimary }]}>
               {activity.title || (locale === 'zh-CN' ? '跑步记录' : 'Run Activity')}
             </Text>
             <View style={styles.subtitleRow}>
-              <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+              <Text style={[typography.caption, { color: colors.textSecondary }]}>
                 {formatShortDate(activity.startedAt, locale)} ·{' '}
                 {formatActivitySourceLabel(activity.source, locale)}
               </Text>
               {activityPrs.map((pr) => (
                 <View
                   key={pr.id}
-                  style={[styles.prChip, { backgroundColor: theme.colors.emeraldSoft }]}
+                  style={[
+                    styles.prChip,
+                    {
+                      backgroundColor: colors.emeraldSoft,
+                      borderRadius: surface.pillRadius,
+                    },
+                  ]}
                 >
-                  <Ionicons name="trophy-outline" size={11} color={theme.colors.emerald} />
-                  <Text style={[theme.typography.micro, { color: theme.colors.emerald }]}>
+                  <Ionicons name="trophy-outline" size={11} color={colors.emerald} />
+                  <Text style={[typography.micro, { color: colors.emerald }]}>
                     {pr.distanceCategory} PR
                   </Text>
                 </View>
@@ -146,48 +224,41 @@ export function ActivityDetailModal({
 
           <Pressable
             onPress={() => onOpenShareCard(activity)}
-            style={[
+            style={({ pressed }) => [
+              surface.subtleWellStyle,
               styles.iconActionBtn,
-              { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border },
+              { borderRadius: surface.buttonRadius, opacity: pressed ? 0.75 : 1 },
             ]}
             accessibilityLabel={t('common.share')}
           >
-            <Ionicons name="share-social-outline" size={18} color={theme.colors.accentText} />
+            <Ionicons name="share-social-outline" size={18} color={colors.accent} />
           </Pressable>
 
           <Pressable
             onPress={onClose}
-            style={[
+            style={({ pressed }) => [
+              surface.subtleWellStyle,
               styles.iconActionBtn,
-              { backgroundColor: theme.colors.surfaceElevated, borderColor: theme.colors.border },
+              { borderRadius: surface.buttonRadius, opacity: pressed ? 0.75 : 1 },
             ]}
             accessibilityLabel={t('common.close')}
           >
-            <Ionicons name="close" size={20} color={theme.colors.textPrimary} />
+            <Ionicons name="close" size={20} color={colors.textPrimary} />
           </Pressable>
         </View>
 
         <ScrollView contentContainerStyle={styles.scrollContent}>
           {/* Interactive Full SVG Route Map Card */}
-          <View
-            style={[
-              styles.sectionCard,
-              theme.shadows.card,
-              {
-                backgroundColor: theme.colors.surface,
-                borderColor: theme.colors.border,
-                borderRadius: theme.radius.lg,
-              },
-            ]}
-          >
+          <View style={[surface.cardStyle, styles.sectionCard]}>
             <View style={styles.mapHeaderRow}>
-              <Text style={[theme.typography.h3, { color: theme.colors.textPrimary }]}>
+              <Text style={[typography.h3, { color: colors.textPrimary }]}>
                 {locale === 'zh-CN' ? 'GPS 路线轨迹' : 'Route Telemetry'}
               </Text>
               <View
                 style={[
+                  surface.subtleWellStyle,
                   styles.colorModeToggle,
-                  { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
+                  { borderRadius: surface.buttonRadius },
                 ]}
               >
                 {(
@@ -204,16 +275,16 @@ export function ActivityDetailModal({
                       onPress={() => setRouteMode(mode.id)}
                       style={[
                         styles.colorModeBtn,
-                        active && {
-                          backgroundColor: theme.colors.surfaceElevated,
-                          borderColor: theme.colors.borderStrong,
+                        {
+                          borderRadius: Math.max(4, surface.buttonRadius - 2),
+                          backgroundColor: active ? colors.accent : 'transparent',
                         },
                       ]}
                     >
                       <Text
                         style={[
-                          theme.typography.micro,
-                          { color: active ? theme.colors.textPrimary : theme.colors.textMuted },
+                          typography.micro,
+                          { color: active ? colors.accentText : colors.textSecondary },
                         ]}
                       >
                         {mode.label}
@@ -228,7 +299,10 @@ export function ActivityDetailModal({
               onLayout={handleMapLayout}
               style={[
                 styles.routeMapBox,
-                { backgroundColor: theme.colors.hudBg, borderColor: theme.colors.hudBorder },
+                {
+                  backgroundColor: colors.hudBg,
+                  borderRadius: Math.max(8, surface.cardRadius - 4),
+                },
               ]}
             >
               <RouteSvg
@@ -246,8 +320,8 @@ export function ActivityDetailModal({
             {/* Route Color Legend */}
             <View style={styles.legendRow}>
               <View style={styles.legendItem}>
-                <View style={[styles.dot, { backgroundColor: theme.colors.emerald }]} />
-                <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
+                <View style={[styles.dot, { backgroundColor: colors.emerald }]} />
+                <Text style={[typography.micro, { color: colors.textSecondary }]}>
                   {routeMode === 'pace'
                     ? locale === 'zh-CN'
                       ? '轻松'
@@ -264,8 +338,8 @@ export function ActivityDetailModal({
               {routeMode !== 'solid' && (
                 <>
                   <View style={styles.legendItem}>
-                    <View style={[styles.dot, { backgroundColor: theme.colors.sky }]} />
-                    <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
+                    <View style={[styles.dot, { backgroundColor: colors.sky }]} />
+                    <Text style={[typography.micro, { color: colors.textSecondary }]}>
                       {routeMode === 'pace'
                         ? locale === 'zh-CN'
                           ? '巡航'
@@ -276,8 +350,8 @@ export function ActivityDetailModal({
                     </Text>
                   </View>
                   <View style={styles.legendItem}>
-                    <View style={[styles.dot, { backgroundColor: theme.colors.amber }]} />
-                    <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
+                    <View style={[styles.dot, { backgroundColor: colors.amber }]} />
+                    <Text style={[typography.micro, { color: colors.textSecondary }]}>
                       {routeMode === 'pace'
                         ? locale === 'zh-CN'
                           ? '阈值'
@@ -290,8 +364,8 @@ export function ActivityDetailModal({
                 </>
               )}
               <View style={styles.legendItem}>
-                <View style={[styles.dot, { backgroundColor: theme.colors.accent }]} />
-                <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
+                <View style={[styles.dot, { backgroundColor: colors.accent }]} />
+                <Text style={[typography.micro, { color: colors.textSecondary }]}>
                   {routeMode === 'pace'
                     ? locale === 'zh-CN'
                       ? '最快'
@@ -308,154 +382,130 @@ export function ActivityDetailModal({
             </View>
           </View>
 
-          {/* Watch HR Merge Banner / CTA */}
+          {/* Open-Format Sensor HR Merge Card */}
           <Pressable
             onPress={() => onOpenWatchHrMerge(activity)}
             style={({ pressed }) => [
-              styles.hrMergeBanner,
-              {
-                backgroundColor: hasHr ? theme.colors.emeraldSoft : theme.colors.amberSoft,
-                borderColor: hasHr ? theme.colors.emerald : theme.colors.amber,
-                opacity: pressed ? 0.88 : 1,
-              },
+              surface.cardStyle,
+              styles.hrMergeCard,
+              { opacity: pressed ? 0.88 : 1 },
             ]}
           >
-            <View style={styles.hrBannerLeft}>
-              <Ionicons
-                name={hasHr ? 'checkmark-circle' : 'watch-outline'}
-                size={22}
-                color={hasHr ? theme.colors.emerald : theme.colors.amber}
-              />
-              <View style={{ flex: 1, gap: 2 }}>
+            <View
+              style={[
+                styles.hrAccentBar,
+                { backgroundColor: hasHr ? colors.emerald : colors.accent },
+              ]}
+            />
+            <View style={styles.hrCardInner}>
+              <View style={styles.hrBannerLeft}>
+                <Ionicons
+                  name={hasHr ? 'checkmark-circle' : 'pulse-outline'}
+                  size={20}
+                  color={hasHr ? colors.emerald : colors.accent}
+                />
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
+                    {hasHr
+                      ? activity.hrSource
+                        ? formatHrSourceLabel(activity.hrSource, locale)
+                        : t('stats.watchHrMergedBadge')
+                      : locale === 'zh-CN'
+                        ? '导入 .gpx / .fit / .tcx 传感器心率与步频'
+                        : 'Import .gpx / .fit / .tcx Sensor Data'}
+                  </Text>
+                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
+                    {hasHr
+                      ? locale === 'zh-CN'
+                        ? `均心 ${activity.avgHr} bpm · 最高 ${activity.maxHr ?? '--'} bpm · 点击可重新对齐 .gpx/.fit/.tcx 传感器文件`
+                        : `Avg ${activity.avgHr} bpm · Max ${activity.maxHr ?? '--'} bpm · Tap to re-merge .gpx/.fit/.tcx sensor data`
+                      : t('stats.watchHrMergeDesc')}
+                  </Text>
+                </View>
+              </View>
+
+              <View
+                style={[
+                  styles.hrActionPill,
+                  {
+                    backgroundColor: hasHr ? colors.emeraldSoft : colors.accent,
+                    borderRadius: surface.pillRadius,
+                  },
+                ]}
+              >
                 <Text
                   style={[
-                    theme.typography.bodyStrong,
-                    { color: hasHr ? theme.colors.emerald : theme.colors.amber },
+                    typography.captionStrong,
+                    { color: hasHr ? colors.emerald : colors.accentText },
                   ]}
                 >
                   {hasHr
-                    ? activity.hrSource
-                      ? formatHrSourceLabel(activity.hrSource, locale)
-                      : t('stats.watchHrMergedBadge')
-                    : locale === 'zh-CN'
-                      ? '合并手表心率 (小米手表 / GPX / TCX / FIT)'
-                      : 'Merge Watch HR (Xiaomi / GPX / TCX / FIT)'}
-                </Text>
-                <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
-                  {hasHr
                     ? locale === 'zh-CN'
-                      ? `均心 ${activity.avgHr} bpm · 最高 ${activity.maxHr ?? '--'} bpm · 点击可重新对齐手表文件`
-                      : `Avg ${activity.avgHr} bpm · Max ${activity.maxHr ?? '--'} bpm · Tap to re-merge watch sensors`
-                    : t('stats.watchHrMergeDesc')}
+                      ? '更新'
+                      : 'Update'
+                    : locale === 'zh-CN'
+                      ? '融合 .gpx / .fit 心率'
+                      : 'Merge .gpx / .fit HR'}
                 </Text>
               </View>
             </View>
-            <View
-              style={[
-                styles.hrActionPill,
-                { backgroundColor: hasHr ? theme.colors.surface : theme.colors.amber },
-              ]}
-            >
-              <Text
-                style={[
-                  theme.typography.captionStrong,
-                  { color: hasHr ? theme.colors.emerald : '#090D16' },
-                ]}
-              >
-                {hasHr ? (locale === 'zh-CN' ? '更新' : 'Merge') : t('stats.watchHrMergeAction')}
-              </Text>
-            </View>
           </Pressable>
 
-          {/* Summary Telemetry Metrics Grid */}
-          <View
-            style={[
-              styles.sectionCard,
-              theme.shadows.card,
-              {
-                backgroundColor: theme.colors.surface,
-                borderColor: theme.colors.border,
-                borderRadius: theme.radius.lg,
-              },
-            ]}
-          >
-            <Text style={[theme.typography.h3, { color: theme.colors.textPrimary }]}>
+          {/* Summary Telemetry Typographic Ledger Card (Zero Nested Mini-Boxes) */}
+          <View style={[surface.cardStyle, styles.sectionCard]}>
+            <Text style={[typography.h3, { color: colors.textPrimary }]}>
               {locale === 'zh-CN' ? '核心运动数据' : 'Telemetry Summary'}
             </Text>
 
-            <View style={styles.metricsGrid}>
-              <MetricCell
-                label={t('common.distance')}
-                value={formatDistance(activity.distanceMeters, unitSystem, 2)}
-                accentColor={theme.colors.textPrimary}
-              />
-              <MetricCell
-                label={t('run.avgPace')}
-                value={formatPace(activity.avgPaceSecPerKm, unitSystem)}
-                accentColor={theme.colors.accentText}
-              />
-              <MetricCell
-                label={t('common.gap')}
-                value={
-                  activity.avgGapSecPerKm
-                    ? formatPace(activity.avgGapSecPerKm, unitSystem)
-                    : '--'
-                }
-                accentColor={theme.colors.emerald}
-              />
-              <MetricCell
-                label={`${t('run.movingTime')} / ${t('run.elapsedTime')}`}
-                value={`${formatDuration(activity.movingSec)} / ${formatDuration(activity.elapsedSec)}`}
-                accentColor={theme.colors.textPrimary}
-              />
-              <MetricCell
-                label={t('common.heartRate')}
-                value={
-                  hasHr
-                    ? `${activity.avgHr} / ${activity.maxHr ?? '--'} ${t('common.bpm')}`
-                    : locale === 'zh-CN'
-                      ? '待合并'
-                      : 'Missing'
-                }
-                accentColor={hasHr ? theme.colors.danger : theme.colors.amber}
-              />
-              <MetricCell
-                label={t('common.cadence')}
-                value={
-                  activity.avgCadenceSpm
-                    ? `${activity.avgCadenceSpm} ${t('common.spm')}`
-                    : '--'
-                }
-                accentColor={theme.colors.sky}
-              />
-              <MetricCell
-                label={t('common.elevation')}
-                value={`+${formatElevation(activity.elevationGainMeters, unitSystem)} / -${formatElevation(activity.elevationLossMeters, unitSystem)}`}
-                accentColor={theme.colors.sky}
-              />
-              <MetricCell
-                label={t('common.tss')}
-                value={
-                  activity.computedTrimp !== undefined && activity.computedRtss !== undefined
-                    ? `TRIMP ${Math.round(activity.computedTrimp)} · rTSS ${Math.round(activity.computedRtss)}`
-                    : primaryLoadLabel
-                }
-                accentColor={theme.colors.purple}
-              />
+            <View
+              style={[
+                styles.telemetryLedger,
+                { borderTopColor: colors.border },
+              ]}
+            >
+              {telemetryRows.map(([left, right], rowIdx) => (
+                <View
+                  key={`trow-${rowIdx}`}
+                  style={[
+                    styles.telemetryRow,
+                    rowIdx < telemetryRows.length - 1 && {
+                      borderBottomWidth: StyleSheet.hairlineWidth,
+                      borderBottomColor: colors.border,
+                    },
+                  ]}
+                >
+                  <MetricLedgerCell
+                    label={left.label}
+                    value={left.value}
+                    accentColor={left.accentColor}
+                  />
+                  <View
+                    style={[
+                      styles.telemetryVerticalRule,
+                      { backgroundColor: colors.border },
+                    ]}
+                  />
+                  <MetricLedgerCell
+                    label={right.label}
+                    value={right.value}
+                    accentColor={right.accentColor}
+                  />
+                </View>
+              ))}
             </View>
 
             {/* Shoe + RPE strip */}
-            <View style={[styles.metaStrip, { borderTopColor: theme.colors.border }]}>
+            <View style={[styles.metaStrip, { borderTopColor: colors.border }]}>
               <View style={styles.metaChip}>
-                <Ionicons name="footsteps-outline" size={14} color={theme.colors.textSecondary} />
-                <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+                <Ionicons name="footsteps-outline" size={14} color={colors.textSecondary} />
+                <Text style={[typography.caption, { color: colors.textSecondary }]}>
                   {shoe ? shoe.name : locale === 'zh-CN' ? '未指定跑鞋' : 'No shoe tagged'}
                 </Text>
               </View>
               {activity.rpe !== undefined && (
                 <View style={styles.metaChip}>
-                  <Ionicons name="flame-outline" size={14} color={theme.colors.amber} />
-                  <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
+                  <Ionicons name="flame-outline" size={14} color={colors.amber} />
+                  <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
                     {t('common.rpe')} {activity.rpe}/10
                   </Text>
                 </View>
@@ -465,19 +515,9 @@ export function ActivityDetailModal({
 
           {/* Elevation Profile (+ optional HR curve) */}
           {activity.trackpoints && activity.trackpoints.length > 2 && (
-            <View
-              style={[
-                styles.sectionCard,
-                theme.shadows.card,
-                {
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.border,
-                  borderRadius: theme.radius.lg,
-                },
-              ]}
-            >
+            <View style={[surface.cardStyle, styles.sectionCard]}>
               <View style={styles.eleHeaderRow}>
-                <Text style={[theme.typography.h3, { color: theme.colors.textPrimary }]}>
+                <Text style={[typography.h3, { color: colors.textPrimary }]}>
                   {locale === 'zh-CN'
                     ? hasHr
                       ? '海拔与心率剖面'
@@ -487,11 +527,11 @@ export function ActivityDetailModal({
                       : 'Elevation Profile'}
                 </Text>
                 <View style={styles.eleBadgesRow}>
-                  <Text style={[theme.typography.micro, { color: theme.colors.charts.elevationStroke }]}>
+                  <Text style={[typography.micro, { color: colors.charts.elevationStroke }]}>
                     ▲ +{formatElevation(activity.elevationGainMeters, unitSystem)}
                   </Text>
                   {hasHr && (
-                    <Text style={[theme.typography.micro, { color: theme.colors.charts.hrLine }]}>
+                    <Text style={[typography.micro, { color: colors.charts.hrLine }]}>
                       ♥ {activity.avgHr} {t('common.bpm')}
                     </Text>
                   )}
@@ -509,36 +549,26 @@ export function ActivityDetailModal({
 
           {/* Per-km / Lap Splits Table */}
           {activity.laps.length > 0 && (
-            <View
-              style={[
-                styles.sectionCard,
-                theme.shadows.card,
-                {
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.border,
-                  borderRadius: theme.radius.lg,
-                },
-              ]}
-            >
-              <Text style={[theme.typography.h3, { color: theme.colors.textPrimary }]}>
+            <View style={[surface.cardStyle, styles.sectionCard]}>
+              <Text style={[typography.h3, { color: colors.textPrimary }]}>
                 {t('run.splits')} ({activity.laps.length})
               </Text>
 
               {/* Table Header */}
-              <View style={[styles.splitHeaderRow, { borderBottomColor: theme.colors.border }]}>
-                <Text style={[styles.colSplit, theme.typography.label, { color: theme.colors.textMuted }]}>
+              <View style={[styles.splitHeaderRow, { borderBottomColor: colors.border }]}>
+                <Text style={[styles.colSplit, typography.label, { color: colors.textMuted }]}>
                   {locale === 'zh-CN' ? '分段' : 'SPLIT'}
                 </Text>
-                <Text style={[styles.colPace, theme.typography.label, { color: theme.colors.textMuted }]}>
+                <Text style={[styles.colPace, typography.label, { color: colors.textMuted }]}>
                   {t('common.pace')}
                 </Text>
-                <Text style={[styles.colGap, theme.typography.label, { color: theme.colors.textMuted }]}>
+                <Text style={[styles.colGap, typography.label, { color: colors.textMuted }]}>
                   GAP
                 </Text>
-                <Text style={[styles.colHr, theme.typography.label, { color: theme.colors.textMuted }]}>
+                <Text style={[styles.colHr, typography.label, { color: colors.textMuted }]}>
                   HR
                 </Text>
-                <Text style={[styles.colTime, theme.typography.label, { color: theme.colors.textMuted }]}>
+                <Text style={[styles.colTime, typography.label, { color: colors.textMuted }]}>
                   {locale === 'zh-CN' ? '用时' : 'TIME'}
                 </Text>
               </View>
@@ -556,16 +586,18 @@ export function ActivityDetailModal({
                     key={`lap-${lap.lapIndex}-${idx}`}
                     style={[
                       styles.splitRow,
-                      {
-                        borderBottomColor: theme.colors.border,
-                        backgroundColor:
-                          idx % 2 === 1 ? theme.colors.surfaceMuted : 'transparent',
+                      idx < activity.laps.length - 1 && {
+                        borderBottomWidth: StyleSheet.hairlineWidth,
+                        borderBottomColor: colors.border,
+                      },
+                      idx % 2 === 1 && {
+                        backgroundColor: colors.surfaceMuted,
                       },
                     ]}
                   >
                     <Text
                       numberOfLines={1}
-                      style={[styles.colSplit, theme.typography.captionStrong, { color: theme.colors.textPrimary }]}
+                      style={[styles.colSplit, typography.captionStrong, { color: colors.textPrimary }]}
                     >
                       {lap.label}
                     </Text>
@@ -573,8 +605,8 @@ export function ActivityDetailModal({
                     <View style={styles.colPace}>
                       <Text
                         style={[
-                          theme.typography.monoStrong,
-                          { color: isFastest ? theme.colors.accentText : theme.colors.textPrimary },
+                          typography.monoStrong,
+                          { color: isFastest ? colors.accent : colors.textPrimary },
                         ]}
                       >
                         {formatPace(lap.avgPaceSecPerKm, unitSystem, false)}
@@ -582,7 +614,7 @@ export function ActivityDetailModal({
                       <View
                         style={[
                           styles.splitBarTrack,
-                          { backgroundColor: theme.colors.border },
+                          { backgroundColor: colors.border },
                         ]}
                       >
                         <View
@@ -590,18 +622,14 @@ export function ActivityDetailModal({
                             styles.splitBarFill,
                             {
                               width: `${barWidthPct}%`,
-                              backgroundColor: isFastest
-                                ? theme.colors.accent
-                                : theme.colors.sky,
+                              backgroundColor: isFastest ? colors.accent : colors.sky,
                             },
                           ]}
                         />
                       </View>
                     </View>
 
-                    <Text
-                      style={[styles.colGap, theme.typography.mono, { color: theme.colors.emerald }]}
-                    >
+                    <Text style={[styles.colGap, typography.mono, { color: colors.emerald }]}>
                       {lap.avgGapSecPerKm
                         ? formatPace(lap.avgGapSecPerKm, unitSystem, false)
                         : '—'}
@@ -610,15 +638,15 @@ export function ActivityDetailModal({
                     <Text
                       style={[
                         styles.colHr,
-                        theme.typography.mono,
-                        { color: lap.avgHr ? theme.colors.danger : theme.colors.textMuted },
+                        typography.mono,
+                        { color: lap.avgHr ? colors.danger : colors.textMuted },
                       ]}
                     >
                       {lap.avgHr ?? '—'}
                     </Text>
 
                     <Text
-                      style={[styles.colTime, theme.typography.mono, { color: theme.colors.textSecondary }]}
+                      style={[styles.colTime, typography.mono, { color: colors.textSecondary }]}
                     >
                       {formatDuration(lap.movingSec || lap.elapsedSec)}
                     </Text>
@@ -630,20 +658,11 @@ export function ActivityDetailModal({
 
           {/* Notes */}
           {activity.notes && (
-            <View
-              style={[
-                styles.sectionCard,
-                {
-                  backgroundColor: theme.colors.surface,
-                  borderColor: theme.colors.border,
-                  borderRadius: theme.radius.lg,
-                },
-              ]}
-            >
-              <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
+            <View style={[surface.cardStyle, styles.sectionCard]}>
+              <Text style={[typography.label, { color: colors.textMuted }]}>
                 {t('common.notes')}
               </Text>
-              <Text style={[theme.typography.body, { color: theme.colors.textPrimary }]}>
+              <Text style={[typography.body, { color: colors.textPrimary }]}>
                 {activity.notes}
               </Text>
             </View>
@@ -653,10 +672,13 @@ export function ActivityDetailModal({
             <View
               style={[
                 styles.noticePill,
-                { backgroundColor: theme.colors.emeraldSoft, borderColor: theme.colors.emerald },
+                {
+                  backgroundColor: colors.emeraldSoft,
+                  borderRadius: surface.buttonRadius,
+                },
               ]}
             >
-              <Text style={[theme.typography.captionStrong, { color: theme.colors.emerald }]}>
+              <Text style={[typography.captionStrong, { color: colors.emerald }]}>
                 {exportNotice}
               </Text>
             </View>
@@ -668,24 +690,31 @@ export function ActivityDetailModal({
               onPress={() => onOpenShareCard(activity)}
               style={({ pressed }) => [
                 styles.primaryActionBtn,
-                { backgroundColor: pressed ? theme.colors.accentPressed : theme.colors.accent },
+                {
+                  backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                  borderRadius: surface.buttonRadius,
+                },
               ]}
             >
-              <Ionicons name="image-outline" size={18} color="#FFFFFF" />
-              <Text style={[theme.typography.bodyStrong, { color: '#FFFFFF' }]}>
+              <Ionicons name="image-outline" size={18} color={colors.accentText} />
+              <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
                 {locale === 'zh-CN' ? '生成分享卡片 / 透明贴纸' : 'Share Card / Sticker'}
               </Text>
             </Pressable>
 
             <Pressable
               onPress={() => void handleExportGpx()}
-              style={[
+              style={({ pressed }) => [
+                surface.cardStyle,
                 styles.secondaryActionBtn,
-                { backgroundColor: theme.colors.surface, borderColor: theme.colors.borderStrong },
+                {
+                  borderRadius: surface.buttonRadius,
+                  opacity: pressed ? 0.8 : 1,
+                },
               ]}
             >
-              <Ionicons name="download-outline" size={18} color={theme.colors.sky} />
-              <Text style={[theme.typography.bodyStrong, { color: theme.colors.textPrimary }]}>
+              <Ionicons name="download-outline" size={18} color={colors.sky} />
+              <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
                 {t('stats.exportGpx')}
               </Text>
             </Pressable>
@@ -696,7 +725,7 @@ export function ActivityDetailModal({
   );
 }
 
-function MetricCell({
+function MetricLedgerCell({
   label,
   value,
   accentColor,
@@ -707,12 +736,7 @@ function MetricCell({
 }) {
   const { theme } = useApp();
   return (
-    <View
-      style={[
-        styles.metricCell,
-        { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
-      ]}
-    >
+    <View style={styles.metricCell}>
       <Text numberOfLines={1} style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
         {label.toUpperCase()}
       </Text>
@@ -720,8 +744,9 @@ function MetricCell({
         numberOfLines={1}
         adjustsFontSizeToFit
         style={[
-          theme.typography.bodyStrong,
-          { color: accentColor, fontVariant: ['tabular-nums'], marginTop: 2 },
+          theme.typography.monoStrong,
+          styles.metricValue,
+          { color: accentColor },
         ]}
       >
         {value}
@@ -739,7 +764,7 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingHorizontal: 16,
     paddingVertical: 14,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     gap: 10,
   },
   subtitleRow: {
@@ -754,13 +779,10 @@ const styles = StyleSheet.create({
     gap: 3,
     paddingHorizontal: 7,
     paddingVertical: 2,
-    borderRadius: 9999,
   },
   iconActionBtn: {
     width: 36,
     height: 36,
-    borderRadius: 11,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -770,8 +792,7 @@ const styles = StyleSheet.create({
     gap: 14,
   },
   sectionCard: {
-    borderWidth: 1,
-    padding: 14,
+    padding: 16,
     gap: 12,
   },
   mapHeaderRow: {
@@ -782,21 +803,14 @@ const styles = StyleSheet.create({
   },
   colorModeToggle: {
     flexDirection: 'row',
-    borderRadius: 9,
-    borderWidth: 1,
-    padding: 2,
+    padding: 3,
     gap: 2,
   },
   colorModeBtn: {
     paddingHorizontal: 8,
     paddingVertical: 4,
-    borderRadius: 7,
-    borderWidth: 1,
-    borderColor: 'transparent',
   },
   routeMapBox: {
-    borderRadius: 14,
-    borderWidth: 1,
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
@@ -812,49 +826,59 @@ const styles = StyleSheet.create({
     gap: 5,
   },
   dot: {
-    width: 8,
-    height: 8,
+    width: 7,
+    height: 7,
     borderRadius: 9999,
   },
-  hrMergeBanner: {
-    borderWidth: 1.5,
-    borderRadius: 15,
-    padding: 13,
+  hrMergeCard: {
     flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
+    overflow: 'hidden',
+  },
+  hrAccentBar: {
+    width: 4,
+  },
+  hrCardInner: {
+    flex: 1,
+    padding: 14,
     gap: 10,
   },
   hrBannerLeft: {
-    flex: 1,
     flexDirection: 'row',
-    alignItems: 'center',
+    alignItems: 'flex-start',
     gap: 10,
   },
   hrActionPill: {
-    paddingHorizontal: 11,
-    paddingVertical: 7,
-    borderRadius: 9999,
+    alignSelf: 'flex-start',
+    paddingHorizontal: 12,
+    paddingVertical: 6,
   },
-  metricsGrid: {
+  telemetryLedger: {
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  telemetryRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 8,
+    alignItems: 'stretch',
+  },
+  telemetryVerticalRule: {
+    width: StyleSheet.hairlineWidth,
+    marginVertical: 8,
   },
   metricCell: {
-    width: '48.4%',
-    flexGrow: 1,
-    minWidth: 138,
-    borderWidth: 1,
-    borderRadius: 11,
-    paddingHorizontal: 11,
-    paddingVertical: 9,
+    flex: 1,
+    paddingVertical: 10,
+    paddingHorizontal: 6,
+    gap: 3,
+  },
+  metricValue: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontVariant: ['tabular-nums'],
   },
   metaStrip: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
-    borderTopWidth: 1,
+    borderTopWidth: StyleSheet.hairlineWidth,
     paddingTop: 10,
     gap: 10,
   },
@@ -878,7 +902,7 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingBottom: 7,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 4,
   },
   splitRow: {
@@ -886,7 +910,6 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     paddingVertical: 8,
     paddingHorizontal: 4,
-    borderBottomWidth: StyleSheet.hairlineWidth,
   },
   colSplit: {
     width: 58,
@@ -918,8 +941,6 @@ const styles = StyleSheet.create({
     borderRadius: 9999,
   },
   noticePill: {
-    borderWidth: 1,
-    borderRadius: 10,
     paddingVertical: 8,
     paddingHorizontal: 12,
     alignItems: 'center',
@@ -936,7 +957,6 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 8,
     paddingVertical: 13,
-    borderRadius: 13,
   },
   secondaryActionBtn: {
     flex: 1,
@@ -945,7 +965,5 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     paddingVertical: 13,
-    borderRadius: 13,
-    borderWidth: 1,
   },
 });

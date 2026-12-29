@@ -27,6 +27,10 @@ import { useApp } from '../../store/AppContext';
 import { formatIsoDateLocal, formatShortDate, parseRaceTimeString } from './statsHelpers';
 
 const PR_CATEGORIES: readonly DistanceCategory[] = ['5K', '10K', 'HM', 'FM'];
+const PR_ROWS: readonly [readonly [DistanceCategory, DistanceCategory], readonly [DistanceCategory, DistanceCategory]] = [
+  ['5K', '10K'],
+  ['HM', 'FM'],
+];
 const PREVIEW_ZONES = ['E', 'M', 'T', 'I', 'R'] as const;
 
 export interface PrWallSectionProps {
@@ -51,6 +55,10 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
     upsertPr,
     updateProfile,
   } = useApp();
+
+  const { colors, surface, typography } = theme;
+  const isZine = theme.skinId === 'zine';
+  const softAccentFg = isZine ? colors.textPrimary : colors.accent;
 
   // Best PR per category
   const bestPrByCategory = useMemo(() => {
@@ -167,7 +175,7 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
       await upsertPr(newPr);
       setPrModalVisible(false);
 
-      // Prompt user to update Fitness Anchor if new PR VDOT exceeds current anchor!
+      // Prompt user to update Fitness Anchor if new PR VDOT exceeds current anchor
       if (prLivePreview.vdot > Math.round(profile.fitnessVdot * 10) / 10) {
         setAnchorPrompt({
           category: selectedCategory,
@@ -252,39 +260,127 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
     if (source === 'manual_race') {
       return {
         label: t('stats.verifiedRace'),
-        icon: 'ribbon-outline' as const,
-        color: theme.colors.emerald,
-        bg: theme.colors.emeraldSoft,
+        color: colors.emerald,
       };
     }
     if (source === 'imported_gpx') {
       return {
         label: t('stats.importedGpx'),
-        icon: 'cloud-download-outline' as const,
-        color: theme.colors.sky,
-        bg: theme.colors.skySoft,
+        color: colors.sky,
       };
     }
     return {
       label: t('stats.gpsAuto'),
-      icon: 'navigate-outline' as const,
-      color: theme.colors.amber,
-      bg: theme.colors.amberSoft,
+      color: colors.amber,
     };
   };
 
   const currentThresholdSec =
     profile.thresholdPaceSecPerKm ?? paceZones.thresholdPaceSecPerKm;
 
+  const renderLedgerCell = (category: DistanceCategory) => {
+    const pr = bestPrByCategory[category];
+    const sourceMeta = pr ? getSourceMeta(pr.source) : null;
+
+    return (
+      <Pressable
+        key={category}
+        onPress={() => {
+          if (pr?.activityId && onSelectActivity) {
+            onSelectActivity(pr.activityId);
+          } else {
+            openPrModal(category);
+          }
+        }}
+        style={({ pressed }) => [
+          styles.ledgerCell,
+          { opacity: pressed ? 0.72 : 1 },
+        ]}
+      >
+        <View style={styles.ledgerCellTop}>
+          <Text
+            style={[
+              typography.label,
+              {
+                color: pr ? colors.accent : colors.textMuted,
+                fontFamily: surface.displayFontFamily,
+              },
+            ]}
+          >
+            {category}
+          </Text>
+          {pr && (
+            <Text style={[typography.micro, styles.tabularText, { color: colors.textMuted }]}>
+              VDOT {pr.estimatedVdot.toFixed(1)}
+            </Text>
+          )}
+        </View>
+
+        {pr && sourceMeta ? (
+          <>
+            <Text
+              numberOfLines={1}
+              adjustsFontSizeToFit
+              style={[
+                typography.hudSubMetric,
+                styles.ledgerTime,
+                { color: colors.textPrimary },
+              ]}
+            >
+              {formatDuration(pr.durationSec)}
+            </Text>
+
+            <Text style={[typography.mono, { color: colors.textSecondary }]}>
+              {formatPace(pr.avgPaceSecPerKm, unitSystem)}
+            </Text>
+
+            <View style={styles.ledgerMetaLine}>
+              <View style={[styles.sourceDot, { backgroundColor: sourceMeta.color }]} />
+              <Text
+                numberOfLines={1}
+                style={[typography.micro, { color: colors.textSecondary, flexShrink: 1 }]}
+              >
+                {sourceMeta.label}
+              </Text>
+            </View>
+
+            <Text
+              numberOfLines={1}
+              style={[typography.micro, { color: colors.textMuted }]}
+            >
+              {pr.raceName ? `${pr.raceName} · ` : ''}
+              {formatShortDate(pr.achievedAt, locale)}
+            </Text>
+          </>
+        ) : (
+          <View style={styles.emptyCellBody}>
+            <Text style={[typography.hudSubMetric, { color: colors.textMuted }]}>
+              —:—
+            </Text>
+            <View style={styles.emptyCellAction}>
+              <Ionicons name="add-circle-outline" size={13} color={colors.accent} />
+              <Text style={[typography.captionStrong, { color: colors.accent }]}>
+                {locale === 'zh-CN' ? `录入 ${category}` : `Log ${category}`}
+              </Text>
+            </View>
+            <Text style={[typography.micro, { color: colors.textMuted }]}>
+              {locale === 'zh-CN' ? '添加官方净成绩' : 'Add chip time'}
+            </Text>
+          </View>
+        )}
+      </Pressable>
+    );
+  };
+
   return (
     <View style={styles.container}>
       {/* Section Header */}
       <View style={styles.sectionHeader}>
         <View style={styles.sectionTitleBlock}>
-          <Text style={[theme.typography.h2, { color: theme.colors.textPrimary }]}>
+          <Text style={[typography.h2, { color: colors.textPrimary }]}>
             {t('stats.allTimeBests')}
           </Text>
-          <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+          <Text style={[typography.caption, { color: colors.textSecondary }]}>
             {locale === 'zh-CN'
               ? '历史最佳独立存档 · 不盲目覆盖训练配速'
               : 'Verified race & GPS records decoupled from daily paces'}
@@ -295,232 +391,141 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
           style={({ pressed }) => [
             styles.logPrBtn,
             {
-              backgroundColor: pressed ? theme.colors.accentPressed : theme.colors.accent,
+              backgroundColor: pressed ? colors.accentPressed : colors.accent,
+              borderRadius: surface.pillRadius,
             },
           ]}
         >
-          <Ionicons name="add" size={16} color="#FFFFFF" />
-          <Text style={[theme.typography.captionStrong, { color: '#FFFFFF' }]}>
+          <Ionicons name="add" size={15} color={colors.accentText} />
+          <Text style={[typography.captionStrong, { color: colors.accentText }]}>
             {t('stats.addManualPr')}
           </Text>
         </Pressable>
       </View>
 
-      {/* 2x2 PR Card Grid */}
-      <View style={styles.prGrid}>
-        {PR_CATEGORIES.map((category) => {
-          const pr = bestPrByCategory[category];
-          const sourceMeta = pr ? getSourceMeta(pr.source) : null;
-
-          return (
-            <Pressable
-              key={category}
-              onPress={() => {
-                if (pr?.activityId && onSelectActivity) {
-                  onSelectActivity(pr.activityId);
-                } else {
-                  openPrModal(category);
-                }
-              }}
-              style={({ pressed }) => [
-                styles.prCard,
-                theme.shadows.card,
-                {
-                  backgroundColor: pr ? theme.colors.surface : theme.colors.surfaceMuted,
-                  borderColor: pr ? theme.colors.border : theme.colors.borderStrong,
-                  borderStyle: pr ? 'solid' : 'dashed',
-                  borderRadius: theme.radius.md,
-                  opacity: pressed ? 0.88 : 1,
-                },
+      {/* Single Crisp 2x2 Typographic PR Ledger Card */}
+      <View style={[surface.cardStyle, styles.ledgerCard]}>
+        {PR_ROWS.map(([leftCat, rightCat], rowIdx) => (
+          <View
+            key={`${leftCat}-${rightCat}`}
+            style={[
+              styles.ledgerRow,
+              rowIdx === 0 && {
+                borderBottomWidth: StyleSheet.hairlineWidth,
+                borderBottomColor: colors.border,
+              },
+            ]}
+          >
+            {renderLedgerCell(leftCat)}
+            <View
+              style={[
+                styles.ledgerVerticalRule,
+                { backgroundColor: colors.border },
               ]}
-            >
-              {/* Top Row: Category + VDOT Badge */}
-              <View style={styles.prCardTop}>
-                <View
-                  style={[
-                    styles.catBadge,
-                    {
-                      backgroundColor: pr ? theme.colors.accentSoft : theme.colors.surfaceElevated,
-                      borderColor: pr ? theme.colors.accentBorder : theme.colors.border,
-                    },
-                  ]}
-                >
-                  <Text
-                    style={[
-                      theme.typography.captionStrong,
-                      { color: pr ? theme.colors.accentText : theme.colors.textMuted },
-                    ]}
-                  >
-                    {category}
-                  </Text>
-                </View>
-
-                {pr && (
-                  <View
-                    style={[
-                      styles.vdotBadge,
-                      {
-                        backgroundColor: theme.colors.skySoft,
-                      },
-                    ]}
-                  >
-                    <Text style={[theme.typography.micro, { color: theme.colors.sky }]}>
-                      VDOT {pr.estimatedVdot.toFixed(1)}
-                    </Text>
-                  </View>
-                )}
-              </View>
-
-              {pr && sourceMeta ? (
-                <>
-                  {/* Hero Time */}
-                  <Text
-                    style={[
-                      theme.typography.h1,
-                      styles.prTime,
-                      { color: theme.colors.textPrimary },
-                    ]}
-                  >
-                    {formatDuration(pr.durationSec)}
-                  </Text>
-
-                  {/* Avg Pace */}
-                  <Text style={[theme.typography.mono, { color: theme.colors.textSecondary }]}>
-                    {formatPace(pr.avgPaceSecPerKm, unitSystem)}
-                  </Text>
-
-                  {/* Source Tag */}
-                  <View style={[styles.sourceTag, { backgroundColor: sourceMeta.bg }]}>
-                    <Ionicons name={sourceMeta.icon} size={11} color={sourceMeta.color} />
-                    <Text
-                      numberOfLines={1}
-                      style={[theme.typography.micro, { color: sourceMeta.color, flexShrink: 1 }]}
-                    >
-                      {sourceMeta.label}
-                    </Text>
-                  </View>
-
-                  {/* Race Name & Date */}
-                  <Text
-                    numberOfLines={1}
-                    style={[theme.typography.micro, { color: theme.colors.textMuted }]}
-                  >
-                    {pr.raceName ? `${pr.raceName} · ` : ''}
-                    {formatShortDate(pr.achievedAt, locale)}
-                  </Text>
-                </>
-              ) : (
-                <View style={styles.emptyPrBody}>
-                  <Ionicons name="trophy-outline" size={22} color={theme.colors.textMuted} />
-                  <Text style={[theme.typography.captionStrong, { color: theme.colors.textSecondary }]}>
-                    {locale === 'zh-CN' ? `录入 ${category} 成绩` : `Log ${category} PR`}
-                  </Text>
-                  <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
-                    {locale === 'zh-CN' ? '点击添加官方成绩' : 'Tap to log chip time'}
-                  </Text>
-                </View>
-              )}
-            </Pressable>
-          );
-        })}
+            />
+            {renderLedgerCell(rightCat)}
+          </View>
+        ))}
       </View>
 
-      {/* Current Fitness Anchor Card */}
-      <View
-        style={[
-          styles.anchorCard,
-          theme.shadows.card,
-          {
-            backgroundColor: theme.colors.surface,
-            borderColor: theme.colors.accentBorder,
-            borderRadius: theme.radius.lg,
-          },
-        ]}
-      >
+      {/* Active Fitness Anchor Card */}
+      <View style={[surface.cardStyle, styles.anchorCard]}>
         <View style={styles.anchorHeader}>
-          <View style={styles.anchorTitleRow}>
-            <View style={[styles.anchorIconWrap, { backgroundColor: theme.colors.accentSoft }]}>
-              <Ionicons name="speedometer-outline" size={18} color={theme.colors.accentText} />
-            </View>
-            <View style={{ flex: 1 }}>
-              <Text style={[theme.typography.h3, { color: theme.colors.textPrimary }]}>
-                {t('stats.fitnessAnchor')}
-              </Text>
-              <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
-                {t('stats.fitnessAnchorDesc')}
-              </Text>
-            </View>
+          <View style={styles.anchorTitleBlock}>
+            <Text style={[typography.h3, { color: colors.textPrimary }]}>
+              {t('stats.fitnessAnchor')}
+            </Text>
+            <Text style={[typography.caption, { color: colors.textSecondary }]}>
+              {t('stats.fitnessAnchorDesc')}
+            </Text>
           </View>
 
           <Pressable
             onPress={() => (isEditingAnchor ? setIsEditingAnchor(false) : openAnchorEditor())}
-            style={[
+            style={({ pressed }) => [
+              surface.subtleWellStyle,
               styles.editAnchorBtn,
               {
-                backgroundColor: theme.colors.surfaceElevated,
-                borderColor: theme.colors.border,
+                borderRadius: surface.pillRadius,
+                opacity: pressed ? 0.78 : 1,
               },
             ]}
           >
             <Ionicons
               name={isEditingAnchor ? 'close' : 'create-outline'}
-              size={14}
-              color={theme.colors.textPrimary}
+              size={13}
+              color={colors.textPrimary}
             />
-            <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
+            <Text style={[typography.captionStrong, { color: colors.textPrimary }]}>
               {isEditingAnchor ? t('common.cancel') : t('common.edit')}
             </Text>
           </Pressable>
         </View>
 
-        {/* Primary VDOT & Threshold Metrics + Quick Steppers */}
-        <View style={styles.anchorMetricsRow}>
-          <View
-            style={[
-              styles.anchorStatBox,
-              { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
-            ]}
-          >
-            <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
+        {/* Clean 2-Column Typographic Anchor Strip */}
+        <View
+          style={[
+            styles.anchorStrip,
+            {
+              borderTopColor: colors.border,
+              borderBottomColor: colors.border,
+            },
+          ]}
+        >
+          <View style={styles.anchorCol}>
+            <Text style={[typography.label, { color: colors.textMuted }]}>
               {t('stats.currentVdot')}
             </Text>
             <View style={styles.vdotStepperRow}>
               <Pressable
                 onPress={() => void handleStepVdot(-0.5)}
-                style={[styles.stepMiniBtn, { borderColor: theme.colors.borderStrong }]}
+                style={({ pressed }) => [
+                  surface.subtleWellStyle,
+                  styles.stepMiniBtn,
+                  {
+                    borderRadius: surface.buttonRadius,
+                    opacity: pressed ? 0.7 : 1,
+                  },
+                ]}
               >
-                <Ionicons name="remove" size={14} color={theme.colors.textPrimary} />
+                <Ionicons name="remove" size={14} color={colors.textPrimary} />
               </Pressable>
               <Text
                 style={[
-                  theme.typography.h1,
-                  { color: theme.colors.accentText, fontVariant: ['tabular-nums'] },
+                  typography.hudSubMetric,
+                  styles.anchorHeroValue,
+                  { color: colors.accent },
                 ]}
               >
                 {profile.fitnessVdot.toFixed(1)}
               </Text>
               <Pressable
                 onPress={() => void handleStepVdot(0.5)}
-                style={[styles.stepMiniBtn, { borderColor: theme.colors.borderStrong }]}
+                style={({ pressed }) => [
+                  surface.subtleWellStyle,
+                  styles.stepMiniBtn,
+                  {
+                    borderRadius: surface.buttonRadius,
+                    opacity: pressed ? 0.7 : 1,
+                  },
+                ]}
               >
-                <Ionicons name="add" size={14} color={theme.colors.textPrimary} />
+                <Ionicons name="add" size={14} color={colors.textPrimary} />
               </Pressable>
             </View>
           </View>
 
-          <View
-            style={[
-              styles.anchorStatBox,
-              { backgroundColor: theme.colors.surfaceMuted, borderColor: theme.colors.border },
-            ]}
-          >
-            <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
+          <View style={[styles.anchorVerticalRule, { backgroundColor: colors.border }]} />
+
+          <View style={styles.anchorCol}>
+            <Text style={[typography.label, { color: colors.textMuted }]}>
               {t('stats.thresholdPace')}
             </Text>
             <Text
               style={[
-                theme.typography.h2,
-                { color: theme.colors.textPrimary, fontVariant: ['tabular-nums'], marginTop: 4 },
+                typography.hudSubMetric,
+                styles.anchorHeroValue,
+                { color: colors.textPrimary, marginTop: 4 },
               ]}
             >
               {formatPace(currentThresholdSec, unitSystem)}
@@ -530,18 +535,10 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
 
         {/* Inline Direct Edit Controls */}
         {isEditingAnchor && (
-          <View
-            style={[
-              styles.anchorEditorBox,
-              {
-                backgroundColor: theme.colors.surfaceMuted,
-                borderColor: theme.colors.borderStrong,
-              },
-            ]}
-          >
+          <View style={[surface.subtleWellStyle, styles.anchorEditorBox]}>
             <View style={styles.anchorInputRow}>
               <View style={styles.anchorInputCol}>
-                <Text style={[theme.typography.captionStrong, { color: theme.colors.textSecondary }]}>
+                <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
                   VDOT
                 </Text>
                 <TextInput
@@ -549,32 +546,36 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                   onChangeText={handleVdotInputChange}
                   keyboardType="decimal-pad"
                   placeholder="49.5"
-                  placeholderTextColor={theme.colors.textMuted}
+                  placeholderTextColor={colors.textMuted}
                   style={[
                     styles.input,
+                    typography.monoStrong,
                     {
-                      backgroundColor: theme.colors.surface,
-                      borderColor: theme.colors.borderStrong,
-                      color: theme.colors.textPrimary,
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                      borderRadius: surface.buttonRadius,
+                      color: colors.textPrimary,
                     },
                   ]}
                 />
               </View>
               <View style={styles.anchorInputCol}>
-                <Text style={[theme.typography.captionStrong, { color: theme.colors.textSecondary }]}>
+                <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
                   {t('stats.thresholdPace')} ({unitSystem === 'imperial' ? 'min/mi' : 'min/km'})
                 </Text>
                 <TextInput
                   value={thresholdDraft}
                   onChangeText={handleThresholdInputChange}
                   placeholder={unitSystem === 'imperial' ? '6:50' : '4:15'}
-                  placeholderTextColor={theme.colors.textMuted}
+                  placeholderTextColor={colors.textMuted}
                   style={[
                     styles.input,
+                    typography.monoStrong,
                     {
-                      backgroundColor: theme.colors.surface,
-                      borderColor: theme.colors.borderStrong,
-                      color: theme.colors.textPrimary,
+                      backgroundColor: colors.surface,
+                      borderColor: colors.border,
+                      borderRadius: surface.buttonRadius,
+                      color: colors.textPrimary,
                     },
                   ]}
                 />
@@ -582,44 +583,53 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
             </View>
 
             {anchorEditError && (
-              <Text style={[theme.typography.caption, { color: theme.colors.danger }]}>
+              <Text style={[typography.caption, { color: colors.danger }]}>
                 {anchorEditError}
               </Text>
             )}
 
             <Pressable
               onPress={() => void handleSaveAnchorEdits()}
-              style={[styles.primaryBtn, { backgroundColor: theme.colors.accent }]}
+              style={({ pressed }) => [
+                styles.primaryBtn,
+                {
+                  backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                  borderRadius: surface.buttonRadius,
+                },
+              ]}
             >
-              <Text style={[theme.typography.bodyStrong, { color: '#FFFFFF' }]}>
+              <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
                 {t('common.save')}
               </Text>
             </Pressable>
           </View>
         )}
 
-        {/* Compact E / M / T / I / R Pace Zone Preview */}
-        <View style={styles.zonesPreviewRow}>
-          {PREVIEW_ZONES.map((zone) => {
-            const zToken = theme.colors.paceZones[zone];
+        {/* Recessed 5-Column E / M / T / I / R Pace Zone Strip (Zero Nested Borders) */}
+        <View style={[surface.subtleWellStyle, styles.zonesStrip]}>
+          {PREVIEW_ZONES.map((zone, idx) => {
+            const zToken = colors.paceZones[zone];
             const range = paceZones.zones[zone];
             return (
               <View
                 key={zone}
                 style={[
-                  styles.zoneChip,
-                  {
-                    backgroundColor: zToken.bg,
-                    borderColor: zToken.border,
+                  styles.zoneCol,
+                  idx > 0 && {
+                    borderLeftWidth: StyleSheet.hairlineWidth,
+                    borderLeftColor: colors.border,
                   },
                 ]}
               >
-                <Text style={[theme.typography.captionStrong, { color: zToken.fg }]}>{zone}</Text>
+                <View style={[styles.zoneAccentBar, { backgroundColor: zToken.solid }]} />
+                <Text style={[typography.captionStrong, { color: zToken.fg }]}>{zone}</Text>
                 <Text
                   numberOfLines={1}
+                  adjustsFontSizeToFit
                   style={[
-                    theme.typography.micro,
-                    { color: theme.colors.textPrimary, fontVariant: ['tabular-nums'] },
+                    typography.micro,
+                    styles.tabularText,
+                    { color: colors.textPrimary },
                   ]}
                 >
                   {formatPaceRange(range, unitSystem, false)}
@@ -637,33 +647,31 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
         animationType="fade"
         onRequestClose={() => setPrModalVisible(false)}
       >
-        <View style={[styles.modalBackdrop, { backgroundColor: theme.colors.overlay }]}>
-          <View
-            style={[
-              styles.modalSheet,
-              theme.shadows.elevated,
-              {
-                backgroundColor: theme.colors.surface,
-                borderColor: theme.colors.borderStrong,
-                borderRadius: theme.radius.xl,
-              },
-            ]}
-          >
-            <View style={styles.modalHeader}>
-              <Text style={[theme.typography.h2, { color: theme.colors.textPrimary }]}>
+        <View style={[styles.modalBackdrop, { backgroundColor: colors.overlay }]}>
+          <View style={[surface.cardStyle, styles.modalSheet]}>
+            <View
+              style={[
+                styles.modalHeader,
+                {
+                  borderBottomWidth: StyleSheet.hairlineWidth,
+                  borderBottomColor: colors.border,
+                },
+              ]}
+            >
+              <Text style={[typography.h2, { color: colors.textPrimary }]}>
                 {t('stats.addManualPr')}
               </Text>
               <Pressable onPress={() => setPrModalVisible(false)} hitSlop={8}>
-                <Ionicons name="close" size={22} color={theme.colors.textSecondary} />
+                <Ionicons name="close" size={22} color={colors.textSecondary} />
               </Pressable>
             </View>
 
             <ScrollView contentContainerStyle={styles.modalBody} keyboardShouldPersistTaps="handled">
               {/* Category Selector */}
-              <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
+              <Text style={[typography.label, { color: colors.textMuted }]}>
                 {t('common.distance')}
               </Text>
-              <View style={styles.categoryPickerRow}>
+              <View style={[surface.subtleWellStyle, styles.categoryPickerRow]}>
                 {PR_CATEGORIES.map((cat) => {
                   const active = selectedCategory === cat;
                   return (
@@ -676,17 +684,15 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                       style={[
                         styles.catOption,
                         {
-                          backgroundColor: active
-                            ? theme.colors.accent
-                            : theme.colors.surfaceMuted,
-                          borderColor: active ? theme.colors.accent : theme.colors.border,
+                          backgroundColor: active ? colors.accent : 'transparent',
+                          borderRadius: surface.buttonRadius,
                         },
                       ]}
                     >
                       <Text
                         style={[
-                          theme.typography.bodyStrong,
-                          { color: active ? '#FFFFFF' : theme.colors.textPrimary },
+                          typography.bodyStrong,
+                          { color: active ? colors.accentText : colors.textPrimary },
                         ]}
                       >
                         {cat}
@@ -697,7 +703,7 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
               </View>
 
               {/* Chip Time */}
-              <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
+              <Text style={[typography.label, { color: colors.textMuted }]}>
                 {t('common.duration')} (mm:ss / hh:mm:ss)
               </Text>
               <TextInput
@@ -715,14 +721,15 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                         ? '1:30:15'
                         : '3:12:00'
                 }
-                placeholderTextColor={theme.colors.textMuted}
+                placeholderTextColor={colors.textMuted}
                 style={[
+                  surface.subtleWellStyle,
                   styles.input,
-                  theme.typography.monoStrong,
+                  typography.monoStrong,
                   {
-                    backgroundColor: theme.colors.surfaceMuted,
-                    borderColor: theme.colors.borderStrong,
-                    color: theme.colors.textPrimary,
+                    borderColor: colors.border,
+                    borderRadius: surface.buttonRadius,
+                    color: colors.textPrimary,
                   },
                 ]}
               />
@@ -733,13 +740,13 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                   style={[
                     styles.previewBanner,
                     {
-                      backgroundColor: theme.colors.emeraldSoft,
-                      borderColor: theme.colors.emerald,
+                      backgroundColor: colors.emeraldSoft,
+                      borderRadius: surface.buttonRadius,
                     },
                   ]}
                 >
-                  <Ionicons name="sparkles-outline" size={16} color={theme.colors.emerald} />
-                  <Text style={[theme.typography.captionStrong, { color: theme.colors.emerald, flex: 1 }]}>
+                  <Ionicons name="sparkles-outline" size={16} color={colors.emerald} />
+                  <Text style={[typography.captionStrong, { color: colors.emerald, flex: 1 }]}>
                     {formatPace(prLivePreview.avgPaceSecPerKm, unitSystem)} ·{' '}
                     {t('stats.vdotEstimate', { vdot: prLivePreview.vdot.toFixed(1) })}
                   </Text>
@@ -747,46 +754,48 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
               )}
 
               {/* Race Name */}
-              <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
+              <Text style={[typography.label, { color: colors.textMuted }]}>
                 {locale === 'zh-CN' ? '赛事名称' : 'Race Name'}
               </Text>
               <TextInput
                 value={raceNameInput}
                 onChangeText={setRaceNameInput}
                 placeholder={t('stats.raceNamePlaceholder')}
-                placeholderTextColor={theme.colors.textMuted}
+                placeholderTextColor={colors.textMuted}
                 style={[
+                  surface.subtleWellStyle,
                   styles.input,
                   {
-                    backgroundColor: theme.colors.surfaceMuted,
-                    borderColor: theme.colors.borderStrong,
-                    color: theme.colors.textPrimary,
+                    borderColor: colors.border,
+                    borderRadius: surface.buttonRadius,
+                    color: colors.textPrimary,
                   },
                 ]}
               />
 
               {/* Date */}
-              <Text style={[theme.typography.label, { color: theme.colors.textMuted }]}>
+              <Text style={[typography.label, { color: colors.textMuted }]}>
                 {locale === 'zh-CN' ? '比赛日期 (YYYY-MM-DD)' : 'Race Date (YYYY-MM-DD)'}
               </Text>
               <TextInput
                 value={dateInput}
                 onChangeText={setDateInput}
                 placeholder="2026-10-18"
-                placeholderTextColor={theme.colors.textMuted}
+                placeholderTextColor={colors.textMuted}
                 style={[
+                  surface.subtleWellStyle,
                   styles.input,
-                  theme.typography.mono,
+                  typography.mono,
                   {
-                    backgroundColor: theme.colors.surfaceMuted,
-                    borderColor: theme.colors.borderStrong,
-                    color: theme.colors.textPrimary,
+                    borderColor: colors.border,
+                    borderRadius: surface.buttonRadius,
+                    color: colors.textPrimary,
                   },
                 ]}
               />
 
               {prFormError && (
-                <Text style={[theme.typography.caption, { color: theme.colors.danger }]}>
+                <Text style={[typography.caption, { color: colors.danger }]}>
                   {prFormError}
                 </Text>
               )}
@@ -795,11 +804,12 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                 <Pressable
                   onPress={() => setPrModalVisible(false)}
                   style={[
+                    surface.subtleWellStyle,
                     styles.secondaryBtn,
-                    { borderColor: theme.colors.borderStrong, backgroundColor: theme.colors.surfaceMuted },
+                    { borderRadius: surface.buttonRadius },
                   ]}
                 >
-                  <Text style={[theme.typography.bodyStrong, { color: theme.colors.textPrimary }]}>
+                  <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
                     {t('common.cancel')}
                   </Text>
                 </Pressable>
@@ -808,10 +818,15 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
                   onPress={() => void handleSaveManualPr()}
                   style={[
                     styles.primaryBtn,
-                    { flex: 1, backgroundColor: theme.colors.accent, opacity: isSavingPr ? 0.6 : 1 },
+                    {
+                      flex: 1,
+                      backgroundColor: colors.accent,
+                      borderRadius: surface.buttonRadius,
+                      opacity: isSavingPr ? 0.6 : 1,
+                    },
                   ]}
                 >
-                  <Text style={[theme.typography.bodyStrong, { color: '#FFFFFF' }]}>
+                  <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
                     {t('common.save')}
                   </Text>
                 </Pressable>
@@ -828,31 +843,33 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
         animationType="fade"
         onRequestClose={() => setAnchorPrompt(null)}
       >
-        <View style={[styles.modalBackdrop, { backgroundColor: theme.colors.overlay }]}>
+        <View style={[styles.modalBackdrop, { backgroundColor: colors.overlay }]}>
           <View
             style={[
+              surface.cardStyle,
               styles.modalSheet,
-              theme.shadows.elevated,
-              {
-                backgroundColor: theme.colors.surface,
-                borderColor: theme.colors.accentBorder,
-                borderRadius: theme.radius.xl,
-                padding: 20,
-                gap: 14,
-              },
+              { padding: 20, gap: 14 },
             ]}
           >
             <View style={styles.promptIconRow}>
-              <View style={[styles.promptIconCircle, { backgroundColor: theme.colors.accentSoft }]}>
-                <Ionicons name="trending-up" size={24} color={theme.colors.accentText} />
+              <View
+                style={[
+                  styles.promptIconCircle,
+                  {
+                    backgroundColor: colors.accentSoft,
+                    borderRadius: surface.buttonRadius,
+                  },
+                ]}
+              >
+                <Ionicons name="trending-up" size={22} color={softAccentFg} />
               </View>
-              <Text style={[theme.typography.h2, { color: theme.colors.textPrimary, flex: 1 }]}>
+              <Text style={[typography.h2, { color: colors.textPrimary, flex: 1 }]}>
                 {t('stats.anchorPromptTitle')}
               </Text>
             </View>
 
             {anchorPrompt && (
-              <Text style={[theme.typography.body, { color: theme.colors.textSecondary }]}>
+              <Text style={[typography.body, { color: colors.textSecondary }]}>
                 {t('stats.anchorPromptBody', {
                   category: anchorPrompt.category,
                   time: anchorPrompt.formattedTime,
@@ -866,19 +883,27 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
               <Pressable
                 onPress={() => setAnchorPrompt(null)}
                 style={[
+                  surface.subtleWellStyle,
                   styles.secondaryBtn,
-                  { borderColor: theme.colors.borderStrong, backgroundColor: theme.colors.surfaceMuted },
+                  { borderRadius: surface.buttonRadius },
                 ]}
               >
-                <Text style={[theme.typography.bodyStrong, { color: theme.colors.textPrimary }]}>
+                <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
                   {t('stats.keepCurrent')}
                 </Text>
               </Pressable>
               <Pressable
                 onPress={() => void handleConfirmAnchorUpdate()}
-                style={[styles.primaryBtn, { flex: 1, backgroundColor: theme.colors.accent }]}
+                style={[
+                  styles.primaryBtn,
+                  {
+                    flex: 1,
+                    backgroundColor: colors.accent,
+                    borderRadius: surface.buttonRadius,
+                  },
+                ]}
               >
-                <Text style={[theme.typography.bodyStrong, { color: '#FFFFFF' }]}>
+                <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
                   {t('stats.updateAnchor')}
                 </Text>
               </Pressable>
@@ -892,7 +917,7 @@ export function PrWallSection({ onSelectActivity }: PrWallSectionProps): React.R
 
 const styles = StyleSheet.create({
   container: {
-    gap: 14,
+    gap: 12,
   },
   sectionHeader: {
     flexDirection: 'row',
@@ -908,63 +933,64 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 9999,
+    paddingVertical: 7,
     gap: 4,
   },
-  prGrid: {
+  ledgerCard: {
+    overflow: 'hidden',
+  },
+  ledgerRow: {
     flexDirection: 'row',
-    flexWrap: 'wrap',
-    gap: 10,
+    alignItems: 'stretch',
   },
-  prCard: {
-    width: '48.4%',
-    flexGrow: 1,
-    minWidth: 148,
-    borderWidth: 1,
-    padding: 13,
-    gap: 5,
+  ledgerCell: {
+    flex: 1,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    gap: 4,
   },
-  prCardTop: {
+  ledgerVerticalRule: {
+    width: StyleSheet.hairlineWidth,
+    marginVertical: 12,
+  },
+  ledgerCellTop: {
     flexDirection: 'row',
     justifyContent: 'space-between',
     alignItems: 'center',
     gap: 6,
   },
-  catBadge: {
-    paddingHorizontal: 8,
-    paddingVertical: 3,
-    borderRadius: 7,
-    borderWidth: 1,
+  ledgerTime: {
+    fontSize: 22,
+    lineHeight: 27,
+    marginTop: 2,
   },
-  vdotBadge: {
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    borderRadius: 9999,
-  },
-  prTime: {
-    marginTop: 4,
-    fontVariant: ['tabular-nums'],
-  },
-  sourceTag: {
+  ledgerMetaLine: {
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'flex-start',
-    paddingHorizontal: 7,
-    paddingVertical: 3,
-    borderRadius: 9999,
-    gap: 4,
+    gap: 5,
     marginTop: 3,
   },
-  emptyPrBody: {
-    paddingVertical: 14,
-    alignItems: 'center',
+  sourceDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 9999,
+  },
+  emptyCellBody: {
+    paddingVertical: 6,
     gap: 4,
   },
+  emptyCellAction: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    marginTop: 2,
+  },
+  tabularText: {
+    fontVariant: ['tabular-nums'],
+  },
   anchorCard: {
-    borderWidth: 1,
-    padding: 15,
-    gap: 12,
+    padding: 16,
+    gap: 14,
   },
   anchorHeader: {
     flexDirection: 'row',
@@ -972,18 +998,9 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 10,
   },
-  anchorTitleRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
+  anchorTitleBlock: {
     flex: 1,
-  },
-  anchorIconWrap: {
-    width: 34,
-    height: 34,
-    borderRadius: 10,
-    alignItems: 'center',
-    justifyContent: 'center',
+    gap: 2,
   },
   editAnchorBtn: {
     flexDirection: 'row',
@@ -991,36 +1008,40 @@ const styles = StyleSheet.create({
     gap: 4,
     paddingHorizontal: 10,
     paddingVertical: 6,
-    borderRadius: 9999,
-    borderWidth: 1,
   },
-  anchorMetricsRow: {
+  anchorStrip: {
     flexDirection: 'row',
-    gap: 10,
+    alignItems: 'stretch',
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    paddingVertical: 12,
   },
-  anchorStatBox: {
+  anchorCol: {
     flex: 1,
-    borderRadius: 12,
-    borderWidth: 1,
-    padding: 11,
+    gap: 4,
+  },
+  anchorVerticalRule: {
+    width: StyleSheet.hairlineWidth,
+    marginHorizontal: 14,
+  },
+  anchorHeroValue: {
+    fontSize: 22,
+    lineHeight: 27,
   },
   vdotStepperRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 4,
+    marginTop: 2,
+    gap: 8,
   },
   stepMiniBtn: {
-    width: 26,
-    height: 26,
-    borderRadius: 8,
-    borderWidth: 1,
+    width: 28,
+    height: 28,
     alignItems: 'center',
     justifyContent: 'center',
   },
   anchorEditorBox: {
-    borderRadius: 12,
-    borderWidth: 1,
     padding: 12,
     gap: 10,
   },
@@ -1032,18 +1053,22 @@ const styles = StyleSheet.create({
     flex: 1,
     gap: 5,
   },
-  zonesPreviewRow: {
+  zonesStrip: {
     flexDirection: 'row',
-    gap: 6,
-  },
-  zoneChip: {
-    flex: 1,
-    borderRadius: 9,
-    borderWidth: 1,
-    paddingVertical: 6,
+    paddingVertical: 10,
     paddingHorizontal: 4,
+  },
+  zoneCol: {
+    flex: 1,
     alignItems: 'center',
-    gap: 2,
+    paddingHorizontal: 3,
+    gap: 3,
+  },
+  zoneAccentBar: {
+    width: 18,
+    height: 3,
+    borderRadius: 9999,
+    marginBottom: 1,
   },
   modalBackdrop: {
     flex: 1,
@@ -1051,7 +1076,6 @@ const styles = StyleSheet.create({
     padding: 18,
   },
   modalSheet: {
-    borderWidth: 1,
     maxHeight: '86%',
     overflow: 'hidden',
   },
@@ -1064,23 +1088,22 @@ const styles = StyleSheet.create({
   },
   modalBody: {
     paddingHorizontal: 18,
+    paddingTop: 14,
     paddingBottom: 20,
     gap: 10,
   },
   categoryPickerRow: {
     flexDirection: 'row',
-    gap: 8,
+    padding: 3,
+    gap: 4,
   },
   catOption: {
     flex: 1,
     paddingVertical: 9,
-    borderRadius: 10,
-    borderWidth: 1,
     alignItems: 'center',
   },
   input: {
-    borderWidth: 1,
-    borderRadius: 10,
+    borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 12,
     paddingVertical: 10,
     fontSize: 15,
@@ -1088,9 +1111,7 @@ const styles = StyleSheet.create({
   previewBanner: {
     flexDirection: 'row',
     alignItems: 'center',
-    borderWidth: 1,
-    borderRadius: 10,
-    paddingHorizontal: 11,
+    paddingHorizontal: 12,
     paddingVertical: 9,
     gap: 8,
   },
@@ -1102,15 +1123,12 @@ const styles = StyleSheet.create({
   primaryBtn: {
     paddingVertical: 12,
     paddingHorizontal: 16,
-    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
   },
   secondaryBtn: {
     paddingVertical: 12,
     paddingHorizontal: 16,
-    borderRadius: 12,
-    borderWidth: 1,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1120,9 +1138,8 @@ const styles = StyleSheet.create({
     gap: 12,
   },
   promptIconCircle: {
-    width: 44,
-    height: 44,
-    borderRadius: 14,
+    width: 42,
+    height: 42,
     alignItems: 'center',
     justifyContent: 'center',
   },
