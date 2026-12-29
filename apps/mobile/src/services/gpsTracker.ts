@@ -1,5 +1,11 @@
 import { Platform } from 'react-native';
 import * as Location from 'expo-location';
+import * as TaskManager from 'expo-task-manager';
+import {
+  BACKGROUND_GPS_TASK_NAME,
+  clearBackgroundGpsBuffer,
+  subscribeBackgroundGpsFixes,
+} from './backgroundLocationTask';
 
 export type GpsMode = 'live' | 'simulated_outdoor' | 'simulated_track';
 
@@ -229,7 +235,9 @@ export class GpsTracker {
   private mode: GpsMode = 'simulated_outdoor';
   private running = false;
   private paused = false;
+  private backgroundGpsActive = false;
   private liveSub: Location.LocationSubscription | null = null;
+  private bgUnsubscribe: (() => void) | null = null;
   private simTimer: ReturnType<typeof setInterval> | null = null;
 
   private simPaceSecPerKm = 300;
@@ -248,6 +256,10 @@ export class GpsTracker {
 
   isPaused(): boolean {
     return this.paused;
+  }
+
+  isBackgroundGpsActive(): boolean {
+    return this.backgroundGpsActive;
   }
 
   getMode(): GpsMode {
@@ -281,7 +293,11 @@ export class GpsTracker {
 
   async start(
     options: GpsTrackerOptions,
-  ): Promise<{ activeMode: GpsMode; permissionState?: GpsPermissionState }> {
+  ): Promise<{
+    activeMode: GpsMode;
+    permissionState?: GpsPermissionState;
+    backgroundGpsActive?: boolean;
+  }> {
     await this.stop();
 
     const requestedMode: GpsMode = options.mode ?? 'live';
@@ -291,10 +307,11 @@ export class GpsTracker {
     this.mode = requestedMode;
     this.paused = false;
     this.running = true;
+    this.backgroundGpsActive = false;
 
     if (requestedMode !== 'live') {
       this.startSimulator(requestedMode, options, timeIntervalMs);
-      return { activeMode: requestedMode };
+      return { activeMode: requestedMode, backgroundGpsActive: false };
     }
 
     const permissionState = await requestGpsPermissions(true);
@@ -303,6 +320,67 @@ export class GpsTracker {
       const err = new Error('Location permission denied. Enable GPS or switch to Simulated GPS mode.');
       options.onError?.(err);
       throw err;
+    }
+
+    // Native Android/iOS: prefer true background location updates with Android Foreground Service
+    // so GPS keeps recording accurately when the runner locks the screen or switches apps.
+    const canTryBackgroundTask =
+      Platform.OS !== 'web' &&
+      TaskManager.isTaskDefined(BACKGROUND_GPS_TASK_NAME) &&
+      (Platform.OS === 'android' || permissionState.background);
+
+    if (canTryBackgroundTask) {
+      try {
+        clearBackgroundGpsBuffer();
+        const alreadyStarted = await Location.hasStartedLocationUpdatesAsync(
+          BACKGROUND_GPS_TASK_NAME,
+        ).catch(() => false);
+        if (alreadyStarted) {
+          await Location.stopLocationUpdatesAsync(BACKGROUND_GPS_TASK_NAME).catch(() => {});
+        }
+
+        this.bgUnsubscribe = subscribeBackgroundGpsFixes((fixes) => {
+          if (!this.running || this.paused) return;
+          for (const fix of fixes) {
+            options.onSample({
+              timestampMs: fix.timestampMs,
+              lat: fix.lat,
+              lon: fix.lon,
+              elevationM: fix.elevationM,
+              accuracyM: fix.accuracyM,
+              speedMps: fix.speedMps,
+              headingDeg: fix.headingDeg,
+              simulated: false,
+            });
+          }
+        });
+
+        await Location.startLocationUpdatesAsync(BACKGROUND_GPS_TASK_NAME, {
+          accuracy: Location.Accuracy.BestForNavigation,
+          timeInterval: timeIntervalMs,
+          distanceInterval: distanceIntervalM,
+          deferredUpdatesInterval: 0,
+          deferredUpdatesDistance: 0,
+          showsBackgroundLocationIndicator: true,
+          pausesUpdatesAutomatically: false,
+          activityType: Location.ActivityType.Fitness,
+          foregroundService: {
+            notificationTitle: 'openRunner 户外 GPS 记录中',
+            notificationBody: '锁屏后台定位与配速语音带跑持续运行中',
+            notificationColor: '#38BDF8',
+            killServiceOnDestroy: false,
+          },
+        });
+
+        this.backgroundGpsActive = true;
+        return { activeMode: 'live', permissionState, backgroundGpsActive: true };
+      } catch {
+        // Gracefully fall back to foreground watchPositionAsync below if OS rejects background task
+        if (this.bgUnsubscribe) {
+          this.bgUnsubscribe();
+          this.bgUnsubscribe = null;
+        }
+      }
     }
 
     try {
@@ -329,7 +407,7 @@ export class GpsTracker {
           options.onError?.(new Error(message));
         },
       );
-      return { activeMode: 'live', permissionState };
+      return { activeMode: 'live', permissionState, backgroundGpsActive: false };
     } catch (error) {
       this.running = false;
       const err = error instanceof Error ? error : new Error(String(error));
@@ -390,6 +468,30 @@ export class GpsTracker {
   async stop(): Promise<void> {
     this.running = false;
     this.paused = false;
+    this.backgroundGpsActive = false;
+
+    if (this.bgUnsubscribe) {
+      try {
+        this.bgUnsubscribe();
+      } catch {
+        // Ignore
+      }
+      this.bgUnsubscribe = null;
+    }
+
+    if (Platform.OS !== 'web') {
+      try {
+        const started = await Location.hasStartedLocationUpdatesAsync(
+          BACKGROUND_GPS_TASK_NAME,
+        ).catch(() => false);
+        if (started) {
+          await Location.stopLocationUpdatesAsync(BACKGROUND_GPS_TASK_NAME);
+        }
+      } catch {
+        // Ignore stop errors
+      }
+      clearBackgroundGpsBuffer();
+    }
 
     if (this.liveSub) {
       try {

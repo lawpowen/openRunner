@@ -58,6 +58,8 @@ export interface CoachingSettings {
   useGapAlerts: boolean;
   voiceEnabled: boolean;
   hapticsEnabled: boolean;
+  /** Keep display awake while running (helpful on treadmill console; off saves battery in pocket) */
+  keepScreenOn: boolean;
   outOfZoneDurationSec: number;
   alertCooldownSec: number;
   voicePresetId: string;
@@ -74,6 +76,7 @@ const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
   useGapAlerts: true,
   voiceEnabled: true,
   hapticsEnabled: true,
+  keepScreenOn: false,
   outOfZoneDurationSec: 12,
   alertCooldownSec: 45,
   voicePresetId: 'balanced',

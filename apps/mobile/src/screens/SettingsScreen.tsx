@@ -1,5 +1,7 @@
 import React, { useEffect, useState } from 'react';
 import {
+  AppState,
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
@@ -22,6 +24,13 @@ import {
   VOICE_TIMBRE_PRESETS,
   type SystemTtsVoice,
 } from '../services/audioCoach';
+import {
+  getBackgroundRunReadiness,
+  openBatteryOptimizationSettings,
+  requestNotificationPermission,
+  type BackgroundRunReadiness,
+} from '../services/runKeepAlive';
+import { requestGpsPermissions } from '../services/gpsTracker';
 import type { Locale } from '@openrunner/core';
 
 const HYSTERESIS_OPTIONS = [8, 12, 15, 20] as const;
@@ -59,6 +68,25 @@ export function SettingsScreen(): React.ReactElement {
   const [voicesLoaded, setVoicesLoaded] = useState(false);
   const [previewingLabel, setPreviewingLabel] = useState<string | null>(null);
   const [profileExpanded, setProfileExpanded] = useState(false);
+  const [bgReadiness, setBgReadiness] = useState<BackgroundRunReadiness | null>(null);
+
+  useEffect(() => {
+    if (Platform.OS !== 'android') return;
+    let active = true;
+    const refresh = () => {
+      void getBackgroundRunReadiness().then((state) => {
+        if (active) setBgReadiness(state);
+      });
+    };
+    refresh();
+    const sub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') refresh();
+    });
+    return () => {
+      active = false;
+      sub.remove();
+    };
+  }, []);
 
   const effectiveVoiceLocale: Locale =
     coachingSettings.voiceLocale === 'zh-CN' || coachingSettings.voiceLocale === 'en'
@@ -980,6 +1008,88 @@ export function SettingsScreen(): React.ReactElement {
                   ) : null}
                 </View>
               </View>
+            ) : null}
+
+            {/* Row 6c: Keep Screen On during runs */}
+            <Pressable
+              onPress={() =>
+                updateCoachingSettings({ keepScreenOn: !coachingSettings.keepScreenOn })
+              }
+              style={({ pressed }) => [
+                styles.prefRow,
+                {
+                  borderTopWidth: StyleSheet.hairlineWidth,
+                  borderTopColor: hairlineColor,
+                  opacity: pressed ? 0.65 : 1,
+                },
+              ]}
+            >
+              <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
+                {isZh ? '跑步中屏幕常亮' : 'Keep Screen On'}
+              </Text>
+              <Text
+                style={[
+                  styles.prefValue,
+                  {
+                    color: coachingSettings.keepScreenOn
+                      ? colors.accent
+                      : colors.textMuted,
+                  },
+                ]}
+              >
+                {coachingSettings.keepScreenOn
+                  ? isZh
+                    ? '开启'
+                    : 'ON'
+                  : isZh
+                    ? '关闭 · 锁屏省电'
+                    : 'OFF · Save Battery'}
+              </Text>
+            </Pressable>
+
+            {/* Row 6d: Android Background GPS & Battery Whitelist */}
+            {Platform.OS === 'android' ? (
+              <Pressable
+                onPress={() => {
+                  void (async () => {
+                    await requestNotificationPermission();
+                    await requestGpsPermissions(true);
+                    await openBatteryOptimizationSettings();
+                    const state = await getBackgroundRunReadiness();
+                    setBgReadiness(state);
+                  })();
+                }}
+                style={({ pressed }) => [
+                  styles.prefRow,
+                  {
+                    borderTopWidth: StyleSheet.hairlineWidth,
+                    borderTopColor: hairlineColor,
+                    opacity: pressed ? 0.65 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
+                  {isZh ? '锁屏后台保活 (GPS/语音)' : 'Locked-Screen Background GPS'}
+                </Text>
+                <Text
+                  style={[
+                    styles.prefValue,
+                    {
+                      color: bgReadiness?.batteryOptimizationIgnored
+                        ? colors.success
+                        : colors.warning,
+                    },
+                  ]}
+                >
+                  {bgReadiness?.batteryOptimizationIgnored
+                    ? isZh
+                      ? '无限制 · 已就绪'
+                      : 'Unrestricted'
+                    : isZh
+                      ? '去设为无限制 ›'
+                      : 'Configure ›'}
+                </Text>
+              </Pressable>
             ) : null}
 
             {/* Row 7: Athlete Profile (tap expands inline compact editor) */}

@@ -46,6 +46,7 @@ function OpenRunnerShell(): React.ReactElement {
   const hasRunningAiJob = Object.values(aiChatState.sendingSessionIds).some(Boolean);
 
   const [activeTab, setActiveTab] = useState<TabKey>('plan');
+  const [hasActiveRun, setHasActiveRun] = useState<boolean>(false);
   const [selectedWorkout, setSelectedWorkout] = useState<PlannedWorkout | null>(null);
   const [statsFocusActivityId, setStatsFocusActivityId] = useState<string | null>(null);
   const [aiInitialTab, setAiInitialTab] = useState<AiSubTab>('chat');
@@ -225,12 +226,15 @@ function OpenRunnerShell(): React.ReactElement {
               onOpenAiProposals={handleOpenAiProposals}
             />
           )}
-          {activeTab === 'run' && (
-            <RunScreen
-              selectedWorkout={selectedWorkout}
-              onClearSelectedWorkout={() => setSelectedWorkout(null)}
-              onNavigateToStats={handleNavigateToStats}
-            />
+          {(activeTab === 'run' || hasActiveRun) && (
+            <View style={[styles.screenHost, activeTab !== 'run' ? styles.hiddenScreen : null]}>
+              <RunScreen
+                selectedWorkout={selectedWorkout}
+                onClearSelectedWorkout={() => setSelectedWorkout(null)}
+                onNavigateToStats={handleNavigateToStats}
+                onRunningStateChange={setHasActiveRun}
+              />
+            </View>
           )}
           {activeTab === 'stats' && (
             <StatsScreen
@@ -314,6 +318,14 @@ function OpenRunnerShell(): React.ReactElement {
                       ]}
                     >
                       <MaterialCommunityIcons name="run-fast" size={18} color={pillFg} />
+                      {hasActiveRun && !isActive ? (
+                        <View
+                          style={[
+                            styles.liveRunDot,
+                            { backgroundColor: colors.emerald, borderColor: colors.tabBarBg },
+                          ]}
+                        />
+                      ) : null}
                     </View>
                   </Pressable>
                 );
@@ -402,6 +414,18 @@ const styles = StyleSheet.create({
   },
   screenHost: {
     flex: 1,
+  },
+  hiddenScreen: {
+    display: 'none',
+  },
+  liveRunDot: {
+    position: 'absolute',
+    top: -2,
+    right: -2,
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    borderWidth: 2,
   },
   barDockOuter: {},
   floatingDockOuter: {

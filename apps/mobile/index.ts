@@ -1,3 +1,6 @@
+// Must be imported before registerRootComponent so Android/iOS background GPS task
+// is registered at top level even on headless wakeups.
+import './src/services/backgroundLocationTask';
 import { registerRootComponent } from 'expo';
 
 import App from './App';

@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  AppState,
+  BackHandler,
   Platform,
   Pressable,
   ScrollView,
@@ -41,8 +43,28 @@ import {
   type WorkoutType,
 } from '@openrunner/core';
 import { useApp } from '../store/AppContext';
-import { createGpsTracker, type GpsSample as TrackerGpsSample } from '../services/gpsTracker';
+import {
+  createGpsTracker,
+  requestGpsPermissions,
+  type GpsSample as TrackerGpsSample,
+} from '../services/gpsTracker';
 import { audioCoach, type AudioCueLogEntry } from '../services/audioCoach';
+import {
+  clearActiveRunCheckpoint,
+  loadActiveRunCheckpoint,
+  saveActiveRunCheckpoint,
+  type ActiveRunCheckpoint,
+} from '../services/activeRunCheckpoint';
+import {
+  getBackgroundRunReadiness,
+  openBatteryOptimizationSettings,
+  requestNotificationPermission,
+  setRunKeepScreenOn,
+  startRunKeepAlive,
+  stopRunKeepAlive,
+  updateRunKeepAliveNotification,
+  type BackgroundRunReadiness,
+} from '../services/runKeepAlive';
 import {
   getHudSemanticPalette,
   PaceZoneGauge,
@@ -171,10 +193,12 @@ export function RunScreen({
   selectedWorkout,
   onClearSelectedWorkout,
   onNavigateToStats,
+  onRunningStateChange,
 }: {
   selectedWorkout: PlannedWorkout | null;
   onClearSelectedWorkout: () => void;
   onNavigateToStats: (activityId?: string) => void;
+  onRunningStateChange?: (isRunning: boolean) => void;
 }): React.ReactElement {
   const {
     profile,
@@ -213,6 +237,10 @@ export function RunScreen({
     'simulated_outdoor',
   );
   const [gpsLaunchError, setGpsLaunchError] = useState<string | null>(null);
+  const [pendingCheckpoint, setPendingCheckpoint] = useState<ActiveRunCheckpoint | null>(null);
+  const [bgReadiness, setBgReadiness] = useState<BackgroundRunReadiness | null>(null);
+  const runStartedAtIsoRef = useRef<string>(new Date().toISOString());
+  const lastCheckpointAtMsRef = useRef<number>(0);
 
   const runMode: RunExecutionMode =
     modeCategory === 'gps'
@@ -437,6 +465,51 @@ export function RunScreen({
     profileRef.current = profile;
   }, [profile]);
 
+  // Notify parent shell whether a run is actively recording so tab switches keep RunScreen mounted
+  useEffect(() => {
+    onRunningStateChange?.(phase === 'running');
+  }, [phase, onRunningStateChange]);
+
+  // Synchronize keep-screen-on window flag with active run + user preference
+  useEffect(() => {
+    void setRunKeepScreenOn(phase === 'running' && Boolean(coachingSettings.keepScreenOn));
+  }, [phase, coachingSettings.keepScreenOn]);
+
+  // Guard against accidental Android hardware back button exiting a live workout
+  useEffect(() => {
+    if (Platform.OS !== 'android' || phase !== 'running') return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (!showFinishConfirm) {
+        setShowFinishConfirm(true);
+      }
+      return true;
+    });
+    return () => sub.remove();
+  }, [phase, showFinishConfirm]);
+
+  // Load any crash-recovery checkpoint & inspect Android background-GPS readiness
+  useEffect(() => {
+    let active = true;
+    const refreshReadiness = () => {
+      void getBackgroundRunReadiness().then((state) => {
+        if (active) setBgReadiness(state);
+      });
+    };
+    refreshReadiness();
+    void loadActiveRunCheckpoint().then((cp) => {
+      if (active && cp) setPendingCheckpoint(cp);
+    });
+    const appStateSub = AppState.addEventListener('change', (next) => {
+      if (next === 'active') {
+        refreshReadiness();
+      }
+    });
+    return () => {
+      active = false;
+      appStateSub.remove();
+    };
+  }, []);
+
   // Subscribe to audioCoach live cue ticker
   useEffect(() => {
     return audioCoach.subscribe((entry) => {
@@ -444,16 +517,163 @@ export function RunScreen({
     });
   }, []);
 
-  // Cleanup active trackers/timers on unmount
+  // Cleanup active trackers/timers/foreground service on unmount
   useEffect(() => {
     return () => {
       void gpsTrackerRef.current.stop();
+      void stopRunKeepAlive();
       if (treadmillTimerRef.current) {
         clearInterval(treadmillTimerRef.current);
         treadmillTimerRef.current = null;
       }
       void audioCoach.stop();
     };
+  }, []);
+
+  const syncLockScreenNotification = useCallback(
+    (snap: WorkoutRunnerSnapshot, paceSecPerKm?: number, force = false) => {
+      const loc = localeRef.current;
+      const unit = unitSystemRef.current;
+      const paused = snap.status === 'paused';
+      const title =
+        loc === 'zh-CN'
+          ? paused
+            ? 'openRunner · 跑步已暂停'
+            : 'openRunner · 跑步记录中'
+          : paused
+            ? 'openRunner · Run Paused'
+            : 'openRunner · Recording Run';
+      const distStr = formatDistance(snap.totalDistanceMeters, unit, 2);
+      const paceStr =
+        paceSecPerKm && paceSecPerKm > 0
+          ? formatPace(paceSecPerKm, unit)
+          : snap.overallPaceSecPerKm
+            ? formatPace(snap.overallPaceSecPerKm, unit)
+            : '--:--';
+      const durStr = formatDuration(snap.totalMovingSec);
+      const stepTag =
+        !snap.isFreeRun && snap.totalSteps > 0
+          ? loc === 'zh-CN'
+            ? ` · 第 ${Math.min(snap.currentStepIndex + 1, snap.totalSteps)}/${snap.totalSteps} 段`
+            : ` · Step ${Math.min(snap.currentStepIndex + 1, snap.totalSteps)}/${snap.totalSteps}`
+          : '';
+      void updateRunKeepAliveNotification(title, `${distStr} · ${paceStr} · ${durStr}${stepTag}`, force);
+    },
+    [],
+  );
+
+  const persistCheckpointIfDue = useCallback(
+    (
+      snap: WorkoutRunnerSnapshot,
+      elevationGainMeters: number,
+      elevationLossMeters: number,
+      force = false,
+    ) => {
+      const now = Date.now();
+      if (!force && now - lastCheckpointAtMsRef.current < 15000) return;
+      if (snap.totalDistanceMeters < 20 && snap.totalMovingSec < 10) return;
+      lastCheckpointAtMsRef.current = now;
+      const avgPace =
+        snap.totalDistanceMeters > 10 && snap.totalMovingSec > 0
+          ? Math.round((snap.totalMovingSec / snap.totalDistanceMeters) * 1000)
+          : snap.overallPaceSecPerKm ?? 0;
+      const workoutTitle =
+        expandedWorkoutRef.current?.title ??
+        (runModeRef.current === 'treadmill'
+          ? localeRef.current === 'zh-CN'
+            ? '室内跑步机训练'
+            : 'Treadmill Run'
+          : localeRef.current === 'zh-CN'
+            ? '户外自由跑'
+            : 'Outdoor Free Run');
+      void saveActiveRunCheckpoint({
+        version: 1,
+        startedAtIso: runStartedAtIsoRef.current,
+        lastSavedAtMs: now,
+        runMode: runModeRef.current,
+        workoutId: activeWorkoutRef.current?.id,
+        workoutTitle,
+        shoeId: selectedShoeIdRef.current,
+        distanceMeters: snap.totalDistanceMeters,
+        movingSec: snap.totalMovingSec,
+        elapsedSec: snap.totalElapsedSec,
+        avgPaceSecPerKm: avgPace,
+        elevationGainMeters,
+        elevationLossMeters,
+        laps: snap.laps,
+        trackpoints: enrichedTrackPointsRef.current.slice(),
+      });
+    },
+    [],
+  );
+
+  const handleRecoverCheckpoint = useCallback(() => {
+    if (!pendingCheckpoint) return;
+    const cp = pendingCheckpoint;
+    const isSimulated = cp.runMode === 'sim_hills' || cp.runMode === 'sim_track';
+    const isTreadmill = cp.runMode === 'treadmill';
+    const avgGapRaw =
+      !isTreadmill && cp.trackpoints.length >= 2
+        ? computeActivityAverageGap(cp.trackpoints)
+        : null;
+    const avgGapSecPerKm = avgGapRaw !== null ? Math.round(avgGapRaw) : cp.avgGapSecPerKm;
+
+    let bestEfforts: BestEffortCandidate[] = [];
+    let prEvaluation: PrEvaluationResult = {
+      newPrs: [],
+      shouldPromptAnchorUpdate: false,
+      suggestedVdot: null,
+    };
+    if (!isTreadmill && !isSimulated && cp.trackpoints.length >= 2) {
+      bestEfforts = detectBestEfforts(cp.trackpoints);
+      const existingPrsMap: Partial<Record<DistanceCategory, PersonalRecord>> = {};
+      for (const existing of prsRef.current) {
+        const prev = existingPrsMap[existing.distanceCategory];
+        if (!prev || existing.durationSec < prev.durationSec) {
+          existingPrsMap[existing.distanceCategory] = existing;
+        }
+      }
+      prEvaluation = evaluateNewPrs(bestEfforts, existingPrsMap, profileRef.current.fitnessVdot);
+    }
+
+    const linkedWorkout = cp.workoutId
+      ? activePlan?.plan.weeks.flatMap((w) => w.workouts).find((wo) => wo.id === cp.workoutId)
+      : undefined;
+
+    setCompletedDraft({
+      mode: cp.runMode,
+      defaultTitle: cp.workoutTitle,
+      startedAt: cp.startedAtIso,
+      endedAt: new Date(cp.lastSavedAtMs).toISOString(),
+      elapsedSec: cp.elapsedSec,
+      movingSec: cp.movingSec,
+      distanceMeters: cp.distanceMeters,
+      avgPaceSecPerKm: cp.avgPaceSecPerKm,
+      avgGapSecPerKm,
+      elevationGainMeters: cp.elevationGainMeters,
+      elevationLossMeters: cp.elevationLossMeters,
+      laps: cp.laps,
+      trackpoints: cp.trackpoints,
+      linkedWorkout,
+      linkedPlanId: activePlan?.id,
+      initialShoeId: cp.shoeId,
+      bestEfforts,
+      prEvaluation,
+    });
+    setPendingCheckpoint(null);
+  }, [pendingCheckpoint, activePlan]);
+
+  const handleDiscardCheckpoint = useCallback(() => {
+    setPendingCheckpoint(null);
+    void clearActiveRunCheckpoint();
+  }, []);
+
+  const handleConfigureBackgroundProtection = useCallback(async () => {
+    await requestNotificationPermission();
+    await requestGpsPermissions(true);
+    await openBatteryOptimizationSettings();
+    const refreshed = await getBackgroundRunReadiness();
+    setBgReadiness(refreshed);
   }, []);
 
   // --- Finalize Run -> Post-Run Summary & PR Evaluation ---
@@ -463,6 +683,7 @@ export function RunScreen({
     setShowFinishConfirm(false);
 
     void gpsTrackerRef.current.stop();
+    void stopRunKeepAlive();
     if (treadmillTimerRef.current) {
       clearInterval(treadmillTimerRef.current);
       treadmillTimerRef.current = null;
@@ -675,6 +896,10 @@ export function RunScreen({
     alertPolicyRef.current = policy;
 
     const startWallMs = Date.now();
+    runStartedAtIsoRef.current = new Date(startWallMs).toISOString();
+    lastCheckpointAtMsRef.current = startWallMs;
+    setPendingCheckpoint(null);
+    void clearActiveRunCheckpoint();
     virtualClockMsRef.current = startWallMs;
     lastRawSampleMsRef.current = null;
     pausedAtWallMsRef.current = null;
@@ -689,8 +914,26 @@ export function RunScreen({
     treadmillBeltPaceRef.current = initialPace;
     setTreadmillBeltPace(initialPace);
 
-    // 2. Start Indoor Treadmill Mode (pure timer / lap mode)
+    const keepAliveTitle =
+      localeRef.current === 'zh-CN'
+        ? isTreadmillMode
+          ? 'openRunner · 跑步机带跑中'
+          : 'openRunner · 跑步记录中'
+        : isTreadmillMode
+          ? 'openRunner · Treadmill Run'
+          : 'openRunner · Recording Run';
+    const keepAliveBody =
+      localeRef.current === 'zh-CN'
+        ? '锁屏后台计时与实时语音教练运行中'
+        : 'Background GPS & live voice coaching active';
+
+    // 2. Start Indoor Treadmill Mode (Foreground Service + WakeLock keeps locked-screen audio cues alive!)
     if (isTreadmillMode) {
+      void startRunKeepAlive({
+        title: keepAliveTitle,
+        body: keepAliveBody,
+        keepScreenOn: Boolean(coachingSettings.keepScreenOn),
+      });
       const startEvents = engine.start(startWallMs);
       const initSnap = engine.getSnapshot();
       setLiveTelemetry({
@@ -724,6 +967,8 @@ export function RunScreen({
           isAutoPaused: false,
         });
         processRunnerEvents(events, snap);
+        syncLockScreenNotification(snap, currentBeltPace);
+        persistCheckpointIfDue(snap, 0, 0);
       }, 1000);
       return;
     }
@@ -809,6 +1054,8 @@ export function RunScreen({
       });
 
       processRunnerEvents(events, snap);
+      syncLockScreenNotification(snap, liveGapSecPerKm ?? update.smoothedPaceSecPerKm);
+      persistCheckpointIfDue(snap, update.elevationGainM, update.elevationLossM);
 
       // Anti-spam Pace Alert Policy evaluation
       if (!isFinishingRef.current && snap.status === 'running') {
@@ -845,6 +1092,12 @@ export function RunScreen({
         isAutoPaused: false,
       });
 
+      await startRunKeepAlive({
+        title: keepAliveTitle,
+        body: keepAliveBody,
+        keepScreenOn: Boolean(coachingSettings.keepScreenOn),
+      });
+
       await gpsTrackerRef.current.start({
         mode: trackerMode,
         timeIntervalMs: 1000,
@@ -860,6 +1113,7 @@ export function RunScreen({
       setPhase('running');
       processRunnerEvents(startEvents, initSnap);
     } catch (err) {
+      void stopRunKeepAlive();
       setGpsLaunchError(err instanceof Error ? err.message : String(err));
       setPhase('pre_run');
     }
@@ -870,9 +1124,12 @@ export function RunScreen({
     coachingSettings.outOfZoneDurationSec,
     coachingSettings.alertCooldownSec,
     coachingSettings.useGapAlerts,
+    coachingSettings.keepScreenOn,
     isTreadmillMode,
     runMode,
     processRunnerEvents,
+    syncLockScreenNotification,
+    persistCheckpointIfDue,
   ]);
 
   // --- Live Controls: Lap / Pause / Resume / Finish / Discard ---
@@ -883,7 +1140,14 @@ export function RunScreen({
     const snap = engine.getSnapshot();
     setLiveTelemetry((prev) => ({ ...prev, snapshot: snap }));
     processRunnerEvents(events, snap);
-  }, [processRunnerEvents]);
+    syncLockScreenNotification(snap, snap.overallPaceSecPerKm, true);
+    persistCheckpointIfDue(
+      snap,
+      smootherRef.current?.getState().elevationGainM ?? 0,
+      smootherRef.current?.getState().elevationLossM ?? 0,
+      true,
+    );
+  }, [processRunnerEvents, syncLockScreenNotification, persistCheckpointIfDue]);
 
   const handleTogglePause = useCallback(() => {
     const engine = runnerEngineRef.current;
@@ -896,7 +1160,15 @@ export function RunScreen({
       if (!isTreadmillMode) {
         gpsTrackerRef.current.pause();
       }
-      setLiveTelemetry((prev) => ({ ...prev, snapshot: engine.getSnapshot() }));
+      const nextSnap = engine.getSnapshot();
+      setLiveTelemetry((prev) => ({ ...prev, snapshot: nextSnap }));
+      syncLockScreenNotification(nextSnap, nextSnap.overallPaceSecPerKm, true);
+      persistCheckpointIfDue(
+        nextSnap,
+        smootherRef.current?.getState().elevationGainM ?? 0,
+        smootherRef.current?.getState().elevationLossM ?? 0,
+        true,
+      );
       void audioCoach.announcePauseState(true);
     } else if (status === 'paused') {
       const nowWall = Date.now();
@@ -910,15 +1182,19 @@ export function RunScreen({
       if (!isTreadmillMode) {
         gpsTrackerRef.current.resume();
       }
-      setLiveTelemetry((prev) => ({ ...prev, snapshot: engine.getSnapshot() }));
+      const nextSnap = engine.getSnapshot();
+      setLiveTelemetry((prev) => ({ ...prev, snapshot: nextSnap }));
+      syncLockScreenNotification(nextSnap, nextSnap.overallPaceSecPerKm, true);
       void audioCoach.announcePauseState(false);
     }
-  }, [isTreadmillMode]);
+  }, [isTreadmillMode, syncLockScreenNotification, persistCheckpointIfDue]);
 
   const handleDiscardActiveRun = useCallback(() => {
     isFinishingRef.current = true;
     setShowFinishConfirm(false);
     void gpsTrackerRef.current.stop();
+    void stopRunKeepAlive();
+    void clearActiveRunCheckpoint();
     if (treadmillTimerRef.current) {
       clearInterval(treadmillTimerRef.current);
       treadmillTimerRef.current = null;
@@ -998,6 +1274,8 @@ export function RunScreen({
   // --- Post-Run Modal Callbacks ---
   const handlePostRunDone = useCallback(() => {
     setCompletedDraft(null);
+    setPendingCheckpoint(null);
+    void clearActiveRunCheckpoint();
     setPhase('pre_run');
     if (selectedWorkout) {
       onClearSelectedWorkout();
@@ -1008,6 +1286,8 @@ export function RunScreen({
   const handlePostRunViewStats = useCallback(
     (activityId: string) => {
       setCompletedDraft(null);
+      setPendingCheckpoint(null);
+      void clearActiveRunCheckpoint();
       setPhase('pre_run');
       if (selectedWorkout) {
         onClearSelectedWorkout();
@@ -1020,6 +1300,8 @@ export function RunScreen({
 
   const handlePostRunDiscard = useCallback(() => {
     setCompletedDraft(null);
+    setPendingCheckpoint(null);
+    void clearActiveRunCheckpoint();
     setPhase('pre_run');
   }, []);
 
@@ -1670,6 +1952,55 @@ export function RunScreen({
           ) : null}
         </View>
 
+        {/* Crash-Recovery Banner if a previous run was interrupted before saving */}
+        {pendingCheckpoint ? (
+          <View style={[surface.cardStyle, styles.recoveryCard]}>
+            <View style={styles.recoveryHeaderRow}>
+              <Ionicons name="shield-checkmark-outline" size={18} color={colors.accent} />
+              <Text style={[styles.recoveryTitle, { color: colors.textPrimary }]}>
+                {locale === 'zh-CN' ? '发现上次未保存的跑步记录' : 'Unfinished Run Recovered'}
+              </Text>
+            </View>
+            <Text style={[styles.recoveryMeta, { color: colors.textSecondary }]}>
+              {pendingCheckpoint.workoutTitle} ·{' '}
+              {formatDistance(pendingCheckpoint.distanceMeters, unitSystem, 2)} ·{' '}
+              {formatDuration(pendingCheckpoint.movingSec)}
+            </Text>
+            <View style={styles.recoveryBtnRow}>
+              <Pressable
+                onPress={handleDiscardCheckpoint}
+                style={({ pressed }) => [
+                  styles.recoveryBtn,
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    borderRadius: ctaRadius,
+                    opacity: pressed ? 0.72 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.recoveryBtnText, { color: colors.textSecondary }]}>
+                  {locale === 'zh-CN' ? '丢弃' : 'Discard'}
+                </Text>
+              </Pressable>
+              <Pressable
+                onPress={handleRecoverCheckpoint}
+                style={({ pressed }) => [
+                  styles.recoveryBtn,
+                  {
+                    backgroundColor: colors.accent,
+                    borderRadius: ctaRadius,
+                    opacity: pressed ? 0.84 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.recoveryBtnText, { color: colors.accentText }]}>
+                  {locale === 'zh-CN' ? '恢复并保存' : 'Recover & Save'}
+                </Text>
+              </Pressable>
+            </View>
+          </View>
+        ) : null}
+
         {/* 2. Sleek Compact Workout Card + A | B Toggle */}
         {activeWorkout && expandedWorkout ? (
           <View
@@ -2116,6 +2447,71 @@ export function RunScreen({
             </Text>
           </Pressable>
 
+          <Pressable
+            onPress={() =>
+              updateCoachingSettings({ keepScreenOn: !coachingSettings.keepScreenOn })
+            }
+            accessibilityRole="switch"
+            accessibilityState={{ checked: Boolean(coachingSettings.keepScreenOn) }}
+            style={[
+              styles.settingRow,
+              { borderTopWidth: dividerWidth, borderTopColor: subtleLineColor },
+            ]}
+          >
+            <Text style={[styles.settingLabel, { color: colors.textPrimary }]}>
+              {locale === 'zh-CN' ? '跑步中屏幕常亮' : 'Keep Screen On'}
+            </Text>
+            <Text
+              style={[
+                styles.settingValue,
+                {
+                  color: coachingSettings.keepScreenOn ? colors.accent : colors.textMuted,
+                },
+              ]}
+            >
+              {coachingSettings.keepScreenOn
+                ? locale === 'zh-CN'
+                  ? '常亮（适合跑台）'
+                  : 'ON (Treadmill)'
+                : locale === 'zh-CN'
+                  ? '关闭（锁屏省电）'
+                  : 'OFF (Pocket)'}
+            </Text>
+          </Pressable>
+
+          {Platform.OS === 'android' ? (
+            <Pressable
+              onPress={() => void handleConfigureBackgroundProtection()}
+              accessibilityRole="button"
+              style={[
+                styles.settingRow,
+                { borderTopWidth: dividerWidth, borderTopColor: subtleLineColor },
+              ]}
+            >
+              <Text style={[styles.settingLabel, { color: colors.textPrimary }]}>
+                {locale === 'zh-CN' ? '锁屏后台 GPS 保活' : 'Locked-Screen GPS'}
+              </Text>
+              <Text
+                style={[
+                  styles.settingValue,
+                  {
+                    color: bgReadiness?.batteryOptimizationIgnored
+                      ? colors.success
+                      : colors.warning,
+                  },
+                ]}
+              >
+                {bgReadiness?.batteryOptimizationIgnored
+                  ? locale === 'zh-CN'
+                    ? '已放行无限制'
+                    : 'Unrestricted'
+                  : locale === 'zh-CN'
+                    ? '设为无限制 ›'
+                    : 'Allow Background ›'}
+              </Text>
+            </Pressable>
+          ) : null}
+
           {activeShoes.length > 0 && selectedShoe && (
             <View
               style={[
@@ -2434,8 +2830,43 @@ const styles = StyleSheet.create({
     fontWeight: '600',
   },
   workoutCard: {
-    padding: 14,
-    gap: 6,
+    padding: 16,
+    gap: 8,
+  },
+  recoveryCard: {
+    padding: 16,
+    gap: 12,
+  },
+  recoveryHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  recoveryTitle: {
+    fontSize: 15,
+    lineHeight: 20,
+    fontWeight: '700',
+  },
+  recoveryMeta: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontVariant: ['tabular-nums'],
+  },
+  recoveryBtnRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  recoveryBtn: {
+    flex: 1,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingHorizontal: 12,
+  },
+  recoveryBtnText: {
+    fontSize: 14,
+    lineHeight: 18,
+    fontWeight: '600',
   },
   workoutTopRow: {
     flexDirection: 'row',
