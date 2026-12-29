@@ -23,6 +23,7 @@ import { StatsScreen } from './src/screens/StatsScreen';
 import { AiCoachScreen } from './src/screens/AiCoachScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { OnboardingWizard } from './src/components/onboarding/OnboardingWizard';
+import { KeyboardSafeView, useKeyboardMetrics } from './src/components/common/KeyboardSafeView';
 import { restoreSavedWebAppIcon } from './src/services/appIconSwitcher';
 import { useAiChatStore } from './src/services/aiChatStore';
 import { SPACING, TYPOGRAPHY } from './src/theme/tokens';
@@ -47,6 +48,8 @@ function OpenRunnerShell(): React.ReactElement {
 
   const [activeTab, setActiveTab] = useState<TabKey>('plan');
   const [hasActiveRun, setHasActiveRun] = useState<boolean>(false);
+  const keyboard = useKeyboardMetrics();
+  const hideDockForKeyboard = Platform.OS !== 'web' && keyboard.visible;
   const [selectedWorkout, setSelectedWorkout] = useState<PlannedWorkout | null>(null);
   const [statsFocusActivityId, setStatsFocusActivityId] = useState<string | null>(null);
   const [aiInitialTab, setAiInitialTab] = useState<AiSubTab>('chat');
@@ -219,41 +222,43 @@ function OpenRunnerShell(): React.ReactElement {
       >
         <StatusBar style={isDarkStatusBar ? 'light' : 'dark'} />
 
-        <View style={styles.screenHost}>
-          {activeTab === 'plan' && (
-            <PlanScreen
-              onStartWorkout={handleStartWorkout}
-              onOpenAiProposals={handleOpenAiProposals}
-            />
-          )}
-          {(activeTab === 'run' || hasActiveRun) && (
-            <View style={[styles.screenHost, activeTab !== 'run' ? styles.hiddenScreen : null]}>
-              <RunScreen
-                selectedWorkout={selectedWorkout}
-                onClearSelectedWorkout={() => setSelectedWorkout(null)}
-                onNavigateToStats={handleNavigateToStats}
-                onRunningStateChange={setHasActiveRun}
+        <KeyboardSafeView style={styles.screenHost}>
+          <View style={styles.screenHost}>
+            {activeTab === 'plan' && (
+              <PlanScreen
+                onStartWorkout={handleStartWorkout}
+                onOpenAiProposals={handleOpenAiProposals}
               />
-            </View>
-          )}
-          {activeTab === 'stats' && (
-            <StatsScreen
-              initialActivityId={statsFocusActivityId}
-              onClearInitialActivity={() => setStatsFocusActivityId(null)}
-            />
-          )}
-          {activeTab === 'ai' && (
-            <AiCoachScreen
-              key={`ai_${aiTabNonce}`}
-              initialTab={aiInitialTab}
-              onPlanApplied={handlePlanApplied}
-            />
-          )}
-          {activeTab === 'settings' && <SettingsScreen />}
-        </View>
+            )}
+            {(activeTab === 'run' || hasActiveRun) && (
+              <View style={[styles.screenHost, activeTab !== 'run' ? styles.hiddenScreen : null]}>
+                <RunScreen
+                  selectedWorkout={selectedWorkout}
+                  onClearSelectedWorkout={() => setSelectedWorkout(null)}
+                  onNavigateToStats={handleNavigateToStats}
+                  onRunningStateChange={setHasActiveRun}
+                />
+              </View>
+            )}
+            {activeTab === 'stats' && (
+              <StatsScreen
+                initialActivityId={statsFocusActivityId}
+                onClearInitialActivity={() => setStatsFocusActivityId(null)}
+              />
+            )}
+            {activeTab === 'ai' && (
+              <AiCoachScreen
+                key={`ai_${aiTabNonce}`}
+                initialTab={aiInitialTab}
+                onPlanApplied={handlePlanApplied}
+              />
+            )}
+            {activeTab === 'settings' && <SettingsScreen />}
+          </View>
 
-        {/* Exact Preview-Matched Bottom Navigation Dock */}
-        <SafeAreaView
+          {/* Exact Preview-Matched Bottom Navigation Dock (auto-hidden while software keyboard is open) */}
+          {!hideDockForKeyboard ? (
+          <SafeAreaView
           edges={['bottom']}
           style={[
             isFloatingDock
@@ -377,7 +382,9 @@ function OpenRunnerShell(): React.ReactElement {
               );
             })}
           </View>
-        </SafeAreaView>
+          </SafeAreaView>
+          ) : null}
+        </KeyboardSafeView>
       </SafeAreaView>
     </View>
   );

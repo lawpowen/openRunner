@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import type {
   ActivityRecord,
   ExpandedStep,
@@ -951,7 +952,7 @@ export function WorkoutDetailModal({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <View style={[styles.backdrop, { backgroundColor: theme.colors.overlay }]}>
+      <KeyboardSafeView isModal style={[styles.backdrop, { backgroundColor: theme.colors.overlay }]}>
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
 
         <View
@@ -1021,6 +1022,8 @@ export function WorkoutDetailModal({
           <ScrollView
             style={styles.scrollArea}
             contentContainerStyle={styles.scrollContent}
+            keyboardShouldPersistTaps="handled"
+            keyboardDismissMode="on-drag"
             showsVerticalScrollIndicator={false}
           >
             {/* Linked Actual Activity Banner (when logged manually or bound to watch export) */}
@@ -1402,7 +1405,7 @@ export function WorkoutDetailModal({
             </View>
           </View>
         </View>
-      </View>
+      </KeyboardSafeView>
     </Modal>
   );
 }

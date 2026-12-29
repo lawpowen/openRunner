@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
   distanceUnitLabel,
   formatDistance,
@@ -324,7 +325,7 @@ export function ShoeTrackerSection(): React.ReactElement {
         animationType="fade"
         onRequestClose={() => setAddModalVisible(false)}
       >
-        <View style={[styles.modalBackdrop, { backgroundColor: colors.overlay }]}>
+        <KeyboardSafeView isModal style={[styles.modalBackdrop, { backgroundColor: colors.overlay }]}>
           <View style={[surface.cardStyle, styles.modalSheet]}>
             <View
               style={[
@@ -512,7 +513,7 @@ export function ShoeTrackerSection(): React.ReactElement {
               </View>
             </ScrollView>
           </View>
-        </View>
+        </KeyboardSafeView>
       </Modal>
     </>
   );

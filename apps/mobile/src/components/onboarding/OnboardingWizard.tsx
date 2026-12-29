@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
   STANDARD_DISTANCES,
   calculatePaceZonesFromVdot,
@@ -453,7 +454,8 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
           Platform.OS === 'web' ? styles.webShell : null,
         ]}
       >
-        {/* Top Progress Header */}
+        <KeyboardSafeView style={styles.container}>
+          {/* Top Progress Header */}
         <View style={[styles.topHeader, { borderBottomColor: hairline }]}>
           <View style={styles.brandRow}>
             <View style={[styles.brandBadge, { borderColor: hairline, borderWidth: StyleSheet.hairlineWidth }]}>
@@ -1295,6 +1297,7 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
             </Pressable>
           ) : null}
         </View>
+        </KeyboardSafeView>
       </SafeAreaView>
     </View>
   );

@@ -1,6 +1,5 @@
 import React, { useState } from 'react';
 import {
-  KeyboardAvoidingView,
   Modal,
   Platform,
   Pressable,
@@ -10,6 +9,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import * as Clipboard from 'expo-clipboard';
 import { Ionicons } from '@expo/vector-icons';
 import type { OpenRunnerPlanV1, ParseRepairResult } from '@openrunner/core';
@@ -153,8 +153,8 @@ export function QuickJsonImportModal({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <KeyboardAvoidingView
-        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+      <KeyboardSafeView
+        isModal
         style={[styles.backdrop, { backgroundColor: theme.colors.overlay }]}
       >
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
@@ -665,7 +665,7 @@ export function QuickJsonImportModal({
             </Pressable>
           </View>
         </View>
-      </KeyboardAvoidingView>
+      </KeyboardSafeView>
     </Modal>
   );
 }

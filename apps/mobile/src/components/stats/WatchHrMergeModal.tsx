@@ -11,6 +11,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import * as DocumentPicker from 'expo-document-picker';
 import { File as ExpoFile } from 'expo-file-system';
 import {
@@ -358,7 +359,7 @@ export function WatchHrMergeModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
+      <KeyboardSafeView isModal style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
         <View style={[surface.cardStyle, styles.sheet]}>
           {/* Header */}
           <View style={[styles.header, { borderBottomColor: colors.border }]}>
@@ -688,7 +689,7 @@ export function WatchHrMergeModal({
             )}
           </ScrollView>
         </View>
-      </View>
+      </KeyboardSafeView>
     </Modal>
   );
 }

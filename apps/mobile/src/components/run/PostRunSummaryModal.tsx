@@ -29,6 +29,7 @@ import {
   type TrackPoint,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import type { ThemeColors } from '../../theme/tokens';
 import type { RunExecutionMode } from './StepProgressPanel';
 
@@ -314,7 +315,7 @@ export function PostRunSummaryModal({
         }
       }}
     >
-      <View style={[styles.root, { backgroundColor: colors.bg }]}>
+      <KeyboardSafeView isModal style={[styles.root, { backgroundColor: colors.bg }]}>
         {/* Top Modal Header */}
         <View
           style={[
@@ -371,6 +372,8 @@ export function PostRunSummaryModal({
 
         <ScrollView
           contentContainerStyle={[styles.scrollContent, { padding: spacing.lg, gap: spacing.lg }]}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
           showsVerticalScrollIndicator={false}
         >
           {isSimulated && (
@@ -1058,7 +1061,7 @@ export function PostRunSummaryModal({
             </View>
           )}
         </View>
-      </View>
+      </KeyboardSafeView>
     </Modal>
   );
 }

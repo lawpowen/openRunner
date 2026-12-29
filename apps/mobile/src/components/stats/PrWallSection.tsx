@@ -9,6 +9,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
   STANDARD_DISTANCES,
   calculatePaceZonesFromThreshold,
@@ -589,7 +590,7 @@ export function PrWallSection({
         animationType="fade"
         onRequestClose={() => setPrModalVisible(false)}
       >
-        <View style={[styles.modalBackdrop, { backgroundColor: colors.overlay }]}>
+        <KeyboardSafeView isModal style={[styles.modalBackdrop, { backgroundColor: colors.overlay }]}>
           <View style={[surface.cardStyle, styles.modalSheet]}>
             <View
               style={[
@@ -826,7 +827,7 @@ export function PrWallSection({
               </View>
             </ScrollView>
           </View>
-        </View>
+        </KeyboardSafeView>
       </Modal>
 
       {/* Fitness Anchor Update Confirmation Modal */}

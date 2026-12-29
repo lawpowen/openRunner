@@ -12,6 +12,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import type { AiProviderConfig } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
   AI_PROVIDER_PRESETS,
   deleteProviderApiKey,
@@ -215,7 +216,7 @@ export function ProviderManagerModal({
       animationType="slide"
       onRequestClose={onClose}
     >
-      <View style={[styles.overlay, { backgroundColor: colors.overlay }]}>
+      <KeyboardSafeView isModal style={[styles.overlay, { backgroundColor: colors.overlay }]}>
         <View style={[surface.cardStyle, styles.sheet, theme.shadows.elevated]}>
           {/* Compact Header */}
           <View style={[styles.header, { borderBottomColor: hairlineColor }]}>
@@ -660,7 +661,7 @@ export function ProviderManagerModal({
             </Pressable>
           </View>
         </View>
-      </View>
+      </KeyboardSafeView>
     </Modal>
   );
 }

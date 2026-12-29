@@ -1,7 +1,6 @@
 import React, { useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
-  KeyboardAvoidingView,
   Platform,
   Pressable,
   ScrollView,
@@ -365,11 +364,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
   const nonEmptyCount = chatState.sessions.filter((s) => s.messages.length > 0).length;
 
   return (
-    <KeyboardAvoidingView
-      style={styles.root}
-      behavior={Platform.OS === 'ios' ? 'padding' : undefined}
-      keyboardVerticalOffset={96}
-    >
+    <View style={styles.root}>
       {/* Slim Top History / New Chat / Export .md Bar */}
       <View style={[styles.toolbarRow, { borderBottomColor: hairlineColor }]}>
         <Pressable
@@ -900,7 +895,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           />
         </Pressable>
       </View>
-    </KeyboardAvoidingView>
+    </View>
   );
 }
 

@@ -14,6 +14,7 @@ import * as DocumentPicker from 'expo-document-picker';
 import { File as ExpoFile, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { Ionicons } from '@expo/vector-icons';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
   detectBestEfforts,
   escapeXml,
@@ -1134,7 +1135,7 @@ export function DataMigrationSection(): React.ReactElement {
         animationType="fade"
         onRequestClose={() => setRestoreModalVisible(false)}
       >
-        <View style={[styles.modalOverlay, { backgroundColor: colors.overlay }]}>
+        <KeyboardSafeView isModal style={[styles.modalOverlay, { backgroundColor: colors.overlay }]}>
           <View
             style={[
               surface.cardStyle,
@@ -1230,7 +1231,7 @@ export function DataMigrationSection(): React.ReactElement {
               </Pressable>
             </View>
           </View>
-        </View>
+        </KeyboardSafeView>
       </Modal>
     </View>
   );

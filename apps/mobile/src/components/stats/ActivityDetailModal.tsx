@@ -10,6 +10,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
   computeRtss,
   estimateThresholdPaceFromVdot,
@@ -295,7 +296,7 @@ export function ActivityDetailModal({
 
   return (
     <Modal visible={visible} animationType="slide" presentationStyle="pageSheet" onRequestClose={onClose}>
-      <View style={[styles.container, { backgroundColor: colors.bg }]}>
+      <KeyboardSafeView isModal style={[styles.container, { backgroundColor: colors.bg }]}>
         {/* Top Bar */}
         <View
           style={[
@@ -360,7 +361,11 @@ export function ActivityDetailModal({
           </Pressable>
         </View>
 
-        <ScrollView contentContainerStyle={styles.scrollContent}>
+        <ScrollView
+          contentContainerStyle={styles.scrollContent}
+          keyboardShouldPersistTaps="handled"
+          keyboardDismissMode="on-drag"
+        >
           {/* Interactive Full SVG Route Map Card */}
           <View style={[surface.cardStyle, styles.sectionCard]}>
             <View style={styles.mapHeaderRow}>
@@ -1072,7 +1077,7 @@ export function ActivityDetailModal({
             </Pressable>
           </View>
         </ScrollView>
-      </View>
+      </KeyboardSafeView>
     </Modal>
   );
 }

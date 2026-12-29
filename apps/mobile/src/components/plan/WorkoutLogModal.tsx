@@ -13,6 +13,7 @@ import {
 import * as DocumentPicker from 'expo-document-picker';
 import { File as ExpoFile } from 'expo-file-system';
 import { Ionicons } from '@expo/vector-icons';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
   computeRtss,
   estimateThresholdPaceFromVdot,
@@ -509,7 +510,7 @@ export function WorkoutLogModal({
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
-      <View style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
+      <KeyboardSafeView isModal style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
         <View style={[surface.cardStyle, styles.sheet]}>
           {/* Header */}
           <View style={[styles.header, { borderBottomColor: colors.border }]}>
@@ -1064,7 +1065,7 @@ export function WorkoutLogModal({
             </View>
           ) : null}
         </View>
-      </View>
+      </KeyboardSafeView>
     </Modal>
   );
 }
