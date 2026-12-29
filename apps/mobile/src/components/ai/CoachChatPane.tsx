@@ -482,7 +482,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         const repairRes = await sendChatCompletion(
           activeAiProvider,
           [{ role: 'user', content: repairPrompt }],
-          { jsonMode: true, maxTokens: 3800, locale },
+          { jsonMode: true, maxTokens: 6144, locale },
         );
         combinedRaw = tryCombineStage2Output(repairRes.content, outline);
         validated = parseAndRepairPlanJson(combinedRaw);

@@ -19,6 +19,7 @@ export interface AiCompletionOptions {
   jsonMode?: boolean;
   timeoutMs?: number;
   forceMock?: boolean;
+  allowReasoningFallback?: boolean;
   activePlanId?: string;
   activePlan?: OpenRunnerPlanV1;
   locale?: Locale;
@@ -749,17 +750,18 @@ async function callOpenAiCompat(
     headers.Authorization = `Bearer ${apiKey}`;
   }
 
+  const isLocal = isLocalNetworkUrl(provider.baseUrl);
   const body: Record<string, unknown> = {
     model: provider.modelId,
     messages,
     temperature: options.temperature ?? 0.4,
-    max_tokens: options.maxTokens ?? 2400,
+    max_tokens: options.maxTokens ?? (isLocal ? 8192 : 4096),
   };
   if (options.jsonMode) {
     body.response_format = { type: 'json_object' };
   }
 
-  const defaultTimeoutMs = isLocalNetworkUrl(provider.baseUrl) ? 180000 : 45000;
+  const defaultTimeoutMs = isLocal ? 300000 : 60000;
   const res = await fetchWithTimeout(
     url,
     { method: 'POST', headers, body: JSON.stringify(body) },
@@ -772,11 +774,18 @@ async function callOpenAiCompat(
   }
 
   const json = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string } }>;
+    choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
   };
 
-  const content = json.choices?.[0]?.message?.content ?? '';
+  const msg = json.choices?.[0]?.message;
+  const rawContent = typeof msg?.content === 'string' ? msg.content : '';
+  const strippedContent = rawContent.replace(/^<think>[\s\S]*?<\/think>\s*/i, '').trim();
+  const reasoningText = typeof msg?.reasoning_content === 'string' ? msg.reasoning_content.trim() : '';
+  const content =
+    strippedContent ||
+    rawContent.trim() ||
+    (options.allowReasoningFallback ? reasoningText : '');
   if (!content) {
     throw new Error('Empty response content from OpenAI-compatible provider.');
   }
@@ -1038,7 +1047,12 @@ export async function testProviderConnection(
     const res = await sendChatCompletion(
       { ...provider, apiKey: resolvedKey ?? undefined },
       [{ role: 'user', content: 'Reply with OK' }],
-      { maxTokens: 12, temperature: 0, timeoutMs: isLocal ? 45000 : 12000 },
+      {
+        maxTokens: isLocal ? 512 : 128,
+        temperature: 0,
+        timeoutMs: isLocal ? 90000 : 15000,
+        allowReasoningFallback: true,
+      },
     );
     return {
       ok: true,

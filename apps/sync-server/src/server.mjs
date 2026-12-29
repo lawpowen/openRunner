@@ -16,7 +16,7 @@ const DEFAULT_WEB_DIR = '/app/public';
 const DEFAULT_DOWNLOADS_DIR = '/downloads';
 const DEFAULT_LLM_UPSTREAM = 'http://host.docker.internal:11434';
 const DEFAULT_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
-const DEFAULT_LLM_TIMEOUT_MS = 120_000;
+const DEFAULT_LLM_TIMEOUT_MS = 300_000;
 
 const CORS_HEADERS = Object.freeze({
   'Access-Control-Allow-Origin': '*',
@@ -1031,7 +1031,7 @@ export function createOpenRunnerHubServer(overrides = {}) {
     for (const [key, value] of Object.entries(req.headers)) {
       if (value === undefined) continue;
       const lowerKey = key.toLowerCase();
-      if (HOP_BY_HOP_HEADERS.has(lowerKey) || lowerKey === 'host') {
+      if (HOP_BY_HOP_HEADERS.has(lowerKey) || lowerKey === 'host' || lowerKey === 'origin' || lowerKey === 'referer') {
         continue;
       }
       // Strip incoming Authorization header when hub LLM API key matched
@@ -1373,6 +1373,7 @@ export function createOpenRunnerHubServer(overrides = {}) {
     }
   };
 
+  server.requestTimeout = Math.max(config.llmTimeoutMs + 30_000, 330_000);
   server.on('close', closeDb);
 
   function listen(listenPort = config.port, listenHost = config.host) {
