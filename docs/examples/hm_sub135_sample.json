@@ -1,0 +1,1055 @@
+{
+  "schemaVersion": "1.0.0",
+  "meta": {
+    "title": "12-Week Sub-1:35 Half Marathon Build (4-Week Sample Excerpt)",
+    "description": "Polarized 5-day/week build featuring Weeks 1 (Base), 5 (Build), 10 (Peak), and 12 (Taper & Race) with VDOT-based pacing, treadmill Plan B fallbacks, and goal HM-pace overrides.",
+    "author": "openRunner Reference Coach",
+    "startDate": "2027-01-04",
+    "goalRace": {
+      "name": "Spring City Half Marathon",
+      "date": "2027-03-28",
+      "distanceMeters": 21097.5,
+      "targetTimeSec": 5670
+    },
+    "paceSystem": "vdot",
+    "pacePolicy": "dynamic",
+    "referenceVdot": 48.5,
+    "tags": ["half-marathon", "sub-135", "vdot", "5-days", "sample"]
+  },
+  "phases": [
+    {
+      "id": "base",
+      "name": "Aerobic Base",
+      "type": "base",
+      "startWeek": 1,
+      "endWeek": 4,
+      "focus": "Establish aerobic durability, easy-day discipline, and neuromuscular strides"
+    },
+    {
+      "id": "build",
+      "name": "Threshold & VO2 Build",
+      "type": "build",
+      "startWeek": 5,
+      "endWeek": 9,
+      "focus": "Lactate threshold cruise intervals, VO2max track work, and HM-pace long run finishes"
+    },
+    {
+      "id": "peak",
+      "name": "Race-Specific Peak",
+      "type": "peak",
+      "startWeek": 10,
+      "endWeek": 10,
+      "focus": "Peak aerobic volume with extended goal half-marathon pace simulation"
+    },
+    {
+      "id": "taper",
+      "name": "Taper & Race",
+      "type": "taper",
+      "startWeek": 11,
+      "endWeek": 12,
+      "focus": "Drop volume 35-50% while maintaining rhythm and leg sharpness for race day"
+    }
+  ],
+  "weeks": [
+    {
+      "weekNumber": 1,
+      "phaseId": "base",
+      "targetDistanceMeters": 42000,
+      "maxDistanceMeters": 46000,
+      "targetTss": 265,
+      "notes": "Base opener. Keep aerobic runs conversational and finish Friday tempo feeling controlled.",
+      "workouts": [
+        {
+          "id": "w01_d1",
+          "dayOfWeek": 1,
+          "type": "rest",
+          "estimatedTss": 0,
+          "primary": {
+            "title": "Rest & Mobility",
+            "summary": "No running. Optional 15 min ankle and hip mobility.",
+            "surface": "any",
+            "estimatedDistanceMeters": 0,
+            "estimatedDurationSec": 0,
+            "steps": []
+          }
+        },
+        {
+          "id": "w01_d2",
+          "dayOfWeek": 2,
+          "type": "easy",
+          "estimatedTss": 44,
+          "primary": {
+            "title": "8K Easy Aerobic Run",
+            "summary": "Single-step easy shorthand. Keep effort light and conversational.",
+            "surface": "road",
+            "estimatedDistanceMeters": 8000,
+            "estimatedDurationSec": 2640,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Aerobic",
+                "duration": { "kind": "distance", "meters": 8000 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [3, 4] }
+              }
+            ]
+          }
+        },
+        {
+          "id": "w01_d3",
+          "dayOfWeek": 3,
+          "type": "easy",
+          "estimatedTss": 48,
+          "primary": {
+            "title": "8K Easy + 4x100m Strides",
+            "summary": "Relaxed aerobic miles followed by smooth neuromuscular strides.",
+            "surface": "road",
+            "estimatedDistanceMeters": 8400,
+            "estimatedDurationSec": 2880,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Run",
+                "duration": { "kind": "distance", "meters": 8000 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [3, 4] }
+              },
+              {
+                "kind": "repeat",
+                "label": "Neuromuscular Strides",
+                "repeats": 4,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "strides",
+                    "label": "100m Fast Smooth Stride",
+                    "duration": { "kind": "distance", "meters": 100 },
+                    "target": { "paceZone": "R", "rpeRange": [7, 8] },
+                    "audioCue": "Smooth quick turnover, stay relaxed"
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "label": "Walk/Jog Recovery",
+                    "duration": { "kind": "time", "seconds": 60 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "w01_d5",
+          "dayOfWeek": 5,
+          "type": "tempo",
+          "estimatedTss": 64,
+          "primary": {
+            "title": "20 min Continuous Threshold Tempo",
+            "summary": "Early-block lactate threshold rhythm session.",
+            "surface": "road",
+            "estimatedDistanceMeters": 8600,
+            "estimatedDurationSec": 2640,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "warmup",
+                "label": "Easy Warmup",
+                "duration": { "kind": "distance", "meters": 2000 },
+                "target": { "paceZone": "E", "hrZone": "Z2" }
+              },
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "20 min Tempo Block",
+                "duration": { "kind": "time", "seconds": 1200 },
+                "target": { "paceZone": "T", "hrZone": "Z4", "rpeRange": [7, 8] },
+                "audioCue": "Settle into comfortably hard threshold rhythm"
+              },
+              {
+                "kind": "step",
+                "role": "cooldown",
+                "label": "Easy Cooldown",
+                "duration": { "kind": "distance", "meters": 2000 },
+                "target": { "paceZone": "E" }
+              }
+            ]
+          },
+          "alternative": {
+            "title": "Plan B: Treadmill Cruise Tempo (2 x 10 min @ T)",
+            "summary": "Split tempo with 2 min easy jog if weather is poor or legs feel heavy.",
+            "surface": "treadmill",
+            "estimatedDurationSec": 2700,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "warmup",
+                "duration": { "kind": "time", "seconds": 720 },
+                "target": { "paceZone": "E" }
+              },
+              {
+                "kind": "repeat",
+                "label": "Cruise Tempo Reps",
+                "repeats": 2,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "work",
+                    "label": "10 min Threshold",
+                    "duration": { "kind": "time", "seconds": 600 },
+                    "target": { "paceZone": "T", "rpeRange": [7, 8] }
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "label": "2 min Easy Jog",
+                    "duration": { "kind": "time", "seconds": 120 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              },
+              {
+                "kind": "step",
+                "role": "cooldown",
+                "duration": { "kind": "time", "seconds": 540 },
+                "target": { "paceZone": "E" }
+              }
+            ]
+          }
+        },
+        {
+          "id": "w01_d6",
+          "dayOfWeek": 6,
+          "type": "recovery",
+          "estimatedTss": 28,
+          "primary": {
+            "title": "5K Shakeout Recovery",
+            "surface": "any",
+            "estimatedDistanceMeters": 5000,
+            "estimatedDurationSec": 1800,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Very Easy Jog",
+                "duration": { "kind": "distance", "meters": 5000 },
+                "target": { "paceZone": "RECOVERY", "hrZone": "Z1", "rpeRange": [2, 3] }
+              }
+            ]
+          }
+        },
+        {
+          "id": "w01_d7",
+          "dayOfWeek": 7,
+          "type": "long",
+          "estimatedTss": 81,
+          "primary": {
+            "title": "12K Steady Aerobic Long Run",
+            "summary": "Build time on feet comfortably at easy aerobic effort.",
+            "surface": "road",
+            "estimatedDistanceMeters": 12000,
+            "estimatedDurationSec": 3960,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Steady Aerobic Long Run",
+                "duration": { "kind": "distance", "meters": 12000 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [4, 5] }
+              }
+            ]
+          },
+          "alternative": {
+            "title": "Plan B: 65 min Indoor Aerobic Endurance",
+            "surface": "treadmill",
+            "estimatedDurationSec": 3900,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Endurance",
+                "duration": { "kind": "time", "seconds": 3900 },
+                "target": { "paceZone": "E", "hrZone": "Z2" }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "weekNumber": 5,
+      "phaseId": "build",
+      "targetDistanceMeters": 56000,
+      "maxDistanceMeters": 60000,
+      "targetTss": 365,
+      "notes": "First key build week. Keep Tuesday and Wednesday easy so Thursday VO2 intervals are sharp.",
+      "workouts": [
+        {
+          "id": "w05_d1",
+          "dayOfWeek": 1,
+          "type": "rest",
+          "estimatedTss": 0,
+          "primary": {
+            "title": "Full Rest & Mobility",
+            "summary": "No running. Optional 15 min hip/calf mobility.",
+            "surface": "any",
+            "estimatedDistanceMeters": 0,
+            "estimatedDurationSec": 0,
+            "steps": []
+          }
+        },
+        {
+          "id": "w05_d2",
+          "dayOfWeek": 2,
+          "type": "easy",
+          "estimatedTss": 52,
+          "primary": {
+            "title": "Easy Aerobic + 4x100m Strides",
+            "surface": "road",
+            "estimatedDistanceMeters": 9400,
+            "estimatedDurationSec": 3180,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Run",
+                "duration": { "kind": "distance", "meters": 9000 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [3, 4] }
+              },
+              {
+                "kind": "repeat",
+                "label": "Neuromuscular Strides",
+                "repeats": 4,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "strides",
+                    "label": "Fast Smooth Stride",
+                    "duration": { "kind": "distance", "meters": 100 },
+                    "target": { "paceZone": "R", "rpeRange": [7, 8] },
+                    "audioCue": "Stride smoothly, stay relaxed"
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "label": "Walk/Jog Recovery",
+                    "duration": { "kind": "time", "seconds": 60 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "w05_d3",
+          "dayOfWeek": 3,
+          "type": "easy",
+          "estimatedTss": 48,
+          "primary": {
+            "title": "9K Easy Aerobic Shorthand",
+            "summary": "Pure aerobic filler day between strides and track work.",
+            "surface": "road",
+            "estimatedDistanceMeters": 9000,
+            "estimatedDurationSec": 2970,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Aerobic",
+                "duration": { "kind": "distance", "meters": 9000 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [3, 4] }
+              }
+            ]
+          }
+        },
+        {
+          "id": "w05_d4",
+          "dayOfWeek": 4,
+          "type": "interval",
+          "estimatedTss": 78,
+          "primary": {
+            "title": "5 x 1000m Track VO2max Intervals",
+            "summary": "Track or flat road. Run controlled at I-pace with 400m easy jog recovery.",
+            "surface": "track",
+            "estimatedDistanceMeters": 11600,
+            "estimatedDurationSec": 3600,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "warmup",
+                "label": "Easy Warmup",
+                "duration": { "kind": "distance", "meters": 2500 },
+                "target": { "paceZone": "E", "hrZone": "Z2" }
+              },
+              {
+                "kind": "repeat",
+                "label": "Main VO2 Set",
+                "repeats": 5,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "work",
+                    "label": "1000m Interval",
+                    "duration": { "kind": "distance", "meters": 1000 },
+                    "target": { "paceZone": "I", "hrZone": "Z4", "rpeRange": [8, 9] },
+                    "audioCue": "Interval start, lock into I pace"
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "label": "400m Jog Recovery",
+                    "duration": { "kind": "distance", "meters": 400 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              },
+              {
+                "kind": "step",
+                "role": "cooldown",
+                "label": "Easy Cooldown",
+                "duration": { "kind": "distance", "meters": 2100 },
+                "target": { "paceZone": "E" }
+              }
+            ]
+          },
+          "alternative": {
+            "title": "Plan B: Treadmill Cruise Intervals (5 x 4 min @ T)",
+            "summary": "Use on rainy days or elevated fatigue. Lower musculoskeletal stress than VO2 track reps.",
+            "surface": "treadmill",
+            "estimatedDurationSec": 3300,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "warmup",
+                "duration": { "kind": "time", "seconds": 900 },
+                "target": { "paceZone": "E" }
+              },
+              {
+                "kind": "repeat",
+                "label": "Treadmill Threshold Reps",
+                "repeats": 5,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "work",
+                    "label": "4 min Threshold",
+                    "duration": { "kind": "time", "seconds": 240 },
+                    "target": { "paceZone": "T", "rpeRange": [7, 8] }
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "duration": { "kind": "time", "seconds": 60 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              },
+              {
+                "kind": "step",
+                "role": "cooldown",
+                "duration": { "kind": "time", "seconds": 900 },
+                "target": { "paceZone": "E" }
+              }
+            ]
+          }
+        },
+        {
+          "id": "w05_d6",
+          "dayOfWeek": 6,
+          "type": "recovery",
+          "estimatedTss": 42,
+          "primary": {
+            "title": "8K Recovery Run",
+            "surface": "road",
+            "estimatedDistanceMeters": 8000,
+            "estimatedDurationSec": 2880,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Recovery Flush",
+                "duration": { "kind": "distance", "meters": 8000 },
+                "target": { "paceZone": "RECOVERY", "hrZone": "Z1", "rpeRange": [2, 3] }
+              }
+            ]
+          }
+        },
+        {
+          "id": "w05_d7",
+          "dayOfWeek": 7,
+          "type": "long",
+          "estimatedTss": 115,
+          "primary": {
+            "title": "18K Long Run w/ Final 4K at Goal HM Pace",
+            "summary": "Explicit absolute pace override on the closing 4K block (4:26-4:32 /km).",
+            "surface": "road",
+            "estimatedDistanceMeters": 18000,
+            "estimatedDurationSec": 5700,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Steady Aerobic Base",
+                "duration": { "kind": "distance", "meters": 14000 },
+                "target": { "paceZone": "E", "hrZone": "Z2" }
+              },
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Goal Half Marathon Pace Finish",
+                "duration": { "kind": "distance", "meters": 4000 },
+                "target": {
+                  "paceZone": "M",
+                  "paceRangeSecPerKm": [266, 272],
+                  "hrZone": "Z3",
+                  "rpeRange": [7, 8]
+                },
+                "audioCue": "Pick up to goal half marathon pace"
+              }
+            ]
+          },
+          "alternative": {
+            "title": "Plan B: 90 min Steady Aerobic Long Run",
+            "summary": "Drop the fast finish if legs are fatigued (TSB < -20) or weather is extreme.",
+            "surface": "any",
+            "estimatedDurationSec": 5400,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Steady Easy Endurance",
+                "duration": { "kind": "time", "seconds": 5400 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [4, 5] }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "weekNumber": 10,
+      "phaseId": "peak",
+      "targetDistanceMeters": 62000,
+      "maxDistanceMeters": 66000,
+      "targetTss": 415,
+      "notes": "Peak specificity week. Practice race-day fueling and hydration during Sunday's 21K simulation.",
+      "workouts": [
+        {
+          "id": "w10_d1",
+          "dayOfWeek": 1,
+          "type": "rest",
+          "estimatedTss": 0,
+          "primary": {
+            "title": "Full Rest",
+            "surface": "any",
+            "estimatedDistanceMeters": 0,
+            "estimatedDurationSec": 0,
+            "steps": []
+          }
+        },
+        {
+          "id": "w10_d2",
+          "dayOfWeek": 2,
+          "type": "easy",
+          "estimatedTss": 56,
+          "primary": {
+            "title": "10K Easy + 6x100m Strides",
+            "surface": "road",
+            "estimatedDistanceMeters": 10600,
+            "estimatedDurationSec": 3600,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Aerobic",
+                "duration": { "kind": "distance", "meters": 10000 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [3, 4] }
+              },
+              {
+                "kind": "repeat",
+                "label": "Strides",
+                "repeats": 6,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "strides",
+                    "label": "100m Stride",
+                    "duration": { "kind": "distance", "meters": 100 },
+                    "target": { "paceZone": "R", "rpeRange": [7, 8] }
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "label": "60s Jog",
+                    "duration": { "kind": "time", "seconds": 60 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "w10_d4",
+          "dayOfWeek": 4,
+          "type": "threshold",
+          "estimatedTss": 92,
+          "primary": {
+            "title": "3 x 3000m Threshold Cruise Intervals",
+            "summary": "Key peak threshold workout. Run smoothly at T-pace with 3 min easy jog recoveries.",
+            "surface": "road",
+            "estimatedDistanceMeters": 14400,
+            "estimatedDurationSec": 4380,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "warmup",
+                "label": "Easy Warmup",
+                "duration": { "kind": "distance", "meters": 2500 },
+                "target": { "paceZone": "E", "hrZone": "Z2" }
+              },
+              {
+                "kind": "repeat",
+                "label": "3 x 3K Cruise Set",
+                "repeats": 3,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "work",
+                    "label": "3000m Threshold",
+                    "duration": { "kind": "distance", "meters": 3000 },
+                    "target": { "paceZone": "T", "hrZone": "Z4", "rpeRange": [7, 8] },
+                    "audioCue": "Lock into smooth threshold cadence"
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "label": "3 min Easy Jog",
+                    "duration": { "kind": "time", "seconds": 180 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              },
+              {
+                "kind": "step",
+                "role": "cooldown",
+                "label": "Easy Cooldown",
+                "duration": { "kind": "distance", "meters": 2000 },
+                "target": { "paceZone": "E" }
+              }
+            ]
+          },
+          "alternative": {
+            "title": "Plan B: Treadmill 3 x 12 min @ T",
+            "summary": "Treadmill time-based equivalent for stormy weather.",
+            "surface": "treadmill",
+            "estimatedDurationSec": 4080,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "warmup",
+                "duration": { "kind": "time", "seconds": 720 },
+                "target": { "paceZone": "E" }
+              },
+              {
+                "kind": "repeat",
+                "repeats": 3,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "work",
+                    "label": "12 min Threshold",
+                    "duration": { "kind": "time", "seconds": 720 },
+                    "target": { "paceZone": "T", "rpeRange": [7, 8] }
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "duration": { "kind": "time", "seconds": 180 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              },
+              {
+                "kind": "step",
+                "role": "cooldown",
+                "duration": { "kind": "time", "seconds": 660 },
+                "target": { "paceZone": "E" }
+              }
+            ]
+          }
+        },
+        {
+          "id": "w10_d5",
+          "dayOfWeek": 5,
+          "type": "recovery",
+          "estimatedTss": 42,
+          "primary": {
+            "title": "8K Recovery Run",
+            "surface": "road",
+            "estimatedDistanceMeters": 8000,
+            "estimatedDurationSec": 2880,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Recovery",
+                "duration": { "kind": "distance", "meters": 8000 },
+                "target": { "paceZone": "RECOVERY", "hrZone": "Z1", "rpeRange": [2, 3] }
+              }
+            ]
+          }
+        },
+        {
+          "id": "w10_d6",
+          "dayOfWeek": 6,
+          "type": "easy",
+          "estimatedTss": 44,
+          "primary": {
+            "title": "8K Easy Aerobic",
+            "surface": "road",
+            "estimatedDistanceMeters": 8000,
+            "estimatedDurationSec": 2640,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Run",
+                "duration": { "kind": "distance", "meters": 8000 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [3, 4] }
+              }
+            ]
+          }
+        },
+        {
+          "id": "w10_d7",
+          "dayOfWeek": 7,
+          "type": "marathon_pace",
+          "estimatedTss": 146,
+          "primary": {
+            "title": "21K Peak Simulation (8K @ Goal HM Pace)",
+            "summary": "Dress rehearsal for race fueling and sustained goal HM pace (4:26-4:31 /km).",
+            "surface": "road",
+            "estimatedDistanceMeters": 21000,
+            "estimatedDurationSec": 6480,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "warmup",
+                "label": "11K Steady Aerobic",
+                "duration": { "kind": "distance", "meters": 11000 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [4, 5] }
+              },
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "8K Goal HM Pace Simulation",
+                "duration": { "kind": "distance", "meters": 8000 },
+                "target": {
+                  "paceZone": "M",
+                  "paceRangeSecPerKm": [266, 271],
+                  "hrZone": "Z3",
+                  "rpeRange": [7, 8]
+                },
+                "audioCue": "Dial into race-day half marathon pace, fuel early"
+              },
+              {
+                "kind": "step",
+                "role": "cooldown",
+                "label": "2K Easy Cooldown",
+                "duration": { "kind": "distance", "meters": 2000 },
+                "target": { "paceZone": "E", "hrZone": "Z2" }
+              }
+            ]
+          },
+          "alternative": {
+            "title": "Plan B: 18K Aerobic Progression",
+            "summary": "Reduce race-pace volume if carrying fatigue into peak week.",
+            "surface": "road",
+            "estimatedDistanceMeters": 18000,
+            "estimatedDurationSec": 5760,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "14K Easy Aerobic",
+                "duration": { "kind": "distance", "meters": 14000 },
+                "target": { "paceZone": "E", "hrZone": "Z2" }
+              },
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "4K Steady Marathon Pace",
+                "duration": { "kind": "distance", "meters": 4000 },
+                "target": { "paceZone": "M", "hrZone": "Z3", "rpeRange": [6, 7] }
+              }
+            ]
+          }
+        }
+      ]
+    },
+    {
+      "weekNumber": 12,
+      "phaseId": "taper",
+      "targetDistanceMeters": 37000,
+      "maxDistanceMeters": 40000,
+      "targetTss": 255,
+      "notes": "Race week! Prioritize sleep, carbohydrate loading Fri-Sat, and disciplined early splits on Sunday.",
+      "workouts": [
+        {
+          "id": "w12_d1",
+          "dayOfWeek": 1,
+          "type": "rest",
+          "estimatedTss": 0,
+          "primary": {
+            "title": "Rest & Sleep Focus",
+            "surface": "any",
+            "estimatedDistanceMeters": 0,
+            "estimatedDurationSec": 0,
+            "steps": []
+          }
+        },
+        {
+          "id": "w12_d2",
+          "dayOfWeek": 2,
+          "type": "easy",
+          "estimatedTss": 36,
+          "primary": {
+            "title": "6K Easy + 4x100m Strides",
+            "surface": "road",
+            "estimatedDistanceMeters": 6400,
+            "estimatedDurationSec": 2220,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Shakeout",
+                "duration": { "kind": "distance", "meters": 6000 },
+                "target": { "paceZone": "E", "hrZone": "Z2", "rpeRange": [3, 4] }
+              },
+              {
+                "kind": "repeat",
+                "label": "Crisp Strides",
+                "repeats": 4,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "strides",
+                    "label": "100m Crisp Stride",
+                    "duration": { "kind": "distance", "meters": 100 },
+                    "target": { "paceZone": "R", "rpeRange": [7, 8] }
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "label": "60s Walk/Jog",
+                    "duration": { "kind": "time", "seconds": 60 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "w12_d4",
+          "dayOfWeek": 4,
+          "type": "tempo",
+          "estimatedTss": 44,
+          "primary": {
+            "title": "Race-Week Tune-Up: 3 x 1000m @ Goal HM Pace",
+            "summary": "Short sharp primer to keep legs snappy without adding fatigue.",
+            "surface": "road",
+            "estimatedDistanceMeters": 7000,
+            "estimatedDurationSec": 2160,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "warmup",
+                "label": "2K Easy Warmup",
+                "duration": { "kind": "distance", "meters": 2000 },
+                "target": { "paceZone": "E", "hrZone": "Z2" }
+              },
+              {
+                "kind": "repeat",
+                "label": "Race-Pace Primer",
+                "repeats": 3,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "work",
+                    "label": "1000m @ Goal HM Pace",
+                    "duration": { "kind": "distance", "meters": 1000 },
+                    "target": {
+                      "paceZone": "M",
+                      "paceRangeSecPerKm": [266, 271],
+                      "hrZone": "Z3",
+                      "rpeRange": [6, 7]
+                    },
+                    "audioCue": "Smooth controlled goal pace, do not race the workout"
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "label": "2 min Easy Jog",
+                    "duration": { "kind": "time", "seconds": 120 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              },
+              {
+                "kind": "step",
+                "role": "cooldown",
+                "label": "1500m Easy Cooldown",
+                "duration": { "kind": "distance", "meters": 1500 },
+                "target": { "paceZone": "E" }
+              }
+            ]
+          },
+          "alternative": {
+            "title": "Plan B: 25 min Easy + 4x15s Pickups",
+            "summary": "Low-stress indoor or wet-weather taper primer.",
+            "surface": "treadmill",
+            "estimatedDurationSec": 1800,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Jog",
+                "duration": { "kind": "time", "seconds": 1500 },
+                "target": { "paceZone": "E" }
+              },
+              {
+                "kind": "repeat",
+                "repeats": 4,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "strides",
+                    "label": "15s Pickup",
+                    "duration": { "kind": "time", "seconds": 15 },
+                    "target": { "paceZone": "T" }
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "duration": { "kind": "time", "seconds": 45 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "w12_d5",
+          "dayOfWeek": 5,
+          "type": "rest",
+          "estimatedTss": 0,
+          "primary": {
+            "title": "Full Rest (Travel / Expo Day)",
+            "summary": "Stay off your feet and hydrate well.",
+            "surface": "any",
+            "estimatedDistanceMeters": 0,
+            "estimatedDurationSec": 0,
+            "steps": []
+          }
+        },
+        {
+          "id": "w12_d6",
+          "dayOfWeek": 6,
+          "type": "recovery",
+          "estimatedTss": 18,
+          "primary": {
+            "title": "3K Pre-Race Shakeout + 3x80m Strides",
+            "surface": "road",
+            "estimatedDistanceMeters": 3240,
+            "estimatedDurationSec": 1200,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "Easy Shakeout",
+                "duration": { "kind": "distance", "meters": 3000 },
+                "target": { "paceZone": "RECOVERY", "hrZone": "Z1", "rpeRange": [2, 3] }
+              },
+              {
+                "kind": "repeat",
+                "label": "Pre-Race Leg Openers",
+                "repeats": 3,
+                "steps": [
+                  {
+                    "kind": "step",
+                    "role": "strides",
+                    "label": "80m Stride",
+                    "duration": { "kind": "distance", "meters": 80 },
+                    "target": { "paceZone": "R", "rpeRange": [6, 7] }
+                  },
+                  {
+                    "kind": "step",
+                    "role": "recovery",
+                    "duration": { "kind": "time", "seconds": 60 },
+                    "target": { "paceZone": "RECOVERY" }
+                  }
+                ]
+              }
+            ]
+          }
+        },
+        {
+          "id": "w12_d7",
+          "dayOfWeek": 7,
+          "date": "2027-03-28",
+          "type": "race",
+          "estimatedTss": 157,
+          "primary": {
+            "title": "Spring City Half Marathon (Sub-1:35 Execution)",
+            "summary": "Patient first 5K, lock into 4:28/km through 16K, then empty the tank over the final 5.1K.",
+            "surface": "road",
+            "estimatedDistanceMeters": 21097.5,
+            "estimatedDurationSec": 5670,
+            "steps": [
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "0-5K Patient Opening",
+                "duration": { "kind": "distance", "meters": 5000 },
+                "target": {
+                  "paceRangeSecPerKm": [270, 274],
+                  "hrZone": "Z3",
+                  "rpeRange": [6, 7]
+                },
+                "audioCue": "Stay patient, bank energy through 5K"
+              },
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "5-16K Goal Rhythm Cruise",
+                "duration": { "kind": "distance", "meters": 11000 },
+                "target": {
+                  "paceRangeSecPerKm": [266, 270],
+                  "hrZone": "Z4",
+                  "rpeRange": [7, 8]
+                },
+                "audioCue": "Lock into 4:28 per kilometer rhythm, take gel at 10K"
+              },
+              {
+                "kind": "step",
+                "role": "work",
+                "label": "16-21.1K Strong Negative Split",
+                "duration": { "kind": "distance", "meters": 5097.5 },
+                "target": {
+                  "paceRangeSecPerKm": [260, 267],
+                  "hrZone": "Z5",
+                  "rpeRange": [9, 10]
+                },
+                "audioCue": "Final 5K, press the pace to the finish"
+              }
+            ]
+          }
+        }
+      ]
+    }
+  ]
+}

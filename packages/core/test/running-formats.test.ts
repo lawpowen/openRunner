@@ -1,0 +1,1391 @@
+import { gzipSync, strToU8, zipSync } from 'fflate';
+import { describe, expect, it } from 'vitest';
+import {
+  OPENRUNNER_BACKUP_FORMAT,
+  OPENRUNNER_BACKUP_SCHEMA_VERSION,
+  createOpenRunnerBackup,
+  parseOpenRunnerBackup,
+} from '../src/formats/backup';
+import { parseGpxActivity, serializeActivityToGpx } from '../src/formats/gpx';
+import {
+  matchActivityToPlannedWorkout,
+  mergeWatchSensorsIntoActivity,
+  type WatchSensorSample,
+} from '../src/formats/sensorMerge';
+import { parseStravaArchiveZip } from '../src/formats/stravaImport';
+import {
+  FIT_EPOCH_MS,
+  computeFitCrc,
+  parseFitActivity,
+  parseTcxActivity,
+} from '../src/formats/tcxFit';
+import {
+  PaceAlertPolicy,
+  buildCoachCueFromRunnerEvent,
+} from '../src/running/alertPolicy';
+import {
+  GpsPaceSmoother,
+  computeElevationGainLoss,
+  haversineMeters,
+} from '../src/running/paceSmoother';
+import {
+  WorkoutRunnerEngine,
+  type RunnerEvent,
+} from '../src/running/workoutRunner';
+import type {
+  ActivityRecord,
+  ExpandedStep,
+  PlannedWorkout,
+  TrackPoint,
+} from '../src/types';
+
+// 1 degree latitude ~ 111,194.9266 meters on sphere of radius 6,371,000 m
+const METERS_PER_DEG_LAT = (Math.PI / 180) * 6371000;
+
+function latOffsetForMeters(meters: number): number {
+  return meters / METERS_PER_DEG_LAT;
+}
+
+/**
+ * Helper to construct a spec-compliant binary FIT v2 file containing
+ * record (mesg 20), lap (mesg 19), and session (mesg 18) messages, including
+ * both standard headers, a compressed-timestamp header, and FIT v2 developer data fields.
+ */
+function buildSyntheticFitFile(options: {
+  startUnixMs: number;
+  points: Array<{
+    offsetSec: number;
+    latDeg: number;
+    lonDeg: number;
+    elevationM: number;
+    distanceM: number;
+    hrBpm: number;
+    halfCadence: number;
+    compressedHeader?: boolean;
+  }>;
+  corruptFileCrc?: boolean;
+}): Uint8Array {
+  const chunks: number[] = [];
+
+  const pushU8 = (v: number) => chunks.push(v & 0xff);
+  const pushU16LE = (v: number) => {
+    chunks.push(v & 0xff, (v >> 8) & 0xff);
+  };
+  const pushU32LE = (v: number) => {
+    chunks.push(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >> 24) & 0xff);
+  };
+  const pushS32LE = (v: number) => {
+    const u = v >>> 0;
+    pushU32LE(u);
+  };
+
+  const degToSemicircles = (deg: number) => Math.round((deg * 2147483648) / 180);
+  const startFitSec = Math.round((options.startUnixMs - FIT_EPOCH_MS) / 1000);
+
+  // 1) Definition for local mesg 0 -> global mesg 20 (record) WITH 1 FIT v2 developer field (2 bytes)
+  // Header: 0x40 (def) | 0x20 (dev data flag) | 0x00 (local 0) = 0x60
+  pushU8(0x60);
+  pushU8(0); // reserved
+  pushU8(0); // architecture = little-endian
+  pushU16LE(20); // global mesg num: record
+  pushU8(7); // 7 standard fields
+  // field 253: timestamp (uint32, size 4, baseType 0x86)
+  pushU8(253); pushU8(4); pushU8(0x86);
+  // field 0: position_lat (sint32, size 4, baseType 0x85)
+  pushU8(0); pushU8(4); pushU8(0x85);
+  // field 1: position_long (sint32, size 4, baseType 0x85)
+  pushU8(1); pushU8(4); pushU8(0x85);
+  // field 78: enhanced_altitude (uint32, size 4, baseType 0x86)
+  pushU8(78); pushU8(4); pushU8(0x86);
+  // field 5: distance (uint32, size 4, baseType 0x86)
+  pushU8(5); pushU8(4); pushU8(0x86);
+  // field 3: heart_rate (uint8, size 1, baseType 0x02)
+  pushU8(3); pushU8(1); pushU8(0x02);
+  // field 4: cadence (uint8, size 1, baseType 0x02)
+  pushU8(4); pushU8(1); pushU8(0x02);
+  // FIT v2 developer data section: 1 field of 2 bytes (should be skipped cleanly)
+  pushU8(1); // num dev fields
+  pushU8(0); pushU8(2); pushU8(0); // fieldNum=0, size=2, devDataIdx=0
+
+  // 2) Definition for local mesg 1 -> global mesg 20 (record) WITHOUT field 253 (for compressed timestamp test!)
+  pushU8(0x41); // definition, local 1
+  pushU8(0); // reserved
+  pushU8(0); // little-endian
+  pushU16LE(20); // record
+  pushU8(6); // 6 fields (timestamp comes from compressed header)
+  pushU8(0); pushU8(4); pushU8(0x85);
+  pushU8(1); pushU8(4); pushU8(0x85);
+  pushU8(78); pushU8(4); pushU8(0x86);
+  pushU8(5); pushU8(4); pushU8(0x86);
+  pushU8(3); pushU8(1); pushU8(0x02);
+  pushU8(4); pushU8(1); pushU8(0x02);
+
+  // Emit record data messages
+  for (const pt of options.points) {
+    const fitTs = startFitSec + pt.offsetSec;
+    if (pt.compressedHeader) {
+      // Compressed timestamp header: bit7=1, bits6..5=localMesgType(1), bits4..0=fitTs & 0x1F
+      const header = 0x80 | (1 << 5) | (fitTs & 0x1f);
+      pushU8(header);
+      pushS32LE(degToSemicircles(pt.latDeg));
+      pushS32LE(degToSemicircles(pt.lonDeg));
+      pushU32LE(Math.round((pt.elevationM + 500) * 5));
+      pushU32LE(Math.round(pt.distanceM * 100));
+      pushU8(pt.hrBpm);
+      pushU8(pt.halfCadence);
+    } else {
+      pushU8(0x00); // data message for local 0
+      pushU32LE(fitTs);
+      pushS32LE(degToSemicircles(pt.latDeg));
+      pushS32LE(degToSemicircles(pt.lonDeg));
+      pushU32LE(Math.round((pt.elevationM + 500) * 5));
+      pushU32LE(Math.round(pt.distanceM * 100));
+      pushU8(pt.hrBpm);
+      pushU8(pt.halfCadence);
+      // 2 bytes of developer data payload
+      pushU8(0xab);
+      pushU8(0xcd);
+    }
+  }
+
+  // 3) Definition + Data for local mesg 2 -> global mesg 18 (session)
+  const lastPt = options.points[options.points.length - 1]!;
+  const avgHr = Math.round(
+    options.points.reduce((s, p) => s + p.hrBpm, 0) / options.points.length,
+  );
+  const maxHr = Math.max(...options.points.map((p) => p.hrBpm));
+  const avgHalfCad = Math.round(
+    options.points.reduce((s, p) => s + p.halfCadence, 0) / options.points.length,
+  );
+
+  pushU8(0x42); // definition, local 2
+  pushU8(0);
+  pushU8(0);
+  pushU16LE(18); // session
+  pushU8(8);
+  pushU8(2); pushU8(4); pushU8(0x86); // start_time
+  pushU8(253); pushU8(4); pushU8(0x86); // timestamp
+  pushU8(7); pushU8(4); pushU8(0x86); // total_elapsed_time (*1000)
+  pushU8(8); pushU8(4); pushU8(0x86); // total_timer_time (*1000)
+  pushU8(9); pushU8(4); pushU8(0x86); // total_distance (*100)
+  pushU8(16); pushU8(1); pushU8(0x02); // avg_heart_rate
+  pushU8(17); pushU8(1); pushU8(0x02); // max_heart_rate
+  pushU8(18); pushU8(1); pushU8(0x02); // avg_running_cadence
+
+  pushU8(0x02); // data message for local 2
+  pushU32LE(startFitSec);
+  pushU32LE(startFitSec + lastPt.offsetSec);
+  pushU32LE(lastPt.offsetSec * 1000);
+  pushU32LE(lastPt.offsetSec * 1000);
+  pushU32LE(Math.round(lastPt.distanceM * 100));
+  pushU8(avgHr);
+  pushU8(maxHr);
+  pushU8(avgHalfCad);
+
+  const dataBytes = new Uint8Array(chunks);
+
+  // Assemble 14-byte header + data + 2-byte CRC
+  const totalBytes = new Uint8Array(14 + dataBytes.length + 2);
+  const view = new DataView(totalBytes.buffer);
+  view.setUint8(0, 14); // header size
+  view.setUint8(1, 0x20); // protocol version 2.0
+  view.setUint16(2, 2140, true); // profile version
+  view.setUint32(4, dataBytes.length, true); // data size
+  totalBytes[8] = 0x2e; // '.'
+  totalBytes[9] = 0x46; // 'F'
+  totalBytes[10] = 0x49; // 'I'
+  totalBytes[11] = 0x54; // 'T'
+  const headerCrc = computeFitCrc(totalBytes, 0, 12);
+  view.setUint16(12, headerCrc, true);
+
+  totalBytes.set(dataBytes, 14);
+  const fileCrc = computeFitCrc(totalBytes, 0, 14 + dataBytes.length);
+  view.setUint16(
+    14 + dataBytes.length,
+    options.corruptFileCrc ? fileCrc ^ 0xffff : fileCrc,
+    true,
+  );
+
+  return totalBytes;
+}
+
+// ============================================================================
+// 1. Live GPS Pace Smoother, Spike Rejection & Auto-Pause
+// ============================================================================
+
+describe('GpsPaceSmoother & haversineMeters', () => {
+  it('computes accurate great-circle distances via haversineMeters', () => {
+    expect(haversineMeters(37.7749, -122.4194, 37.7749, -122.4194)).toBe(0);
+    // 1 degree north along a meridian is ~111,195 m
+    const oneDegNorth = haversineMeters(0, 0, 1, 0);
+    expect(oneDegNorth).toBeGreaterThan(111100);
+    expect(oneDegNorth).toBeLessThan(111300);
+
+    // 100m step north
+    const step100 = haversineMeters(37.77, -122.42, 37.77 + latOffsetForMeters(100), -122.42);
+    expect(step100).toBeCloseTo(100, 1);
+  });
+
+  it('rejects poor-accuracy fixes (> 25m) and speed spikes (> 11 m/s) without corrupting distance', () => {
+    const smoother = new GpsPaceSmoother();
+    const t0 = Date.UTC(2025, 4, 10, 7, 0, 0);
+    const baseLat = 37.7749;
+    const baseLon = -122.4194;
+
+    // Initial valid fix
+    const r0 = smoother.addSample({
+      timestampMs: t0,
+      lat: baseLat,
+      lon: baseLon,
+      accuracyM: 5,
+    });
+    expect(r0.accepted).toBe(true);
+
+    // Poor accuracy (> 25m) should be rejected
+    const badAcc = smoother.addSample({
+      timestampMs: t0 + 1000,
+      lat: baseLat + latOffsetForMeters(4),
+      lon: baseLon,
+      accuracyM: 32,
+    });
+    expect(badAcc.accepted).toBe(false);
+    expect(badAcc.rejectReason).toBe('poor_accuracy');
+    expect(badAcc.cumDistanceM).toBe(0);
+
+    // Valid point 2s after start moving 8m -> 4.0 m/s (4:10/km)
+    const r1 = smoother.addSample({
+      timestampMs: t0 + 2000,
+      lat: baseLat + latOffsetForMeters(8),
+      lon: baseLon,
+      accuracyM: 6,
+    });
+    expect(r1.accepted).toBe(true);
+    expect(r1.cumDistanceM).toBeCloseTo(8, 1);
+
+    // GPS teleport spike: 200m in 1s -> 200 m/s > 11 m/s
+    const spike = smoother.addSample({
+      timestampMs: t0 + 3000,
+      lat: baseLat + latOffsetForMeters(208),
+      lon: baseLon,
+      accuracyM: 8,
+    });
+    expect(spike.accepted).toBe(false);
+    expect(spike.rejectReason).toBe('speed_spike');
+    expect(spike.cumDistanceM).toBeCloseTo(8, 1);
+
+    // Next valid point 2s after r1 (total 16m from origin) -> 8m / 2s = 4.0 m/s
+    const r2 = smoother.addSample({
+      timestampMs: t0 + 4000,
+      lat: baseLat + latOffsetForMeters(16),
+      lon: baseLon,
+      accuracyM: 5,
+    });
+    expect(r2.accepted).toBe(true);
+    expect(r2.cumDistanceM).toBeCloseTo(16, 1);
+    expect(r2.smoothedPaceSecPerKm).toBe(250); // 1000 / 4.0 = 250 s/km (4:10/km)
+    expect(smoother.getState().rejectedCount).toBe(2);
+  });
+
+  it('tracks Auto-Pause elapsedSec vs movingSec accurately and honors autoPauseEnabled=false', () => {
+    const t0 = Date.UTC(2025, 4, 10, 7, 0, 0);
+    const baseLat = 37.7749;
+    const baseLon = -122.4194;
+    const smoother = new GpsPaceSmoother({
+      autoPauseEnabled: true,
+      autoPauseSpeedThresholdMps: 0.7,
+      autoPauseSustainedSec: 3,
+    });
+
+    let currentDistM = 0;
+    // Run steadily at 3.333 m/s (5:00/km) for 10 seconds (t=0..10s)
+    for (let s = 0; s <= 10; s++) {
+      if (s > 0) currentDistM += 3.3333;
+      const res = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(currentDistM),
+        lon: baseLon,
+        accuracyM: 4,
+      });
+      expect(res.isPaused).toBe(false);
+    }
+    expect(smoother.getState().elapsedSec).toBe(10);
+    expect(smoother.getState().movingSec).toBe(10);
+    expect(smoother.getState().smoothedPaceSecPerKm).toBeGreaterThanOrEqual(298);
+    expect(smoother.getState().smoothedPaceSecPerKm).toBeLessThanOrEqual(302);
+
+    // Stop at traffic light for 10 seconds (t=11..20s, 0.1 m/s GPS drift)
+    for (let s = 11; s <= 20; s++) {
+      currentDistM += 0.1;
+      const res = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(currentDistM),
+        lon: baseLon,
+        accuracyM: 4,
+      });
+      if (s < 13) {
+        // First 2s below threshold: not paused yet
+        expect(res.isPaused).toBe(false);
+      } else {
+        // Sustained >= 3s below 0.7 m/s: auto-paused!
+        expect(res.isPaused).toBe(true);
+      }
+    }
+
+    const pausedState = smoother.getState();
+    expect(pausedState.elapsedSec).toBe(20);
+    // Moving time stayed at 12s (10s running + 2s pre-trigger grace), NOT 20s!
+    expect(pausedState.movingSec).toBe(12);
+    expect(pausedState.elapsedSec - pausedState.movingSec).toBe(8);
+
+    // Resume running at 3.333 m/s for 5 seconds (t=21..25s)
+    for (let s = 21; s <= 25; s++) {
+      currentDistM += 3.3333;
+      const res = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(currentDistM),
+        lon: baseLon,
+        accuracyM: 4,
+      });
+      expect(res.isPaused).toBe(false);
+    }
+
+    const resumedState = smoother.getState();
+    expect(resumedState.elapsedSec).toBe(25);
+    expect(resumedState.movingSec).toBe(17);
+    // Pace recovers cleanly on resume without dragging from standstill
+    expect(resumedState.smoothedPaceSecPerKm).toBeGreaterThanOrEqual(295);
+    expect(resumedState.smoothedPaceSecPerKm).toBeLessThanOrEqual(305);
+
+    // Verify autoPauseEnabled = false never pauses (race/time-trial mode)
+    const raceSmoother = new GpsPaceSmoother({ autoPauseEnabled: false });
+    for (let s = 0; s <= 8; s++) {
+      const res = raceSmoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat,
+        lon: baseLon,
+        accuracyM: 4,
+      });
+      expect(res.isPaused).toBe(false);
+    }
+    expect(raceSmoother.getState().elapsedSec).toBe(8);
+    expect(raceSmoother.getState().movingSec).toBe(8);
+  });
+
+  it('tracks elevation gain/loss with 2m hysteresis deadband and computes smoothed grade (%)', () => {
+    // Sub-2m jitter produces 0 gain / 0 loss
+    const jitter = computeElevationGainLoss([100, 101.2, 99.3, 101.5, 99.8, 100.5], 2);
+    expect(jitter.gainMeters).toBe(0);
+    expect(jitter.lossMeters).toBe(0);
+
+    // Live 5% uphill climb over 100m (5m gain) followed by 5m descent
+    const smoother = new GpsPaceSmoother({ elevationDeadbandM: 2, gradeWindowMeters: 30 });
+    const t0 = Date.UTC(2025, 4, 10, 7, 0, 0);
+    const baseLat = 37.77;
+    const baseLon = -122.42;
+
+    let dist = 0;
+    let ele = 100;
+    // 25 seconds * 4 m/s = 100m at +5% grade (+0.2m per second -> +5m total)
+    for (let s = 0; s <= 25; s++) {
+      if (s > 0) {
+        dist += 4;
+        ele += 0.2;
+      }
+      smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        elevationM: ele,
+        accuracyM: 4,
+      });
+    }
+
+    const summitState = smoother.getState();
+    expect(summitState.gradePercent).toBeCloseTo(5.0, 0);
+    expect(summitState.elevationGainM).toBeGreaterThanOrEqual(4);
+    expect(summitState.elevationLossM).toBe(0);
+  });
+});
+
+// ============================================================================
+// 2. Structured Workout Runner State Machine (GPS & Treadmill)
+// ============================================================================
+
+describe('WorkoutRunnerEngine', () => {
+  const sampleSteps: ExpandedStep[] = [
+    {
+      index: 0,
+      role: 'warmup',
+      label: 'Warmup',
+      duration: { kind: 'distance', meters: 400 },
+      resolvedPaceRangeSecPerKm: [320, 340],
+      paceSource: 'zone',
+      estimatedDistanceMeters: 400,
+      estimatedDurationSec: 132,
+    },
+    {
+      index: 1,
+      role: 'work',
+      label: 'Interval 1/2',
+      repeatContext: { iteration: 1, totalRepeats: 2 },
+      duration: { kind: 'distance', meters: 1000 },
+      resolvedPaceRangeSecPerKm: [235, 245],
+      paceSource: 'zone',
+      estimatedDistanceMeters: 1000,
+      estimatedDurationSec: 240,
+    },
+    {
+      index: 2,
+      role: 'recovery',
+      label: 'Jog Recovery',
+      duration: { kind: 'time', seconds: 10 },
+      paceSource: 'none',
+      estimatedDistanceMeters: 25,
+      estimatedDurationSec: 10,
+    },
+    {
+      index: 3,
+      role: 'cooldown',
+      label: 'Cooldown',
+      duration: { kind: 'lap_button' },
+      paceSource: 'none',
+      estimatedDistanceMeters: 500,
+      estimatedDurationSec: 160,
+    },
+  ];
+
+  it('executes structured intervals with 3-2-1 countdown beeps, km splits, manual lap, and lap splits', () => {
+    const engine = new WorkoutRunnerEngine({ mode: 'gps', steps: sampleSteps });
+    const t0 = Date.UTC(2025, 4, 10, 8, 0, 0);
+
+    const allEvents: RunnerEvent[] = [];
+    allEvents.push(...engine.start(t0));
+    expect(allEvents[0]?.type).toBe('step_started');
+
+    let nowMs = t0;
+
+    // Step 0: Warmup 400m at 4 m/s (100 seconds)
+    for (let s = 1; s <= 100; s++) {
+      nowMs += 1000;
+      allEvents.push(
+        ...engine.tick({
+          timestampMs: nowMs,
+          deltaDistanceM: 4,
+          currentPaceSecPerKm: 250,
+          hrBpm: 145,
+          cadenceSpm: 172,
+        }),
+      );
+    }
+
+    // Check distance-step 3-2-1 countdown fired for step 0
+    const step0Countdowns = allEvents
+      .filter((e) => e.type === 'countdown_beep' && e.stepIndex === 0)
+      .map((e) => (e.type === 'countdown_beep' ? e.secondsRemaining : 0));
+    expect(step0Countdowns).toEqual([3, 2, 1]);
+
+    // Now should be on Step 1 (Interval 1/2, 1000m)
+    expect(engine.getSnapshot().currentStepIndex).toBe(1);
+
+    // Step 1: 1000m at 4 m/s (250 seconds -> total distance reaches 1400m, crossing 1000m km_split!)
+    for (let s = 1; s <= 250; s++) {
+      nowMs += 1000;
+      allEvents.push(
+        ...engine.tick({
+          timestampMs: nowMs,
+          deltaDistanceM: 4,
+          currentPaceSecPerKm: 250,
+          hrBpm: 174,
+          cadenceSpm: 184,
+        }),
+      );
+    }
+
+    const kmSplits = allEvents.filter((e) => e.type === 'km_split');
+    expect(kmSplits.length).toBe(1);
+    expect(kmSplits[0]?.type === 'km_split' && kmSplits[0].splitNumber).toBe(1);
+
+    // Now on Step 2 (10s Recovery timer)
+    expect(engine.getSnapshot().currentStepIndex).toBe(2);
+
+    // Pause manually for 5s — moving/step time should freeze while elapsed advances
+    engine.pause(nowMs);
+    nowMs += 5000;
+    engine.resume(nowMs);
+
+    // Complete 10s recovery timer
+    for (let s = 1; s <= 10; s++) {
+      nowMs += 1000;
+      allEvents.push(
+        ...engine.tick({
+          timestampMs: nowMs,
+          deltaDistanceM: 2,
+          hrBpm: 150,
+        }),
+      );
+    }
+
+    const step2Countdowns = allEvents
+      .filter((e) => e.type === 'countdown_beep' && e.stepIndex === 2)
+      .map((e) => (e.type === 'countdown_beep' ? e.secondsRemaining : 0));
+    expect(step2Countdowns).toEqual([3, 2, 1]);
+
+    // Now on Step 3 (Cooldown lap_button)
+    expect(engine.getSnapshot().currentStepIndex).toBe(3);
+
+    for (let s = 1; s <= 20; s++) {
+      nowMs += 1000;
+      allEvents.push(
+        ...engine.tick({
+          timestampMs: nowMs,
+          deltaDistanceM: 3,
+          hrBpm: 138,
+        }),
+      );
+    }
+
+    // Complete final lap_button step via pressLap()
+    const lapEvents = engine.pressLap(nowMs);
+    allEvents.push(...lapEvents);
+
+    const finalSnap = engine.getSnapshot();
+    expect(finalSnap.status).toBe('completed');
+    expect(finalSnap.laps).toHaveLength(4);
+    expect(finalSnap.laps[0]?.distanceMeters).toBe(400);
+    expect(finalSnap.laps[0]?.avgHr).toBe(145);
+    expect(finalSnap.laps[1]?.distanceMeters).toBe(1000);
+    expect(finalSnap.laps[1]?.avgHr).toBe(174);
+    expect(finalSnap.laps[2]?.movingSec).toBe(10);
+    expect(finalSnap.laps[2]?.elapsedSec).toBe(15); // includes 5s manual pause
+    expect(finalSnap.totalElapsedSec).toBe(385);
+    expect(finalSnap.totalMovingSec).toBe(380);
+
+    const completedEvent = allEvents.find((e) => e.type === 'workout_completed');
+    expect(completedEvent).toBeDefined();
+  });
+
+  it('runs indoor treadmill timer mode without GPS and supports post-run distance override', () => {
+    const treadmillSteps: ExpandedStep[] = [
+      {
+        index: 0,
+        role: 'warmup',
+        label: 'Treadmill Warmup',
+        duration: { kind: 'time', seconds: 8 },
+        paceSource: 'none',
+        estimatedDistanceMeters: 25,
+        estimatedDurationSec: 8,
+      },
+      {
+        index: 1,
+        role: 'work',
+        label: 'Tempo Block',
+        duration: { kind: 'time', seconds: 6 },
+        resolvedPaceRangeSecPerKm: [255, 265],
+        paceSource: 'zone',
+        estimatedDistanceMeters: 23,
+        estimatedDurationSec: 6,
+      },
+    ];
+
+    const engine = new WorkoutRunnerEngine({ mode: 'treadmill', steps: treadmillSteps });
+    const t0 = Date.UTC(2025, 4, 11, 18, 0, 0);
+    engine.start(t0);
+
+    const events: RunnerEvent[] = [];
+    // Even if isAutoPaused=true is passed (no GPS indoors), treadmill mode ignores it!
+    for (let s = 1; s <= 12; s++) {
+      events.push(
+        ...engine.tick({
+          timestampMs: t0 + s * 1000,
+          isAutoPaused: true,
+          hrBpm: 160,
+        }),
+      );
+    }
+
+    // Should have auto-advanced from step 0 (8s) into step 1 (4s elapsed so far)
+    expect(engine.getSnapshot().currentStepIndex).toBe(1);
+    const beepsStep0 = events
+      .filter((e) => e.type === 'countdown_beep' && e.stepIndex === 0)
+      .map((e) => (e.type === 'countdown_beep' ? e.secondsRemaining : 0));
+    expect(beepsStep0).toEqual([3, 2, 1]);
+
+    // Finish early with manual treadmill console distance (e.g. 5200m)
+    const finishEvents = engine.finish(t0 + 12000, { overrideDistanceMeters: 5200 });
+    const done = finishEvents.find((e) => e.type === 'workout_completed');
+    expect(done?.type).toBe('workout_completed');
+    if (done?.type === 'workout_completed') {
+      expect(done.totalDistanceMeters).toBe(5200);
+      expect(done.totalMovingSec).toBe(12);
+    }
+  });
+
+  it('supports free-run mode (empty steps) with cumDistanceM ticks and manual laps', () => {
+    const engine = new WorkoutRunnerEngine({ mode: 'gps', steps: [] });
+    const t0 = Date.UTC(2025, 4, 11, 7, 0, 0);
+    const startEvents = engine.start(t0);
+    expect(startEvents[0]?.type === 'step_started' && startEvents[0].isFreeRun).toBe(true);
+
+    engine.tick({ timestampMs: t0 + 60000, cumDistanceM: 250, hrBpm: 148 });
+    const lap1Events = engine.pressLap(t0 + 60000);
+    expect(lap1Events.some((e) => e.type === 'step_completed' && e.reason === 'manual_lap')).toBe(
+      true,
+    );
+
+    engine.tick({ timestampMs: t0 + 120000, cumDistanceM: 500, hrBpm: 155 });
+    const finishEvents = engine.finish(t0 + 120000);
+    const done = finishEvents.find((e) => e.type === 'workout_completed');
+    expect(done?.type).toBe('workout_completed');
+    expect(engine.getLaps()).toHaveLength(2);
+    expect(engine.getLaps()[0]?.distanceMeters).toBe(250);
+    expect(engine.getLaps()[1]?.distanceMeters).toBe(250);
+  });
+});
+
+// ============================================================================
+// 3. Anti-Spam Voice Alert Policy (Grace Window, Hysteresis, Cooldown, GAP)
+// ============================================================================
+
+describe('PaceAlertPolicy', () => {
+  it('enforces 15s grace window, 12s continuous out-of-zone dwell, 45s cooldown, and resets on step change', () => {
+    const policy = new PaceAlertPolicy({
+      graceWindowSec: 15,
+      outOfZoneDurationSec: 12,
+      cooldownSec: 45,
+      toleranceSecPerKm: 5,
+    });
+
+    const t0 = Date.UTC(2025, 4, 10, 8, 0, 0);
+    const target: [number, number] = [250, 260]; // 4:10-4:20/km -> allowed [245, 265]
+
+    // 1. Seconds 0..14: running way too fast (220 s/km), inside 15s grace window -> NO alert
+    for (let s = 0; s < 15; s++) {
+      const cue = policy.evaluate({
+        timestampMs: t0 + s * 1000,
+        stepIndex: 0,
+        stepLabel: 'Tempo',
+        stepElapsedSec: s,
+        targetPaceRangeSecPerKm: target,
+        currentPaceSecPerKm: 220,
+      });
+      expect(cue).toBeNull();
+    }
+
+    // 2. Seconds 15..25: still too fast (10s elapsed since grace ended at s=15) -> NO alert yet
+    for (let s = 15; s <= 25; s++) {
+      const cue = policy.evaluate({
+        timestampMs: t0 + s * 1000,
+        stepIndex: 0,
+        stepLabel: 'Tempo',
+        stepElapsedSec: s,
+        targetPaceRangeSecPerKm: target,
+        currentPaceSecPerKm: 220,
+      });
+      expect(cue).toBeNull();
+    }
+
+    // 3. Second 26 (11s continuous): still null; Second 27 (12s continuous): FIRES 'too_fast'!
+    expect(
+      policy.evaluate({
+        timestampMs: t0 + 26 * 1000,
+        stepIndex: 0,
+        stepLabel: 'Tempo',
+        stepElapsedSec: 26,
+        targetPaceRangeSecPerKm: target,
+        currentPaceSecPerKm: 220,
+      }),
+    ).toBeNull();
+
+    const firstAlert = policy.evaluate({
+      timestampMs: t0 + 27 * 1000,
+      stepIndex: 0,
+      stepLabel: 'Tempo',
+      stepElapsedSec: 27,
+      targetPaceRangeSecPerKm: target,
+      currentPaceSecPerKm: 220,
+    });
+    expect(firstAlert).not.toBeNull();
+    expect(firstAlert?.type).toBe('too_fast');
+    expect(firstAlert?.text.en).toContain('Ease off');
+    expect(firstAlert?.text['zh-CN']).toContain('配速偏快');
+
+    // 4. Cooldown enforcement: staying too fast from s=28..71 (< 45s since s=27) -> suppressed!
+    for (let s = 28; s <= 71; s++) {
+      const suppressed = policy.evaluate({
+        timestampMs: t0 + s * 1000,
+        stepIndex: 0,
+        stepLabel: 'Tempo',
+        stepElapsedSec: s,
+        targetPaceRangeSecPerKm: target,
+        currentPaceSecPerKm: 220,
+      });
+      expect(suppressed).toBeNull();
+    }
+
+    // 5. At s=72 (45s after firstAlert at s=27), cooldown expires -> FIRES second alert!
+    const secondAlert = policy.evaluate({
+      timestampMs: t0 + 72 * 1000,
+      stepIndex: 0,
+      stepLabel: 'Tempo',
+      stepElapsedSec: 72,
+      targetPaceRangeSecPerKm: target,
+      currentPaceSecPerKm: 220,
+    });
+    expect(secondAlert?.type).toBe('too_fast');
+
+    // 6. Step change to stepIndex=1 resets cooldown cleanly!
+    // Even though only 15+12=27s (<45s cooldown from step 0) pass, step 1 fires after grace+dwell.
+    let step1Alert = null;
+    for (let s = 0; s <= 27; s++) {
+      step1Alert = policy.evaluate({
+        timestampMs: t0 + (73 + s) * 1000,
+        stepIndex: 1,
+        stepLabel: 'Interval 2',
+        stepElapsedSec: s,
+        targetPaceRangeSecPerKm: target,
+        currentPaceSecPerKm: 290, // too slow!
+      });
+    }
+    expect(step1Alert?.type).toBe('too_slow');
+    expect(step1Alert?.text['zh-CN']).toContain('配速偏慢');
+  });
+
+  it('uses Grade Adjusted Pace (GAP) on hills when enabled to prevent false too_slow alerts', () => {
+    const policy = new PaceAlertPolicy({
+      graceWindowSec: 5,
+      outOfZoneDurationSec: 5,
+      cooldownSec: 30,
+      toleranceSecPerKm: 5,
+      useGapWhenAvailable: true,
+    });
+
+    const t0 = Date.UTC(2025, 4, 10, 8, 0, 0);
+    // Uphill: raw pace 310 s/km is slower than [250, 260], but GAP 255 s/km is right on target!
+    for (let s = 0; s <= 25; s++) {
+      const cue = policy.evaluate({
+        timestampMs: t0 + s * 1000,
+        stepIndex: 0,
+        stepElapsedSec: s,
+        targetPaceRangeSecPerKm: [250, 260],
+        currentPaceSecPerKm: 310,
+        currentGapSecPerKm: 255,
+      });
+      expect(cue).toBeNull();
+    }
+
+    // Bilingual cue builder for RunnerEvent
+    const cue = buildCoachCueFromRunnerEvent({
+      type: 'km_split',
+      timestampMs: t0,
+      splitNumber: 3,
+      splitDistanceMeters: 1000,
+      totalDistanceMeters: 3000,
+      splitElapsedSec: 270,
+      splitMovingSec: 270,
+      splitPaceSecPerKm: 270,
+    });
+    expect(cue.text.en).toContain('Kilometer 3');
+    expect(cue.text['zh-CN']).toContain('第3公里');
+  });
+});
+
+// ============================================================================
+// 4. GPX 1.1 Serializer & Pure-TS Parser Round-Trip
+// ============================================================================
+
+describe('GPX 1.1 serialize & parse round-trip', () => {
+  it('round-trips coordinates, elevation, timestamps, HR, and cadence cleanly', () => {
+    const t0 = Date.UTC(2025, 4, 12, 6, 30, 0);
+    const baseLat = 37.7749;
+    const baseLon = -122.4194;
+    const trackpoints: TrackPoint[] = [];
+    let cumDist = 0;
+
+    // 150 seconds at 4 m/s = 600m with steady climb +6m and HR 150..165
+    for (let i = 0; i <= 150; i += 5) {
+      const lat = baseLat + latOffsetForMeters(i * 4);
+      if (i > 0) {
+        const prev = trackpoints[trackpoints.length - 1]!;
+        cumDist += haversineMeters(prev.lat!, prev.lon!, lat, baseLon);
+      }
+      trackpoints.push({
+        seq: trackpoints.length,
+        timestampMs: t0 + i * 1000,
+        lat,
+        lon: baseLon,
+        elevationM: 20 + i * 0.04,
+        cumDistanceM: Math.round(cumDist * 100) / 100,
+        hrBpm: 150 + Math.floor(i / 10),
+        cadenceSpm: 176,
+      });
+    }
+
+    const original: ActivityRecord = {
+      id: 'act_gpx_1',
+      source: 'phone_gps',
+      title: 'Tempo & Threshold <AM>',
+      notes: 'Felt strong on hills',
+      startedAt: new Date(t0).toISOString(),
+      endedAt: new Date(t0 + 150000).toISOString(),
+      elapsedSec: 150,
+      movingSec: 150,
+      distanceMeters: 600,
+      avgPaceSecPerKm: 250,
+      elevationGainMeters: 6,
+      elevationLossMeters: 0,
+      avgHr: 157,
+      maxHr: 165,
+      avgCadenceSpm: 176,
+      laps: [],
+      trackpoints,
+    };
+
+    const gpxXml = serializeActivityToGpx(original);
+    expect(gpxXml).toContain('xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1"');
+    expect(gpxXml).toContain('<gpxtpx:hr>150</gpxtpx:hr>');
+    expect(gpxXml).toContain('<gpxtpx:cad>176</gpxtpx:cad>');
+    expect(gpxXml).toContain('Tempo &amp; Threshold &lt;AM&gt;');
+
+    const parsed = parseGpxActivity(gpxXml);
+    expect(parsed.title).toBe('Tempo & Threshold <AM>');
+    expect(parsed.notes).toBe('Felt strong on hills');
+    expect(parsed.trackpoints).toHaveLength(trackpoints.length);
+    expect(parsed.distanceMeters).toBeCloseTo(600, 0);
+    expect(parsed.elapsedSec).toBe(150);
+    expect(parsed.avgPaceSecPerKm).toBe(250);
+    expect(parsed.elevationGainMeters).toBeGreaterThanOrEqual(4);
+    expect(parsed.avgHr).toBe(157);
+    expect(parsed.maxHr).toBe(165);
+    expect(parsed.avgCadenceSpm).toBe(176);
+  });
+
+  it('normalizes Garmin half-cadence GPX extensions (<= 115) into full SPM', () => {
+    const gpx = `<?xml version="1.0"?>
+      <gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">
+        <trk><name>Garmin Test</name><trkseg>
+          <trkpt lat="37.7700" lon="-122.4200"><ele>10</ele><time>2025-05-12T06:00:00Z</time>
+            <extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>160</gpxtpx:hr><gpxtpx:cad>89</gpxtpx:cad></gpxtpx:TrackPointExtension></extensions>
+          </trkpt>
+          <trkpt lat="37.7710" lon="-122.4200"><ele>13</ele><time>2025-05-12T06:00:30Z</time>
+            <extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>164</gpxtpx:hr><gpxtpx:cad>91</gpxtpx:cad></gpxtpx:TrackPointExtension></extensions>
+          </trkpt>
+        </trkseg></trk>
+      </gpx>`;
+
+    const parsed = parseGpxActivity(gpx);
+    expect(parsed.avgCadenceSpm).toBe(180); // (89*2 + 91*2)/2
+    expect(parsed.avgHr).toBe(162);
+    expect(parsed.elevationGainMeters).toBe(3);
+  });
+});
+
+// ============================================================================
+// 5. TCX & Binary FIT Parser
+// ============================================================================
+
+describe('parseTcxActivity & parseFitActivity', () => {
+  it('parses TCX activities with Position, Altitude, HeartRateBpm, RunCadence, and multiple Laps', () => {
+    const tcxXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <TrainingCenterDatabase xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">
+      <Activities>
+        <Activity Sport="Running">
+          <Id>2025-05-13T07:00:00Z</Id>
+          <Notes>Morning Track Session</Notes>
+          <Lap StartTime="2025-05-13T07:00:00Z">
+            <TotalTimeSeconds>100</TotalTimeSeconds>
+            <DistanceMeters>400</DistanceMeters>
+            <AverageHeartRateBpm><Value>162</Value></AverageHeartRateBpm>
+            <MaximumHeartRateBpm><Value>170</Value></MaximumHeartRateBpm>
+            <Track>
+              <Trackpoint>
+                <Time>2025-05-13T07:00:00Z</Time>
+                <Position><LatitudeDegrees>37.7700</LatitudeDegrees><LongitudeDegrees>-122.4200</LongitudeDegrees></Position>
+                <AltitudeMeters>50.0</AltitudeMeters>
+                <DistanceMeters>0.0</DistanceMeters>
+                <HeartRateBpm><Value>155</Value></HeartRateBpm>
+                <Extensions><ns3:TPX><ns3:RunCadence>88</ns3:RunCadence></ns3:TPX></Extensions>
+              </Trackpoint>
+              <Trackpoint>
+                <Time>2025-05-13T07:01:40Z</Time>
+                <Position><LatitudeDegrees>37.7736</LatitudeDegrees><LongitudeDegrees>-122.4200</LongitudeDegrees></Position>
+                <AltitudeMeters>54.0</AltitudeMeters>
+                <DistanceMeters>400.0</DistanceMeters>
+                <HeartRateBpm><Value>170</Value></HeartRateBpm>
+                <Extensions><ns3:TPX><ns3:RunCadence>92</ns3:RunCadence></ns3:TPX></Extensions>
+              </Trackpoint>
+            </Track>
+          </Lap>
+          <Lap StartTime="2025-05-13T07:01:40Z">
+            <TotalTimeSeconds>100</TotalTimeSeconds>
+            <DistanceMeters>400</DistanceMeters>
+            <AverageHeartRateBpm><Value>174</Value></AverageHeartRateBpm>
+            <MaximumHeartRateBpm><Value>180</Value></MaximumHeartRateBpm>
+            <Track>
+              <Trackpoint>
+                <Time>2025-05-13T07:03:20Z</Time>
+                <Position><LatitudeDegrees>37.7772</LatitudeDegrees><LongitudeDegrees>-122.4200</LongitudeDegrees></Position>
+                <AltitudeMeters>51.0</AltitudeMeters>
+                <DistanceMeters>800.0</DistanceMeters>
+                <HeartRateBpm><Value>180</Value></HeartRateBpm>
+                <Extensions><ns3:TPX><ns3:RunCadence>90</ns3:RunCadence></ns3:TPX></Extensions>
+              </Trackpoint>
+            </Track>
+          </Lap>
+        </Activity>
+      </Activities>
+    </TrainingCenterDatabase>`;
+
+    const act = parseTcxActivity(tcxXml);
+    expect(act.source).toBe('tcx_import');
+    expect(act.title).toBe('Morning Track Session');
+    expect(act.distanceMeters).toBe(800);
+    expect(act.elapsedSec).toBe(200);
+    expect(act.avgPaceSecPerKm).toBe(250);
+    expect(act.elevationGainMeters).toBe(4);
+    expect(act.elevationLossMeters).toBe(3);
+    expect(act.maxHr).toBe(180);
+    expect(act.avgCadenceSpm).toBe(180); // 88*2=176, 92*2=184, 90*2=180 -> avg 180
+    expect(act.laps).toHaveLength(2);
+    expect(act.laps[0]?.avgHr).toBe(162);
+    expect(act.laps[1]?.maxHr).toBe(180);
+  });
+
+  it('decodes synthetic binary FIT v2 files with standard + compressed headers, dev fields, and CRC validation', () => {
+    const startMs = Date.UTC(2025, 4, 14, 6, 0, 0);
+    const fitBytes = buildSyntheticFitFile({
+      startUnixMs: startMs,
+      points: [
+        {
+          offsetSec: 0,
+          latDeg: 31.2304,
+          lonDeg: 121.4737,
+          elevationM: 12.0,
+          distanceM: 0,
+          hrBpm: 142,
+          halfCadence: 86,
+        },
+        {
+          offsetSec: 10,
+          latDeg: 31.2308,
+          lonDeg: 121.4737,
+          elevationM: 15.0,
+          distanceM: 45,
+          hrBpm: 158,
+          halfCadence: 89,
+          compressedHeader: true,
+        },
+        {
+          offsetSec: 25,
+          latDeg: 31.2314,
+          lonDeg: 121.4737,
+          elevationM: 18.0,
+          distanceM: 100,
+          hrBpm: 168,
+          halfCadence: 91,
+        },
+      ],
+    });
+
+    const activity = parseFitActivity(fitBytes);
+    expect(activity.source).toBe('fit_import');
+    expect(activity.distanceMeters).toBe(100);
+    expect(activity.elapsedSec).toBe(25);
+    expect(activity.movingSec).toBe(25);
+    expect(activity.avgPaceSecPerKm).toBe(250);
+    expect(activity.avgHr).toBe(156);
+    expect(activity.maxHr).toBe(168);
+    expect(activity.avgCadenceSpm).toBe(178); // avg(86,89,91)=89 * 2 = 178
+    expect(activity.trackpoints).toHaveLength(3);
+    expect(activity.trackpoints?.[0]?.lat).toBeCloseTo(31.2304, 4);
+    expect(activity.trackpoints?.[1]?.timestampMs).toBe(startMs + 10000); // compressed header decoded accurately!
+    expect(activity.trackpoints?.[1]?.hrBpm).toBe(158);
+    expect(activity.trackpoints?.[2]?.elevationM).toBeCloseTo(18.0, 1);
+
+    // Corrupted file CRC should throw cleanly
+    const corruptFit = buildSyntheticFitFile({
+      startUnixMs: startMs,
+      points: [
+        {
+          offsetSec: 0,
+          latDeg: 31.23,
+          lonDeg: 121.47,
+          elevationM: 10,
+          distanceM: 0,
+          hrBpm: 150,
+          halfCadence: 88,
+        },
+      ],
+      corruptFileCrc: true,
+    });
+    expect(() => parseFitActivity(corruptFit)).toThrow(/CRC mismatch/i);
+    // And ignoreCrc: true allows fallback recovery
+    expect(parseFitActivity(corruptFit, { ignoreCrc: true }).avgHr).toBe(150);
+  });
+});
+
+// ============================================================================
+// 6. Xiaomi Watch Dual-Source Sensor Merge & Planned Workout Matcher
+// ============================================================================
+
+describe('mergeWatchSensorsIntoActivity & matchActivityToPlannedWorkout', () => {
+  it('merges Xiaomi Watch HR/cadence with automatic clock drift alignment (+/-60s) and updates per-lap HR', () => {
+    const t0 = Date.UTC(2025, 4, 15, 7, 0, 0);
+
+    // Phone GPS run: 2 structured steps (0..60s warmup, 62..120s threshold), NO HR/cadence
+    const phoneTrackpoints: TrackPoint[] = [];
+    for (let s = 0; s <= 120; s += 2) {
+      phoneTrackpoints.push({
+        seq: phoneTrackpoints.length,
+        timestampMs: t0 + s * 1000,
+        lat: 31.23 + latOffsetForMeters(s * 4),
+        lon: 121.47,
+        cumDistanceM: s * 4,
+        stepIndex: s < 60 ? 0 : 1,
+      });
+    }
+
+    const phoneActivity: ActivityRecord = {
+      id: 'phone_run_1',
+      source: 'phone_gps',
+      title: 'Threshold Run (Phone GPS)',
+      startedAt: new Date(t0).toISOString(),
+      endedAt: new Date(t0 + 120000).toISOString(),
+      elapsedSec: 120,
+      movingSec: 120,
+      distanceMeters: 480,
+      avgPaceSecPerKm: 250,
+      elevationGainMeters: 0,
+      elevationLossMeters: 0,
+      laps: [
+        {
+          lapIndex: 0,
+          label: 'Warmup',
+          stepIndex: 0,
+          distanceMeters: 232,
+          elapsedSec: 58,
+          movingSec: 58,
+          avgPaceSecPerKm: 250,
+        },
+        {
+          lapIndex: 1,
+          label: 'Threshold',
+          stepIndex: 1,
+          distanceMeters: 248,
+          elapsedSec: 62,
+          movingSec: 62,
+          avgPaceSecPerKm: 250,
+        },
+      ],
+      trackpoints: phoneTrackpoints,
+    };
+
+    // Xiaomi Watch recorded the same 120s run, but watch clock is +22 seconds ahead of phone!
+    const clockDriftSec = 22;
+    const watchSamples: WatchSensorSample[] = [];
+    for (let s = 0; s <= 120; s += 4) {
+      watchSamples.push({
+        timestampMs: t0 + (s + clockDriftSec) * 1000,
+        hrBpm: s < 60 ? 140 : 172,
+        cadenceSpm: s < 60 ? 170 : 184,
+      });
+    }
+
+    const result = mergeWatchSensorsIntoActivity(phoneActivity, watchSamples, {
+      maxDriftSec: 5,
+      source: 'health_connect_merge',
+    });
+
+    expect(result.detectedOffsetSec).toBe(-22);
+    expect(result.matchedHrPoints).toBe(phoneTrackpoints.length);
+    expect(result.coverageRatio).toBe(1);
+    expect(result.activity.hrSource).toBe('health_connect_merge');
+    expect(result.activity.avgHr).toBeGreaterThanOrEqual(154);
+    expect(result.activity.avgHr).toBeLessThanOrEqual(158);
+    expect(result.activity.maxHr).toBe(172);
+    expect(result.activity.avgCadenceSpm).toBeGreaterThanOrEqual(176);
+    expect(result.activity.avgCadenceSpm).toBeLessThanOrEqual(178);
+
+    // Verify linear interpolation at s=58 (midpoint between watch s=56 @140bpm and s=60 @172bpm -> 156bpm)
+    const tpAt58 = result.activity.trackpoints?.find((tp) => tp.timestampMs === t0 + 58000);
+    expect(tpAt58?.hrBpm).toBe(156);
+
+    // Per-lap HR updated cleanly for both Warmup and Threshold steps!
+    expect(result.activity.laps[0]?.avgHr).toBeGreaterThanOrEqual(140);
+    expect(result.activity.laps[0]?.avgHr).toBeLessThanOrEqual(141);
+    expect(result.activity.laps[1]?.avgHr).toBeGreaterThanOrEqual(170);
+    expect(result.activity.laps[1]?.maxHr).toBe(172);
+
+    // Also verify a synced watch that merely started 16s late keeps detectedOffsetSec = 0
+    const lateStartWatchSamples: WatchSensorSample[] = [];
+    for (let s = 16; s <= 120; s += 4) {
+      lateStartWatchSamples.push({
+        timestampMs: t0 + s * 1000,
+        hrBpm: 155,
+      });
+    }
+    const lateStartMerge = mergeWatchSensorsIntoActivity(phoneActivity, lateStartWatchSamples, {
+      maxDriftSec: 5,
+    });
+    expect(lateStartMerge.detectedOffsetSec).toBe(0);
+    expect(lateStartMerge.activity.avgHr).toBe(155);
+
+    // Also verify passing a parsed watch ActivityRecord infers hrSource ('fit_merge')
+    const watchFitActivity: ActivityRecord = {
+      id: 'watch_fit_1',
+      source: 'fit_import',
+      startedAt: new Date(t0).toISOString(),
+      endedAt: new Date(t0 + 120000).toISOString(),
+      elapsedSec: 120,
+      movingSec: 120,
+      distanceMeters: 480,
+      avgPaceSecPerKm: 250,
+      elevationGainMeters: 0,
+      elevationLossMeters: 0,
+      laps: [],
+      trackpoints: [
+        { seq: 0, timestampMs: t0, cumDistanceM: 0, hrBpm: 150, cadenceSpm: 176 },
+        { seq: 1, timestampMs: t0 + 60000, cumDistanceM: 240, hrBpm: 162, cadenceSpm: 180 },
+        { seq: 2, timestampMs: t0 + 120000, cumDistanceM: 480, hrBpm: 170, cadenceSpm: 182 },
+      ],
+    };
+    const fitMerged = mergeWatchSensorsIntoActivity(phoneActivity, watchFitActivity, {
+      maxDriftSec: 65,
+    });
+    expect(fitMerged.activity.hrSource).toBe('fit_merge');
+    expect(fitMerged.activity.avgHr).toBeGreaterThanOrEqual(158);
+    expect(fitMerged.activity.maxHr).toBe(170);
+  });
+
+  it('auto-matches a watch-only imported run to the right PlannedWorkout by date & distance similarity', () => {
+    const watchOnlyRun: ActivityRecord = {
+      id: 'xiaomi_watch_run',
+      source: 'fit_import',
+      startedAt: '2025-05-15T06:45:00.000Z',
+      endedAt: '2025-05-15T07:35:00.000Z',
+      elapsedSec: 3000,
+      movingSec: 2980,
+      distanceMeters: 10200,
+      avgPaceSecPerKm: 292,
+      elevationGainMeters: 45,
+      elevationLossMeters: 45,
+      laps: [],
+    };
+
+    const workouts: PlannedWorkout[] = [
+      {
+        id: 'w_rest',
+        dayOfWeek: 4,
+        date: '2025-05-15',
+        type: 'rest',
+        primary: { title: 'Rest Day', steps: [] },
+      },
+      {
+        id: 'w_done',
+        dayOfWeek: 4,
+        date: '2025-05-15',
+        type: 'easy',
+        status: 'completed',
+        primary: { title: 'Already Done', estimatedDistanceMeters: 10000, steps: [] },
+      },
+      {
+        id: 'w_target',
+        dayOfWeek: 4,
+        date: '2025-05-15',
+        type: 'tempo',
+        status: 'planned',
+        primary: { title: '10K Tempo Run', estimatedDistanceMeters: 10000, steps: [] },
+      },
+      {
+        id: 'w_tomorrow',
+        dayOfWeek: 5,
+        date: '2025-05-16',
+        type: 'long',
+        status: 'planned',
+        primary: { title: '20K Long Run', estimatedDistanceMeters: 20000, steps: [] },
+      },
+    ];
+
+    const matched = matchActivityToPlannedWorkout(watchOnlyRun, workouts);
+    expect(matched).not.toBeNull();
+    expect(matched?.workoutId).toBe('w_target');
+    expect(matched?.dateDiffDays).toBe(0);
+    expect(matched?.score).toBeGreaterThan(0.95);
+  });
+});
+
+// ============================================================================
+// 7. Strava Bulk Export ZIP Archive Importer
+// ============================================================================
+
+describe('parseStravaArchiveZip', () => {
+  it('imports running activities (.gpx, .tcx.gz, .fit.gz, and CSV-only), skips non-runs, and extracts shoes', () => {
+    const gpxText = `<?xml version="1.0"?>
+      <gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">
+        <trk><name>GPX File</name><trkseg>
+          <trkpt lat="37.7700" lon="-122.4200"><ele>10</ele><time>2025-05-10T06:00:00Z</time>
+            <extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>152</gpxtpx:hr></gpxtpx:TrackPointExtension></extensions>
+          </trkpt>
+          <trkpt lat="37.7745" lon="-122.4200"><ele>14</ele><time>2025-05-10T06:02:00Z</time>
+            <extensions><gpxtpx:TrackPointExtension><gpxtpx:hr>158</gpxtpx:hr></gpxtpx:TrackPointExtension></extensions>
+          </trkpt>
+        </trkseg></trk>
+      </gpx>`;
+
+    const tcxText = `<?xml version="1.0"?>
+      <TrainingCenterDatabase>
+        <Activities><Activity Sport="Running"><Id>2025-05-11T07:00:00Z</Id>
+          <Lap StartTime="2025-05-11T07:00:00Z"><Track>
+            <Trackpoint><Time>2025-05-11T07:00:00Z</Time><DistanceMeters>0</DistanceMeters><HeartRateBpm><Value>165</Value></HeartRateBpm></Trackpoint>
+            <Trackpoint><Time>2025-05-11T07:04:00Z</Time><DistanceMeters>1000</DistanceMeters><HeartRateBpm><Value>175</Value></HeartRateBpm></Trackpoint>
+          </Track></Lap>
+        </Activity></Activities>
+      </TrainingCenterDatabase>`;
+
+    const fitBytes = buildSyntheticFitFile({
+      startUnixMs: Date.UTC(2025, 4, 12, 7, 30, 0),
+      points: [
+        { offsetSec: 0, latDeg: 37.77, lonDeg: -122.42, elevationM: 20, distanceM: 0, hrBpm: 160, halfCadence: 90 },
+        { offsetSec: 200, latDeg: 37.778, lonDeg: -122.42, elevationM: 25, distanceM: 800, hrBpm: 176, halfCadence: 92 },
+      ],
+    });
+
+    const csv = [
+      'Activity ID,Activity Date,Activity Name,Activity Type,Activity Description,Elapsed Time,Moving Time,Distance,Activity Gear,Filename',
+      '101,"May 10, 2025, 6:00:00 AM","Easy Park Run",Run,"Sunny, light breeze",120,120,0.5,"ASICS Novablast 4",activities/101.gpx',
+      '102,"May 11, 2025, 7:00:00 AM","1K Track Repeat",Run,"Fast legs",240,240,1.0,"Nike Vaporfly 3",activities/102.tcx.gz',
+      '103,"May 12, 2025, 7:30:00 AM","Tempo Check-In",Trail Run,"",200,200,0.8,"Nike Vaporfly 3",activities/103.fit.gz',
+      '104,"May 13, 2025, 8:00:00 AM","Morning Cycling",Ride,"Commute",1800,1800,15.0,"Road Bike",',
+      '105,"May 14, 2025, 6:30:00 PM","Rainy Treadmill 5K",Virtual Run,"Indoor session",1500,1500,5.0,"ASICS Novablast 4",',
+    ].join('\n');
+
+    const zipBytes = zipSync({
+      'activities.csv': strToU8(csv),
+      'activities/101.gpx': strToU8(gpxText),
+      'activities/102.tcx.gz': gzipSync(strToU8(tcxText)),
+      'activities/103.fit.gz': gzipSync(fitBytes),
+    });
+
+    const imported = parseStravaArchiveZip(zipBytes);
+    expect(imported.warnings).toHaveLength(0);
+    expect(imported.skippedNonRunCount).toBe(1); // Ride skipped
+    expect(imported.activities).toHaveLength(4);
+
+    // Check GPX activity enriched with CSV metadata
+    const a101 = imported.activities.find((a) => a.externalId === 'strava:101');
+    expect(a101?.title).toBe('Easy Park Run');
+    expect(a101?.notes).toBe('Sunny, light breeze');
+    expect(a101?.avgHr).toBe(155);
+    expect(a101?.source).toBe('strava_archive');
+
+    // Check .tcx.gz activity
+    const a102 = imported.activities.find((a) => a.externalId === 'strava:102');
+    expect(a102?.distanceMeters).toBe(1000);
+    expect(a102?.avgHr).toBe(170);
+
+    // Check .fit.gz activity
+    const a103 = imported.activities.find((a) => a.externalId === 'strava:103');
+    expect(a103?.distanceMeters).toBe(800);
+    expect(a103?.avgCadenceSpm).toBe(182);
+
+    // Check CSV-only treadmill activity
+    const a105 = imported.activities.find((a) => a.externalId === 'strava:105');
+    expect(a105?.distanceMeters).toBe(5000);
+    expect(a105?.avgPaceSecPerKm).toBe(300);
+
+    // Check extracted shoes / gear
+    expect(imported.gearNames).toContain('ASICS Novablast 4');
+    expect(imported.gearNames).toContain('Nike Vaporfly 3');
+    expect(imported.gearNames).not.toContain('Road Bike');
+    expect(imported.activityGearMap['strava_102']).toBe('Nike Vaporfly 3');
+
+    // Verify nested export subfolder inside ZIP (e.g. re-zipped folder) works identically
+    const nestedZip = zipSync({
+      'export_999/activities.csv': strToU8(
+        'Activity ID,Activity Date,Activity Name,Activity Type,Elapsed Time,Moving Time,Distance,Activity Gear,Filename\n' +
+          '201,2025-05-10T06:00:00Z,Nested Park Run,Run,120,120,0.5,Saucony Endorphin Speed 4,activities/201.gpx',
+      ),
+      'export_999/activities/201.gpx': strToU8(gpxText),
+    });
+    const nestedImported = parseStravaArchiveZip(nestedZip);
+    expect(nestedImported.activities).toHaveLength(1);
+    expect(nestedImported.gearNames).toEqual(['Saucony Endorphin Speed 4']);
+  });
+});
+
+// ============================================================================
+// 8. Lossless JSON Backup & Restore
+// ============================================================================
+
+describe('createOpenRunnerBackup & parseOpenRunnerBackup', () => {
+  it('round-trips backup data losslessly, redacts API keys, and validates integrity checksum', () => {
+    const rawBackup = createOpenRunnerBackup(
+      {
+        profile: {
+          id: 'athlete_1',
+          displayName: 'Alex Runner',
+          unitSystem: 'metric',
+          locale: 'en',
+          fitnessVdot: 50.2,
+          maxHr: 192,
+          restingHr: 48,
+          allowOsAiDirectWrite: false,
+          updatedAt: '2025-05-15T00:00:00.000Z',
+        },
+        shoes: [
+          {
+            id: 'shoe_1',
+            name: 'ASICS Novablast 4',
+            brand: 'ASICS',
+            initialDistanceMeters: 0,
+            loggedDistanceMeters: 120000,
+            maxDistanceMeters: 600000,
+            defaultForTypes: ['easy', 'long'],
+            isRetired: false,
+            createdAt: '2025-01-01T00:00:00.000Z',
+          },
+        ],
+        aiProviders: [
+          {
+            id: 'prov_1',
+            name: 'My OpenAI',
+            providerType: 'openai_compat',
+            baseUrl: 'https://api.openai.com/v1',
+            modelId: 'gpt-4o',
+            apiKey: 'sk-secret-do-not-export',
+            isDefault: true,
+          },
+        ],
+      },
+      { exportedAt: '2025-05-15T12:00:00.000Z', appVersion: '0.1.0' },
+    );
+
+    // Ensure API key was redacted before serialization
+    expect(rawBackup).not.toContain('sk-secret-do-not-export');
+
+    const parsed = parseOpenRunnerBackup(rawBackup);
+    expect(parsed.ok).toBe(true);
+    if (parsed.ok) {
+      expect(parsed.warnings).toHaveLength(0);
+      expect(parsed.bundle.format).toBe(OPENRUNNER_BACKUP_FORMAT);
+      expect(parsed.bundle.schemaVersion).toBe(OPENRUNNER_BACKUP_SCHEMA_VERSION);
+      expect(parsed.bundle.data.profile?.displayName).toBe('Alex Runner');
+      expect(parsed.bundle.data.shoes).toHaveLength(1);
+      expect(parsed.bundle.counts.shoes).toBe(1);
+    }
+
+    // Tampered payload triggers checksum warning (or hard error with strictChecksum: true)
+    const tampered = rawBackup.replace('Alex Runner', 'Tampered Name');
+    const softRes = parseOpenRunnerBackup(tampered);
+    expect(softRes.ok).toBe(true);
+    if (softRes.ok) {
+      expect(softRes.warnings.some((w) => /checksum mismatch/i.test(w))).toBe(true);
+    }
+    const strictRes = parseOpenRunnerBackup(tampered, { strictChecksum: true });
+    expect(strictRes.ok).toBe(false);
+
+    // Unsupported major schema version rejected
+    const v2Json = rawBackup.replace('"schemaVersion": "1.0.0"', '"schemaVersion": "2.0.0"');
+    const v2Res = parseOpenRunnerBackup(v2Json);
+    expect(v2Res.ok).toBe(false);
+  });
+});

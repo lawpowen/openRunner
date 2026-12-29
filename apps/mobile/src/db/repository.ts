@@ -1,0 +1,1283 @@
+import { Platform } from 'react-native';
+import type * as SQLite from 'expo-sqlite';
+import type {
+  ActivityRecord,
+  ActivitySource,
+  AiProposal,
+  AiProviderConfig,
+  AthleteProfile,
+  DailyFitnessMetric,
+  DistanceCategory,
+  HrMergeSource,
+  LapSplit,
+  Locale,
+  OpenRunnerPlanV1,
+  PersonalRecord,
+  PlannedWorkout,
+  ShoeRecord,
+  TrackPoint,
+  UnitSystem,
+  VariantChoice,
+  WorkoutStatus,
+  WorkoutType,
+  WorkoutVariant,
+} from '@openrunner/core';
+import { CLEAR_ALL_TABLES_SQL, DB_NAME, PRAGMA_WAL_SQL, SCHEMA_SQL } from './schemaSql';
+import {
+  addDaysIso,
+  computeDailyFitnessSeries,
+  createSeedState,
+  formatIsoDate,
+  type AppStateSnapshot,
+  type StoredTrainingPlan,
+} from './seedData';
+
+export type { AppStateSnapshot, StoredTrainingPlan };
+
+export interface SensorMergePayload {
+  hrSource: HrMergeSource;
+  avgHr?: number;
+  maxHr?: number;
+  avgCadenceSpm?: number;
+  computedTrimp?: number;
+  trackpoints?: TrackPoint[];
+  laps?: LapSplit[];
+}
+
+export interface FullJsonBackup {
+  backupVersion: '1.0.0';
+  app: 'openRunner';
+  exportedAt: string;
+  data: AppStateSnapshot;
+}
+
+const WEB_STORAGE_KEY = 'openrunner_local_state_v1';
+
+const isWeb = Platform.OS === 'web';
+
+let nativeDbPromise: Promise<SQLite.SQLiteDatabase> | null = null;
+let initialized = false;
+let webMemoryCache: AppStateSnapshot | null = null;
+
+function cloneState<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value)) as T;
+}
+
+function safeJsonParse<T>(raw: string | null | undefined, fallback: T): T {
+  if (!raw) return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function readWebStore(): AppStateSnapshot | null {
+  if (webMemoryCache) {
+    return cloneState(webMemoryCache);
+  }
+  if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+    try {
+      const raw = globalThis.localStorage.getItem(WEB_STORAGE_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as AppStateSnapshot;
+        if (parsed && parsed.profile && Array.isArray(parsed.plans)) {
+          webMemoryCache = parsed;
+          return cloneState(parsed);
+        }
+      }
+    } catch {
+      // Ignore storage access errors (private mode / sandbox)
+    }
+  }
+  return null;
+}
+
+function writeWebStore(state: AppStateSnapshot): void {
+  webMemoryCache = cloneState(state);
+  if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+    try {
+      globalThis.localStorage.setItem(WEB_STORAGE_KEY, JSON.stringify(webMemoryCache));
+    } catch {
+      // If quota is exceeded due to large trackpoint arrays, keep in-memory cache intact
+    }
+  }
+}
+
+async function getNativeDb(): Promise<SQLite.SQLiteDatabase> {
+  if (!nativeDbPromise) {
+    nativeDbPromise = (async () => {
+      // Lazy require on native only so Metro web bundle does not trigger wa-sqlite wasm worker fetch
+      // eslint-disable-next-line @typescript-eslint/no-require-imports
+      const sqliteMod = require('expo-sqlite') as typeof SQLite;
+      const db = await sqliteMod.openDatabaseAsync(DB_NAME);
+      await db.execAsync(PRAGMA_WAL_SQL);
+      await db.execAsync(SCHEMA_SQL);
+      return db;
+    })();
+  }
+  return nativeDbPromise;
+}
+
+function recomputeShoesAndFitness(state: AppStateSnapshot): AppStateSnapshot {
+  const loggedByShoe = new Map<string, number>();
+  for (const act of state.activities) {
+    if (act.shoeId) {
+      loggedByShoe.set(act.shoeId, (loggedByShoe.get(act.shoeId) ?? 0) + act.distanceMeters);
+    }
+  }
+  const shoes = state.shoes.map((shoe) => ({
+    ...shoe,
+    loggedDistanceMeters: Math.round(loggedByShoe.get(shoe.id) ?? 0),
+  }));
+
+  const todayIso = formatIsoDate(new Date());
+  const dailyFitness = computeDailyFitnessSeries(state.activities, todayIso, 28, 41.2, 37.8);
+
+  return {
+    ...state,
+    shoes,
+    dailyFitness,
+  };
+}
+
+function normalizePrAllTimeFlags(prs: PersonalRecord[]): PersonalRecord[] {
+  const bestByCategory = new Map<DistanceCategory, PersonalRecord>();
+  for (const pr of prs) {
+    const existing = bestByCategory.get(pr.distanceCategory);
+    if (!existing || pr.durationSec < existing.durationSec) {
+      bestByCategory.set(pr.distanceCategory, pr);
+    }
+  }
+  return prs.map((pr) => ({
+    ...pr,
+    isAllTimeBest: bestByCategory.get(pr.distanceCategory)?.id === pr.id,
+  }));
+}
+
+async function persistFullStateToSqlite(db: SQLite.SQLiteDatabase, state: AppStateSnapshot): Promise<void> {
+  await db.withTransactionAsync(async () => {
+    await db.execAsync(CLEAR_ALL_TABLES_SQL);
+
+    // 1. Athlete Profile
+    await upsertProfileSqlite(db, state.profile);
+
+    // 2. Shoes (before activities FK)
+    for (const shoe of state.shoes) {
+      await upsertShoeSqlite(db, shoe);
+    }
+
+    // 3. Activities + Trackpoints
+    for (const activity of state.activities) {
+      await upsertActivitySqlite(db, activity);
+    }
+
+    // 4. Personal Records
+    for (const pr of state.prs) {
+      await upsertPrSqlite(db, pr);
+    }
+
+    // 5. Training Plans (phases, weeks, workouts)
+    for (const storedPlan of state.plans) {
+      await upsertPlanSqlite(db, storedPlan);
+    }
+
+    // 6. Daily Fitness Metrics
+    await replaceDailyFitnessSqlite(db, state.dailyFitness);
+
+    // 7. AI Providers
+    for (const provider of state.aiProviders) {
+      await upsertAiProviderSqlite(db, provider);
+    }
+
+    // 8. AI Proposals
+    for (const proposal of state.proposals) {
+      await upsertProposalSqlite(db, proposal);
+    }
+  });
+}
+
+async function upsertProfileSqlite(db: SQLite.SQLiteDatabase, profile: AthleteProfile): Promise<void> {
+  await db.runAsync(
+    `INSERT OR REPLACE INTO athlete_profiles (
+      id, display_name, unit_system, locale, fitness_vdot, threshold_pace_sec_per_km,
+      max_hr, resting_hr, custom_pace_zones_json, allow_os_ai_direct_write, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    profile.id,
+    profile.displayName,
+    profile.unitSystem,
+    profile.locale,
+    profile.fitnessVdot,
+    profile.thresholdPaceSecPerKm ?? null,
+    profile.maxHr ?? null,
+    profile.restingHr ?? null,
+    null,
+    profile.allowOsAiDirectWrite ? 1 : 0,
+    profile.updatedAt,
+  );
+}
+
+async function upsertShoeSqlite(db: SQLite.SQLiteDatabase, shoe: ShoeRecord): Promise<void> {
+  await db.runAsync(
+    `INSERT OR REPLACE INTO shoes (
+      id, name, brand, initial_distance_meters, logged_distance_meters,
+      max_distance_meters, default_for_types_json, is_retired, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    shoe.id,
+    shoe.name,
+    shoe.brand ?? null,
+    shoe.initialDistanceMeters,
+    shoe.loggedDistanceMeters,
+    shoe.maxDistanceMeters,
+    JSON.stringify(shoe.defaultForTypes),
+    shoe.isRetired ? 1 : 0,
+    shoe.createdAt,
+  );
+}
+
+async function upsertActivitySqlite(db: SQLite.SQLiteDatabase, activity: ActivityRecord): Promise<void> {
+  await db.runAsync(
+    `INSERT OR REPLACE INTO activities (
+      id, planned_workout_id, shoe_id, source, hr_source, external_id, title,
+      started_at, ended_at, elapsed_sec, moving_sec, distance_meters,
+      avg_pace_sec_per_km, avg_gap_sec_per_km, elevation_gain_meters, elevation_loss_meters,
+      avg_hr, max_hr, avg_cadence_spm, rpe, computed_rtss, computed_trimp,
+      laps_json, notes, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    activity.id,
+    activity.plannedWorkoutId ?? null,
+    activity.shoeId ?? null,
+    activity.source,
+    activity.hrSource ?? null,
+    activity.externalId ?? null,
+    activity.title ?? null,
+    activity.startedAt,
+    activity.endedAt,
+    activity.elapsedSec,
+    activity.movingSec,
+    activity.distanceMeters,
+    activity.avgPaceSecPerKm,
+    activity.avgGapSecPerKm ?? null,
+    activity.elevationGainMeters,
+    activity.elevationLossMeters,
+    activity.avgHr ?? null,
+    activity.maxHr ?? null,
+    activity.avgCadenceSpm ?? null,
+    activity.rpe ?? null,
+    activity.computedRtss ?? null,
+    activity.computedTrimp ?? null,
+    JSON.stringify(activity.laps ?? []),
+    activity.notes ?? null,
+    activity.startedAt,
+  );
+
+  if (activity.trackpoints) {
+    await db.runAsync('DELETE FROM activity_trackpoints WHERE activity_id = ?', activity.id);
+    for (const pt of activity.trackpoints) {
+      await db.runAsync(
+        `INSERT INTO activity_trackpoints (
+          activity_id, seq, timestamp_ms, lat, lon, elevation_m, accuracy_m,
+          cum_distance_m, is_paused, smoothed_pace_sec_per_km, gap_sec_per_km,
+          hr_bpm, cadence_spm, step_index
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        activity.id,
+        pt.seq,
+        pt.timestampMs,
+        pt.lat ?? null,
+        pt.lon ?? null,
+        pt.elevationM ?? null,
+        pt.accuracyM ?? null,
+        pt.cumDistanceM,
+        pt.isPaused ? 1 : 0,
+        pt.smoothedPaceSecPerKm ?? null,
+        pt.gapSecPerKm ?? null,
+        pt.hrBpm ?? null,
+        pt.cadenceSpm ?? null,
+        pt.stepIndex ?? null,
+      );
+    }
+  }
+}
+
+async function upsertPrSqlite(db: SQLite.SQLiteDatabase, pr: PersonalRecord): Promise<void> {
+  await db.runAsync(
+    `INSERT OR REPLACE INTO personal_records (
+      id, distance_category, distance_meters, duration_sec, avg_pace_sec_per_km,
+      estimated_vdot, achieved_at, source, activity_id, race_name, is_all_time_best, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    pr.id,
+    pr.distanceCategory,
+    pr.distanceMeters,
+    pr.durationSec,
+    pr.avgPaceSecPerKm,
+    pr.estimatedVdot,
+    pr.achievedAt,
+    pr.source,
+    pr.activityId ?? null,
+    pr.raceName ?? null,
+    pr.isAllTimeBest ? 1 : 0,
+    pr.achievedAt,
+  );
+}
+
+async function upsertPlanSqlite(db: SQLite.SQLiteDatabase, stored: StoredTrainingPlan): Promise<void> {
+  const { plan } = stored;
+  const rawJson = JSON.stringify(plan, null, 2);
+
+  await db.runAsync(
+    `INSERT OR REPLACE INTO training_plans (
+      id, schema_version, title, goal_race_name, goal_race_date, goal_distance_meters,
+      goal_time_sec, start_date, pace_policy, locked_vdot, status, raw_source_json,
+      created_at, updated_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    stored.id,
+    plan.schemaVersion,
+    plan.meta.title,
+    plan.meta.goalRace?.name ?? null,
+    plan.meta.goalRace?.date ?? null,
+    plan.meta.goalRace?.distanceMeters ?? null,
+    plan.meta.goalRace?.targetTimeSec ?? null,
+    plan.meta.startDate,
+    plan.meta.pacePolicy ?? 'dynamic',
+    plan.meta.referenceVdot ?? null,
+    stored.status,
+    rawJson,
+    stored.createdAt,
+    stored.updatedAt,
+  );
+
+  // Replace relational children so Kotlin AppFunctions & SQL queries see normalized rows
+  await db.runAsync('DELETE FROM planned_workouts WHERE plan_id = ?', stored.id);
+  await db.runAsync('DELETE FROM plan_weeks WHERE plan_id = ?', stored.id);
+  await db.runAsync('DELETE FROM plan_phases WHERE plan_id = ?', stored.id);
+
+  for (let idx = 0; idx < plan.phases.length; idx++) {
+    const phase = plan.phases[idx];
+    if (!phase) continue;
+    await db.runAsync(
+      `INSERT INTO plan_phases (
+        id, plan_id, phase_index, name, phase_type, start_week, end_week, focus_notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      `${stored.id}:${phase.id}`,
+      stored.id,
+      idx,
+      phase.name,
+      phase.type,
+      phase.startWeek,
+      phase.endWeek,
+      phase.focus ?? null,
+    );
+  }
+
+  for (const week of plan.weeks) {
+    const weekRowId = `${stored.id}:wk-${week.weekNumber}`;
+    const weekStartDate = addDaysIso(plan.meta.startDate, (week.weekNumber - 1) * 7);
+    await db.runAsync(
+      `INSERT INTO plan_weeks (
+        id, plan_id, phase_id, week_number, start_date,
+        target_distance_meters, max_distance_meters, target_tss, notes
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      weekRowId,
+      stored.id,
+      week.phaseId ? `${stored.id}:${week.phaseId}` : null,
+      week.weekNumber,
+      weekStartDate,
+      week.targetDistanceMeters ?? null,
+      week.maxDistanceMeters ?? null,
+      week.targetTss ?? null,
+      week.notes ?? null,
+    );
+
+    for (const workout of week.workouts) {
+      const scheduledDate =
+        workout.date ?? addDaysIso(plan.meta.startDate, (week.weekNumber - 1) * 7 + (workout.dayOfWeek - 1));
+      const activeVariant: VariantChoice = workout.activeVariant ?? 'A';
+      const activeObj = activeVariant === 'B' && workout.alternative ? workout.alternative : workout.primary;
+
+      await db.runAsync(
+        `INSERT INTO planned_workouts (
+          id, plan_id, week_id, day_of_week, scheduled_date, active_variant, title,
+          workout_type, estimated_distance_meters, estimated_duration_sec, estimated_tss,
+          variant_a_json, variant_b_json, status, linked_activity_id, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        workout.id,
+        stored.id,
+        weekRowId,
+        workout.dayOfWeek,
+        scheduledDate,
+        activeVariant,
+        activeObj.title,
+        workout.type,
+        activeObj.estimatedDistanceMeters ?? null,
+        activeObj.estimatedDurationSec ?? null,
+        workout.estimatedTss ?? null,
+        JSON.stringify(workout.primary),
+        workout.alternative ? JSON.stringify(workout.alternative) : null,
+        workout.status ?? 'planned',
+        workout.linkedActivityId ?? null,
+        stored.updatedAt,
+      );
+    }
+  }
+}
+
+async function replaceDailyFitnessSqlite(
+  db: SQLite.SQLiteDatabase,
+  metrics: DailyFitnessMetric[],
+): Promise<void> {
+  await db.runAsync('DELETE FROM daily_fitness_metrics');
+  for (const item of metrics) {
+    await db.runAsync(
+      `INSERT INTO daily_fitness_metrics (
+        date, total_distance_meters, daily_load, ctl, atl, tsb
+      ) VALUES (?, ?, ?, ?, ?, ?)`,
+      item.date,
+      item.totalDistanceMeters,
+      item.dailyLoad,
+      item.ctl,
+      item.atl,
+      item.tsb,
+    );
+  }
+}
+
+async function upsertAiProviderSqlite(db: SQLite.SQLiteDatabase, provider: AiProviderConfig): Promise<void> {
+  if (provider.isDefault) {
+    await db.runAsync('UPDATE ai_providers SET is_default = 0');
+  }
+  await db.runAsync(
+    `INSERT OR REPLACE INTO ai_providers (
+      id, name, provider_type, base_url, model_id, api_key_ref,
+      custom_headers_json, is_default, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    provider.id,
+    provider.name,
+    provider.providerType,
+    provider.baseUrl,
+    provider.modelId,
+    `openrunner_ai_key_${provider.id}`,
+    provider.customHeaders ? JSON.stringify(provider.customHeaders) : null,
+    provider.isDefault ? 1 : 0,
+    new Date().toISOString(),
+  );
+}
+
+async function upsertProposalSqlite(db: SQLite.SQLiteDatabase, proposal: AiProposal): Promise<void> {
+  await db.runAsync(
+    `INSERT OR REPLACE INTO ai_proposals (
+      id, origin, proposal_type, target_plan_id, summary,
+      payload_json, status, created_at, resolved_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    proposal.id,
+    proposal.origin,
+    proposal.proposalType,
+    proposal.targetPlanId ?? null,
+    proposal.summary,
+    proposal.payloadJson,
+    proposal.status,
+    proposal.createdAt,
+    proposal.resolvedAt ?? null,
+  );
+}
+
+async function recordSyncChangelogSqlite(
+  db: SQLite.SQLiteDatabase,
+  entityType: string,
+  entityId: string,
+  operation: 'upsert' | 'delete',
+  payload?: unknown,
+): Promise<void> {
+  await db.runAsync(
+    `INSERT INTO sync_changelog (entity_type, entity_id, operation, payload_json, updated_at)
+     VALUES (?, ?, ?, ?, ?)`,
+    entityType,
+    entityId,
+    operation,
+    payload ? JSON.stringify(payload) : null,
+    new Date().toISOString(),
+  );
+}
+
+// SQLite Row interfaces
+interface ProfileRow {
+  id: string;
+  display_name: string;
+  unit_system: string;
+  locale: string;
+  fitness_vdot: number | null;
+  threshold_pace_sec_per_km: number | null;
+  max_hr: number | null;
+  resting_hr: number | null;
+  allow_os_ai_direct_write: number;
+  updated_at: string;
+}
+
+interface PlanRow {
+  id: string;
+  status: string;
+  raw_source_json: string;
+  created_at: string;
+  updated_at: string;
+}
+
+interface WorkoutRow {
+  id: string;
+  plan_id: string;
+  week_id: string;
+  day_of_week: number;
+  scheduled_date: string;
+  active_variant: string;
+  workout_type: string;
+  estimated_tss: number | null;
+  variant_a_json: string;
+  variant_b_json: string | null;
+  status: string;
+  linked_activity_id: string | null;
+}
+
+interface ActivityRow {
+  id: string;
+  planned_workout_id: string | null;
+  shoe_id: string | null;
+  source: string;
+  hr_source: string | null;
+  external_id: string | null;
+  title: string | null;
+  started_at: string;
+  ended_at: string;
+  elapsed_sec: number;
+  moving_sec: number;
+  distance_meters: number;
+  avg_pace_sec_per_km: number;
+  avg_gap_sec_per_km: number | null;
+  elevation_gain_meters: number | null;
+  elevation_loss_meters: number | null;
+  avg_hr: number | null;
+  max_hr: number | null;
+  avg_cadence_spm: number | null;
+  rpe: number | null;
+  computed_rtss: number | null;
+  computed_trimp: number | null;
+  laps_json: string | null;
+  notes: string | null;
+}
+
+interface TrackPointRow {
+  activity_id: string;
+  seq: number;
+  timestamp_ms: number;
+  lat: number | null;
+  lon: number | null;
+  elevation_m: number | null;
+  accuracy_m: number | null;
+  cum_distance_m: number;
+  is_paused: number;
+  smoothed_pace_sec_per_km: number | null;
+  gap_sec_per_km: number | null;
+  hr_bpm: number | null;
+  cadence_spm: number | null;
+  step_index: number | null;
+}
+
+interface PrRow {
+  id: string;
+  distance_category: string;
+  distance_meters: number;
+  duration_sec: number;
+  avg_pace_sec_per_km: number;
+  estimated_vdot: number;
+  achieved_at: string;
+  source: string;
+  activity_id: string | null;
+  race_name: string | null;
+  is_all_time_best: number;
+}
+
+interface ShoeRow {
+  id: string;
+  name: string;
+  brand: string | null;
+  initial_distance_meters: number;
+  logged_distance_meters: number;
+  max_distance_meters: number;
+  default_for_types_json: string | null;
+  is_retired: number;
+  created_at: string;
+}
+
+interface FitnessRow {
+  date: string;
+  total_distance_meters: number;
+  daily_load: number;
+  ctl: number;
+  atl: number;
+  tsb: number;
+}
+
+interface AiProviderRow {
+  id: string;
+  name: string;
+  provider_type: string;
+  base_url: string;
+  model_id: string;
+  custom_headers_json: string | null;
+  is_default: number;
+}
+
+interface ProposalRow {
+  id: string;
+  origin: string;
+  proposal_type: string;
+  target_plan_id: string | null;
+  summary: string;
+  payload_json: string;
+  status: string;
+  created_at: string;
+  resolved_at: string | null;
+}
+
+async function loadStateFromSqlite(db: SQLite.SQLiteDatabase): Promise<AppStateSnapshot> {
+  const profileRow = await db.getFirstAsync<ProfileRow>('SELECT * FROM athlete_profiles LIMIT 1');
+  if (!profileRow) {
+    const seeded = createSeedState();
+    await persistFullStateToSqlite(db, seeded);
+    return seeded;
+  }
+
+  const profile: AthleteProfile = {
+    id: profileRow.id,
+    displayName: profileRow.display_name,
+    unitSystem: (profileRow.unit_system === 'imperial' ? 'imperial' : 'metric') as UnitSystem,
+    locale: (profileRow.locale === 'zh-CN' ? 'zh-CN' : 'en') as Locale,
+    fitnessVdot: profileRow.fitness_vdot ?? 49.5,
+    thresholdPaceSecPerKm: profileRow.threshold_pace_sec_per_km ?? undefined,
+    maxHr: profileRow.max_hr ?? undefined,
+    restingHr: profileRow.resting_hr ?? undefined,
+    allowOsAiDirectWrite: profileRow.allow_os_ai_direct_write === 1,
+    updatedAt: profileRow.updated_at,
+  };
+
+  // Load plans + overlay live workout state from planned_workouts table
+  const planRows = await db.getAllAsync<PlanRow>('SELECT * FROM training_plans ORDER BY updated_at DESC');
+  const workoutRows = await db.getAllAsync<WorkoutRow>('SELECT * FROM planned_workouts');
+  const workoutRowById = new Map<string, WorkoutRow>();
+  for (const w of workoutRows) {
+    workoutRowById.set(`${w.plan_id}::${w.id}`, w);
+  }
+
+  const plans: StoredTrainingPlan[] = [];
+  for (const row of planRows) {
+    const parsedPlan = safeJsonParse<OpenRunnerPlanV1 | null>(row.raw_source_json, null);
+    if (!parsedPlan) continue;
+    // Sync runtime mutations from relational table (in case Kotlin AppFunctions updated a row!)
+    for (const week of parsedPlan.weeks) {
+      for (const workout of week.workouts) {
+        const dbWorkout = workoutRowById.get(`${row.id}::${workout.id}`);
+        if (dbWorkout) {
+          workout.activeVariant = (dbWorkout.active_variant === 'B' ? 'B' : 'A') as VariantChoice;
+          workout.status = dbWorkout.status as WorkoutStatus;
+          workout.linkedActivityId = dbWorkout.linked_activity_id ?? undefined;
+          workout.date = dbWorkout.scheduled_date;
+          workout.primary = safeJsonParse<WorkoutVariant>(dbWorkout.variant_a_json, workout.primary);
+          if (dbWorkout.variant_b_json) {
+            workout.alternative = safeJsonParse<WorkoutVariant>(dbWorkout.variant_b_json, workout.alternative as WorkoutVariant);
+          }
+        }
+      }
+    }
+    plans.push({
+      id: row.id,
+      status: row.status as StoredTrainingPlan['status'],
+      plan: parsedPlan,
+      rawSourceJson: row.raw_source_json,
+      createdAt: row.created_at,
+      updatedAt: row.updated_at,
+    });
+  }
+
+  // Load activities + trackpoints
+  const activityRows = await db.getAllAsync<ActivityRow>('SELECT * FROM activities ORDER BY started_at DESC');
+  const tpRows = await db.getAllAsync<TrackPointRow>(
+    'SELECT * FROM activity_trackpoints ORDER BY activity_id, seq ASC',
+  );
+  const tpByActivity = new Map<string, TrackPoint[]>();
+  for (const tp of tpRows) {
+    const list = tpByActivity.get(tp.activity_id) ?? [];
+    list.push({
+      seq: tp.seq,
+      timestampMs: tp.timestamp_ms,
+      lat: tp.lat ?? undefined,
+      lon: tp.lon ?? undefined,
+      elevationM: tp.elevation_m ?? undefined,
+      accuracyM: tp.accuracy_m ?? undefined,
+      cumDistanceM: tp.cum_distance_m,
+      isPaused: tp.is_paused === 1,
+      smoothedPaceSecPerKm: tp.smoothed_pace_sec_per_km ?? undefined,
+      gapSecPerKm: tp.gap_sec_per_km ?? undefined,
+      hrBpm: tp.hr_bpm ?? undefined,
+      cadenceSpm: tp.cadence_spm ?? undefined,
+      stepIndex: tp.step_index ?? undefined,
+    });
+    tpByActivity.set(tp.activity_id, list);
+  }
+
+  const activities: ActivityRecord[] = activityRows.map((row) => ({
+    id: row.id,
+    plannedWorkoutId: row.planned_workout_id ?? undefined,
+    shoeId: row.shoe_id ?? undefined,
+    source: row.source as ActivitySource,
+    hrSource: (row.hr_source as HrMergeSource | null) ?? undefined,
+    externalId: row.external_id ?? undefined,
+    title: row.title ?? undefined,
+    startedAt: row.started_at,
+    endedAt: row.ended_at,
+    elapsedSec: row.elapsed_sec,
+    movingSec: row.moving_sec,
+    distanceMeters: row.distance_meters,
+    avgPaceSecPerKm: row.avg_pace_sec_per_km,
+    avgGapSecPerKm: row.avg_gap_sec_per_km ?? undefined,
+    elevationGainMeters: row.elevation_gain_meters ?? 0,
+    elevationLossMeters: row.elevation_loss_meters ?? 0,
+    avgHr: row.avg_hr ?? undefined,
+    maxHr: row.max_hr ?? undefined,
+    avgCadenceSpm: row.avg_cadence_spm ?? undefined,
+    rpe: row.rpe ?? undefined,
+    computedRtss: row.computed_rtss ?? undefined,
+    computedTrimp: row.computed_trimp ?? undefined,
+    laps: safeJsonParse<LapSplit[]>(row.laps_json, []),
+    trackpoints: tpByActivity.get(row.id) ?? [],
+    notes: row.notes ?? undefined,
+  }));
+
+  const prRows = await db.getAllAsync<PrRow>('SELECT * FROM personal_records ORDER BY achieved_at DESC');
+  const prs: PersonalRecord[] = prRows.map((row) => ({
+    id: row.id,
+    distanceCategory: row.distance_category as DistanceCategory,
+    distanceMeters: row.distance_meters,
+    durationSec: row.duration_sec,
+    avgPaceSecPerKm: row.avg_pace_sec_per_km,
+    estimatedVdot: row.estimated_vdot,
+    achievedAt: row.achieved_at,
+    source: row.source as PersonalRecord['source'],
+    activityId: row.activity_id ?? undefined,
+    raceName: row.race_name ?? undefined,
+    isAllTimeBest: row.is_all_time_best === 1,
+  }));
+
+  const shoeRows = await db.getAllAsync<ShoeRow>('SELECT * FROM shoes ORDER BY is_retired ASC, created_at DESC');
+  const shoes: ShoeRecord[] = shoeRows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    brand: row.brand ?? undefined,
+    initialDistanceMeters: row.initial_distance_meters,
+    loggedDistanceMeters: row.logged_distance_meters,
+    maxDistanceMeters: row.max_distance_meters,
+    defaultForTypes: safeJsonParse<WorkoutType[]>(row.default_for_types_json, []),
+    isRetired: row.is_retired === 1,
+    createdAt: row.created_at,
+  }));
+
+  const fitnessRows = await db.getAllAsync<FitnessRow>('SELECT * FROM daily_fitness_metrics ORDER BY date ASC');
+  const dailyFitness: DailyFitnessMetric[] = fitnessRows.map((row) => ({
+    date: row.date,
+    totalDistanceMeters: row.total_distance_meters,
+    dailyLoad: row.daily_load,
+    ctl: row.ctl,
+    atl: row.atl,
+    tsb: row.tsb,
+  }));
+
+  const providerRows = await db.getAllAsync<AiProviderRow>('SELECT * FROM ai_providers ORDER BY is_default DESC, name ASC');
+  const aiProviders: AiProviderConfig[] = providerRows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    providerType: row.provider_type as AiProviderConfig['providerType'],
+    baseUrl: row.base_url,
+    modelId: row.model_id,
+    customHeaders: safeJsonParse<Record<string, string> | undefined>(row.custom_headers_json, undefined),
+    isDefault: row.is_default === 1,
+  }));
+
+  const proposalRows = await db.getAllAsync<ProposalRow>('SELECT * FROM ai_proposals ORDER BY created_at DESC');
+  const proposals: AiProposal[] = proposalRows.map((row) => ({
+    id: row.id,
+    origin: row.origin as AiProposal['origin'],
+    proposalType: row.proposal_type as AiProposal['proposalType'],
+    targetPlanId: row.target_plan_id ?? undefined,
+    summary: row.summary,
+    payloadJson: row.payload_json,
+    status: row.status as AiProposal['status'],
+    createdAt: row.created_at,
+    resolvedAt: row.resolved_at ?? undefined,
+  }));
+
+  return {
+    profile,
+    plans,
+    activities,
+    prs,
+    shoes,
+    dailyFitness,
+    aiProviders,
+    proposals,
+  };
+}
+
+function mutateWorkoutInPlan(
+  stored: StoredTrainingPlan,
+  workoutId: string,
+  mutator: (workout: PlannedWorkout) => void,
+): { updated: StoredTrainingPlan; found: boolean } {
+  const next = cloneState(stored);
+  let found = false;
+  for (const week of next.plan.weeks) {
+    for (const workout of week.workouts) {
+      if (workout.id === workoutId) {
+        mutator(workout);
+        found = true;
+      }
+    }
+  }
+  if (found) {
+    next.updatedAt = new Date().toISOString();
+    next.rawSourceJson = JSON.stringify(next.plan, null, 2);
+  }
+  return { updated: next, found };
+}
+
+// ============================================================================
+// Public Cross-Platform Repository API
+// ============================================================================
+
+export async function initDb(): Promise<void> {
+  if (initialized) return;
+
+  if (isWeb) {
+    const existing = readWebStore();
+    if (!existing) {
+      const seeded = createSeedState();
+      writeWebStore(seeded);
+    }
+    initialized = true;
+    return;
+  }
+
+  const db = await getNativeDb();
+  const countRow = await db.getFirstAsync<{ count: number }>(
+    'SELECT COUNT(*) as count FROM athlete_profiles',
+  );
+  if (!countRow || countRow.count === 0) {
+    const seeded = createSeedState();
+    await persistFullStateToSqlite(db, seeded);
+  }
+  initialized = true;
+}
+
+export async function loadAppState(): Promise<AppStateSnapshot> {
+  await initDb();
+  if (isWeb) {
+    const existing = readWebStore();
+    if (existing) return existing;
+    const seeded = createSeedState();
+    writeWebStore(seeded);
+    return cloneState(seeded);
+  }
+  const db = await getNativeDb();
+  return loadStateFromSqlite(db);
+}
+
+export async function saveProfile(profile: AthleteProfile): Promise<AthleteProfile> {
+  await initDb();
+  const updated: AthleteProfile = {
+    ...profile,
+    updatedAt: new Date().toISOString(),
+  };
+
+  if (isWeb) {
+    const state = await loadAppState();
+    state.profile = updated;
+    writeWebStore(state);
+    return updated;
+  }
+
+  const db = await getNativeDb();
+  await upsertProfileSqlite(db, updated);
+  await recordSyncChangelogSqlite(db, 'athlete_profile', updated.id, 'upsert', updated);
+  return updated;
+}
+
+export async function savePlan(
+  storedPlan: StoredTrainingPlan,
+  options?: { setActive?: boolean },
+): Promise<StoredTrainingPlan> {
+  await initDb();
+  const nowIso = new Date().toISOString();
+  const normalized: StoredTrainingPlan = {
+    ...storedPlan,
+    status: options?.setActive ? 'active' : storedPlan.status,
+    rawSourceJson: JSON.stringify(storedPlan.plan, null, 2),
+    createdAt: storedPlan.createdAt || nowIso,
+    updatedAt: nowIso,
+  };
+
+  if (isWeb) {
+    const state = await loadAppState();
+    const plans = state.plans.map((p) =>
+      options?.setActive && p.id !== normalized.id && p.status === 'active'
+        ? { ...p, status: 'archived' as const, updatedAt: nowIso }
+        : p,
+    );
+    const idx = plans.findIndex((p) => p.id === normalized.id);
+    if (idx >= 0) {
+      plans[idx] = normalized;
+    } else {
+      plans.unshift(normalized);
+    }
+    state.plans = plans;
+    writeWebStore(state);
+    return normalized;
+  }
+
+  const db = await getNativeDb();
+  await db.withTransactionAsync(async () => {
+    if (options?.setActive) {
+      await db.runAsync(
+        `UPDATE training_plans SET status = 'archived', updated_at = ? WHERE id != ? AND status = 'active'`,
+        nowIso,
+        normalized.id,
+      );
+    }
+    await upsertPlanSqlite(db, normalized);
+    await recordSyncChangelogSqlite(db, 'training_plan', normalized.id, 'upsert', {
+      id: normalized.id,
+      title: normalized.plan.meta.title,
+    });
+  });
+  return normalized;
+}
+
+export async function toggleWorkoutVariant(
+  planId: string,
+  workoutId: string,
+  variant?: VariantChoice,
+): Promise<StoredTrainingPlan | null> {
+  await initDb();
+  const state = await loadAppState();
+  const targetPlan = state.plans.find((p) => p.id === planId);
+  if (!targetPlan) return null;
+
+  const { updated, found } = mutateWorkoutInPlan(targetPlan, workoutId, (workout) => {
+    const nextVariant: VariantChoice =
+      variant ?? (workout.activeVariant === 'B' ? 'A' : workout.alternative ? 'B' : 'A');
+    workout.activeVariant = nextVariant;
+  });
+
+  if (!found) return null;
+  await savePlan(updated);
+  return updated;
+}
+
+export async function updateWorkoutStatus(
+  planId: string,
+  workoutId: string,
+  status: WorkoutStatus,
+  linkedActivityId?: string,
+): Promise<StoredTrainingPlan | null> {
+  await initDb();
+  const state = await loadAppState();
+  const targetPlan = state.plans.find((p) => p.id === planId);
+  if (!targetPlan) return null;
+
+  const { updated, found } = mutateWorkoutInPlan(targetPlan, workoutId, (workout) => {
+    workout.status = status;
+    if (linkedActivityId !== undefined) {
+      workout.linkedActivityId = linkedActivityId;
+    }
+  });
+
+  if (!found) return null;
+  await savePlan(updated);
+  return updated;
+}
+
+export async function saveActivity(activity: ActivityRecord): Promise<ActivityRecord> {
+  await initDb();
+  const state = await loadAppState();
+  const idx = state.activities.findIndex((a) => a.id === activity.id);
+  if (idx >= 0) {
+    state.activities[idx] = activity;
+  } else {
+    state.activities.unshift(activity);
+  }
+  state.activities.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
+
+  const recomputed = recomputeShoesAndFitness(state);
+
+  if (isWeb) {
+    writeWebStore(recomputed);
+    if (activity.plannedWorkoutId) {
+      const owningPlan = recomputed.plans.find((p) =>
+        p.plan.weeks.some((w) => w.workouts.some((wo) => wo.id === activity.plannedWorkoutId)),
+      );
+      if (owningPlan) {
+        await updateWorkoutStatus(owningPlan.id, activity.plannedWorkoutId, 'completed', activity.id);
+      }
+    }
+    return activity;
+  }
+
+  const db = await getNativeDb();
+  await db.withTransactionAsync(async () => {
+    await upsertActivitySqlite(db, activity);
+    for (const shoe of recomputed.shoes) {
+      await upsertShoeSqlite(db, shoe);
+    }
+    await replaceDailyFitnessSqlite(db, recomputed.dailyFitness);
+    await recordSyncChangelogSqlite(db, 'activity', activity.id, 'upsert', {
+      id: activity.id,
+      distanceMeters: activity.distanceMeters,
+    });
+  });
+
+  if (activity.plannedWorkoutId) {
+    const owningPlan = recomputed.plans.find((p) =>
+      p.plan.weeks.some((w) => w.workouts.some((wo) => wo.id === activity.plannedWorkoutId)),
+    );
+    if (owningPlan) {
+      await updateWorkoutStatus(owningPlan.id, activity.plannedWorkoutId, 'completed', activity.id);
+    }
+  }
+  return activity;
+}
+
+export async function mergeActivitySensors(
+  activityId: string,
+  payload: SensorMergePayload,
+): Promise<ActivityRecord | null> {
+  await initDb();
+  const state = await loadAppState();
+  const existing = state.activities.find((a) => a.id === activityId);
+  if (!existing) return null;
+
+  const merged: ActivityRecord = {
+    ...existing,
+    hrSource: payload.hrSource,
+    avgHr: payload.avgHr ?? existing.avgHr,
+    maxHr: payload.maxHr ?? existing.maxHr,
+    avgCadenceSpm: payload.avgCadenceSpm ?? existing.avgCadenceSpm,
+    computedTrimp: payload.computedTrimp ?? existing.computedTrimp,
+    laps: payload.laps ?? existing.laps,
+    trackpoints: payload.trackpoints ?? existing.trackpoints,
+  };
+
+  await saveActivity(merged);
+  return merged;
+}
+
+export async function upsertPr(pr: PersonalRecord): Promise<PersonalRecord> {
+  await initDb();
+  const state = await loadAppState();
+  const idx = state.prs.findIndex((item) => item.id === pr.id);
+  if (idx >= 0) {
+    state.prs[idx] = pr;
+  } else {
+    state.prs.unshift(pr);
+  }
+  const normalizedList = normalizePrAllTimeFlags(state.prs);
+  const savedPr = normalizedList.find((item) => item.id === pr.id) ?? pr;
+
+  if (isWeb) {
+    state.prs = normalizedList;
+    writeWebStore(state);
+    return savedPr;
+  }
+
+  const db = await getNativeDb();
+  await db.withTransactionAsync(async () => {
+    for (const item of normalizedList) {
+      await upsertPrSqlite(db, item);
+    }
+    await recordSyncChangelogSqlite(db, 'personal_record', savedPr.id, 'upsert', savedPr);
+  });
+  return savedPr;
+}
+
+export async function saveShoe(shoe: ShoeRecord): Promise<ShoeRecord> {
+  await initDb();
+  const state = await loadAppState();
+  const idx = state.shoes.findIndex((s) => s.id === shoe.id);
+  if (idx >= 0) {
+    state.shoes[idx] = shoe;
+  } else {
+    state.shoes.unshift(shoe);
+  }
+  const recomputed = recomputeShoesAndFitness(state);
+  const savedShoe = recomputed.shoes.find((s) => s.id === shoe.id) ?? shoe;
+
+  if (isWeb) {
+    writeWebStore(recomputed);
+    return savedShoe;
+  }
+
+  const db = await getNativeDb();
+  await upsertShoeSqlite(db, savedShoe);
+  await recordSyncChangelogSqlite(db, 'shoe', savedShoe.id, 'upsert', savedShoe);
+  return savedShoe;
+}
+
+export async function retireShoe(shoeId: string, isRetired = true): Promise<ShoeRecord | null> {
+  await initDb();
+  const state = await loadAppState();
+  const existing = state.shoes.find((s) => s.id === shoeId);
+  if (!existing) return null;
+
+  const updated: ShoeRecord = {
+    ...existing,
+    isRetired,
+  };
+  return saveShoe(updated);
+}
+
+export async function saveAiProvider(provider: AiProviderConfig): Promise<AiProviderConfig> {
+  await initDb();
+  // Never persist raw API keys inside SQLite/localStorage state (handled by SecureStore in aiClient)
+  const sanitized: AiProviderConfig = {
+    ...provider,
+    apiKey: undefined,
+  };
+
+  if (isWeb) {
+    const state = await loadAppState();
+    const providers = state.aiProviders.map((p) =>
+      sanitized.isDefault ? { ...p, isDefault: false } : p,
+    );
+    const idx = providers.findIndex((p) => p.id === sanitized.id);
+    if (idx >= 0) {
+      providers[idx] = sanitized;
+    } else {
+      providers.push(sanitized);
+    }
+    state.aiProviders = providers;
+    writeWebStore(state);
+    return sanitized;
+  }
+
+  const db = await getNativeDb();
+  await db.withTransactionAsync(async () => {
+    await upsertAiProviderSqlite(db, sanitized);
+  });
+  return sanitized;
+}
+
+export async function deleteAiProvider(providerId: string): Promise<void> {
+  await initDb();
+  if (isWeb) {
+    const state = await loadAppState();
+    state.aiProviders = state.aiProviders.filter((p) => p.id !== providerId);
+    writeWebStore(state);
+    return;
+  }
+  const db = await getNativeDb();
+  await db.runAsync('DELETE FROM ai_providers WHERE id = ?', providerId);
+}
+
+export async function saveProposal(proposal: AiProposal): Promise<AiProposal> {
+  await initDb();
+  if (isWeb) {
+    const state = await loadAppState();
+    const idx = state.proposals.findIndex((p) => p.id === proposal.id);
+    if (idx >= 0) {
+      state.proposals[idx] = proposal;
+    } else {
+      state.proposals.unshift(proposal);
+    }
+    writeWebStore(state);
+    return proposal;
+  }
+
+  const db = await getNativeDb();
+  await upsertProposalSqlite(db, proposal);
+  return proposal;
+}
+
+export async function resolveProposal(
+  proposalId: string,
+  status: 'applied' | 'rejected' | 'reverted',
+): Promise<AiProposal | null> {
+  await initDb();
+  const state = await loadAppState();
+  const existing = state.proposals.find((p) => p.id === proposalId);
+  if (!existing) return null;
+
+  const resolved: AiProposal = {
+    ...existing,
+    status,
+    resolvedAt: new Date().toISOString(),
+  };
+
+  await saveProposal(resolved);
+  return resolved;
+}
+
+export async function resetToSeedData(): Promise<AppStateSnapshot> {
+  await initDb();
+  const seeded = createSeedState();
+
+  if (isWeb) {
+    writeWebStore(seeded);
+    return cloneState(seeded);
+  }
+
+  const db = await getNativeDb();
+  await persistFullStateToSqlite(db, seeded);
+  return seeded;
+}
+
+export async function exportFullJsonBackup(): Promise<string> {
+  const state = await loadAppState();
+  const backup: FullJsonBackup = {
+    backupVersion: '1.0.0',
+    app: 'openRunner',
+    exportedAt: new Date().toISOString(),
+    data: state,
+  };
+  return JSON.stringify(backup, null, 2);
+}
+
+export async function importFullJsonBackup(jsonString: string): Promise<AppStateSnapshot> {
+  await initDb();
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(jsonString);
+  } catch (error) {
+    throw new Error(`Invalid backup JSON: ${error instanceof Error ? error.message : String(error)}`);
+  }
+
+  const record = parsed as Partial<FullJsonBackup> & Partial<AppStateSnapshot>;
+  const data = (record.data ?? record) as Partial<AppStateSnapshot>;
+
+  if (!data || !data.profile || !Array.isArray(data.plans) || !Array.isArray(data.activities)) {
+    throw new Error('Backup JSON is missing required openRunner fields (profile, plans, activities).');
+  }
+
+  const fallback = createSeedState();
+  const normalized: AppStateSnapshot = recomputeShoesAndFitness({
+    profile: data.profile,
+    plans: data.plans,
+    activities: data.activities,
+    prs: normalizePrAllTimeFlags(Array.isArray(data.prs) ? data.prs : []),
+    shoes: Array.isArray(data.shoes) ? data.shoes : [],
+    dailyFitness: Array.isArray(data.dailyFitness) ? data.dailyFitness : [],
+    aiProviders: Array.isArray(data.aiProviders) && data.aiProviders.length > 0 ? data.aiProviders : fallback.aiProviders,
+    proposals: Array.isArray(data.proposals) ? data.proposals : [],
+  });
+
+  if (isWeb) {
+    writeWebStore(normalized);
+    return cloneState(normalized);
+  }
+
+  const db = await getNativeDb();
+  await persistFullStateToSqlite(db, normalized);
+  return normalized;
+}

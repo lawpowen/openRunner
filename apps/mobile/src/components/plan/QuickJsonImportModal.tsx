@@ -1,0 +1,763 @@
+import React, { useState } from 'react';
+import {
+  KeyboardAvoidingView,
+  Modal,
+  Platform,
+  Pressable,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  View,
+} from 'react-native';
+import * as Clipboard from 'expo-clipboard';
+import { Ionicons } from '@expo/vector-icons';
+import type { OpenRunnerPlanV1, ParseRepairResult } from '@openrunner/core';
+import {
+  formatDistance,
+  formatDuration,
+  parseAndRepairPlanJson,
+} from '@openrunner/core';
+import { useApp, useTheme, type StoredTrainingPlan } from '../../store/AppContext';
+import {
+  buildSampleImportPlanJson,
+  formatShortDate,
+  getPhaseTypeLabel,
+  pl,
+} from './planHelpers';
+
+export interface QuickJsonImportModalProps {
+  visible: boolean;
+  onClose: () => void;
+  onImported: (plan: StoredTrainingPlan) => void;
+}
+
+export function QuickJsonImportModal({
+  visible,
+  onClose,
+  onImported,
+}: QuickJsonImportModalProps): React.ReactElement {
+  const { savePlan, unitSystem, locale, t } = useApp();
+  const { theme } = useTheme();
+
+  const [rawJson, setRawJson] = useState('');
+  const [result, setResult] = useState<ParseRepairResult<OpenRunnerPlanV1> | null>(null);
+  const [isSaving, setIsSaving] = useState(false);
+  const [copiedRepair, setCopiedRepair] = useState(false);
+
+  const handleValidate = (inputText: string = rawJson) => {
+    setCopiedRepair(false);
+    const parsed = parseAndRepairPlanJson(inputText);
+    setResult(parsed);
+  };
+
+  const handleLoadSample = () => {
+    const sample = buildSampleImportPlanJson();
+    setRawJson(sample);
+    handleValidate(sample);
+  };
+
+  const handlePasteClipboard = async () => {
+    try {
+      const text = await Clipboard.getStringAsync();
+      if (text) {
+        setRawJson(text);
+        handleValidate(text);
+      }
+    } catch {
+      // Ignore clipboard permission errors on restricted environments
+    }
+  };
+
+  const handleClear = () => {
+    setRawJson('');
+    setResult(null);
+    setCopiedRepair(false);
+  };
+
+  const handleCopyRepairPrompt = async (repairPrompt: string) => {
+    try {
+      await Clipboard.setStringAsync(repairPrompt);
+      setCopiedRepair(true);
+    } catch {
+      // Ignore clipboard failures
+    }
+  };
+
+  const handleSavePlan = async () => {
+    if (!result || !result.ok || isSaving) return;
+    setIsSaving(true);
+    try {
+      const nowIso = new Date().toISOString();
+      const storedPlan: StoredTrainingPlan = {
+        id: `plan-${Date.now()}`,
+        status: 'active',
+        plan: result.data,
+        rawSourceJson: rawJson,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      const saved = await savePlan(storedPlan, { setActive: true });
+      setRawJson('');
+      setResult(null);
+      onImported(saved);
+      onClose();
+    } finally {
+      setIsSaving(false);
+    }
+  };
+
+  const previewSummary =
+    result && result.ok
+      ? (() => {
+          const plan = result.data;
+          let totalWorkouts = 0;
+          let totalDistanceMeters = 0;
+          for (const w of plan.weeks) {
+            for (const workout of w.workouts) {
+              if (workout.type !== 'rest') totalWorkouts += 1;
+            }
+            if (w.targetDistanceMeters) {
+              totalDistanceMeters += w.targetDistanceMeters;
+            } else {
+              for (const workout of w.workouts) {
+                totalDistanceMeters += workout.primary.estimatedDistanceMeters ?? 0;
+              }
+            }
+          }
+          return {
+            plan,
+            weekCount: plan.weeks.length,
+            totalWorkouts,
+            totalDistanceMeters,
+          };
+        })()
+      : null;
+
+  return (
+    <Modal
+      visible={visible}
+      transparent
+      animationType="fade"
+      onRequestClose={onClose}
+    >
+      <KeyboardAvoidingView
+        behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        style={[styles.backdrop, { backgroundColor: theme.colors.overlay }]}
+      >
+        <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
+
+        <View
+          style={[
+            styles.sheet,
+            theme.shadows.elevated,
+            {
+              backgroundColor: theme.colors.surface,
+              borderColor: theme.colors.borderStrong,
+              borderRadius: theme.radius.xl,
+            },
+          ]}
+        >
+          {/* Header */}
+          <View
+            style={[
+              styles.header,
+              { borderBottomColor: theme.colors.border },
+            ]}
+          >
+            <View style={styles.headerTextCol}>
+              <View style={styles.headerTitleRow}>
+                <Ionicons name="code-slash" size={18} color={theme.colors.accent} />
+                <Text style={[theme.typography.h2, { color: theme.colors.textPrimary }]}>
+                  {t('coach.jsonImportTitle')}
+                </Text>
+              </View>
+              <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
+                {pl(
+                  locale,
+                  'Paste OpenRunnerPlanV1 JSON from ChatGPT, Claude, Gemini, or load a sample template.',
+                  '粘贴来自 ChatGPT / Claude / Gemini 的 OpenRunnerPlanV1 JSON，或直接载入示例模板。',
+                )}
+              </Text>
+            </View>
+
+            <Pressable
+              onPress={onClose}
+              style={[styles.closeBtn, { backgroundColor: theme.colors.surfaceMuted }]}
+              accessibilityRole="button"
+              accessibilityLabel={t('common.close')}
+            >
+              <Ionicons name="close" size={18} color={theme.colors.textSecondary} />
+            </Pressable>
+          </View>
+
+          <ScrollView
+            style={styles.scrollArea}
+            contentContainerStyle={styles.scrollContent}
+            keyboardShouldPersistTaps="handled"
+            showsVerticalScrollIndicator={false}
+          >
+            {/* Quick Toolbar */}
+            <View style={styles.toolbarRow}>
+              <Pressable
+                onPress={handleLoadSample}
+                style={({ pressed }) => [
+                  styles.toolBtn,
+                  {
+                    backgroundColor: theme.colors.accentSoft,
+                    borderColor: theme.colors.accentBorder,
+                    opacity: pressed ? 0.8 : 1,
+                  },
+                ]}
+              >
+                <Ionicons name="document-text-outline" size={13} color={theme.colors.accentText} />
+                <Text style={[theme.typography.captionStrong, { color: theme.colors.accentText }]}>
+                  {pl(locale, 'Load Sample', '载入示例模板')}
+                </Text>
+              </Pressable>
+
+              <Pressable
+                onPress={() => {
+                  void handlePasteClipboard();
+                }}
+                style={({ pressed }) => [
+                  styles.toolBtn,
+                  {
+                    backgroundColor: theme.colors.surfaceMuted,
+                    borderColor: theme.colors.border,
+                    opacity: pressed ? 0.8 : 1,
+                  },
+                ]}
+              >
+                <Ionicons name="clipboard-outline" size={13} color={theme.colors.textPrimary} />
+                <Text style={[theme.typography.captionStrong, { color: theme.colors.textPrimary }]}>
+                  {pl(locale, 'Paste', '粘贴')}
+                </Text>
+              </Pressable>
+
+              {rawJson.length > 0 && (
+                <Pressable
+                  onPress={handleClear}
+                  style={({ pressed }) => [
+                    styles.toolBtn,
+                    {
+                      backgroundColor: theme.colors.surfaceMuted,
+                      borderColor: theme.colors.border,
+                      opacity: pressed ? 0.8 : 1,
+                    },
+                  ]}
+                >
+                  <Ionicons name="trash-outline" size={13} color={theme.colors.textSecondary} />
+                  <Text
+                    style={[
+                      theme.typography.captionStrong,
+                      { color: theme.colors.textSecondary },
+                    ]}
+                  >
+                    {pl(locale, 'Clear', '清空')}
+                  </Text>
+                </Pressable>
+              )}
+            </View>
+
+            {/* Raw JSON Input Box */}
+            <TextInput
+              value={rawJson}
+              onChangeText={(text) => {
+                setRawJson(text);
+                if (result !== null) setResult(null);
+              }}
+              multiline
+              autoCapitalize="none"
+              autoCorrect={false}
+              spellCheck={false}
+              textAlignVertical="top"
+              placeholder={t('coach.pasteJsonPlaceholder')}
+              placeholderTextColor={theme.colors.textMuted}
+              style={[
+                styles.jsonInput,
+                theme.typography.mono,
+                {
+                  backgroundColor: theme.colors.surfaceMuted,
+                  borderColor:
+                    result === null
+                      ? theme.colors.border
+                      : result.ok
+                        ? theme.colors.emerald
+                        : theme.colors.danger,
+                  borderRadius: theme.radius.md,
+                  color: theme.colors.textPrimary,
+                },
+              ]}
+            />
+
+            {/* Validate Action Button */}
+            <Pressable
+              onPress={() => handleValidate()}
+              disabled={rawJson.trim().length === 0}
+              style={({ pressed }) => [
+                styles.validateBtn,
+                {
+                  backgroundColor:
+                    rawJson.trim().length === 0
+                      ? theme.colors.surfaceMuted
+                      : theme.colors.sky,
+                  borderRadius: theme.radius.sm,
+                  opacity: pressed ? 0.85 : 1,
+                },
+              ]}
+            >
+              <Ionicons
+                name="shield-checkmark-outline"
+                size={16}
+                color={rawJson.trim().length === 0 ? theme.colors.textMuted : '#04070E'}
+              />
+              <Text
+                style={[
+                  theme.typography.bodyStrong,
+                  {
+                    color: rawJson.trim().length === 0 ? theme.colors.textMuted : '#04070E',
+                  },
+                ]}
+              >
+                {t('coach.validatePreview')}
+              </Text>
+            </Pressable>
+
+            {/* Validation Errors Display */}
+            {result && !result.ok && (
+              <View
+                style={[
+                  styles.feedbackBox,
+                  {
+                    backgroundColor: theme.colors.dangerSoft,
+                    borderColor: theme.colors.danger,
+                    borderRadius: theme.radius.md,
+                  },
+                ]}
+              >
+                <View style={styles.feedbackHeader}>
+                  <Ionicons name="alert-circle" size={16} color={theme.colors.danger} />
+                  <Text style={[theme.typography.bodyStrong, { color: theme.colors.danger }]}>
+                    {t('coach.validationFailed', { count: result.errors.length })}
+                  </Text>
+                </View>
+
+                <View style={styles.errorList}>
+                  {result.errors.slice(0, 8).map((err, idx) => (
+                    <View key={`${err.path}-${idx}`} style={styles.errorItem}>
+                      <Text
+                        style={[
+                          theme.typography.monoStrong,
+                          { color: theme.colors.danger, fontSize: 11 },
+                        ]}
+                      >
+                        {err.path}
+                      </Text>
+                      <Text style={[theme.typography.caption, { color: theme.colors.textPrimary }]}>
+                        {err.message}
+                      </Text>
+                    </View>
+                  ))}
+                  {result.errors.length > 8 && (
+                    <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
+                      +{result.errors.length - 8}{' '}
+                      {pl(locale, 'more issues', '项更多错误')}
+                    </Text>
+                  )}
+                </View>
+
+                <Pressable
+                  onPress={() => {
+                    void handleCopyRepairPrompt(result.repairPrompt);
+                  }}
+                  style={[
+                    styles.copyRepairBtn,
+                    {
+                      backgroundColor: theme.colors.surface,
+                      borderColor: theme.colors.danger,
+                    },
+                  ]}
+                >
+                  <Ionicons name="copy-outline" size={13} color={theme.colors.danger} />
+                  <Text style={[theme.typography.captionStrong, { color: theme.colors.danger }]}>
+                    {copiedRepair
+                      ? t('common.copied')
+                      : pl(locale, 'Copy LLM Auto-Repair Prompt', '复制 AI 修复提示词')}
+                  </Text>
+                </Pressable>
+              </View>
+            )}
+
+            {/* Auto-Repair Warnings Banner */}
+            {result && result.ok && result.warnings.length > 0 && (
+              <View
+                style={[
+                  styles.feedbackBox,
+                  {
+                    backgroundColor: theme.colors.amberSoft,
+                    borderColor: theme.colors.amber,
+                    borderRadius: theme.radius.md,
+                  },
+                ]}
+              >
+                <View style={styles.feedbackHeader}>
+                  <Ionicons name="construct-outline" size={15} color={theme.colors.amber} />
+                  <Text style={[theme.typography.captionStrong, { color: theme.colors.amber }]}>
+                    {t('coach.repairApplied')} ({result.warnings.length})
+                  </Text>
+                </View>
+                {result.warnings.map((w, idx) => (
+                  <Text
+                    key={idx}
+                    style={[theme.typography.caption, { color: theme.colors.textPrimary }]}
+                  >
+                    • {w}
+                  </Text>
+                ))}
+              </View>
+            )}
+
+            {/* Valid Plan Summary Preview */}
+            {previewSummary && (
+              <View
+                style={[
+                  styles.previewCard,
+                  {
+                    backgroundColor: theme.colors.emeraldSoft,
+                    borderColor: theme.colors.emerald,
+                    borderRadius: theme.radius.md,
+                  },
+                ]}
+              >
+                <View style={styles.previewHeaderRow}>
+                  <Ionicons name="checkmark-circle" size={18} color={theme.colors.emerald} />
+                  <Text
+                    style={[
+                      theme.typography.bodyStrong,
+                      { color: theme.colors.textPrimary, flex: 1 },
+                    ]}
+                  >
+                    {previewSummary.plan.meta.title}
+                  </Text>
+                </View>
+
+                {previewSummary.plan.meta.description ? (
+                  <Text
+                    numberOfLines={2}
+                    style={[theme.typography.caption, { color: theme.colors.textSecondary }]}
+                  >
+                    {previewSummary.plan.meta.description}
+                  </Text>
+                ) : null}
+
+                {/* Plan Quick Stats */}
+                <View style={styles.previewStatsRow}>
+                  <View
+                    style={[
+                      styles.previewStatPill,
+                      { backgroundColor: theme.colors.surface },
+                    ]}
+                  >
+                    <Text style={[theme.typography.monoStrong, { color: theme.colors.textPrimary, fontSize: 12 }]}>
+                      {previewSummary.weekCount} {pl(locale, 'Weeks', '周')}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.previewStatPill,
+                      { backgroundColor: theme.colors.surface },
+                    ]}
+                  >
+                    <Text style={[theme.typography.monoStrong, { color: theme.colors.textPrimary, fontSize: 12 }]}>
+                      {previewSummary.totalWorkouts} {pl(locale, 'Runs', '次训练')}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.previewStatPill,
+                      { backgroundColor: theme.colors.surface },
+                    ]}
+                  >
+                    <Text style={[theme.typography.monoStrong, { color: theme.colors.emerald, fontSize: 12 }]}>
+                      {formatDistance(previewSummary.totalDistanceMeters, unitSystem, 0)}
+                    </Text>
+                  </View>
+                  <View
+                    style={[
+                      styles.previewStatPill,
+                      { backgroundColor: theme.colors.surface },
+                    ]}
+                  >
+                    <Text style={[theme.typography.captionStrong, { color: theme.colors.textSecondary, fontSize: 11 }]}>
+                      {(previewSummary.plan.meta.pacePolicy ?? 'dynamic') === 'locked'
+                        ? pl(locale, 'Locked Paces', '锁定配速')
+                        : pl(locale, 'Dynamic Paces', '动态配速')}
+                    </Text>
+                  </View>
+                </View>
+
+                {/* Goal Race & Phases */}
+                {previewSummary.plan.meta.goalRace?.name && (
+                  <View style={styles.previewGoalLine}>
+                    <Ionicons name="trophy-outline" size={13} color={theme.colors.accentText} />
+                    <Text style={[theme.typography.caption, { color: theme.colors.textPrimary }]}>
+                      {previewSummary.plan.meta.goalRace.name}
+                      {previewSummary.plan.meta.goalRace.date
+                        ? ` · ${formatShortDate(previewSummary.plan.meta.goalRace.date, locale)}`
+                        : ''}
+                      {previewSummary.plan.meta.goalRace.targetTimeSec
+                        ? ` · ${formatDuration(previewSummary.plan.meta.goalRace.targetTimeSec)}`
+                        : ''}
+                    </Text>
+                  </View>
+                )}
+
+                <View style={styles.previewPhasesRow}>
+                  {previewSummary.plan.phases.map((phase) => {
+                    const token = theme.colors.phases[phase.type];
+                    return (
+                      <View
+                        key={phase.id}
+                        style={[
+                          styles.previewPhaseChip,
+                          { backgroundColor: token.bg, borderColor: token.border },
+                        ]}
+                      >
+                        <Text style={[theme.typography.micro, { color: token.fg }]}>
+                          {getPhaseTypeLabel(phase.type, t)} (W{phase.startWeek}
+                          {phase.endWeek !== phase.startWeek ? `–${phase.endWeek}` : ''})
+                        </Text>
+                      </View>
+                    );
+                  })}
+                </View>
+              </View>
+            )}
+          </ScrollView>
+
+          {/* Footer Save Bar */}
+          <View
+            style={[
+              styles.footer,
+              { borderTopColor: theme.colors.border },
+            ]}
+          >
+            <Pressable
+              onPress={onClose}
+              style={[
+                styles.cancelBtn,
+                {
+                  backgroundColor: theme.colors.surfaceMuted,
+                  borderColor: theme.colors.border,
+                  borderRadius: theme.radius.sm,
+                },
+              ]}
+            >
+              <Text style={[theme.typography.bodyStrong, { color: theme.colors.textSecondary }]}>
+                {t('common.cancel')}
+              </Text>
+            </Pressable>
+
+            <Pressable
+              onPress={() => {
+                void handleSavePlan();
+              }}
+              disabled={!result || !result.ok || isSaving}
+              style={({ pressed }) => [
+                styles.importBtn,
+                {
+                  backgroundColor:
+                    !result || !result.ok
+                      ? theme.colors.surfaceMuted
+                      : pressed
+                        ? theme.colors.accentPressed
+                        : theme.colors.accent,
+                  borderRadius: theme.radius.sm,
+                },
+              ]}
+            >
+              <Ionicons
+                name="checkmark-done"
+                size={16}
+                color={!result || !result.ok ? theme.colors.textMuted : '#FFFFFF'}
+              />
+              <Text
+                style={[
+                  theme.typography.bodyStrong,
+                  { color: !result || !result.ok ? theme.colors.textMuted : '#FFFFFF' },
+                ]}
+              >
+                {isSaving
+                  ? t('common.loading')
+                  : t('coach.applyGeneratedPlan')}
+              </Text>
+            </Pressable>
+          </View>
+        </View>
+      </KeyboardAvoidingView>
+    </Modal>
+  );
+}
+
+const styles = StyleSheet.create({
+  backdrop: {
+    flex: 1,
+    justifyContent: 'center',
+    alignItems: 'center',
+    padding: 14,
+  },
+  sheet: {
+    width: '100%',
+    maxWidth: 640,
+    maxHeight: '90%',
+    borderWidth: 1,
+    overflow: 'hidden',
+  },
+  header: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingHorizontal: 16,
+    paddingVertical: 14,
+    borderBottomWidth: 1,
+  },
+  headerTextCol: {
+    flex: 1,
+    gap: 3,
+  },
+  headerTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  closeBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  scrollArea: {
+    flexGrow: 0,
+  },
+  scrollContent: {
+    padding: 16,
+    gap: 12,
+  },
+  toolbarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  toolBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  jsonInput: {
+    minHeight: 160,
+    maxHeight: 240,
+    borderWidth: 1,
+    padding: 12,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  validateBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingVertical: 10,
+  },
+  feedbackBox: {
+    borderWidth: 1,
+    padding: 12,
+    gap: 8,
+  },
+  feedbackHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  errorList: {
+    gap: 6,
+  },
+  errorItem: {
+    gap: 1,
+  },
+  copyRepairBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: 1,
+  },
+  previewCard: {
+    borderWidth: 1,
+    padding: 12,
+    gap: 9,
+  },
+  previewHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 7,
+  },
+  previewStatsRow: {
+    flexDirection: 'row',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  previewStatPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  previewGoalLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+  },
+  previewPhasesRow: {
+    flexDirection: 'row',
+    gap: 6,
+    flexWrap: 'wrap',
+  },
+  previewPhaseChip: {
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 999,
+    borderWidth: 1,
+  },
+  footer: {
+    flexDirection: 'row',
+    gap: 10,
+    paddingHorizontal: 16,
+    paddingVertical: 12,
+    borderTopWidth: 1,
+  },
+  cancelBtn: {
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  importBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingVertical: 11,
+  },
+});

@@ -1,0 +1,15 @@
+node_modules/
+dist/
+.expo/
+.expo-shared/
+android/
+ios/
+web-build/
+*.db
+*.db-wal
+*.db-shm
+.DS_Store
+*.log
+coverage/
+.env
+.env.local

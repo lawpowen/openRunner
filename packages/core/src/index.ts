@@ -1,0 +1,27 @@
+export * from './types';
+
+// Schema, validation, repair & AI prompts / patch diff
+export * from './schema/plan.schema';
+export * from './schema/patch.schema';
+export * from './schema/validator';
+export * from './ai/patchApplier';
+export * from './ai/promptBuilder';
+
+// Pace, VDOT, GAP, Plan Expansion, PRs & Training Load / Fitness Curve
+export * from './pace/units';
+export * from './pace/vdot';
+export * from './pace/gap';
+export * from './pace/expander';
+export * from './pr/bestEfforts';
+export * from './load/trainingLoad';
+export * from './load/fitnessCurve';
+
+// Live Running Engine & Open Formats / Watch Importers
+export * from './running/paceSmoother';
+export * from './running/workoutRunner';
+export * from './running/alertPolicy';
+export * from './formats/gpx';
+export * from './formats/tcxFit';
+export * from './formats/sensorMerge';
+export * from './formats/stravaImport';
+export * from './formats/backup';

@@ -1,0 +1,73 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://openrunner.dev/schemas/patch.v1.json",
+  "title": "OpenRunnerPatchV1",
+  "type": "object",
+  "required": ["schemaVersion", "planId", "rationale", "operations"],
+  "additionalProperties": false,
+  "properties": {
+    "schemaVersion": { "const": "1.0.0" },
+    "planId": { "type": "string", "minLength": 1 },
+    "rationale": { "type": "string", "maxLength": 500 },
+    "operations": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "oneOf": [
+          {
+            "type": "object",
+            "required": ["op", "workoutId", "newDate"],
+            "additionalProperties": false,
+            "properties": {
+              "op": { "const": "reschedule" },
+              "workoutId": { "type": "string", "minLength": 1 },
+              "newDate": { "type": "string", "format": "date" }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["op", "workoutId", "variant"],
+            "additionalProperties": false,
+            "properties": {
+              "op": { "const": "swap_variant" },
+              "workoutId": { "type": "string", "minLength": 1 },
+              "variant": { "enum": ["A", "B"] }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["op", "weekNumber", "scaleFactor"],
+            "additionalProperties": false,
+            "properties": {
+              "op": { "const": "scale_week_volume" },
+              "weekNumber": { "type": "integer", "minimum": 1 },
+              "scaleFactor": { "type": "number", "minimum": 0.3, "maximum": 1.25 }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["op", "workoutId", "replacement"],
+            "additionalProperties": false,
+            "properties": {
+              "op": { "const": "replace_workout" },
+              "workoutId": { "type": "string", "minLength": 1 },
+              "replacement": {
+                "$ref": "https://openrunner.dev/schemas/plan.v1.json#/$defs/PlannedWorkout"
+              }
+            }
+          },
+          {
+            "type": "object",
+            "required": ["op", "workoutId", "status"],
+            "additionalProperties": false,
+            "properties": {
+              "op": { "const": "set_status" },
+              "workoutId": { "type": "string", "minLength": 1 },
+              "status": { "enum": ["planned", "skipped"] }
+            }
+          }
+        ]
+      }
+    }
+  }
+}

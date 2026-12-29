@@ -1,0 +1,376 @@
+/**
+ * Canonical shared domain types for @openrunner/core and @openrunner/mobile.
+ * All internal units are metric/SI: meters, seconds, seconds per kilometer.
+ */
+
+export type UnitSystem = 'metric' | 'imperial';
+export type Locale = 'en' | 'zh-CN';
+
+export type PaceZone = 'RECOVERY' | 'E' | 'M' | 'T' | 'I' | 'R' | 'FREE';
+export type HrZone = 'Z1' | 'Z2' | 'Z3' | 'Z4' | 'Z5';
+
+export type PhaseType = 'base' | 'build' | 'peak' | 'taper' | 'recovery';
+export type PaceSystem = 'vdot' | 'threshold_pct' | 'custom';
+export type PacePolicy = 'dynamic' | 'locked';
+export type SurfaceType = 'road' | 'track' | 'trail' | 'treadmill' | 'any';
+
+export type WorkoutType =
+  | 'easy'
+  | 'recovery'
+  | 'long'
+  | 'tempo'
+  | 'threshold'
+  | 'interval'
+  | 'repetition'
+  | 'fartlek'
+  | 'progression'
+  | 'marathon_pace'
+  | 'strides'
+  | 'race'
+  | 'cross_training'
+  | 'rest';
+
+export type StepRole = 'warmup' | 'work' | 'recovery' | 'rest' | 'cooldown' | 'strides';
+export type WorkoutStatus = 'planned' | 'completed' | 'skipped' | 'modified';
+export type VariantChoice = 'A' | 'B';
+
+export interface StepTarget {
+  paceZone?: PaceZone;
+  /** [fastestSecPerKm, slowestSecPerKm], overrides paceZone when present */
+  paceRangeSecPerKm?: [number, number];
+  hrZone?: HrZone;
+  hrBpmRange?: [number, number];
+  rpeRange?: [number, number];
+}
+
+export type StepDuration =
+  | { kind: 'distance'; meters: number }
+  | { kind: 'time'; seconds: number }
+  | { kind: 'lap_button' };
+
+export interface AtomicStep {
+  kind: 'step';
+  role: StepRole;
+  label?: string;
+  duration: StepDuration;
+  target?: StepTarget;
+  audioCue?: string;
+}
+
+export interface RepeatBlock {
+  kind: 'repeat';
+  label?: string;
+  repeats: number;
+  steps: WorkoutStepNode[];
+}
+
+export type WorkoutStepNode = AtomicStep | RepeatBlock;
+
+export interface WorkoutVariant {
+  title: string;
+  summary?: string;
+  surface?: SurfaceType;
+  estimatedDistanceMeters?: number;
+  estimatedDurationSec?: number;
+  steps: WorkoutStepNode[];
+}
+
+export interface PlannedWorkout {
+  id: string;
+  /** ISO weekday: 1=Monday .. 7=Sunday */
+  dayOfWeek: number;
+  /** YYYY-MM-DD (optional in input JSON; computed from startDate + weekNumber + dayOfWeek) */
+  date?: string;
+  type: WorkoutType;
+  estimatedTss?: number;
+  primary: WorkoutVariant;
+  alternative?: WorkoutVariant;
+  /** Runtime execution state (managed by app, optional in raw plan JSON) */
+  activeVariant?: VariantChoice;
+  status?: WorkoutStatus;
+  linkedActivityId?: string;
+}
+
+export interface PlanPhase {
+  id: string;
+  name: string;
+  type: PhaseType;
+  startWeek: number;
+  endWeek: number;
+  focus?: string;
+}
+
+export interface PlanWeek {
+  weekNumber: number;
+  phaseId: string;
+  targetDistanceMeters?: number;
+  maxDistanceMeters?: number;
+  targetTss?: number;
+  notes?: string;
+  workouts: PlannedWorkout[];
+}
+
+export interface GoalRace {
+  name?: string;
+  date?: string;
+  distanceMeters?: number;
+  targetTimeSec?: number;
+}
+
+export interface PlanMeta {
+  title: string;
+  description?: string;
+  author?: string;
+  startDate: string; // YYYY-MM-DD
+  goalRace?: GoalRace;
+  paceSystem?: PaceSystem;
+  pacePolicy?: PacePolicy;
+  referenceVdot?: number;
+  tags?: string[];
+}
+
+export interface OpenRunnerPlanV1 {
+  schemaVersion: '1.0.0';
+  meta: PlanMeta;
+  phases: PlanPhase[];
+  weeks: PlanWeek[];
+}
+
+export type PatchOperation =
+  | { op: 'reschedule'; workoutId: string; newDate: string }
+  | { op: 'swap_variant'; workoutId: string; variant: VariantChoice }
+  | { op: 'scale_week_volume'; weekNumber: number; scaleFactor: number }
+  | { op: 'replace_workout'; workoutId: string; replacement: PlannedWorkout }
+  | { op: 'set_status'; workoutId: string; status: 'planned' | 'skipped' };
+
+export interface OpenRunnerPatchV1 {
+  schemaVersion: '1.0.0';
+  planId: string;
+  rationale: string;
+  operations: PatchOperation[];
+}
+
+export interface PlanDiffItem {
+  op: PatchOperation['op'];
+  targetId: string;
+  description: string;
+  beforeSummary: string;
+  afterSummary: string;
+}
+
+/** [fastestSecPerKm, slowestSecPerKm] */
+export type PaceRangeSecPerKm = [number, number];
+
+export interface PaceZoneTable {
+  vdot: number;
+  thresholdPaceSecPerKm: number;
+  zones: Record<Exclude<PaceZone, 'FREE'>, PaceRangeSecPerKm>;
+}
+
+export interface ExpandedStep {
+  index: number;
+  role: StepRole;
+  label: string;
+  repeatContext?: {
+    iteration: number;
+    totalRepeats: number;
+    blockLabel?: string;
+  };
+  duration: StepDuration;
+  target?: StepTarget;
+  resolvedPaceRangeSecPerKm?: PaceRangeSecPerKm;
+  paceSource: 'override' | 'zone' | 'none';
+  estimatedDistanceMeters: number;
+  estimatedDurationSec: number;
+  audioCue?: string;
+}
+
+export interface ExpandedWorkout {
+  workoutId: string;
+  variant: VariantChoice;
+  title: string;
+  type: WorkoutType;
+  steps: ExpandedStep[];
+  totalEstimatedDistanceMeters: number;
+  totalEstimatedDurationSec: number;
+  estimatedTss: number;
+}
+
+export type DistanceCategory = '5K' | '10K' | 'HM' | 'FM';
+
+export interface PersonalRecord {
+  id: string;
+  distanceCategory: DistanceCategory;
+  distanceMeters: number;
+  durationSec: number;
+  avgPaceSecPerKm: number;
+  estimatedVdot: number;
+  achievedAt: string;
+  source: 'gps_auto' | 'manual_race' | 'imported_gpx';
+  activityId?: string;
+  raceName?: string;
+  isAllTimeBest: boolean;
+}
+
+export interface BestEffortCandidate {
+  distanceCategory: DistanceCategory;
+  distanceMeters: number;
+  durationSec: number;
+  avgPaceSecPerKm: number;
+  estimatedVdot: number;
+  startSeq: number;
+  endSeq: number;
+  startTimestampMs: number;
+  endTimestampMs: number;
+}
+
+export interface TrackPoint {
+  seq: number;
+  timestampMs: number;
+  lat?: number;
+  lon?: number;
+  elevationM?: number;
+  accuracyM?: number;
+  cumDistanceM: number;
+  isPaused?: boolean;
+  smoothedPaceSecPerKm?: number;
+  gapSecPerKm?: number;
+  hrBpm?: number;
+  cadenceSpm?: number;
+  stepIndex?: number;
+}
+
+export interface LapSplit {
+  lapIndex: number;
+  label: string;
+  stepIndex?: number;
+  distanceMeters: number;
+  elapsedSec: number;
+  movingSec: number;
+  avgPaceSecPerKm: number;
+  avgGapSecPerKm?: number;
+  avgHr?: number;
+  maxHr?: number;
+  avgCadenceSpm?: number;
+}
+
+export type ActivitySource =
+  | 'phone_gps'
+  | 'treadmill'
+  | 'gpx_import'
+  | 'fit_import'
+  | 'tcx_import'
+  | 'strava_archive'
+  | 'healthkit'
+  | 'health_connect';
+
+export type HrMergeSource =
+  | 'ble_hr'
+  | 'health_connect_merge'
+  | 'healthkit_merge'
+  | 'fit_merge'
+  | 'tcx_merge'
+  | 'gpx_merge';
+
+export interface ActivityRecord {
+  id: string;
+  plannedWorkoutId?: string;
+  shoeId?: string;
+  source: ActivitySource;
+  hrSource?: HrMergeSource;
+  externalId?: string;
+  title?: string;
+  startedAt: string;
+  endedAt: string;
+  elapsedSec: number;
+  movingSec: number;
+  distanceMeters: number;
+  avgPaceSecPerKm: number;
+  avgGapSecPerKm?: number;
+  elevationGainMeters: number;
+  elevationLossMeters: number;
+  avgHr?: number;
+  maxHr?: number;
+  avgCadenceSpm?: number;
+  rpe?: number;
+  computedRtss?: number;
+  computedTrimp?: number;
+  laps: LapSplit[];
+  trackpoints?: TrackPoint[];
+  notes?: string;
+}
+
+export interface ShoeRecord {
+  id: string;
+  name: string;
+  brand?: string;
+  initialDistanceMeters: number;
+  loggedDistanceMeters: number;
+  maxDistanceMeters: number;
+  defaultForTypes: WorkoutType[];
+  isRetired: boolean;
+  createdAt: string;
+}
+
+export interface DailyFitnessMetric {
+  date: string; // YYYY-MM-DD
+  totalDistanceMeters: number;
+  dailyLoad: number;
+  ctl: number; // 42d Fitness
+  atl: number; // 7d Fatigue
+  tsb: number; // Form = prevCtl - prevAtl
+}
+
+export interface AthleteProfile {
+  id: string;
+  displayName: string;
+  unitSystem: UnitSystem;
+  locale: Locale;
+  fitnessVdot: number;
+  thresholdPaceSecPerKm?: number;
+  maxHr?: number;
+  restingHr?: number;
+  allowOsAiDirectWrite: boolean;
+  updatedAt: string;
+}
+
+export interface AthleteContextSnapshot {
+  profile: AthleteProfile;
+  paceZones: PaceZoneTable;
+  allTimePrs: Partial<Record<DistanceCategory, PersonalRecord>>;
+  latestFitness?: DailyFitnessMetric;
+  recentWeeklyKm?: number;
+  recentActivitiesSummary: Array<{
+    date: string;
+    title: string;
+    distanceMeters: number;
+    avgPaceSecPerKm: number;
+    avgGapSecPerKm?: number;
+    avgHr?: number;
+    rpe?: number;
+    load?: number;
+  }>;
+}
+
+export interface AiProviderConfig {
+  id: string;
+  name: string;
+  providerType: 'openai_compat' | 'anthropic' | 'gemini';
+  baseUrl: string;
+  modelId: string;
+  apiKey?: string;
+  customHeaders?: Record<string, string>;
+  isDefault: boolean;
+}
+
+export interface AiProposal {
+  id: string;
+  origin: 'in_app_chat' | 'android_appfunction' | 'ios_app_intent' | 'manual_import';
+  proposalType: 'full_plan' | 'plan_patch';
+  targetPlanId?: string;
+  summary: string;
+  payloadJson: string;
+  status: 'pending' | 'applied' | 'rejected' | 'reverted';
+  createdAt: string;
+  resolvedAt?: string;
+}

@@ -1,0 +1,514 @@
+import type {
+  AthleteContextSnapshot,
+  DistanceCategory,
+  OpenRunnerPlanV1,
+  PaceRangeSecPerKm,
+  PaceZone,
+  UnitSystem,
+  VariantChoice,
+} from '../types';
+import type { MacroOutline } from '../schema/plan.schema';
+
+export interface PlanGoalInput {
+  goalRaceName?: string;
+  goalDistanceMeters?: number;
+  goalDistanceLabel?: string;
+  goalDate?: string;
+  goalTimeSec?: number;
+  startDate?: string;
+  totalWeeks?: number;
+  daysPerWeek?: number;
+  longRunDay?: string;
+  currentWeeklyKm?: number;
+  notes?: string;
+}
+
+export interface ActivePlanWorkoutSummary {
+  id: string;
+  date?: string;
+  dayOfWeek: number;
+  type: string;
+  title: string;
+  status?: string;
+  activeVariant?: VariantChoice;
+  hasAlternative?: boolean;
+  alternativeTitle?: string;
+  estimatedDistanceMeters?: number;
+  estimatedTss?: number;
+}
+
+export interface ActivePlanWeekSummary {
+  weekNumber: number;
+  phaseName?: string;
+  targetDistanceMeters?: number;
+  maxDistanceMeters?: number;
+  targetTss?: number;
+  workouts: ActivePlanWorkoutSummary[];
+}
+
+export interface ActivePlanSummary {
+  planId: string;
+  title: string;
+  currentWeekNumber?: number;
+  weeks: ActivePlanWeekSummary[];
+}
+
+export interface PromptValidationError {
+  path: string;
+  message: string;
+}
+
+const KM_PER_MILE = 1.609344;
+
+function formatPace(secPerKm: number, unit: UnitSystem): string {
+  const secPerUnit =
+    unit === 'imperial' ? Math.round(secPerKm * KM_PER_MILE) : Math.round(secPerKm);
+  const mins = Math.floor(secPerUnit / 60);
+  const secs = secPerUnit % 60;
+  const suffix = unit === 'imperial' ? '/mi' : '/km';
+  return `${mins}:${String(secs).padStart(2, '0')} ${suffix}`;
+}
+
+function formatPaceRange(range: PaceRangeSecPerKm, unit: UnitSystem): string {
+  const fast = formatPace(range[0], unit).replace(/ \/(km|mi)$/, '');
+  const slow = formatPace(range[1], unit);
+  return `${fast}-${slow}`;
+}
+
+function formatDurationHms(totalSec: number): string {
+  const rounded = Math.max(0, Math.round(totalSec));
+  const hrs = Math.floor(rounded / 3600);
+  const mins = Math.floor((rounded % 3600) / 60);
+  const secs = rounded % 60;
+  if (hrs > 0) {
+    return `${hrs}:${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+  return `${mins}:${String(secs).padStart(2, '0')}`;
+}
+
+function formatDistance(meters: number, unit: UnitSystem): string {
+  if (unit === 'imperial') {
+    return `${(meters / (KM_PER_MILE * 1000)).toFixed(2)} mi`;
+  }
+  return `${(meters / 1000).toFixed(2)} km`;
+}
+
+function formatPrEntry(
+  context: AthleteContextSnapshot,
+  category: DistanceCategory,
+): string {
+  const pr = context.allTimePrs[category];
+  if (!pr) {
+    return 'N/A';
+  }
+  return `${formatDurationHms(pr.durationSec)} (VDOT ${pr.estimatedVdot.toFixed(1)}, ${pr.achievedAt.slice(0, 10)})`;
+}
+
+function formatPaceZonesBlock(context: AthleteContextSnapshot): string {
+  const unit = context.profile.unitSystem;
+  const order: Array<Exclude<PaceZone, 'FREE'>> = [
+    'RECOVERY',
+    'E',
+    'M',
+    'T',
+    'I',
+    'R',
+  ];
+  return order
+    .map((zone) => {
+      const range = context.paceZones.zones[zone];
+      return `  - ${zone}: ${formatPaceRange(range, unit)} (${range[0]}-${range[1]} sec/km)`;
+    })
+    .join('\n');
+}
+
+function formatAthleteProfileSection(
+  context: AthleteContextSnapshot,
+  goalInput?: PlanGoalInput,
+): string {
+  const unit = context.profile.unitSystem;
+  const thresholdSec =
+    context.profile.thresholdPaceSecPerKm ??
+    context.paceZones.thresholdPaceSecPerKm;
+  const ctl = context.latestFitness
+    ? context.latestFitness.ctl.toFixed(1)
+    : 'N/A';
+  const atl = context.latestFitness
+    ? context.latestFitness.atl.toFixed(1)
+    : 'N/A';
+  const tsb = context.latestFitness
+    ? context.latestFitness.tsb.toFixed(1)
+    : 'N/A';
+
+  const lines: string[] = [
+    `## Athlete Profile`,
+    `- Athlete: ${context.profile.displayName}`,
+    `- Preferred Display Units: ${unit}`,
+    `- Current Fitness Anchor: VDOT ${context.profile.fitnessVdot.toFixed(1)} (Threshold Pace: ${formatPace(thresholdSec, unit)})`,
+    `- Training Load State: CTL (Fitness)=${ctl}, ATL (Fatigue)=${atl}, TSB (Form)=${tsb}`,
+    `- Personal Records: 5K=${formatPrEntry(context, '5K')}, 10K=${formatPrEntry(context, '10K')}, HM=${formatPrEntry(context, 'HM')}, FM=${formatPrEntry(context, 'FM')}`,
+    `- Expanded Pace Zones:\n${formatPaceZonesBlock(context)}`,
+  ];
+
+  if (context.profile.maxHr || context.profile.restingHr) {
+    lines.push(
+      `- Heart Rate Anchors: Max HR=${context.profile.maxHr ?? 'N/A'} bpm, Resting HR=${context.profile.restingHr ?? 'N/A'} bpm`,
+    );
+  }
+
+  if (goalInput) {
+    const goalDist =
+      goalInput.goalDistanceLabel ??
+      (goalInput.goalDistanceMeters
+        ? formatDistance(goalInput.goalDistanceMeters, unit)
+        : 'Unspecified');
+    const goalTime = goalInput.goalTimeSec
+      ? formatDurationHms(goalInput.goalTimeSec)
+      : 'Unspecified';
+    const weeklyKm =
+      goalInput.currentWeeklyKm ?? context.recentWeeklyKm;
+
+    lines.push(
+      `- Goal Race: ${goalInput.goalRaceName ?? 'Target Race'} (${goalDist}) on ${goalInput.goalDate ?? 'TBD'}, Target Time: ${goalTime}`,
+    );
+    if (goalInput.startDate || goalInput.totalWeeks) {
+      lines.push(
+        `- Plan Window: Start Date=${goalInput.startDate ?? 'Next Monday'}, Total Weeks=${goalInput.totalWeeks ?? 'Auto'}`,
+      );
+    }
+    lines.push(
+      `- Availability: ${goalInput.daysPerWeek ?? 'Flexible'} days/week, Long Run Day: ${goalInput.longRunDay ?? 'Sunday'}, Current Weekly Volume: ${weeklyKm !== undefined ? `${weeklyKm.toFixed(1)} km` : 'N/A'}`,
+    );
+    lines.push(
+      `- Constraints / Injury History: ${goalInput.notes?.trim() || 'None reported'}`,
+    );
+  } else if (context.recentWeeklyKm !== undefined) {
+    lines.push(
+      `- Recent Weekly Volume: ${context.recentWeeklyKm.toFixed(1)} km`,
+    );
+  }
+
+  if (context.recentActivitiesSummary.length > 0) {
+    const recentLines = context.recentActivitiesSummary.slice(0, 7).map((act) => {
+      const dist = formatDistance(act.distanceMeters, unit);
+      const pace = formatPace(act.avgPaceSecPerKm, unit);
+      const hr = act.avgHr ? `, HR ${act.avgHr}` : '';
+      const rpe = act.rpe ? `, RPE ${act.rpe}/10` : '';
+      return `  - ${act.date}: ${act.title} (${dist} @ ${pace}${hr}${rpe})`;
+    });
+    lines.push(`- Recent Runs:\n${recentLines.join('\n')}`);
+  }
+
+  return lines.join('\n');
+}
+
+export const COMPACT_PLAN_V1_SCHEMA_REF = `{
+  "schemaVersion": "1.0.0",
+  "meta": {
+    "title": "string (1..120)",
+    "description": "string? (<=1000)",
+    "author": "string? (<=100)",
+    "startDate": "YYYY-MM-DD (Monday of Week 1)",
+    "goalRace": { "name": "string?", "date": "YYYY-MM-DD?", "distanceMeters": "number>=100?", "targetTimeSec": "int>=10?" },
+    "paceSystem": "vdot | threshold_pct | custom",
+    "pacePolicy": "dynamic | locked",
+    "referenceVdot": "number (20..90)?",
+    "tags": ["string"]
+  },
+  "phases": [{ "id": "slug", "name": "string", "type": "base|build|peak|taper|recovery", "startWeek": "int>=1", "endWeek": "int>=startWeek", "focus": "string?" }],
+  "weeks": [{
+    "weekNumber": "int>=1",
+    "phaseId": "matching phases[].id",
+    "targetDistanceMeters": "number>=0?",
+    "maxDistanceMeters": "number>=0?",
+    "targetTss": "number>=0?",
+    "notes": "string?",
+    "workouts": [{
+      "id": "slug (e.g. w01_d2)",
+      "dayOfWeek": "int 1..7 (1=Mon..7=Sun)",
+      "date": "YYYY-MM-DD? (optional; auto-computed from startDate)",
+      "type": "easy|recovery|long|tempo|threshold|interval|repetition|fartlek|progression|marathon_pace|strides|race|cross_training|rest",
+      "estimatedTss": "number>=0?",
+      "primary": "WorkoutVariant",
+      "alternative": "WorkoutVariant? (Plan B fallback)"
+    }]
+  }]
+}
+WorkoutVariant = { "title": "string(1..100)", "summary": "string?", "surface": "road|track|trail|treadmill|any?", "estimatedDistanceMeters": "number?", "estimatedDurationSec": "int?", "steps": [AtomicStep | RepeatBlock] }
+AtomicStep = { "kind": "step", "role": "warmup|work|recovery|rest|cooldown|strides", "label": "string?", "duration": { "kind": "distance", "meters": "number>=10" } | { "kind": "time", "seconds": "int>=5" } | { "kind": "lap_button" }, "target": { "paceZone": "RECOVERY|E|M|T|I|R|FREE?", "paceRangeSecPerKm": "[fastIntSec, slowIntSec] (120..900, fast<=slow)?", "hrZone": "Z1..Z5?", "hrBpmRange": "[min,max]?", "rpeRange": "[1..10,1..10]?" }, "audioCue": "string?" }
+RepeatBlock = { "kind": "repeat", "label": "string?", "repeats": "int 2..50", "steps": [AtomicStep | RepeatBlock] }`;
+
+export const COMPACT_MACRO_OUTLINE_SCHEMA_REF = `{
+  "schemaVersion": "1.0.0",
+  "meta": {
+    "title": "string (1..120)",
+    "description": "string?",
+    "author": "string?",
+    "startDate": "YYYY-MM-DD (Monday of Week 1)",
+    "goalRace": { "name": "string?", "date": "YYYY-MM-DD?", "distanceMeters": "number?", "targetTimeSec": "int?" },
+    "paceSystem": "vdot | threshold_pct | custom",
+    "pacePolicy": "dynamic | locked",
+    "referenceVdot": "number (20..90)?",
+    "tags": ["string"]
+  },
+  "phases": [{ "id": "slug", "name": "string", "type": "base|build|peak|taper|recovery", "startWeek": "int>=1", "endWeek": "int>=startWeek", "focus": "string?" }],
+  "weekOutlines": [{
+    "weekNumber": "int>=1",
+    "phaseId": "matching phases[].id",
+    "targetDistanceMeters": "number>=0",
+    "maxDistanceMeters": "number>=0?",
+    "targetTss": "number>=0?",
+    "keySessionsSummary": "string (concise summary of key quality sessions + long run for this week)"
+  }]
+}`;
+
+export const COMPACT_PATCH_V1_SCHEMA_REF = `{
+  "schemaVersion": "1.0.0",
+  "planId": "string",
+  "rationale": "string (<=500, concise coaching explanation)",
+  "operations": [
+    { "op": "reschedule", "workoutId": "string", "newDate": "YYYY-MM-DD" },
+    { "op": "swap_variant", "workoutId": "string", "variant": "A | B" },
+    { "op": "scale_week_volume", "weekNumber": "int>=1", "scaleFactor": "number 0.3..1.25" },
+    { "op": "replace_workout", "workoutId": "string", "replacement": "PlannedWorkout" },
+    { "op": "set_status", "workoutId": "string", "status": "planned | skipped" }
+  ]
+}`;
+
+/**
+ * Helper to turn a full OpenRunnerPlanV1 into a compact ActivePlanSummary
+ * focused on the current and adjacent weeks for conversational patching.
+ */
+export function summarizePlanForPatch(
+  plan: OpenRunnerPlanV1,
+  planId: string,
+  currentWeekNumber?: number,
+): ActivePlanSummary {
+  const phaseMap = new Map(plan.phases.map((p) => [p.id, p.name]));
+  const weeksToInclude =
+    currentWeekNumber !== undefined
+      ? plan.weeks.filter(
+          (w) => Math.abs(w.weekNumber - currentWeekNumber) <= 1,
+        )
+      : plan.weeks;
+
+  return {
+    planId,
+    title: plan.meta.title,
+    currentWeekNumber,
+    weeks: weeksToInclude.map((w) => ({
+      weekNumber: w.weekNumber,
+      phaseName: phaseMap.get(w.phaseId) ?? w.phaseId,
+      targetDistanceMeters: w.targetDistanceMeters,
+      maxDistanceMeters: w.maxDistanceMeters,
+      targetTss: w.targetTss,
+      workouts: w.workouts.map((wo) => ({
+        id: wo.id,
+        date: wo.date,
+        dayOfWeek: wo.dayOfWeek,
+        type: wo.type,
+        title: wo.primary.title,
+        status: wo.status ?? 'planned',
+        activeVariant: wo.activeVariant ?? 'A',
+        hasAlternative: Boolean(wo.alternative),
+        alternativeTitle: wo.alternative?.title,
+        estimatedDistanceMeters: wo.primary.estimatedDistanceMeters,
+        estimatedTss: wo.estimatedTss,
+      })),
+    })),
+  };
+}
+
+/**
+ * Zero-config copy/paste prompt for external LLMs (ChatGPT, Claude, Gemini Web, Ollama, etc.).
+ */
+export function buildExternalCopyPastePrompt(
+  context: AthleteContextSnapshot,
+  goalInput: PlanGoalInput,
+): string {
+  return [
+    'You are an elite endurance running coach generating a structured training plan for the openRunner app.',
+    '',
+    formatAthleteProfileSection(context, goalInput),
+    '',
+    '## Output Rules (CRITICAL)',
+    '1. Return ONLY a single valid JSON object matching `OpenRunnerPlanV1` (`schemaVersion: "1.0.0"`). No prose outside the JSON code block.',
+    '2. Use canonical units: distances in meters, durations in seconds, explicit paces in integer seconds per km (`[fastSecPerKm, slowSecPerKm]` where `fastSecPerKm <= slowSecPerKm`).',
+    '3. Prefer relative `paceZone` (`"RECOVERY" | "E" | "M" | "T" | "I" | "R"`) so openRunner expands exact paces from the athlete\'s VDOT; only add `paceRangeSecPerKm` for race-specific pace overrides.',
+    '4. Include periodization `phases` (`base`, `build`, `peak`, `taper`), weekly `maxDistanceMeters` caps, `targetTss`, and provide a Plan B `alternative` (e.g., treadmill or lower-impact fallback) on every key quality workout (`interval`, `threshold`, `tempo`, `long`).',
+    '5. Use `repeat` blocks for intervals/strides and include warmup/cooldown steps on quality sessions. Do not add extra/unknown properties.',
+    '',
+    '## Target JSON Schema (Compact Reference)',
+    '```json',
+    COMPACT_PLAN_V1_SCHEMA_REF,
+    '```',
+  ].join('\n');
+}
+
+/**
+ * Stage 1 of two-stage plan generation: outputs a compact periodization blueprint
+ * (meta + phases + weekOutlines) for visual review before expanding individual workouts.
+ */
+export function buildStage1MacroPrompt(
+  context: AthleteContextSnapshot,
+  goalInput: PlanGoalInput,
+): string {
+  return [
+    'You are an elite endurance running coach designing Stage 1 (Macro Periodization Blueprint) for the openRunner app.',
+    '',
+    formatAthleteProfileSection(context, goalInput),
+    '',
+    '## Stage 1 Output Rules (CRITICAL)',
+    '1. Return ONLY a single valid JSON object matching `MacroOutline` (`schemaVersion: "1.0.0"`). Do NOT generate individual daily workout step trees in Stage 1.',
+    '2. Structure realistic periodization `phases` (`base`, `build`, `peak`, `taper`, and `recovery` cutback blocks where appropriate) with non-overlapping week ranges (`startWeek <= endWeek`).',
+    '3. In `weekOutlines`, define every week from Week 1 through race week with progressive `targetDistanceMeters`, safe `maxDistanceMeters` caps, `targetTss`, and a concise `keySessionsSummary`.',
+    '4. Respect the athlete\'s current weekly volume, VDOT, and CTL/ATL/TSB fatigue state (avoid >10% week-over-week mileage spikes; include cutback weeks every 3-4 weeks; reduce volume 35-50% during taper).',
+    '5. Output pure JSON only with no extra keys or explanatory prose.',
+    '',
+    '## Target MacroOutline Schema (Compact Reference)',
+    '```json',
+    COMPACT_MACRO_OUTLINE_SCHEMA_REF,
+    '```',
+  ].join('\n');
+}
+
+/**
+ * Stage 2 of two-stage plan generation: expands a batch of weeks (`weekStart..weekEnd`)
+ * from the approved `macroOutline` into full `OpenRunnerPlanV1.weeks` workout trees.
+ */
+export function buildStage2WeeksPrompt(
+  context: AthleteContextSnapshot,
+  macroOutline: MacroOutline,
+  weekStart: number,
+  weekEnd: number,
+  prevWeekSummary?: string,
+): string {
+  const targetOutlines = macroOutline.weekOutlines.filter(
+    (w) => w.weekNumber >= weekStart && w.weekNumber <= weekEnd,
+  );
+  const relevantOutlines =
+    targetOutlines.length > 0 ? targetOutlines : macroOutline.weekOutlines;
+
+  const lines: string[] = [
+    `You are an elite endurance running coach executing Stage 2 (Detailed Workout Expansion) for Weeks ${weekStart}-${weekEnd} of an approved openRunner training plan.`,
+    '',
+    formatAthleteProfileSection(context),
+    '',
+    '## Approved Plan Meta & Phases',
+    '```json',
+    JSON.stringify(
+      {
+        meta: macroOutline.meta,
+        phases: macroOutline.phases,
+        targetWeeks: relevantOutlines,
+      },
+      null,
+      2,
+    ),
+    '```',
+    '',
+    '## Previous Week Boundary Context',
+    prevWeekSummary?.trim()
+      ? prevWeekSummary.trim()
+      : 'This is the beginning of the training block (no prior week boundary constraints).',
+    '',
+    `## Stage 2 Output Rules (CRITICAL)`,
+    `1. Return ONLY a single valid JSON object of the form \`{ "weeks": [ ... ] }\` containing ONLY Weeks ${weekStart} through ${weekEnd} inclusive.`,
+    '2. Every `week.phaseId` MUST match one of the approved `phases[].id` values above, and workout volumes MUST stay within `maxDistanceMeters`.',
+    '3. Avoid back-to-back hard quality days (including across the boundary from the previous week\'s Sunday long run into Monday/Tuesday).',
+    '4. Use canonical units (meters, seconds, integer sec/km `[fastSecPerKm, slowSecPerKm]` with `fast <= slow`). Prefer relative `paceZone` (`"RECOVERY" | "E" | "M" | "T" | "I" | "R"`); use `paceRangeSecPerKm` only for explicit race-pace overrides.',
+    '5. Include a Plan B `alternative` (e.g., treadmill or lower-impact substitute) on every key quality workout (`interval`, `threshold`, `tempo`, `long`), use `repeat` blocks for intervals/strides, and include warmup/cooldown steps.',
+    '',
+    '## Target Weeks Schema (Compact Reference)',
+    '```json',
+    '{ "weeks": [ PlanWeek ] }',
+    COMPACT_PLAN_V1_SCHEMA_REF,
+    '```',
+  ];
+
+  return lines.join('\n');
+}
+
+/**
+ * Conversational micro-adjustment prompt: generates a compact `OpenRunnerPatchV1`
+ * diff instead of regenerating an entire training plan.
+ */
+export function buildConversationalPatchPrompt(
+  context: AthleteContextSnapshot,
+  activePlanSummary: ActivePlanSummary | string,
+  userRequest: string,
+): string {
+  const planBlock =
+    typeof activePlanSummary === 'string'
+      ? activePlanSummary
+      : JSON.stringify(activePlanSummary, null, 2);
+
+  const planIdNote =
+    typeof activePlanSummary === 'string'
+      ? 'Set `planId` to the active plan ID shown in the plan summary.'
+      : `Set \`planId\` to "${activePlanSummary.planId}".`;
+
+  return [
+    'You are an adaptive endurance running coach creating a surgical plan adjustment patch (`OpenRunnerPatchV1`) for the openRunner app.',
+    '',
+    formatAthleteProfileSection(context),
+    '',
+    '## Active Plan Context (Current & Adjacent Weeks)',
+    '```json',
+    planBlock,
+    '```',
+    '',
+    '## Athlete Request',
+    userRequest.trim(),
+    '',
+    '## Patch Output Rules (CRITICAL)',
+    '1. Return ONLY a single valid JSON object matching `OpenRunnerPatchV1` (`schemaVersion: "1.0.0"`). Do NOT regenerate the full training plan and do NOT add prose outside JSON.',
+    `2. ${planIdNote}`,
+    '3. Only reference existing `workoutId` and `weekNumber` values from the Active Plan Context above.',
+    '4. Choose the minimal safe set of operations (`reschedule`, `swap_variant`, `scale_week_volume`, `replace_workout`, `set_status`). Only use `swap_variant` to `"B"` on workouts where `hasAlternative` is true.',
+    '5. Account for current TSB/fatigue and recent RPE; explain your coaching reasoning concisely in `rationale` (<= 500 chars).',
+    '',
+    '## Target OpenRunnerPatchV1 Schema (Compact Reference)',
+    '```json',
+    COMPACT_PATCH_V1_SCHEMA_REF,
+    '```',
+  ].join('\n');
+}
+
+const MAX_REPAIR_RAW_CHARS = 24_000;
+
+/**
+ * Builds a targeted LLM auto-repair prompt given a malformed raw output and
+ * the exact list of structured validation errors (`path` + `message`).
+ */
+export function buildAutoRepairPrompt(
+  rawOutput: string,
+  errors: PromptValidationError[],
+): string {
+  const trimmedRaw =
+    rawOutput.length > MAX_REPAIR_RAW_CHARS
+      ? `${rawOutput.slice(0, MAX_REPAIR_RAW_CHARS)}\n... [truncated ${rawOutput.length - MAX_REPAIR_RAW_CHARS} chars]`
+      : rawOutput;
+
+  const formattedErrors =
+    errors.length > 0
+      ? errors.map((e, i) => `${i + 1}. \`${e.path}\`: ${e.message}`).join('\n')
+      : '1. `$`: Output did not match the required JSON schema.';
+
+  return [
+    'Your previous JSON response failed openRunner schema validation. Fix ONLY the errors listed below and return the complete corrected JSON object.',
+    '',
+    '## Validation Errors',
+    formattedErrors,
+    '',
+    '## Repair Rules (CRITICAL)',
+    '1. Return ONLY valid raw JSON (no markdown commentary, no trailing commas, no comments).',
+    '2. Keep all valid workouts, dates, IDs, and structure intact; only modify fields needed to resolve the errors above.',
+    '3. Ensure distances are in meters, durations in integer seconds, `paceRangeSecPerKm` is `[fastIntSec, slowIntSec]` with `fast <= slow`, every `week.phaseId` exists in `phases`, and every phase has `startWeek <= endWeek`.',
+    '',
+    '## Original Invalid Output',
+    '```',
+    trimmedRaw,
+    '```',
+  ].join('\n');
+}

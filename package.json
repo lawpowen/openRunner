@@ -1,0 +1,20 @@
+{
+  "name": "openrunner-monorepo",
+  "private": true,
+  "version": "0.1.0",
+  "description": "openRunner — Local-first open-source running training, BYO AI coaching & GPS pacing platform",
+  "workspaces": [
+    "packages/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "test": "npm --workspace=@openrunner/core run test",
+    "typecheck:core": "npm --workspace=@openrunner/core run typecheck",
+    "typecheck:mobile": "npm --workspace=@openrunner/mobile run typecheck",
+    "typecheck": "npm run typecheck:core && npm run typecheck:mobile",
+    "mobile:web": "npm --workspace=@openrunner/mobile run web"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  }
+}

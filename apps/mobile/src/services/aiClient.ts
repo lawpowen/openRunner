@@ -1,0 +1,1043 @@
+import { Platform } from 'react-native';
+import * as SecureStore from 'expo-secure-store';
+import type {
+  AiProviderConfig,
+  Locale,
+  OpenRunnerPatchV1,
+  OpenRunnerPlanV1,
+} from '@openrunner/core';
+import { addDaysIso, formatIsoDate } from '../db/seedData';
+
+export interface AiChatMessage {
+  role: 'system' | 'user' | 'assistant';
+  content: string;
+}
+
+export interface AiCompletionOptions {
+  temperature?: number;
+  maxTokens?: number;
+  jsonMode?: boolean;
+  timeoutMs?: number;
+  forceMock?: boolean;
+  activePlanId?: string;
+  activePlan?: OpenRunnerPlanV1;
+  locale?: Locale;
+}
+
+export interface AiCompletionResult {
+  content: string;
+  model: string;
+  providerName: string;
+  isMock: boolean;
+  latencyMs: number;
+  usage?: {
+    promptTokens?: number;
+    completionTokens?: number;
+    totalTokens?: number;
+  };
+}
+
+export interface ProviderTestResult {
+  ok: boolean;
+  latencyMs: number;
+  message: string;
+  isMock?: boolean;
+}
+
+export interface AiProviderPreset {
+  id: string;
+  label: string;
+  providerType: AiProviderConfig['providerType'];
+  baseUrl: string;
+  modelId: string;
+  requiresApiKey: boolean;
+  notes: string;
+}
+
+export const AI_PROVIDER_PRESETS: AiProviderPreset[] = [
+  {
+    id: 'preset-openai',
+    label: 'OpenAI (GPT-4o mini)',
+    providerType: 'openai_compat',
+    baseUrl: 'https://api.openai.com/v1',
+    modelId: 'gpt-4o-mini',
+    requiresApiKey: true,
+    notes: 'Fast structured JSON output with native JSON mode.',
+  },
+  {
+    id: 'preset-anthropic',
+    label: 'Anthropic (Claude 3.5 Sonnet)',
+    providerType: 'anthropic',
+    baseUrl: 'https://api.anthropic.com/v1',
+    modelId: 'claude-3-5-sonnet-latest',
+    requiresApiKey: true,
+    notes: 'Strong periodization reasoning and coaching explanations.',
+  },
+  {
+    id: 'preset-gemini',
+    label: 'Google Gemini (2.5 Flash)',
+    providerType: 'gemini',
+    baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
+    modelId: 'gemini-2.5-flash',
+    requiresApiKey: true,
+    notes: 'Native responseMimeType JSON output with low latency.',
+  },
+  {
+    id: 'preset-ollama',
+    label: 'Local Ollama (LAN)',
+    providerType: 'openai_compat',
+    baseUrl: 'http://192.168.1.50:11434/v1',
+    modelId: 'qwen2.5:14b',
+    requiresApiKey: false,
+    notes: '100% private LAN local LLM via OpenAI-compatible endpoint.',
+  },
+  {
+    id: 'preset-lmstudio',
+    label: 'LM Studio (LAN)',
+    providerType: 'openai_compat',
+    baseUrl: 'http://192.168.1.50:1234/v1',
+    modelId: 'local-model',
+    requiresApiKey: false,
+    notes: 'Local desktop inference over private Wi-Fi.',
+  },
+  {
+    id: 'preset-custom-agent',
+    label: 'Custom Agent (Dify / n8n / OpenRouter)',
+    providerType: 'openai_compat',
+    baseUrl: 'https://openrouter.ai/api/v1',
+    modelId: 'anthropic/claude-3.5-sonnet',
+    requiresApiKey: true,
+    notes: 'Works with any OpenAI-compatible gateway or agent workflow.',
+  },
+];
+
+// ============================================================================
+// Secure API Key Storage (expo-secure-store on Native + Web safe fallback)
+// ============================================================================
+
+const WEB_KEY_PREFIX = 'openrunner_sec_key_';
+const memoryKeyStore = new Map<string, string>();
+
+function buildSecureKeyAlias(providerId: string): string {
+  const safeId = providerId.replace(/[^A-Za-z0-9._-]/g, '_');
+  return `openrunner.ai_key.${safeId}`;
+}
+
+export async function saveProviderApiKey(providerId: string, apiKey: string): Promise<string> {
+  const alias = buildSecureKeyAlias(providerId);
+  const trimmed = apiKey.trim();
+
+  if (!trimmed) {
+    await deleteProviderApiKey(providerId);
+    return alias;
+  }
+
+  memoryKeyStore.set(alias, trimmed);
+
+  if (Platform.OS === 'web') {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      try {
+        globalThis.localStorage.setItem(`${WEB_KEY_PREFIX}${alias}`, trimmed);
+      } catch {
+        // Fallback to memory store
+      }
+    }
+    return alias;
+  }
+
+  try {
+    await SecureStore.setItemAsync(alias, trimmed, {
+      keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+    });
+  } catch {
+    // Fallback to memory store on unsupported simulator configurations
+  }
+  return alias;
+}
+
+export async function getProviderApiKey(providerId: string): Promise<string | null> {
+  const alias = buildSecureKeyAlias(providerId);
+  const cached = memoryKeyStore.get(alias);
+  if (cached) return cached;
+
+  if (Platform.OS === 'web') {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      try {
+        const stored = globalThis.localStorage.getItem(`${WEB_KEY_PREFIX}${alias}`);
+        if (stored) {
+          memoryKeyStore.set(alias, stored);
+          return stored;
+        }
+      } catch {
+        return null;
+      }
+    }
+    return null;
+  }
+
+  try {
+    const stored = await SecureStore.getItemAsync(alias);
+    if (stored) {
+      memoryKeyStore.set(alias, stored);
+    }
+    return stored;
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteProviderApiKey(providerId: string): Promise<void> {
+  const alias = buildSecureKeyAlias(providerId);
+  memoryKeyStore.delete(alias);
+
+  if (Platform.OS === 'web') {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      try {
+        globalThis.localStorage.removeItem(`${WEB_KEY_PREFIX}${alias}`);
+      } catch {
+        // Ignore
+      }
+    }
+    return;
+  }
+
+  try {
+    await SecureStore.deleteItemAsync(alias);
+  } catch {
+    // Ignore
+  }
+}
+
+export async function hasProviderApiKey(providerId: string): Promise<boolean> {
+  const key = await getProviderApiKey(providerId);
+  return Boolean(key && key.trim().length > 0);
+}
+
+export function isLocalNetworkUrl(rawUrl: string): boolean {
+  try {
+    const parsed = new URL(rawUrl);
+    const host = parsed.hostname.toLowerCase();
+    if (host === 'localhost' || host === '127.0.0.1' || host === '::1' || host.endsWith('.local')) {
+      return true;
+    }
+    if (/^10\.\d+\.\d+\.\d+$/.test(host)) return true;
+    if (/^192\.168\.\d+\.\d+$/.test(host)) return true;
+    if (/^172\.(1[6-9]|2\d|3[0-1])\.\d+\.\d+$/.test(host)) return true;
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+// ============================================================================
+// Offline Mock Coach Generator (Zero-Key Interactive Demo Mode)
+// ============================================================================
+
+function containsChinese(text: string): boolean {
+  return /[\u4e00-\u9fff]/.test(text);
+}
+
+function getNextMondayIso(): string {
+  const now = new Date();
+  const jsDay = now.getDay();
+  const offset = jsDay === 0 ? 1 : 8 - jsDay;
+  const nextMon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 12, 0, 0);
+  return formatIsoDate(nextMon);
+}
+
+function buildMockMacroBlueprint(promptText: string, isZh: boolean): string {
+  const is5k = /5k|5公里/i.test(promptText);
+  const is10k = /10k|10公里/i.test(promptText);
+  const startDate = getNextMondayIso();
+  const raceDate = addDaysIso(startDate, 27);
+  const goalDist = is5k ? 5000 : is10k ? 10000 : 21097.5;
+  const goalTime = is5k ? 1170 : is10k ? 2430 : 5610;
+  const title = is5k
+    ? isZh
+      ? '4周 5公里速度突破强化计划'
+      : '4-Week 5K Speed & VO2max Block'
+    : is10k
+      ? isZh
+        ? '4周 10公里乳酸阈值强化计划'
+        : '4-Week 10K Threshold & Economy Build'
+      : isZh
+        ? '4周半程马拉松破 1:34 冲刺计划'
+        : '4-Week Sub-1:34 Half Marathon Peak Build';
+
+  const blueprint = {
+    schemaVersion: '1.0.0' as const,
+    meta: {
+      title,
+      description: isZh
+        ? '基于 VDOT 49.5 锚点设计的 4 周周期化蓝图：1周有氧巩固 + 2周阈值与间歇强化 + 1周减量比赛周，所有强度课附带 Plan B 防疲劳备选方案。'
+        : '4-week periodized blueprint anchored at VDOT 49.5: 1-week Base consolidation, 2-week Threshold/VO2max progression, and 1-week Taper with Plan B fatigue shields.',
+      author: 'openRunner AI Coach (Offline Mock)',
+      startDate,
+      goalRace: {
+        name: is5k ? 'City Fast 5K' : is10k ? 'City Fast 10K' : 'City Waterfront Half Marathon',
+        date: raceDate,
+        distanceMeters: goalDist,
+        targetTimeSec: goalTime,
+      },
+      paceSystem: 'vdot' as const,
+      pacePolicy: 'dynamic' as const,
+      referenceVdot: 49.5,
+      tags: ['ai-generated', 'stage-1-macro', 'vdot'],
+    },
+    phases: [
+      { id: 'ai-p1', name: isZh ? '有氧基础巩固' : 'Aerobic Consolidation', type: 'base' as const, startWeek: 1, endWeek: 1, focus: 'Aerobic efficiency & cruise tempo' },
+      { id: 'ai-p2', name: isZh ? '阈值与间歇强化' : 'Threshold & VO2 Build', type: 'build' as const, startWeek: 2, endWeek: 3, focus: 'Threshold stamina & VO2max economy' },
+      { id: 'ai-p3', name: isZh ? '赛前减量巅峰' : 'Race Taper', type: 'taper' as const, startWeek: 4, endWeek: 4, focus: 'Shed fatigue while staying snappy' },
+    ],
+    weekOutlines: [
+      {
+        weekNumber: 1,
+        phaseId: 'ai-p1',
+        targetDistanceMeters: 44000,
+        maxDistanceMeters: 50000,
+        targetTss: 270,
+        keySessionsSummary: 'Tue: 4×1000m @ I-Pace; Thu: 3×2000m @ T-Pace; Sat: 14km Progression Long Run',
+      },
+      {
+        weekNumber: 2,
+        phaseId: 'ai-p2',
+        targetDistanceMeters: 50000,
+        maxDistanceMeters: 56000,
+        targetTss: 315,
+        keySessionsSummary: 'Tue: 5×1000m @ I-Pace; Thu: 3×2000m @ T-Pace; Sat: 16km Progression Long Run',
+      },
+      {
+        weekNumber: 3,
+        phaseId: 'ai-p2',
+        targetDistanceMeters: 54000,
+        maxDistanceMeters: 60000,
+        targetTss: 345,
+        keySessionsSummary: 'Tue: 6×1000m @ I-Pace; Thu: 3×2000m @ T-Pace; Sat: 18km Dress Rehearsal Long Run',
+      },
+      {
+        weekNumber: 4,
+        phaseId: 'ai-p3',
+        targetDistanceMeters: 36000,
+        maxDistanceMeters: 42000,
+        targetTss: 230,
+        keySessionsSummary: 'Tue: 3×1000m Race Sharpener; Thu: 5km Easy + Strides; Sun: Goal Race',
+      },
+    ],
+  };
+
+  return JSON.stringify(blueprint, null, 2);
+}
+
+function buildMockFullPlan(promptText: string, isZh: boolean): string {
+  const startDate = getNextMondayIso();
+  const raceDate = addDaysIso(startDate, 27);
+  const is10k = /10k|10公里/i.test(promptText);
+  const goalDist = is10k ? 10000 : 21097.5;
+  const goalTime = is10k ? 2430 : 5610;
+
+  const plan: OpenRunnerPlanV1 = {
+    schemaVersion: '1.0.0',
+    meta: {
+      title: is10k
+        ? isZh
+          ? 'AI 定制：4周 10K 破 40:30 强化计划'
+          : 'AI Coach: 4-Week 10K Sub-40:30 Block'
+        : isZh
+          ? 'AI 定制：4周半马破 1:34 强化计划'
+          : 'AI Coach: 4-Week Sub-1:34 Half Marathon Build',
+      description: isZh
+        ? '由 openRunner 离线模拟教练生成的结构化周期计划（OpenRunnerPlanV1），支持动态 VDOT 配速与 A/B 备选方案。'
+        : 'Generated by openRunner Offline Mock Coach (OpenRunnerPlanV1) with dynamic VDOT zones and A/B fatigue alternatives.',
+      author: 'openRunner AI Coach (Offline Mock)',
+      startDate,
+      goalRace: {
+        name: is10k ? 'City Fast 10K' : 'City Waterfront Half Marathon',
+        date: raceDate,
+        distanceMeters: goalDist,
+        targetTimeSec: goalTime,
+      },
+      paceSystem: 'vdot',
+      pacePolicy: 'dynamic',
+      referenceVdot: 49.5,
+      tags: ['ai-generated', 'vdot', 'periodized'],
+    },
+    phases: [
+      { id: 'ai-p1', name: 'Base Tune-Up', type: 'base', startWeek: 1, endWeek: 1, focus: 'Aerobic efficiency & cruise tempo' },
+      { id: 'ai-p2', name: 'Specificity Build', type: 'build', startWeek: 2, endWeek: 3, focus: 'Threshold stamina & VO2max economy' },
+      { id: 'ai-p3', name: 'Taper & Race', type: 'taper', startWeek: 4, endWeek: 4, focus: 'Freshness & neuromuscular pop' },
+    ],
+    weeks: [1, 2, 3, 4].map((wk) => {
+      const phaseId = wk === 1 ? 'ai-p1' : wk <= 3 ? 'ai-p2' : 'ai-p3';
+      const targetDist = wk === 1 ? 44000 : wk === 2 ? 50000 : wk === 3 ? 54000 : 36000;
+      const maxDist = targetDist + 6000;
+      const d = (dow: number) => addDaysIso(startDate, (wk - 1) * 7 + (dow - 1));
+      const repeats = wk === 4 ? 3 : wk + 3;
+
+      return {
+        weekNumber: wk,
+        phaseId,
+        targetDistanceMeters: targetDist,
+        maxDistanceMeters: maxDist,
+        targetTss: Math.round(targetDist / 160),
+        notes:
+          wk === 4
+            ? 'Taper week: reduce mileage 35%, keep strides sharp.'
+            : `Week ${wk} progressive aerobic & threshold build.`,
+        workouts: [
+          {
+            id: `ai-wk${wk}-mon`,
+            dayOfWeek: 1,
+            date: d(1),
+            type: 'easy',
+            estimatedTss: 42,
+            activeVariant: 'A',
+            status: 'planned',
+            primary: {
+              title: `Easy Aerobic ${wk === 4 ? 6 : 8}km`,
+              summary: 'Relaxed Zone 2 conversational miles.',
+              surface: 'road',
+              estimatedDistanceMeters: wk === 4 ? 6000 : 8000,
+              estimatedDurationSec: wk === 4 ? 1920 : 2520,
+              steps: [
+                {
+                  kind: 'step',
+                  role: 'work',
+                  label: 'Easy Aerobic Run',
+                  duration: { kind: 'distance', meters: wk === 4 ? 6000 : 8000 },
+                  target: { paceZone: 'E', hrZone: 'Z2' },
+                },
+              ],
+            },
+            alternative: {
+              title: '30 min Recovery Flush',
+              summary: 'Shorter shakeout option.',
+              surface: 'any',
+              estimatedDistanceMeters: 5000,
+              estimatedDurationSec: 1800,
+              steps: [
+                {
+                  kind: 'step',
+                  role: 'work',
+                  label: 'Recovery Flush',
+                  duration: { kind: 'time', seconds: 1800 },
+                  target: { paceZone: 'RECOVERY' },
+                },
+              ],
+            },
+          },
+          {
+            id: `ai-wk${wk}-tue`,
+            dayOfWeek: 2,
+            date: d(2),
+            type: 'interval',
+            estimatedTss: wk === 4 ? 46 : 78,
+            activeVariant: 'A',
+            status: 'planned',
+            primary: {
+              title: `Structured ${repeats} × 1000m @ I-Pace`,
+              summary: 'VO2max aerobic power repeats with 400m recovery jogs.',
+              surface: 'track',
+              estimatedDistanceMeters: 4000 + repeats * 1400,
+              estimatedDurationSec: 1200 + repeats * 360,
+              steps: [
+                { kind: 'step', role: 'warmup', label: '2km Warmup', duration: { kind: 'distance', meters: 2000 }, target: { paceZone: 'E' } },
+                {
+                  kind: 'repeat',
+                  label: `${repeats} × 1000m Intervals`,
+                  repeats,
+                  steps: [
+                    { kind: 'step', role: 'work', label: '1000m @ I-Pace', duration: { kind: 'distance', meters: 1000 }, target: { paceZone: 'I', hrZone: 'Z5' } },
+                    { kind: 'step', role: 'recovery', label: '400m Jog', duration: { kind: 'distance', meters: 400 }, target: { paceZone: 'RECOVERY' } },
+                  ],
+                },
+                { kind: 'step', role: 'cooldown', label: '2km Cooldown', duration: { kind: 'distance', meters: 2000 }, target: { paceZone: 'E' } },
+              ],
+            },
+            alternative: {
+              title: 'Treadmill 5 × 3min @ T-Pace',
+              summary: 'Indoor-friendly lactate threshold alternative.',
+              surface: 'treadmill',
+              estimatedDistanceMeters: 8500,
+              estimatedDurationSec: 2550,
+              steps: [
+                { kind: 'step', role: 'warmup', label: '10min Warmup', duration: { kind: 'time', seconds: 600 }, target: { paceZone: 'E' } },
+                {
+                  kind: 'repeat',
+                  label: '5 × 3min Tempo',
+                  repeats: 5,
+                  steps: [
+                    { kind: 'step', role: 'work', label: '3min @ T-Pace', duration: { kind: 'time', seconds: 180 }, target: { paceZone: 'T' } },
+                    { kind: 'step', role: 'recovery', label: '90s Recovery', duration: { kind: 'time', seconds: 90 }, target: { paceZone: 'RECOVERY' } },
+                  ],
+                },
+                { kind: 'step', role: 'cooldown', label: '10min Cooldown', duration: { kind: 'time', seconds: 600 }, target: { paceZone: 'E' } },
+              ],
+            },
+          },
+          {
+            id: `ai-wk${wk}-thu`,
+            dayOfWeek: 4,
+            date: d(4),
+            type: 'threshold',
+            estimatedTss: wk === 4 ? 32 : 70,
+            activeVariant: 'A',
+            status: 'planned',
+            primary: {
+              title: wk === 4 ? '5km Easy + 4×15s Strides' : 'Threshold Cruise 3 × 2000m @ T',
+              summary: wk === 4 ? 'Keep legs snappy before race weekend.' : 'Sustained HM lactate threshold control.',
+              surface: 'road',
+              estimatedDistanceMeters: wk === 4 ? 5000 : 10500,
+              estimatedDurationSec: wk === 4 ? 1620 : 2940,
+              steps:
+                wk === 4
+                  ? [{ kind: 'step', role: 'work', label: '5km Easy', duration: { kind: 'distance', meters: 5000 }, target: { paceZone: 'E' } }]
+                  : [
+                      { kind: 'step', role: 'warmup', label: '2km Warmup', duration: { kind: 'distance', meters: 2000 }, target: { paceZone: 'E' } },
+                      {
+                        kind: 'repeat',
+                        label: '3 × 2000m @ T-Pace',
+                        repeats: 3,
+                        steps: [
+                          { kind: 'step', role: 'work', label: '2000m @ T-Pace', duration: { kind: 'distance', meters: 2000 }, target: { paceZone: 'T' } },
+                          { kind: 'step', role: 'recovery', label: '2min Float', duration: { kind: 'time', seconds: 120 }, target: { paceZone: 'RECOVERY' } },
+                        ],
+                      },
+                      { kind: 'step', role: 'cooldown', label: '2km Cooldown', duration: { kind: 'distance', meters: 2000 }, target: { paceZone: 'E' } },
+                    ],
+            },
+            alternative: {
+              title: 'Easy 7km Aerobic',
+              summary: 'Fatigue protection substitute.',
+              surface: 'road',
+              estimatedDistanceMeters: 7000,
+              estimatedDurationSec: 2240,
+              steps: [{ kind: 'step', role: 'work', label: '7km Easy', duration: { kind: 'distance', meters: 7000 }, target: { paceZone: 'E' } }],
+            },
+          },
+          {
+            id: `ai-wk${wk}-sat`,
+            dayOfWeek: 6,
+            date: d(6),
+            type: wk === 4 ? 'recovery' : 'long',
+            estimatedTss: wk === 4 ? 18 : 88 + wk * 6,
+            activeVariant: 'A',
+            status: 'planned',
+            primary: {
+              title: wk === 4 ? 'Pre-Race 3km Shakeout' : `${12 + wk * 2}km Progression Long Run`,
+              summary: wk === 4 ? 'Easy 15 min jog + 2 light strides.' : 'Finish the last 4km at Marathon Pace.',
+              surface: 'road',
+              estimatedDistanceMeters: wk === 4 ? 3000 : (12 + wk * 2) * 1000,
+              estimatedDurationSec: wk === 4 ? 960 : (12 + wk * 2) * 295,
+              steps:
+                wk === 4
+                  ? [{ kind: 'step', role: 'work', label: '3km Shakeout', duration: { kind: 'distance', meters: 3000 }, target: { paceZone: 'RECOVERY' } }]
+                  : [
+                      { kind: 'step', role: 'work', label: `${8 + wk * 2}km Easy`, duration: { kind: 'distance', meters: (8 + wk * 2) * 1000 }, target: { paceZone: 'E' } },
+                      { kind: 'step', role: 'work', label: '4km Finish @ M', duration: { kind: 'distance', meters: 4000 }, target: { paceZone: 'M' } },
+                    ],
+            },
+          },
+          ...(wk === 4
+            ? [
+                {
+                  id: 'ai-wk4-race',
+                  dayOfWeek: 7,
+                  date: d(7),
+                  type: 'race' as const,
+                  estimatedTss: 140,
+                  activeVariant: 'A' as const,
+                  status: 'planned' as const,
+                  primary: {
+                    title: is10k ? 'Goal Race: City Fast 10K' : 'Goal Race: Waterfront Half Marathon',
+                    summary: 'Execute even splits and finish strong!',
+                    surface: 'road' as const,
+                    estimatedDistanceMeters: goalDist,
+                    estimatedDurationSec: goalTime,
+                    steps: [
+                      {
+                        kind: 'step' as const,
+                        role: 'work' as const,
+                        label: 'Race Effort',
+                        duration: { kind: 'distance' as const, meters: goalDist },
+                        target: { paceZone: 'T' as const },
+                      },
+                    ],
+                  },
+                },
+              ]
+            : []),
+        ],
+      };
+    }),
+  };
+
+  return JSON.stringify(plan, null, 2);
+}
+
+function buildMockPlanPatch(
+  promptText: string,
+  options?: AiCompletionOptions,
+): string {
+  const isZh = options?.locale === 'zh-CN' || containsChinese(promptText);
+  const plan = options?.activePlan;
+  const planId = options?.activePlanId ?? 'plan-hm-build-v1';
+
+  const todayIso = formatIsoDate(new Date());
+  let targetWeekNum = 3;
+  let swapWorkoutId = 'wk3-thu-threshold';
+  let skipWorkoutId = 'wk3-fri-recovery';
+
+  if (plan) {
+    const allWorkouts = plan.weeks.flatMap((w) =>
+      w.workouts.map((wo) => ({ weekNumber: w.weekNumber, workout: wo })),
+    );
+    const upcomingWithAlt = allWorkouts.find(
+      (item) =>
+        item.workout.status !== 'completed' &&
+        (item.workout.date ?? '') >= todayIso &&
+        Boolean(item.workout.alternative),
+    );
+    if (upcomingWithAlt) {
+      targetWeekNum = upcomingWithAlt.weekNumber;
+      swapWorkoutId = upcomingWithAlt.workout.id;
+    }
+    const nextRecovery = allWorkouts.find(
+      (item) =>
+        item.workout.id !== swapWorkoutId &&
+        item.workout.status !== 'completed' &&
+        (item.workout.date ?? '') >= todayIso &&
+        item.workout.type !== 'race',
+    );
+    if (nextRecovery) {
+      skipWorkoutId = nextRecovery.workout.id;
+    }
+  }
+
+  const isColdOrCut = /cold|sick|ill|reduce|cut|30%|感冒|生病|减量/i.test(promptText);
+  const patch: OpenRunnerPatchV1 = isColdOrCut
+    ? {
+        schemaVersion: '1.0.0',
+        planId,
+        rationale: isZh
+          ? '检测到身体不适/感冒恢复需求：将本周总跑量下调 30%，将下一节强度课切换为温和的 Plan B，并跳过一次辅助课表以优先恢复免疫系统。'
+          : 'Prioritizing recovery while fighting a cold: reducing this week’s volume by 30%, switching the upcoming quality workout to Plan B, and skipping an auxiliary session to protect aerobic fitness.',
+        operations: [
+          { op: 'scale_week_volume', weekNumber: targetWeekNum, scaleFactor: 0.7 },
+          { op: 'swap_variant', workoutId: swapWorkoutId, variant: 'B' },
+          { op: 'set_status', workoutId: skipWorkoutId, status: 'skipped' },
+        ],
+      }
+    : {
+        schemaVersion: '1.0.0',
+        planId,
+        rationale: isZh
+          ? '根据近期疲劳度反馈，将下一节重点强度课切换为备选 B 方案，同时将本周跑量微调至 85%，确保周末长距离高质量完成。'
+          : 'Managing cumulative leg fatigue by switching the next quality session to Plan B and moderating weekly volume to 85% so you stay fresh for the weekend long run.',
+        operations: [
+          { op: 'swap_variant', workoutId: swapWorkoutId, variant: 'B' },
+          { op: 'scale_week_volume', weekNumber: targetWeekNum, scaleFactor: 0.85 },
+        ],
+      };
+
+  return JSON.stringify(patch, null, 2);
+}
+
+function buildOfflineMockResponse(
+  messages: AiChatMessage[],
+  options?: AiCompletionOptions,
+): string {
+  const combined = messages.map((m) => m.content).join('\n');
+  const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+  const isZh = options?.locale === 'zh-CN' || containsChinese(lastUser);
+
+  if (/stage\s*1|macro\s*(blueprint|outline|periodization)|周期蓝图/i.test(combined)) {
+    return buildMockMacroBlueprint(lastUser, isZh);
+  }
+
+  if (
+    /OpenRunnerPatchV1|swap_variant|scale_week_volume|cold|sick|tired|fatigu|reduce|swap|plan b|感冒|疲劳|减量|B\s*方案|调整/i.test(
+      lastUser + (options?.jsonMode ? combined : ''),
+    ) &&
+    !/generate.*plan|stage\s*2|full\s*plan|生成.*计划/i.test(lastUser)
+  ) {
+    const patchJson = buildMockPlanPatch(lastUser, options);
+    if (options?.jsonMode) {
+      return patchJson;
+    }
+    return isZh
+      ? `我已结合你当前的课表和近期负荷，生成了一份可直接预览对比的调整方案（OpenRunnerPatchV1）：\n\n\`\`\`json\n${patchJson}\n\`\`\`\n\n点击下方 **查看 Diff 预览** 确认后即可应用到训练日历。`
+      : `I prepared a structured adjustment patch (\`OpenRunnerPatchV1\`) tailored to your active schedule:\n\n\`\`\`json\n${patchJson}\n\`\`\`\n\nTap **Preview Diff** below to review every before/after change before applying.`;
+  }
+
+  if (
+    /stage\s*2|OpenRunnerPlanV1|generate.*plan|build.*plan|half marathon|5k|10k|marathon|生成.*计划|制定.*计划/i.test(
+      lastUser + (options?.jsonMode ? combined : ''),
+    )
+  ) {
+    const planJson = buildMockFullPlan(lastUser, isZh);
+    if (options?.jsonMode) {
+      return planJson;
+    }
+    return isZh
+      ? `已为你生成符合 \`OpenRunnerPlanV1\` 规范的 4 周动态配速强化计划：\n\n\`\`\`json\n${planJson}\n\`\`\`\n\n（当前为离线模拟教练模式；在「模型配置」填入 OpenAI / Claude / Gemini Key 或局域网 Ollama 地址即可切换实时大模型。）`
+      : `Here is your schema-valid 4-week \`OpenRunnerPlanV1\` training plan with dynamic VDOT paces and A/B variants:\n\n\`\`\`json\n${planJson}\n\`\`\`\n\n*(Offline Mock Coach active — add an API key or LAN Ollama URL in AI Providers anytime for live model inference.)*`;
+  }
+
+  if (isZh) {
+    return [
+      '【离线模拟教练分析】',
+      '1. **当前跑力锚点 (VDOT 49.5)**：你的轻松跑 E 配速建议控制在 5:02–5:20/km，乳酸阈值 T 配速约 4:12–4:18/km，间歇 I 配速约 3:52–3:59/km。',
+      '2. **体能与疲劳 (CTL / ATL / TSB)**：近期 16km 渐加速长距离带来了良性超量刺激；如果未来两天晨起静息心率偏高 5 bpm 以上，建议将周四阈值课切换为「方案 B」。',
+      '3. **下一步建议**：你可以直接对我说「我感冒了，本周减量 30% 并把周四换成 B 方案」来测试 **Diff 变更对比预览**，或前往「两阶段生计划」体验宏观蓝图 + 课表展开！',
+    ].join('\n\n');
+  }
+
+  return [
+    '**Offline Mock Coach Analysis**',
+    '1. **Fitness Anchor (VDOT 49.5)**: Keep Easy (E) runs relaxed around `5:02–5:20/km`, Threshold (T) cruises near `4:12–4:18/km`, and VO2max Intervals (I) around `3:52–3:59/km`.',
+    '2. **Fitness & Form (CTL / ATL / TSB)**: Your recent 16km progression long run built solid aerobic momentum. If legs feel heavy midweek, flip Thursday Threshold to **Plan B** to protect Saturday’s dress rehearsal.',
+    '3. **Try interactive tools**: Ask me *"I caught a cold, reduce this week 30% and swap Thursday to Plan B"* to test the **Patch Diff Preview**, or open **2-Stage Plan** to generate a full schema-validated training cycle!',
+  ].join('\n\n');
+}
+
+// ============================================================================
+// Unified Live HTTP Dispatchers (OpenAI-Compat, Anthropic, Gemini)
+// ============================================================================
+
+function normalizeBaseUrl(baseUrl: string): string {
+  return baseUrl.trim().replace(/\/+$/, '');
+}
+
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number,
+): Promise<Response> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function callOpenAiCompat(
+  provider: AiProviderConfig,
+  apiKey: string | null,
+  messages: AiChatMessage[],
+  options: AiCompletionOptions,
+): Promise<{ content: string; usage?: AiCompletionResult['usage'] }> {
+  const base = normalizeBaseUrl(provider.baseUrl);
+  const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(provider.customHeaders ?? {}),
+  };
+  if (apiKey) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+
+  const body: Record<string, unknown> = {
+    model: provider.modelId,
+    messages,
+    temperature: options.temperature ?? 0.4,
+    max_tokens: options.maxTokens ?? 2400,
+  };
+  if (options.jsonMode) {
+    body.response_format = { type: 'json_object' };
+  }
+
+  const res = await fetchWithTimeout(
+    url,
+    { method: 'POST', headers, body: JSON.stringify(body) },
+    options.timeoutMs ?? 45000,
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`OpenAI-compat HTTP ${res.status}: ${errText.slice(0, 280)}`);
+  }
+
+  const json = (await res.json()) as {
+    choices?: Array<{ message?: { content?: string } }>;
+    usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
+  };
+
+  const content = json.choices?.[0]?.message?.content ?? '';
+  if (!content) {
+    throw new Error('Empty response content from OpenAI-compatible provider.');
+  }
+
+  return {
+    content,
+    usage: json.usage
+      ? {
+          promptTokens: json.usage.prompt_tokens,
+          completionTokens: json.usage.completion_tokens,
+          totalTokens: json.usage.total_tokens,
+        }
+      : undefined,
+  };
+}
+
+async function callAnthropic(
+  provider: AiProviderConfig,
+  apiKey: string,
+  messages: AiChatMessage[],
+  options: AiCompletionOptions,
+): Promise<{ content: string; usage?: AiCompletionResult['usage'] }> {
+  const base = normalizeBaseUrl(provider.baseUrl);
+  const url = base.endsWith('/messages')
+    ? base
+    : base.endsWith('/v1')
+      ? `${base}/messages`
+      : `${base}/v1/messages`;
+
+  const systemText = messages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content)
+    .join('\n\n');
+
+  const chatMessages = messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'assistant' : 'user',
+      content: m.content,
+    }));
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    'x-api-key': apiKey,
+    'anthropic-version': '2023-06-01',
+    ...(provider.customHeaders ?? {}),
+  };
+
+  const body: Record<string, unknown> = {
+    model: provider.modelId,
+    max_tokens: options.maxTokens ?? 2400,
+    temperature: options.temperature ?? 0.4,
+    messages: chatMessages.length > 0 ? chatMessages : [{ role: 'user', content: 'Hello' }],
+  };
+  if (systemText) {
+    body.system = systemText;
+  }
+
+  const res = await fetchWithTimeout(
+    url,
+    { method: 'POST', headers, body: JSON.stringify(body) },
+    options.timeoutMs ?? 45000,
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Anthropic HTTP ${res.status}: ${errText.slice(0, 280)}`);
+  }
+
+  const json = (await res.json()) as {
+    content?: Array<{ type?: string; text?: string }>;
+    usage?: { input_tokens?: number; output_tokens?: number };
+  };
+
+  const content = (json.content ?? [])
+    .filter((block) => block.type === 'text' && typeof block.text === 'string')
+    .map((block) => block.text ?? '')
+    .join('\n');
+
+  if (!content) {
+    throw new Error('Empty response content from Anthropic API.');
+  }
+
+  return {
+    content,
+    usage: json.usage
+      ? {
+          promptTokens: json.usage.input_tokens,
+          completionTokens: json.usage.output_tokens,
+          totalTokens: (json.usage.input_tokens ?? 0) + (json.usage.output_tokens ?? 0),
+        }
+      : undefined,
+  };
+}
+
+async function callGemini(
+  provider: AiProviderConfig,
+  apiKey: string,
+  messages: AiChatMessage[],
+  options: AiCompletionOptions,
+): Promise<{ content: string; usage?: AiCompletionResult['usage'] }> {
+  const base = normalizeBaseUrl(provider.baseUrl);
+  const endpoint = base.includes(':generateContent')
+    ? base
+    : `${base}/models/${encodeURIComponent(provider.modelId)}:generateContent`;
+  const sep = endpoint.includes('?') ? '&' : '?';
+  const url = `${endpoint}${sep}key=${encodeURIComponent(apiKey)}`;
+
+  const systemText = messages
+    .filter((m) => m.role === 'system')
+    .map((m) => m.content)
+    .join('\n\n');
+
+  const contents = messages
+    .filter((m) => m.role !== 'system')
+    .map((m) => ({
+      role: m.role === 'assistant' ? 'model' : 'user',
+      parts: [{ text: m.content }],
+    }));
+
+  const generationConfig: Record<string, unknown> = {
+    temperature: options.temperature ?? 0.4,
+    maxOutputTokens: options.maxTokens ?? 2400,
+  };
+  if (options.jsonMode) {
+    generationConfig.responseMimeType = 'application/json';
+  }
+
+  const body: Record<string, unknown> = {
+    contents: contents.length > 0 ? contents : [{ role: 'user', parts: [{ text: 'Hello' }] }],
+    generationConfig,
+  };
+  if (systemText) {
+    body.systemInstruction = { parts: [{ text: systemText }] };
+  }
+
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(provider.customHeaders ?? {}),
+  };
+
+  const res = await fetchWithTimeout(
+    url,
+    { method: 'POST', headers, body: JSON.stringify(body) },
+    options.timeoutMs ?? 45000,
+  );
+
+  if (!res.ok) {
+    const errText = await res.text().catch(() => '');
+    throw new Error(`Gemini HTTP ${res.status}: ${errText.slice(0, 280)}`);
+  }
+
+  const json = (await res.json()) as {
+    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    usageMetadata?: {
+      promptTokenCount?: number;
+      candidatesTokenCount?: number;
+      totalTokenCount?: number;
+    };
+  };
+
+  const parts = json.candidates?.[0]?.content?.parts ?? [];
+  const content = parts.map((p) => p.text ?? '').join('\n');
+  if (!content) {
+    throw new Error('Empty response content from Gemini API.');
+  }
+
+  return {
+    content,
+    usage: json.usageMetadata
+      ? {
+          promptTokens: json.usageMetadata.promptTokenCount,
+          completionTokens: json.usageMetadata.candidatesTokenCount,
+          totalTokens: json.usageMetadata.totalTokenCount,
+        }
+      : undefined,
+  };
+}
+
+export async function isProviderMockFallback(provider: AiProviderConfig | null): Promise<boolean> {
+  if (!provider) return true;
+  const key = provider.apiKey?.trim() || (await getProviderApiKey(provider.id));
+  if (key && key.length > 0) return false;
+  if (provider.providerType === 'openai_compat' && isLocalNetworkUrl(provider.baseUrl)) {
+    return false;
+  }
+  return true;
+}
+
+export async function sendChatCompletion(
+  provider: AiProviderConfig | null,
+  messages: AiChatMessage[],
+  options: AiCompletionOptions = {},
+): Promise<AiCompletionResult> {
+  const startedMs = Date.now();
+
+  const resolvedKey = provider
+    ? provider.apiKey?.trim() || (await getProviderApiKey(provider.id))
+    : null;
+
+  const useMock =
+    options.forceMock ||
+    !provider ||
+    (!resolvedKey &&
+      !(provider.providerType === 'openai_compat' && isLocalNetworkUrl(provider.baseUrl)));
+
+  if (useMock) {
+    // Brief realistic thinking delay so UI loading transitions feel crisp
+    await new Promise((resolve) => setTimeout(resolve, 260));
+    const content = buildOfflineMockResponse(messages, options);
+    return {
+      content,
+      model: 'openrunner-offline-mock-v1',
+      providerName: provider ? `${provider.name} (Offline Mock)` : 'Offline Mock Coach',
+      isMock: true,
+      latencyMs: Date.now() - startedMs,
+    };
+  }
+
+  let result: { content: string; usage?: AiCompletionResult['usage'] };
+
+  if (provider.providerType === 'anthropic') {
+    result = await callAnthropic(provider, resolvedKey ?? '', messages, options);
+  } else if (provider.providerType === 'gemini') {
+    result = await callGemini(provider, resolvedKey ?? '', messages, options);
+  } else {
+    result = await callOpenAiCompat(provider, resolvedKey, messages, options);
+  }
+
+  return {
+    content: result.content,
+    model: provider.modelId,
+    providerName: provider.name,
+    isMock: false,
+    latencyMs: Date.now() - startedMs,
+    usage: result.usage,
+  };
+}
+
+export async function testProviderConnection(
+  provider: AiProviderConfig,
+): Promise<ProviderTestResult> {
+  const startedMs = Date.now();
+  const resolvedKey = provider.apiKey?.trim() || (await getProviderApiKey(provider.id));
+  const isLocal = provider.providerType === 'openai_compat' && isLocalNetworkUrl(provider.baseUrl);
+
+  if (!resolvedKey && !isLocal) {
+    return {
+      ok: true,
+      isMock: true,
+      latencyMs: Date.now() - startedMs,
+      message: 'No API key set — Offline Mock Coach mode is active and ready.',
+    };
+  }
+
+  try {
+    const res = await sendChatCompletion(
+      { ...provider, apiKey: resolvedKey ?? undefined },
+      [{ role: 'user', content: 'Reply with OK' }],
+      { maxTokens: 12, temperature: 0, timeoutMs: 12000 },
+    );
+    return {
+      ok: true,
+      isMock: res.isMock,
+      latencyMs: res.latencyMs,
+      message: `Connected to ${provider.modelId}`,
+    };
+  } catch (error) {
+    return {
+      ok: false,
+      latencyMs: Date.now() - startedMs,
+      message: error instanceof Error ? error.message : String(error),
+    };
+  }
+}

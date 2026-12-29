@@ -1,0 +1,543 @@
+import React, { useMemo } from 'react';
+import { View, Text, StyleSheet } from 'react-native';
+import Svg, {
+  Circle,
+  Defs,
+  Line,
+  LinearGradient,
+  Path,
+  Polyline,
+  Stop,
+} from 'react-native-svg';
+import type { TrackPoint, UnitSystem } from '@openrunner/core';
+import { formatDistance } from '@openrunner/core';
+import { useTheme } from '../../store/AppContext';
+import { formatElevation } from './statsHelpers';
+
+export type RouteColorMode = 'solid' | 'pace' | 'elevation';
+
+export interface ProjectedRoutePoint {
+  x: number;
+  y: number;
+  pace?: number;
+  elevationM?: number;
+  hrBpm?: number;
+  cumDistanceM: number;
+}
+
+export interface ProjectedRouteResult {
+  points: ProjectedRoutePoint[];
+  pathD: string;
+  polylinePoints: string;
+  minPace: number;
+  maxPace: number;
+  minEle: number;
+  maxEle: number;
+}
+
+/**
+ * Projects GPS lat/lon trackpoints into an SVG viewport while preserving true
+ * geographic aspect ratio (cos(midLat) correction for longitude).
+ */
+export function projectTrackpointsToSvg(
+  trackpoints: readonly TrackPoint[] | undefined,
+  width: number,
+  height: number,
+  padding = 12,
+): ProjectedRouteResult | null {
+  if (!trackpoints || trackpoints.length < 2) {
+    return null;
+  }
+
+  const geoPoints = trackpoints.filter(
+    (tp): tp is TrackPoint & { lat: number; lon: number } =>
+      tp.lat !== undefined &&
+      tp.lon !== undefined &&
+      Number.isFinite(tp.lat) &&
+      Number.isFinite(tp.lon),
+  );
+
+  if (geoPoints.length < 2) {
+    return null;
+  }
+
+  // Downsample gently if very dense so SVG segments stay silky smooth
+  const maxPoints = 140;
+  const stride = Math.max(1, Math.floor(geoPoints.length / maxPoints));
+  const sampled: Array<TrackPoint & { lat: number; lon: number }> = [];
+  for (let i = 0; i < geoPoints.length; i += stride) {
+    const pt = geoPoints[i];
+    if (pt) sampled.push(pt);
+  }
+  const lastGeo = geoPoints[geoPoints.length - 1];
+  if (lastGeo && sampled[sampled.length - 1] !== lastGeo) {
+    sampled.push(lastGeo);
+  }
+
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+  let minPace = Infinity;
+  let maxPace = -Infinity;
+  let minEle = Infinity;
+  let maxEle = -Infinity;
+
+  for (const pt of sampled) {
+    if (pt.lat < minLat) minLat = pt.lat;
+    if (pt.lat > maxLat) maxLat = pt.lat;
+    if (pt.lon < minLon) minLon = pt.lon;
+    if (pt.lon > maxLon) maxLon = pt.lon;
+    if (pt.smoothedPaceSecPerKm !== undefined && pt.smoothedPaceSecPerKm > 0) {
+      if (pt.smoothedPaceSecPerKm < minPace) minPace = pt.smoothedPaceSecPerKm;
+      if (pt.smoothedPaceSecPerKm > maxPace) maxPace = pt.smoothedPaceSecPerKm;
+    }
+    if (pt.elevationM !== undefined && Number.isFinite(pt.elevationM)) {
+      if (pt.elevationM < minEle) minEle = pt.elevationM;
+      if (pt.elevationM > maxEle) maxEle = pt.elevationM;
+    }
+  }
+
+  const midLatRad = (((minLat + maxLat) / 2) * Math.PI) / 180;
+  const lonCos = Math.max(0.2, Math.cos(midLatRad));
+
+  const spanLon = Math.max(1e-6, (maxLon - minLon) * lonCos);
+  const spanLat = Math.max(1e-6, maxLat - minLat);
+
+  const innerW = Math.max(8, width - padding * 2);
+  const innerH = Math.max(8, height - padding * 2);
+  const scale = Math.min(innerW / spanLon, innerH / spanLat);
+
+  const drawnW = spanLon * scale;
+  const drawnH = spanLat * scale;
+  const offsetX = padding + (innerW - drawnW) / 2;
+  const offsetY = padding + (innerH - drawnH) / 2;
+
+  const points: ProjectedRoutePoint[] = sampled.map((pt) => {
+    const x = offsetX + (pt.lon - minLon) * lonCos * scale;
+    const y = offsetY + (maxLat - pt.lat) * scale;
+    return {
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+      pace: pt.smoothedPaceSecPerKm,
+      elevationM: pt.elevationM,
+      hrBpm: pt.hrBpm,
+      cumDistanceM: pt.cumDistanceM,
+    };
+  });
+
+  const polylinePoints = points.map((p) => `${p.x},${p.y}`).join(' ');
+  const pathD = points
+    .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p.x} ${p.y}`)
+    .join(' ');
+
+  return {
+    points,
+    pathD,
+    polylinePoints,
+    minPace: Number.isFinite(minPace) ? minPace : 240,
+    maxPace: Number.isFinite(maxPace) ? maxPace : 360,
+    minEle: Number.isFinite(minEle) ? minEle : 0,
+    maxEle: Number.isFinite(maxEle) ? maxEle : 50,
+  };
+}
+
+function getPaceSegmentColor(paceSecPerKm: number, minPace: number, maxPace: number): string {
+  const span = Math.max(12, maxPace - minPace);
+  // ratio 0 = fastest (hot orange/red), ratio 1 = slowest (emerald/sky)
+  const ratio = Math.max(0, Math.min(1, (paceSecPerKm - minPace) / span));
+  if (ratio < 0.25) return '#FF5A1F';
+  if (ratio < 0.5) return '#F59E0B';
+  if (ratio < 0.75) return '#38BDF8';
+  return '#10B981';
+}
+
+function getElevationSegmentColor(eleM: number, minEle: number, maxEle: number): string {
+  const span = Math.max(5, maxEle - minEle);
+  // ratio 0 = low (teal/emerald), ratio 1 = summit (amber/orange)
+  const ratio = Math.max(0, Math.min(1, (eleM - minEle) / span));
+  if (ratio < 0.3) return '#10B981';
+  if (ratio < 0.6) return '#38BDF8';
+  if (ratio < 0.85) return '#F59E0B';
+  return '#FF5A1F';
+}
+
+export interface RouteSvgProps {
+  trackpoints?: readonly TrackPoint[];
+  width?: number;
+  height?: number;
+  padding?: number;
+  strokeWidth?: number;
+  colorMode?: RouteColorMode;
+  strokeColor?: string;
+  glowColor?: string;
+  showMarkers?: boolean;
+  showGrid?: boolean;
+}
+
+export function RouteSvg({
+  trackpoints,
+  width = 72,
+  height = 54,
+  padding = 8,
+  strokeWidth = 2.6,
+  colorMode = 'solid',
+  strokeColor,
+  glowColor,
+  showMarkers = true,
+  showGrid = false,
+}: RouteSvgProps): React.ReactElement {
+  const { theme } = useTheme();
+  const resolvedStroke = strokeColor ?? theme.colors.charts.routeStroke;
+  const resolvedGlow = glowColor ?? theme.colors.charts.routeGlow;
+
+  const projected = useMemo(
+    () => projectTrackpointsToSvg(trackpoints, width, height, padding),
+    [trackpoints, width, height, padding],
+  );
+
+  if (!projected) {
+    return (
+      <View
+        style={[
+          styles.emptyRoute,
+          {
+            width,
+            height,
+            borderColor: theme.colors.border,
+            backgroundColor: theme.colors.surfaceMuted,
+          },
+        ]}
+      >
+        <Svg width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
+          <Line
+            x1={padding}
+            y1={height / 2}
+            x2={width - padding}
+            y2={height / 2}
+            stroke={theme.colors.textMuted}
+            strokeWidth={2}
+            strokeDasharray="4 4"
+            strokeLinecap="round"
+          />
+        </Svg>
+      </View>
+    );
+  }
+
+  const startPt = projected.points[0];
+  const endPt = projected.points[projected.points.length - 1];
+  const markerRadius = Math.max(2.6, Math.min(4.8, strokeWidth * 1.15));
+
+  return (
+    <Svg width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
+      {showGrid && (
+        <>
+          <Line
+            x1={0}
+            y1={height * 0.25}
+            x2={width}
+            y2={height * 0.25}
+            stroke={theme.colors.charts.gridLine}
+            strokeWidth={1}
+          />
+          <Line
+            x1={0}
+            y1={height * 0.5}
+            x2={width}
+            y2={height * 0.5}
+            stroke={theme.colors.charts.gridLine}
+            strokeWidth={1}
+          />
+          <Line
+            x1={0}
+            y1={height * 0.75}
+            x2={width}
+            y2={height * 0.75}
+            stroke={theme.colors.charts.gridLine}
+            strokeWidth={1}
+          />
+          <Line
+            x1={width * 0.33}
+            y1={0}
+            x2={width * 0.33}
+            y2={height}
+            stroke={theme.colors.charts.gridLine}
+            strokeWidth={1}
+          />
+          <Line
+            x1={width * 0.66}
+            y1={0}
+            x2={width * 0.66}
+            y2={height}
+            stroke={theme.colors.charts.gridLine}
+            strokeWidth={1}
+          />
+        </>
+      )}
+
+      {/* Outer soft glow */}
+      <Polyline
+        points={projected.polylinePoints}
+        fill="none"
+        stroke={resolvedGlow}
+        strokeWidth={strokeWidth * 2.4}
+        strokeLinecap="round"
+        strokeLinejoin="round"
+      />
+
+      {colorMode === 'solid' ? (
+        <Polyline
+          points={projected.polylinePoints}
+          fill="none"
+          stroke={resolvedStroke}
+          strokeWidth={strokeWidth}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+        />
+      ) : (
+        projected.points.slice(1).map((pt, idx) => {
+          const prev = projected.points[idx];
+          if (!prev) return null;
+          const segColor =
+            colorMode === 'pace'
+              ? getPaceSegmentColor(
+                  pt.pace ?? prev.pace ?? projected.minPace,
+                  projected.minPace,
+                  projected.maxPace,
+                )
+              : getElevationSegmentColor(
+                  pt.elevationM ?? prev.elevationM ?? projected.minEle,
+                  projected.minEle,
+                  projected.maxEle,
+                );
+          return (
+            <Line
+              key={`seg-${idx}`}
+              x1={prev.x}
+              y1={prev.y}
+              x2={pt.x}
+              y2={pt.y}
+              stroke={segColor}
+              strokeWidth={strokeWidth}
+              strokeLinecap="round"
+            />
+          );
+        })
+      )}
+
+      {showMarkers && startPt && (
+        <Circle
+          cx={startPt.x}
+          cy={startPt.y}
+          r={markerRadius}
+          fill={theme.colors.emerald}
+          stroke={theme.colors.hudBg}
+          strokeWidth={1.4}
+        />
+      )}
+      {showMarkers && endPt && (
+        <Circle
+          cx={endPt.x}
+          cy={endPt.y}
+          r={markerRadius}
+          fill={resolvedStroke}
+          stroke="#FFFFFF"
+          strokeWidth={1.4}
+        />
+      )}
+    </Svg>
+  );
+}
+
+export interface ElevationProfileSvgProps {
+  trackpoints?: readonly TrackPoint[];
+  width: number;
+  height?: number;
+  unitSystem: UnitSystem;
+  showHrOverlay?: boolean;
+}
+
+export function ElevationProfileSvg({
+  trackpoints,
+  width,
+  height = 112,
+  unitSystem,
+  showHrOverlay = true,
+}: ElevationProfileSvgProps): React.ReactElement | null {
+  const { theme } = useTheme();
+
+  const data = useMemo(() => {
+    if (!trackpoints || trackpoints.length < 2) return null;
+    const valid = trackpoints.filter(
+      (tp) => tp.elevationM !== undefined && Number.isFinite(tp.elevationM),
+    );
+    if (valid.length < 2) return null;
+
+    const totalDist = Math.max(1, valid[valid.length - 1]?.cumDistanceM ?? 1);
+    let minEle = Infinity;
+    let maxEle = -Infinity;
+    let minHr = Infinity;
+    let maxHr = -Infinity;
+    let hrCount = 0;
+
+    for (const tp of valid) {
+      const ele = tp.elevationM ?? 0;
+      if (ele < minEle) minEle = ele;
+      if (ele > maxEle) maxEle = ele;
+      if (tp.hrBpm !== undefined && tp.hrBpm > 0) {
+        hrCount++;
+        if (tp.hrBpm < minHr) minHr = tp.hrBpm;
+        if (tp.hrBpm > maxHr) maxHr = tp.hrBpm;
+      }
+    }
+
+    const elePad = Math.max(4, (maxEle - minEle) * 0.15);
+    const yMin = Math.max(0, minEle - elePad);
+    const yMax = maxEle + elePad;
+    const ySpan = Math.max(10, yMax - yMin);
+
+    const padL = 8;
+    const padR = 8;
+    const padT = 12;
+    const padB = 14;
+    const plotW = Math.max(40, width - padL - padR);
+    const plotH = Math.max(30, height - padT - padB);
+
+    const eleCoords = valid.map((tp) => {
+      const x = padL + (tp.cumDistanceM / totalDist) * plotW;
+      const y = padT + plotH - (((tp.elevationM ?? yMin) - yMin) / ySpan) * plotH;
+      return { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 };
+    });
+
+    const linePath = eleCoords
+      .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p.x} ${p.y}`)
+      .join(' ');
+    const first = eleCoords[0];
+    const last = eleCoords[eleCoords.length - 1];
+    const bottomY = padT + plotH;
+    const areaPath =
+      first && last
+        ? `${linePath} L${last.x} ${bottomY} L${first.x} ${bottomY} Z`
+        : '';
+
+    let hrPath = '';
+    if (showHrOverlay && hrCount >= 2 && Number.isFinite(minHr) && Number.isFinite(maxHr)) {
+      const hrSpan = Math.max(18, maxHr - minHr + 10);
+      const hrPts = valid
+        .filter((tp) => tp.hrBpm !== undefined && tp.hrBpm > 0)
+        .map((tp) => {
+          const x = padL + (tp.cumDistanceM / totalDist) * plotW;
+          const y =
+            padT +
+            plotH * 0.85 -
+            (((tp.hrBpm ?? minHr) - (minHr - 5)) / hrSpan) * (plotH * 0.72);
+          return { x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10 };
+        });
+      hrPath = hrPts.map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p.x} ${p.y}`).join(' ');
+    }
+
+    return {
+      linePath,
+      areaPath,
+      hrPath,
+      minEle,
+      maxEle,
+      totalDist,
+      hasHr: hrPath.length > 0,
+      bottomY,
+      padT,
+    };
+  }, [trackpoints, width, height, showHrOverlay]);
+
+  if (!data) return null;
+
+  return (
+    <View>
+      <Svg width={width} height={height} viewBox={`0 0 ${width} ${height}`}>
+        <Defs>
+          <LinearGradient id="eleFillGrad" x1="0" y1="0" x2="0" y2="1">
+            <Stop offset="0" stopColor={theme.colors.charts.elevationStroke} stopOpacity="0.34" />
+            <Stop offset="1" stopColor={theme.colors.charts.elevationStroke} stopOpacity="0.02" />
+          </LinearGradient>
+        </Defs>
+
+        <Line
+          x1={8}
+          y1={data.padT}
+          x2={width - 8}
+          y2={data.padT}
+          stroke={theme.colors.charts.gridLine}
+          strokeWidth={1}
+        />
+        <Line
+          x1={8}
+          y1={(data.padT + data.bottomY) / 2}
+          x2={width - 8}
+          y2={(data.padT + data.bottomY) / 2}
+          stroke={theme.colors.charts.gridLine}
+          strokeWidth={1}
+          strokeDasharray="3 3"
+        />
+        <Line
+          x1={8}
+          y1={data.bottomY}
+          x2={width - 8}
+          y2={data.bottomY}
+          stroke={theme.colors.charts.gridLine}
+          strokeWidth={1}
+        />
+
+        {data.areaPath.length > 0 && <Path d={data.areaPath} fill="url(#eleFillGrad)" />}
+        {data.linePath.length > 0 && (
+          <Path
+            d={data.linePath}
+            fill="none"
+            stroke={theme.colors.charts.elevationStroke}
+            strokeWidth={2}
+            strokeLinecap="round"
+            strokeLinejoin="round"
+          />
+        )}
+        {data.hasHr && (
+          <Path
+            d={data.hrPath}
+            fill="none"
+            stroke={theme.colors.charts.hrLine}
+            strokeWidth={1.8}
+            strokeDasharray="4 2"
+            strokeLinecap="round"
+          />
+        )}
+      </Svg>
+      <View style={styles.eleAxisRow}>
+        <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+          0 {unitSystem === 'imperial' ? 'mi' : 'km'}
+        </Text>
+        <Text style={[theme.typography.micro, { color: theme.colors.textSecondary }]}>
+          {formatElevation(data.minEle, unitSystem)} – {formatElevation(data.maxEle, unitSystem)}
+        </Text>
+        <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+          {formatDistance(data.totalDist, unitSystem, 1)}
+        </Text>
+      </View>
+    </View>
+  );
+}
+
+const styles = StyleSheet.create({
+  emptyRoute: {
+    borderRadius: 10,
+    borderWidth: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    overflow: 'hidden',
+  },
+  eleAxisRow: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    paddingHorizontal: 8,
+    marginTop: 2,
+  },
+});
