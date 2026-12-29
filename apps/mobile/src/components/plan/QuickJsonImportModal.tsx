@@ -180,13 +180,6 @@ export function QuickJsonImportModal({
                   {t('coach.jsonImportTitle')}
                 </Text>
               </View>
-              <Text style={[theme.typography.caption, { color: theme.colors.textSecondary }]}>
-                {pl(
-                  locale,
-                  'Paste OpenRunnerPlanV1 JSON from ChatGPT, Claude, Gemini, or load a sample template.',
-                  '粘贴来自 ChatGPT / Claude / Gemini 的 OpenRunnerPlanV1 JSON，或直接载入示例模板。',
-                )}
-              </Text>
             </View>
 
             <Pressable

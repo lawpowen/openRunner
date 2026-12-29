@@ -1244,6 +1244,32 @@ export async function upsertPr(pr: PersonalRecord): Promise<PersonalRecord> {
   return savedPr;
 }
 
+export async function deletePr(prId: string): Promise<boolean> {
+  await initDb();
+  const state = await loadAppState();
+  const exists = state.prs.some((item) => item.id === prId);
+  if (!exists) return false;
+
+  const remaining = state.prs.filter((item) => item.id !== prId);
+  const normalizedList = normalizePrAllTimeFlags(remaining);
+
+  if (isWeb) {
+    state.prs = normalizedList;
+    writeWebStore(state);
+    return true;
+  }
+
+  const db = await getNativeDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync('DELETE FROM personal_records WHERE id = ?', prId);
+    for (const item of normalizedList) {
+      await upsertPrSqlite(db, item);
+    }
+    await recordSyncChangelogSqlite(db, 'personal_record', prId, 'delete', { id: prId });
+  });
+  return true;
+}
+
 export async function saveShoe(shoe: ShoeRecord): Promise<ShoeRecord> {
   await initDb();
   const state = await loadAppState();

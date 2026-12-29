@@ -11,6 +11,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
+import { InfoTipButton } from '../common/InfoTipButton';
 import {
   computeRtss,
   estimateThresholdPaceFromVdot,
@@ -541,10 +542,10 @@ export function ActivityDetailModal({
                   </Text>
                   <Text style={[typography.caption, { color: colors.textSecondary }]}>
                     {hasHr
-                      ? locale === 'zh-CN'
-                        ? `均心 ${activity.avgHr} bpm · 最高 ${activity.maxHr ?? '--'} bpm · 点击可重新对齐 .gpx/.fit/.tcx 传感器文件`
-                        : `Avg ${activity.avgHr} bpm · Max ${activity.maxHr ?? '--'} bpm · Tap to re-merge .gpx/.fit/.tcx sensor data`
-                      : t('stats.watchHrMergeDesc')}
+                      ? isZh
+                        ? `均心 ${activity.avgHr} · 最高 ${activity.maxHr ?? '--'} bpm`
+                        : `Avg ${activity.avgHr} · Max ${activity.maxHr ?? '--'} bpm`
+                      : '.gpx / .fit / .tcx'}
                   </Text>
                 </View>
               </View>
@@ -579,9 +580,25 @@ export function ActivityDetailModal({
           {/* Summary Telemetry Typographic Ledger Card (Zero Nested Mini-Boxes) */}
           <View style={[surface.cardStyle, styles.sectionCard]}>
             <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-              <Text style={[typography.h3, { color: colors.textPrimary }]}>
-                {isZh ? '核心运动数据' : 'Telemetry Summary'}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                <Text style={[typography.h3, { color: colors.textPrimary }]}>
+                  {isZh ? '核心运动数据' : 'Telemetry Summary'}
+                </Text>
+                <InfoTipButton
+                  title={isZh ? '数据说明' : 'Telemetry Notes'}
+                  items={
+                    isZh
+                      ? [
+                          '校准距离与用时仅修正统计，原 GPS 轨迹与心率曲线完整保留。',
+                          '若导入文件仅含汇总心率，则仅显示平均心率，不绘制逐秒心率曲线。',
+                        ]
+                      : [
+                          'Calibrating distance or duration keeps your original GPS route & HR curve intact.',
+                          'Summary-only exports display average HR without a per-second HR curve.',
+                        ]
+                  }
+                />
+              </View>
               <Pressable
                 onPress={() =>
                   editingCalibration ? setEditingCalibration(false) : openCalibrationEditor()
@@ -619,12 +636,6 @@ export function ActivityDetailModal({
                   gap: 10,
                 }}
               >
-                <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                  {isZh
-                    ? '若手表原始 GPS 轨迹计算与手表 App 存在小幅偏差（如 5.82 km vs 6.00 km），可直接在此校准；原轨迹图与心率曲线完整保留。'
-                    : 'Calibrate distance/duration to match your watch or treadmill while keeping the original GPS route & HR curve intact.'}
-                </Text>
-
                 <View style={{ gap: 4 }}>
                   <Text style={[typography.micro, { color: colors.textMuted }]}>
                     {isZh ? '活动标题' : 'Title'}
@@ -815,7 +826,7 @@ export function ActivityDetailModal({
                   }}
                 >
                   <Text style={[typography.captionStrong, { color: colors.accentText }]}>
-                    {isZh ? '保存校准并重算配速与负荷' : 'Save Calibration & Recalculate'}
+                    {isZh ? '保存校准' : 'Save Calibration'}
                   </Text>
                 </Pressable>
               </View>
@@ -909,13 +920,6 @@ export function ActivityDetailModal({
                 unitSystem={unitSystem}
                 showHrOverlay={hasPerSecondHr}
               />
-              {hasHr && !hasPerSecondHr ? (
-                <Text style={[typography.micro, { color: colors.textMuted, marginTop: 6 }]}>
-                  {locale === 'zh-CN'
-                    ? '说明：此导出文件仅含全程平均心率与总步数，不含逐秒心率曲线与单公里心率。'
-                    : 'Note: This export contains summary average HR/steps only, without per-second HR samples.'}
-                </Text>
-              ) : null}
             </View>
           )}
 

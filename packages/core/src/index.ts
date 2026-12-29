@@ -14,6 +14,7 @@ export * from './pace/racePredictor';
 export * from './pace/gap';
 export * from './pace/expander';
 export * from './pr/bestEfforts';
+export * from './pr/progression';
 export * from './load/trainingLoad';
 export * from './load/fitnessCurve';
 

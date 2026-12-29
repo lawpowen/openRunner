@@ -124,7 +124,7 @@ export function PaceZoneGauge({
           : status === 'paused'
             ? isAutoPaused
               ? locale === 'zh-CN'
-                ? '红绿灯自动暂停'
+                ? '自动暂停'
                 : 'AUTO-PAUSED'
               : locale === 'zh-CN'
                 ? '已暂停'
@@ -135,8 +135,8 @@ export function PaceZoneGauge({
                 : 'FREE PACE'
               : paceConfidence === 'warming' && !isTreadmill
                 ? locale === 'zh-CN'
-                  ? 'GPS 稳态锁定中'
-                  : 'LOCKING PACE'
+                  ? '定位中'
+                  : 'LOCKING'
                 : locale === 'zh-CN'
                   ? '等待配速'
                   : 'READY';

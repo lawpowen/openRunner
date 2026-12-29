@@ -46,6 +46,10 @@ import {
   evaluateNewPrs,
 } from '../src/pr/bestEfforts';
 import {
+  computePrProgression,
+  formatPrDeltaSec,
+} from '../src/pr/progression';
+import {
   computeRtss,
   computeTrimp,
   computeWeeklySummary,
@@ -1198,5 +1202,115 @@ describe('pace/racePredictor (Coyle 1984, Mujika 2000, Vickers 2016, Emig 2020)'
     expect(lowVol.predictions.HM.predictedPaceSecPerKm).toBeLessThan(
       lowVol.predictions.FM.predictedPaceSecPerKm,
     );
+  });
+});
+
+describe('pr/progression', () => {
+  const makePr = (
+    id: string,
+    distanceCategory: PersonalRecord['distanceCategory'],
+    durationSec: number,
+    achievedAt: string,
+    estimatedVdot: number,
+  ): PersonalRecord => {
+    const distanceMeters = STANDARD_DISTANCES[distanceCategory];
+    return {
+      id,
+      distanceCategory,
+      distanceMeters,
+      durationSec,
+      avgPaceSecPerKm: Math.round(durationSec / (distanceMeters / 1000)),
+      estimatedVdot,
+      achievedAt,
+      source: 'manual_race',
+      isAllTimeBest: false,
+    };
+  };
+
+  it('computes multi-record progression deltas, totals, and newest-first ordering', () => {
+    const prs: PersonalRecord[] = [
+      makePr('p3', '5K', 1245, '2026-12-20T08:00:00.000Z', 47.4),
+      makePr('p1', '5K', 1350, '2026-09-01T08:00:00.000Z', 43.0),
+      makePr('p2', '5K', 1290, '2026-10-15T08:00:00.000Z', 45.4),
+      makePr('other', '10K', 2700, '2026-11-01T08:00:00.000Z', 45.1),
+    ];
+
+    const prog = computePrProgression(prs, '5K');
+    expect(prog.recordCount).toBe(3);
+    expect(prog.best?.id).toBe('p3');
+    expect(prog.earliest?.id).toBe('p1');
+    expect(prog.latest?.id).toBe('p3');
+    expect(prog.totalImprovementSec).toBe(105);
+    expect(prog.totalSpanDays).toBe(110); // Sep 1 -> Dec 20 (30 + 31 + 30 + 19)
+    expect(prog.totalPaceImprovementSecPerKm).toBe(270 - 249);
+    expect(prog.totalVdotGain).toBe(4.4);
+
+    // Chronological order (oldest -> newest)
+    expect(prog.chronological.map((e) => e.pr.id)).toEqual(['p1', 'p2', 'p3']);
+    expect(prog.chronological[0]?.daysSincePrevious).toBeNull();
+    expect(prog.chronological[0]?.improvementSec).toBeNull();
+    expect(prog.chronological[0]?.wasNewBestAtTime).toBe(true);
+
+    expect(prog.chronological[1]?.chronologicalRank).toBe(2);
+    expect(prog.chronological[1]?.daysSincePrevious).toBe(44); // Sep 1 -> Oct 15
+    expect(prog.chronological[1]?.improvementSec).toBe(60);
+    expect(prog.chronological[1]?.paceImprovementSecPerKm).toBe(12);
+    expect(prog.chronological[1]?.vdotDelta).toBe(2.4);
+    expect(prog.chronological[1]?.wasNewBestAtTime).toBe(true);
+
+    expect(prog.chronological[2]?.chronologicalRank).toBe(3);
+    expect(prog.chronological[2]?.daysSincePrevious).toBe(66); // Oct 15 -> Dec 20
+    expect(prog.chronological[2]?.improvementSec).toBe(45);
+    expect(prog.chronological[2]?.wasNewBestAtTime).toBe(true);
+
+    // Entries order (newest -> oldest)
+    expect(prog.entries.map((e) => e.pr.id)).toEqual(['p3', 'p2', 'p1']);
+  });
+
+  it('handles single record, empty category, non-monotonic slower entry, and same-day tie-breaking', () => {
+    const empty = computePrProgression([], 'FM');
+    expect(empty.recordCount).toBe(0);
+    expect(empty.best).toBeNull();
+    expect(empty.entries).toEqual([]);
+    expect(empty.chronological).toEqual([]);
+
+    const single = computePrProgression(
+      [makePr('s1', '10K', 2700, '2026-10-01T08:00:00.000Z', 45.0)],
+      '10K',
+    );
+    expect(single.recordCount).toBe(1);
+    expect(single.totalImprovementSec).toBe(0);
+    expect(single.totalSpanDays).toBe(0);
+    expect(single.entries[0]?.daysSincePrevious).toBeNull();
+    expect(single.entries[0]?.wasNewBestAtTime).toBe(true);
+
+    const nonMono = computePrProgression(
+      [
+        makePr('m1', '5K', 1300, '2026-10-01T08:00:00.000Z', 45.0),
+        makePr('m2', '5K', 1340, '2026-11-01T08:00:00.000Z', 43.4),
+      ],
+      '5K',
+    );
+    expect(nonMono.best?.id).toBe('m1');
+    expect(nonMono.totalImprovementSec).toBe(0);
+    expect(nonMono.totalSpanDays).toBe(31);
+    expect(nonMono.chronological[1]?.improvementSec).toBe(-40);
+    expect(nonMono.chronological[1]?.wasNewBestAtTime).toBe(false);
+
+    // Same-day tie-break: slower first, faster second
+    const sameDay = computePrProgression(
+      [
+        makePr('d-fast', '5K', 1200, '2026-12-01T08:00:00.000Z', 49.5),
+        makePr('d-slow', '5K', 1260, '2026-12-01T08:00:00.000Z', 46.7),
+      ],
+      '5K',
+    );
+    expect(sameDay.chronological.map((e) => e.pr.id)).toEqual(['d-slow', 'd-fast']);
+    expect(sameDay.chronological[1]?.daysSincePrevious).toBe(0);
+    expect(sameDay.chronological[1]?.improvementSec).toBe(60);
+
+    expect(formatPrDeltaSec(18)).toBe('18s');
+    expect(formatPrDeltaSec(84)).toBe('1:24');
+    expect(formatPrDeltaSec(3725)).toBe('1:02:05');
   });
 });

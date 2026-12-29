@@ -42,6 +42,7 @@ import {
   toggleWorkoutVariant as repoToggleWorkoutVariant,
   updateWorkoutStatus as repoUpdateWorkoutStatus,
   upsertPr as repoUpsertPr,
+  deletePr as repoDeletePr,
   type AppStateSnapshot,
   type CleanStateOptions,
   type SensorMergePayload,
@@ -72,6 +73,7 @@ export interface CoachingSettings {
   voiceLocale?: 'auto' | Locale;
   voiceIdentifier?: string;
   voiceLanguage?: string;
+  voiceName?: string;
   voiceRate: number;
   voicePitch: number;
 }
@@ -224,6 +226,7 @@ export interface AppContextValue {
   ) => Promise<ActivityRecord | null>;
 
   upsertPr: (pr: PersonalRecord) => Promise<PersonalRecord>;
+  deletePr: (prId: string) => Promise<boolean>;
   saveShoe: (shoe: ShoeRecord) => Promise<ShoeRecord>;
   retireShoe: (shoeId: string, isRetired?: boolean) => Promise<ShoeRecord | null>;
 
@@ -467,6 +470,15 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     return saved;
   }, []);
 
+  const deletePr = useCallback(async (prId: string) => {
+    const deleted = await repoDeletePr(prId);
+    if (deleted) {
+      const reloaded = await loadAppState();
+      setSnapshot(reloaded);
+    }
+    return deleted;
+  }, []);
+
   const saveShoe = useCallback(async (shoe: ShoeRecord) => {
     const saved = await repoSaveShoe(shoe);
     const reloaded = await loadAppState();
@@ -615,6 +627,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       saveActivity,
       mergeActivitySensors,
       upsertPr,
+      deletePr,
       saveShoe,
       retireShoe,
       saveAiProvider,
@@ -661,6 +674,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       saveActivity,
       mergeActivitySensors,
       upsertPr,
+      deletePr,
       saveShoe,
       retireShoe,
       saveAiProvider,

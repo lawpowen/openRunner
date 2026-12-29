@@ -353,17 +353,7 @@ export function AppIconPickerCard(): React.ReactElement {
         >
           {statusMessage}
         </Text>
-      ) : (
-        <Text style={[styles.helperText, { color: colors.textMuted }]}>
-          {isNativeDynamicIconSupported()
-            ? isZh
-              ? '点选即刻切换系统桌面图标，无需重新安装（部分桌面需退回主屏刷新）'
-              : 'Tap to switch your Android launcher icon instantly without reinstalling.'
-            : isZh
-              ? '网页端同步切换标签页图标；安装 Android APK 后可直接切换系统桌面图标'
-              : 'Updates the browser tab icon on web; Android APK switches your home screen icon.'}
-        </Text>
-      )}
+      ) : null}
     </View>
   );
 }

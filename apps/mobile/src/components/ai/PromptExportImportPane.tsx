@@ -472,22 +472,41 @@ export function PromptExportImportPane({
           <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
             {isZh ? '零配置外部 AI / Agent 提示词' : 'Zero-Config AI / Agent Prompts'}
           </Text>
-          {promptMode === 'generate' ? (
+          <View style={styles.inlineTools}>
             <Pressable
-              onPress={() => setShowGoalEditor((v) => !v)}
+              onPress={() => setShowFullPrompt((v) => !v)}
               hitSlop={6}
             >
-              <Text style={[styles.actionLink, { color: colors.accent }]}>
-                {showGoalEditor
+              <Text style={[styles.actionLink, { color: colors.textSecondary }]}>
+                {showFullPrompt
                   ? isZh
-                    ? '收起目标'
-                    : 'Hide Goal'
+                    ? '收起'
+                    : 'Hide'
                   : isZh
-                    ? '自定义目标'
-                    : 'Edit Goal'}
+                    ? '预览'
+                    : 'Preview'}
               </Text>
             </Pressable>
-          ) : null}
+            {promptMode === 'generate' ? (
+              <>
+                <Text style={{ color: colors.textMuted, fontSize: 11 }}>·</Text>
+                <Pressable
+                  onPress={() => setShowGoalEditor((v) => !v)}
+                  hitSlop={6}
+                >
+                  <Text style={[styles.actionLink, { color: colors.accent }]}>
+                    {showGoalEditor
+                      ? isZh
+                        ? '收起目标'
+                        : 'Hide Goal'
+                      : isZh
+                        ? '自定义目标'
+                        : 'Edit Goal'}
+                  </Text>
+                </Pressable>
+              </>
+            ) : null}
+          </View>
         </View>
 
         {/* Brand-Neutral Mode Switcher: Extract from Table/Doc vs Generate New Plan */}
@@ -529,39 +548,31 @@ export function PromptExportImportPane({
           })}
         </View>
 
-        {/* Monospace Live Prompt Snippet (tap to toggle full view) */}
-        <Pressable
-          onPress={() => setShowFullPrompt((v) => !v)}
-          style={[
-            styles.snippetBox,
-            {
-              backgroundColor: colors.surfaceMuted,
-              borderRadius: innerRadius,
-            },
-          ]}
-        >
-          <Text
-            selectable={showFullPrompt}
+        {/* On-Demand Full Prompt Preview (collapsed by default) */}
+        {showFullPrompt ? (
+          <View
             style={[
-              styles.snippetText,
+              styles.snippetBox,
               {
-                color: colors.textSecondary,
-                fontFamily: typography.mono.fontFamily,
+                backgroundColor: colors.surfaceMuted,
+                borderRadius: innerRadius,
               },
             ]}
           >
-            {showFullPrompt ? generatedPrompt : compactPromptSnippet}
-          </Text>
-          <Text style={[styles.snippetHint, { color: colors.textMuted }]}>
-            {showFullPrompt
-              ? isZh
-                ? '点击收起全文'
-                : 'Tap to collapse'
-              : isZh
-                ? `点击预览全文（${generatedPrompt.length} 字符）`
-                : `Tap to expand full prompt (${generatedPrompt.length} chars)`}
-          </Text>
-        </Pressable>
+            <Text
+              selectable
+              style={[
+                styles.snippetText,
+                {
+                  color: colors.textSecondary,
+                  fontFamily: typography.mono.fontFamily,
+                },
+              ]}
+            >
+              {generatedPrompt}
+            </Text>
+          </View>
+        ) : null}
 
         {/* Collapsible Goal Parameters */}
         {promptMode === 'generate' && showGoalEditor ? (
@@ -998,7 +1009,7 @@ export function PromptExportImportPane({
                 >
                   <View style={styles.cardHeader}>
                     <Text style={[styles.eyebrow, { color: colors.success }]}>
-                      {isZh ? 'SCHEMA 校验通过' : 'VALID PLAN V1'}
+                      {isZh ? '校验通过' : 'VALID PLAN'}
                     </Text>
                     <Text
                       style={[

@@ -27,6 +27,7 @@ import {
 import { useApp } from '../../store/AppContext';
 import { formatIsoDateLocal, parseRaceTimeString } from './statsHelpers';
 import { formatDigitsAsDuration } from '../../utils/digitTimeInput';
+import { PrHistoryModal } from './PrHistoryModal';
 
 const PR_CATEGORIES: readonly DistanceCategory[] = ['5K', '10K', 'HM', 'FM'];
 const PR_ROWS: readonly [
@@ -99,6 +100,8 @@ export function PrWallSection({
 
   // Manual Race PR Modal state
   const [prModalVisible, setPrModalVisible] = useState(false);
+  const [historyModalVisible, setHistoryModalVisible] = useState(false);
+  const [historyCategory, setHistoryCategory] = useState<DistanceCategory>('5K');
   const [selectedCategory, setSelectedCategory] = useState<DistanceCategory>('10K');
   const [prSourceType, setPrSourceType] = useState<'manual_training' | 'manual_race'>('manual_training');
   const [timeInput, setTimeInput] = useState('');
@@ -295,15 +298,15 @@ export function PrWallSection({
 
   const getShortSourceLabel = (source: PersonalRecord['source']): string => {
     if (source === 'manual_race') {
-      return locale === 'zh-CN' ? '认证赛事' : 'Race';
+      return locale === 'zh-CN' ? '赛事' : 'Race';
     }
     if (source === 'manual_training') {
-      return locale === 'zh-CN' ? '个人自测' : 'Self';
+      return locale === 'zh-CN' ? '自测' : 'Self';
     }
     if (source === 'imported_gpx') {
-      return locale === 'zh-CN' ? '历史最佳' : 'All-Time';
+      return locale === 'zh-CN' ? '导入' : 'Import';
     }
-    return 'GPS Best';
+    return 'GPS';
   };
 
   const currentThresholdSec =
@@ -319,8 +322,9 @@ export function PrWallSection({
       <Pressable
         key={category}
         onPress={() => {
-          if (pr?.activityId && onSelectActivity) {
-            onSelectActivity(pr.activityId);
+          if (pr) {
+            setHistoryCategory(category);
+            setHistoryModalVisible(true);
           } else {
             openPrModal(category);
           }
@@ -369,16 +373,14 @@ export function PrWallSection({
           {pr ? formatDuration(pr.durationSec) : '—:—'}
         </Text>
 
-        <Text
-          numberOfLines={1}
-          style={[styles.prPace, { color: colors.textSecondary }]}
-        >
-          {pr
-            ? formatPace(pr.avgPaceSecPerKm, unitSystem)
-            : locale === 'zh-CN'
-              ? '点击添加成绩'
-              : 'Tap to add'}
-        </Text>
+        {pr ? (
+          <Text
+            numberOfLines={1}
+            style={[styles.prPace, { color: colors.textSecondary }]}
+          >
+            {formatPace(pr.avgPaceSecPerKm, unitSystem)}
+          </Text>
+        ) : null}
       </Pressable>
     );
   };
@@ -392,15 +394,6 @@ export function PrWallSection({
           <Text style={[styles.cardHeaderLabel, { color: colors.textSecondary }]}>
             {locale === 'zh-CN' ? '个人 PR 墙' : 'PERSONAL RECORDS'}
           </Text>
-          <Pressable
-            onPress={() => openPrModal('5K')}
-            hitSlop={8}
-            style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
-          >
-            <Text style={[styles.cardHeaderAction, { color: colors.accent }]}>
-              {locale === 'zh-CN' ? '+ 录入赛事' : '+ Official Race'}
-            </Text>
-          </Pressable>
         </View>
 
         {/* 2x2 Typographic Grid */}
@@ -587,6 +580,18 @@ export function PrWallSection({
         )}
       </View>
 
+      {/* PR History & Progression Modal */}
+      <PrHistoryModal
+        visible={historyModalVisible}
+        initialCategory={historyCategory}
+        onClose={() => setHistoryModalVisible(false)}
+        onOpenLogPr={(cat) => {
+          setHistoryModalVisible(false);
+          openPrModal(cat);
+        }}
+        onSelectActivity={onSelectActivity}
+      />
+
       {/* Log Official Race PR Modal */}
       <Modal
         visible={prModalVisible}
@@ -694,9 +699,7 @@ export function PrWallSection({
               </View>
 
               <Text style={[typography.label, { color: colors.textMuted }]}>
-                {locale === 'zh-CN'
-                  ? '用时（直接打数字，自动补冒号）'
-                  : 'Duration (digits only, auto-formatted)'}
+                {t('common.duration')}
               </Text>
               <TextInput
                 value={timeInput}

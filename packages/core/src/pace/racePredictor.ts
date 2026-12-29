@@ -618,8 +618,8 @@ export function estimateRealisticFitnessAndRaces(
     summaryZh = `PR 距今 ${governingPrAgeDays ?? 0} 天，近 6 周均量 ${training.weeklyKm42d} km`;
     summaryEn = `PR ${governingPrAgeDays ?? 0}d ago · ${training.weeklyKm42d} km/wk (6w)`;
   } else if (training.daysSinceLastRun === null) {
-    summaryZh = `记录或导入跑步后自动校准`;
-    summaryEn = `Auto-calibrates once runs are logged`;
+    summaryZh = `记录跑步后校准`;
+    summaryEn = `Log runs to calibrate`;
   } else {
     summaryZh = `近 6 周均量 ${training.weeklyKm42d} km · 最长 ${training.longestRunKm42d} km`;
     summaryEn = `${training.weeklyKm42d} km/wk · Longest ${training.longestRunKm42d} km`;

@@ -377,16 +377,8 @@ export function ProposalsInboxPane({
     >
       {pendingList.length === 0 ? (
         <View style={[surface.cardStyle, styles.emptyCard]}>
-          <Text style={[styles.originText, { color: colors.success }]}>
-            {isZh ? '队列清空' : 'ALL CLEAR'}
-          </Text>
           <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
             {t('coach.noPendingProposals')}
-          </Text>
-          <Text style={[styles.subText, { color: colors.textSecondary }]}>
-            {isZh
-              ? '前往「设置 → Gemini AppFunctions」可模拟接收提案调用，查看可视化 Diff 审批流。'
-              : 'Open Settings → Gemini AppFunctions to simulate an incoming call and preview visual Diff review.'}
           </Text>
         </View>
       ) : (

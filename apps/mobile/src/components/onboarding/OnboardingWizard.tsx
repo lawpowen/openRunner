@@ -465,9 +465,6 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
               <Text style={[styles.brandTitle, { color: colors.textPrimary, fontFamily: surface.displayFontFamily }]}>
                 openRunner
               </Text>
-              <Text style={[styles.brandSub, { color: colors.textSecondary }]}>
-                {isZh ? '初始配置引导 · 100% 本地优先' : 'Initial Setup · 100% Local-First'}
-              </Text>
             </View>
             <Text style={[styles.stepCounter, { color: colors.accent, fontFamily: typography.mono.fontFamily }]}>
               {step + 1} / 4
@@ -523,11 +520,6 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
             <View style={styles.stepStack}>
               <Text style={[styles.stepTitle, { color: colors.textPrimary, fontFamily: surface.displayFontFamily }]}>
                 {isZh ? '选择语言、单位与视觉风格' : 'Language, Units & Visual Style'}
-              </Text>
-              <Text style={[styles.stepDesc, { color: colors.textSecondary }]}>
-                {isZh
-                  ? '所有数据仅存于你的手机本地，无账号强制登录。先定好最顺手的界面风格吧。'
-                  : 'All data stays local on your device with zero account lock-in. Pick your preferred setup.'}
               </Text>
 
               {/* Language */}
@@ -666,11 +658,6 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
             <View style={styles.stepStack}>
               <Text style={[styles.stepTitle, { color: colors.textPrimary, fontFamily: surface.displayFontFamily }]}>
                 {isZh ? '建立你的跑者档案与配速带' : 'Runner Profile & Pace Anchor'}
-              </Text>
-              <Text style={[styles.stepDesc, { color: colors.textSecondary }]}>
-                {isZh
-                  ? '输入任意一项近期成绩或直接填 VDOT，系统将实时推算你的科学训练配速区间。'
-                  : 'Enter a recent race time or your VDOT to calculate personalized E/M/T/I/R training paces.'}
               </Text>
 
               <View style={[surface.cardStyle, styles.card]}>
@@ -859,7 +846,7 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
               {/* Optional First Shoe */}
               <View style={[surface.cardStyle, styles.card]}>
                 <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
-                  {isZh ? '添加第一双主力跑鞋（可选，后续导入计划也可自动创建）' : 'PRIMARY RUNNING SHOE (OPTIONAL)'}
+                  {isZh ? '主力跑鞋（选填）' : 'PRIMARY SHOE (OPTIONAL)'}
                 </Text>
                 <View style={styles.twoColRow}>
                   <TextInput
@@ -912,11 +899,6 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
             <View style={styles.stepStack}>
               <Text style={[styles.stepTitle, { color: colors.textPrimary, fontFamily: surface.displayFontFamily }]}>
                 {isZh ? '连接 AI 模型与私有同步（可跳过）' : 'Connect AI & Sync (Optional)'}
-              </Text>
-              <Text style={[styles.stepDesc, { color: colors.textSecondary }]}>
-                {isZh
-                  ? '支持接入你自己的本地大模型（Strata / Ollama / LM Studio）、Tailscale 网关或云端 API；也可以先跳过，随时使用免配置提示词导入计划。'
-                  : 'Connect your own local LLM (Strata / Ollama / LM Studio), Tailscale gateway, or cloud API — or skip for now and use copy-paste prompts anytime.'}
               </Text>
 
               {/* AI Provider Card */}
@@ -1159,15 +1141,6 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
             <View style={styles.stepStack}>
               <Text style={[styles.stepTitle, { color: colors.textPrimary, fontFamily: surface.displayFontFamily }]}>
                 {isZh ? '配置完成，开启正式训练' : 'All Set — Ready to Train'}
-              </Text>
-              <Text style={[styles.stepDesc, { color: colors.textSecondary }]}>
-                {isUntouchedDemo
-                  ? isZh
-                    ? '检测到当前设备带有旧版演示数据，进入正式使用后会自动清空演示记录，只保留你刚刚填写的真实配置。'
-                    : 'Legacy demo records detected — finishing setup will clear them and keep only your real profile.'
-                  : isZh
-                    ? '当前数据库干净无演示数据。你可以立即导入 JSON 课表、让 AI 生成周期计划，或导入历史跑步轨迹。'
-                    : 'Your database starts completely clean with zero mock data. Import a JSON plan, generate one with AI, or import your run history.'}
               </Text>
 
               <View style={[surface.cardStyle, styles.card]}>

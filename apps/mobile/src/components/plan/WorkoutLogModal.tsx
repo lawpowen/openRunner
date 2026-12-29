@@ -13,6 +13,7 @@ import {
 import * as DocumentPicker from 'expo-document-picker';
 import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
+import { InfoTipButton } from '../common/InfoTipButton';
 import {
   computeRtss,
   consolidateCompanionActivities,
@@ -533,9 +534,25 @@ export function WorkoutLogModal({
           {/* Header */}
           <View style={[styles.header, { borderBottomColor: colors.border }]}>
             <View style={{ flex: 1 }}>
-              <Text style={[styles.eyebrow, { color: colors.textMuted }]}>
-                {isZh ? '补录 / 绑定实跑成绩' : 'LOG OR BIND WORKOUT RESULT'}
-              </Text>
+              <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                <Text style={[styles.eyebrow, { color: colors.textMuted, marginBottom: 0 }]}>
+                  {isZh ? '补录 / 绑定实跑成绩' : 'LOG OR BIND WORKOUT RESULT'}
+                </Text>
+                <InfoTipButton
+                  title={isZh ? '补录说明' : 'Logging Tips'}
+                  items={
+                    isZh
+                      ? [
+                          '用时与配速直接打数字自动补冒号（如 4530 → 45:30），并自动互相换算。',
+                          '导入文件支持多选，同次跑步的 .gpx + .fit / .tcx 会自动融合。',
+                        ]
+                      : [
+                          'Type digits only for duration or pace (e.g. 4530 → 45:30); both stay synced.',
+                          'Multi-select files to automatically merge same-run .gpx + .fit / .tcx pairs.',
+                        ]
+                  }
+                />
+              </View>
               <Text numberOfLines={1} style={[typography.h3, { color: colors.textPrimary }]}>
                 {activeVariantObj.title}
                 {workout.date ? ` · ${formatShortDate(workout.date, locale)}` : ''}
@@ -628,7 +645,7 @@ export function WorkoutLogModal({
                 <View style={styles.twoColRow}>
                   <View style={{ flex: 1, gap: 4 }}>
                     <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
-                      {isZh ? '总用时（纯数字）' : 'Duration (digits)'}
+                      {isZh ? '总用时' : 'Duration'}
                     </Text>
                     <TextInput
                       value={durationInput}
@@ -674,12 +691,6 @@ export function WorkoutLogModal({
                     />
                   </View>
                 </View>
-
-                <Text style={[styles.helperHint, { color: colors.textMuted }]}>
-                  {isZh
-                    ? '直接打数字自动补冒号（4530 → 45:30，12210 → 1:22:10），填用时或配速会自动互相换算。'
-                    : 'Type digits only (4530 -> 45:30, 12210 -> 1:22:10); duration & pace stay synced.'}
-                </Text>
 
                 {/* Live Calculated Summary Strip */}
                 {resolvedPreview.valid ? (
@@ -755,7 +766,7 @@ export function WorkoutLogModal({
                 {activeShoes.length > 0 && (
                   <View style={styles.fieldGroup}>
                     <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
-                      {isZh ? '使用跑鞋（自动累计里程）' : 'Shoe Used (adds mileage)'}
+                      {isZh ? '使用跑鞋' : 'Shoe'}
                     </Text>
                     <ScrollView
                       horizontal
@@ -873,12 +884,6 @@ export function WorkoutLogModal({
 
             {tab === 'import' && (
               <View style={styles.sectionStack}>
-                <Text style={[styles.helperBody, { color: colors.textSecondary }]}>
-                  {isZh
-                    ? '选择手表导出的 .tcx / .gpx / .fit 文件（支持多选，同次跑步的 .gpx + .tcx 会自动融合），导入后将绑定到当前课表并自动标记已完成；其余独立记录也会同步导入。'
-                    : 'Pick one or more .tcx, .gpx, or .fit files (same-run .gpx + .tcx pairs auto-merge). The best match binds to this workout; additional distinct runs are imported automatically.'}
-                </Text>
-
                 {activeShoes.length > 0 && (
                   <View style={styles.fieldGroup}>
                     <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>

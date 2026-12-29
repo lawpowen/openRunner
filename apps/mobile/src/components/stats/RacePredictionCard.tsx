@@ -80,43 +80,36 @@ export function RacePredictionCard(): React.ReactElement {
 
   const isDetrained = forecast.detrainingPct >= 2.0;
   const hasNoRuns = forecast.daysSinceLastRun === null;
+  const isImproved = !hasNoRuns && !isDetrained && forecast.vdotDelta > 0;
   const isLowMaint = !hasNoRuns && forecast.maintenanceScorePct < 45;
 
   const badgeBg = isDetrained || isLowMaint
     ? colors.amberSoft
-    : hasNoRuns
-      ? colors.surfaceMuted
-      : colors.emeraldSoft;
+    : colors.emeraldSoft;
   const badgeFg = isDetrained || isLowMaint
     ? colors.warning
-    : hasNoRuns
-      ? colors.textSecondary
-      : colors.success;
+    : colors.success;
   const badgeIcon: keyof typeof Ionicons.glyphMap = isDetrained
     ? 'trending-down-outline'
-    : hasNoRuns
-      ? 'information-circle-outline'
+    : isImproved
+      ? 'trending-up-outline'
       : isLowMaint
-        ? 'alert-circle-outline'
+        ? 'trending-down-outline'
         : 'checkmark-circle';
   const badgeText = isDetrained
-    ? isZh
-      ? `衰减 -${forecast.detrainingPct.toFixed(1)}%`
-      : `-${forecast.detrainingPct.toFixed(1)}%`
-    : hasNoRuns
-      ? isZh
-        ? '基准估算'
-        : 'Baseline'
-      : isZh
-        ? `保持 ${forecast.maintenanceScorePct}%`
-        : `${forecast.maintenanceScorePct}% Kept`;
+    ? `-${forecast.detrainingPct.toFixed(1)}%`
+    : isImproved
+      ? `+${forecast.vdotDelta.toFixed(1)}`
+      : isLowMaint
+        ? `-${Math.max(0.1, forecast.detrainingPct).toFixed(1)}%`
+        : '0%';
 
   return (
     <View style={[surface.cardStyle, styles.card]}>
       {/* 1. Header Row */}
       <View style={styles.headerRow}>
         <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
-          {isZh ? '现实跑力与完赛预估' : 'REALISTIC FITNESS & RACE FORECAST'}
+          {isZh ? '完赛预估' : 'RACE FORECAST'}
         </Text>
       </View>
 
@@ -124,7 +117,7 @@ export function RacePredictionCard(): React.ReactElement {
       <View style={styles.heroRow}>
         <View style={styles.heroPrimaryCol}>
           <Text style={[styles.heroMicroLabel, { color: colors.textMuted }]}>
-            {isZh ? '当前现实 VDOT' : 'EFFECTIVE VDOT'}
+            {isZh ? '当前 VDOT' : 'EFFECTIVE VDOT'}
           </Text>
           <View style={styles.heroNumberLine}>
             <Text
@@ -139,18 +132,20 @@ export function RacePredictionCard(): React.ReactElement {
             >
               {forecast.effectiveVdot.toFixed(1)}
             </Text>
-            <View
-              style={[
-                styles.statusBadge,
-                {
-                  backgroundColor: badgeBg,
-                  borderRadius: tagRadius,
-                },
-              ]}
-            >
-              <Ionicons name={badgeIcon} size={13} color={badgeFg} />
-              <Text style={[styles.statusBadgeText, { color: badgeFg }]}>{badgeText}</Text>
-            </View>
+            {!hasNoRuns && (
+              <View
+                style={[
+                  styles.statusBadge,
+                  {
+                    backgroundColor: badgeBg,
+                    borderRadius: tagRadius,
+                  },
+                ]}
+              >
+                <Ionicons name={badgeIcon} size={13} color={badgeFg} />
+                <Text style={[styles.statusBadgeText, { color: badgeFg }]}>{badgeText}</Text>
+              </View>
+            )}
           </View>
         </View>
 
@@ -248,7 +243,7 @@ export function RacePredictionCard(): React.ReactElement {
                 </Text>
               </View>
 
-              {/* Right: Predicted Pace + Confidence % */}
+              {/* Right: Predicted Pace */}
               <View style={styles.paceCol}>
                 <Text
                   style={[
@@ -260,9 +255,6 @@ export function RacePredictionCard(): React.ReactElement {
                   ]}
                 >
                   {formatPace(pred.predictedPaceSecPerKm, unitSystem)}
-                </Text>
-                <Text style={[styles.confText, { color: colors.textMuted }]}>
-                  {isZh ? `置信 ${pred.confidencePct}%` : `${pred.confidencePct}% conf`}
                 </Text>
               </View>
             </View>
@@ -297,11 +289,11 @@ export function RacePredictionCard(): React.ReactElement {
           >
             {syncSaved
               ? isZh
-                ? `训练锚点已校准至 VDOT ${forecast.effectiveVdot.toFixed(1)}`
-                : `Anchor calibrated to VDOT ${forecast.effectiveVdot.toFixed(1)}`
+                ? `已校准至 ${forecast.effectiveVdot.toFixed(1)}`
+                : `Synced → ${forecast.effectiveVdot.toFixed(1)}`
               : isZh
-                ? `按现实 VDOT ${forecast.effectiveVdot.toFixed(1)} 校准训练配速（当前 ${profile.fitnessVdot.toFixed(1)}）`
-                : `Sync training paces to realistic VDOT ${forecast.effectiveVdot.toFixed(1)}`}
+                ? `校准训练配速 → ${forecast.effectiveVdot.toFixed(1)}`
+                : `Sync Pace Anchor → ${forecast.effectiveVdot.toFixed(1)}`}
           </Text>
         </Pressable>
       )}

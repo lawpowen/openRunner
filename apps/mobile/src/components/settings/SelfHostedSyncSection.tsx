@@ -185,18 +185,10 @@ export function SelfHostedSyncSection({
   })();
 
   const metaSummary = (() => {
-    const revStr =
-      lastRevision && lastRevision > 0
-        ? isZh
-          ? `版本 #${lastRevision}`
-          : `Rev #${lastRevision}`
-        : isZh
-          ? 'SQLite 快照'
-          : 'SQLite Snapshot';
+    if (!lastRevision || lastRevision <= 0) return null;
+    const revStr = isZh ? `版本 #${lastRevision}` : `Rev #${lastRevision}`;
     const timeStr = formatShortTimestamp(lastSyncAt);
-    return timeStr
-      ? `${isZh ? '局域网 / Tailscale' : 'LAN / Tailscale'} · ${revStr} · ${timeStr}`
-      : `${isZh ? '私有同步中心' : 'Docker Hub'} · ${revStr} · ${isZh ? '100% 私有' : '100% Private'}`;
+    return timeStr ? `${revStr} · ${timeStr}` : revStr;
   })();
 
   const content = (
@@ -246,22 +238,24 @@ export function SelfHostedSyncSection({
             },
           ]}
         >
-          <Text
-            style={[
-              styles.metaLine,
-              {
-                color: colors.textMuted,
-                fontFamily: typography.mono.fontFamily,
-              },
-            ]}
-          >
-            {metaSummary}
-          </Text>
+          {metaSummary ? (
+            <Text
+              style={[
+                styles.metaLine,
+                {
+                  color: colors.textMuted,
+                  fontFamily: typography.mono.fontFamily,
+                },
+              ]}
+            >
+              {metaSummary}
+            </Text>
+          ) : null}
 
           {/* Server URL Input */}
           <View style={styles.fieldBlock}>
             <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
-              {isZh ? '同步服务器地址 (Server URL)' : 'Server URL'}
+              {isZh ? '服务器地址' : 'Server URL'}
             </Text>
             <TextInput
               value={serverUrl}
@@ -294,7 +288,7 @@ export function SelfHostedSyncSection({
           <View style={styles.fieldBlock}>
             <View style={styles.fieldLabelRow}>
               <Text style={[styles.fieldLabel, { color: colors.textSecondary }]}>
-                {isZh ? '访问令牌 (Bearer Token)' : 'Bearer Token'}
+                {isZh ? '访问令牌' : 'Bearer Token'}
               </Text>
               <Pressable
                 onPress={() => setShowToken((v) => !v)}
@@ -308,7 +302,7 @@ export function SelfHostedSyncSection({
             <TextInput
               value={token}
               onChangeText={setToken}
-              placeholder={isZh ? '可选 · 对应 OPENRUNNER_SYNC_TOKEN' : 'Optional · OPENRUNNER_SYNC_TOKEN'}
+              placeholder={isZh ? '选填' : 'Optional'}
               placeholderTextColor={colors.textMuted}
               autoCapitalize="none"
               autoCorrect={false}

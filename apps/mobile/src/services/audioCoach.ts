@@ -106,28 +106,212 @@ export interface SystemTtsVoice {
   identifier: string;
   name: string;
   language: string;
+  isOffline: boolean;
+  regionLabel?: string;
+  gender?: 'female' | 'male';
 }
 
-function formatSystemVoiceDisplayName(rawName: string, language: string, indexInLang: number): string {
-  const trimmed = (rawName || '').trim();
-  // Android Google TTS often returns raw machine IDs like "cmn-cn-x-ccc-local" or "zh-cn-x-ccd-network"
-  const androidIdMatch = trimmed.match(/^(zh|cmn|yue|en)[-_]([a-z]{2})[-_]x[-_]([a-z0-9]+)[-_](local|network)$/i);
-  if (androidIdMatch) {
-    const [, langCode, region, variant, mode] = androidIdMatch;
-    const isZhVoice = isChineseLangTag(langCode ?? language);
-    const modeTag = (mode ?? '').toLowerCase() === 'network' ? (isZhVoice ? '云端' : 'Cloud') : isZhVoice ? '本地' : 'Local';
-    const regionTag = (region ?? '').toUpperCase();
-    return isZhVoice
-      ? `中文音色 ${indexInLang} (${variant?.toUpperCase()} · ${modeTag})`
-      : `English ${indexInLang} (${regionTag}-${variant?.toUpperCase()} · ${modeTag})`;
+const KNOWN_ANDROID_VOICE_MAP: Readonly<
+  Record<
+    string,
+    { zh: string; en: string; regionZh?: string; regionEn?: string; gender?: 'female' | 'male' }
+  >
+> = {
+  // Mandarin China (Google TTS)
+  'cmn-cn-x-ccc': { zh: '普通话女声 1', en: 'Mandarin Female 1', gender: 'female' },
+  'zh-cn-x-ccc': { zh: '普通话女声 1', en: 'Mandarin Female 1', gender: 'female' },
+  'cmn-cn-x-ssa': { zh: '普通话女声 2', en: 'Mandarin Female 2', gender: 'female' },
+  'zh-cn-x-ssa': { zh: '普通话女声 2', en: 'Mandarin Female 2', gender: 'female' },
+  'cmn-cn-x-ccd': { zh: '普通话男声 1', en: 'Mandarin Male 1', gender: 'male' },
+  'zh-cn-x-ccd': { zh: '普通话男声 1', en: 'Mandarin Male 1', gender: 'male' },
+  'cmn-cn-x-cce': { zh: '普通话男声 2', en: 'Mandarin Male 2', gender: 'male' },
+  'zh-cn-x-cce': { zh: '普通话男声 2', en: 'Mandarin Male 2', gender: 'male' },
+  // Mandarin Taiwan
+  'cmn-tw-x-ctc': { zh: '国语女声', en: 'Taiwan Female', regionZh: '台湾', regionEn: 'TW', gender: 'female' },
+  'cmn-tw-x-ctd': { zh: '国语男声 1', en: 'Taiwan Male 1', regionZh: '台湾', regionEn: 'TW', gender: 'male' },
+  'cmn-tw-x-cte': { zh: '国语男声 2', en: 'Taiwan Male 2', regionZh: '台湾', regionEn: 'TW', gender: 'male' },
+  // Cantonese Hong Kong
+  'yue-hk-x-jar': { zh: '粤语女声', en: 'Cantonese Female', regionZh: '粤语', regionEn: 'HK', gender: 'female' },
+  'yue-hk-x-yuc': { zh: '粤语女声 1', en: 'Cantonese Female 1', regionZh: '粤语', regionEn: 'HK', gender: 'female' },
+  'yue-hk-x-yue': { zh: '粤语女声 2', en: 'Cantonese Female 2', regionZh: '粤语', regionEn: 'HK', gender: 'female' },
+  'yue-hk-x-yud': { zh: '粤语男声 1', en: 'Cantonese Male 1', regionZh: '粤语', regionEn: 'HK', gender: 'male' },
+  'yue-hk-x-yuf': { zh: '粤语男声 2', en: 'Cantonese Male 2', regionZh: '粤语', regionEn: 'HK', gender: 'male' },
+  // English US
+  'en-us-x-sfg': { zh: '美式女声', en: 'US Female', regionZh: '美式', regionEn: 'US', gender: 'female' },
+  'en-us-x-iog': { zh: '美式女声 2', en: 'US Female 2', regionZh: '美式', regionEn: 'US', gender: 'female' },
+  'en-us-x-tpf': { zh: '美式女声 3', en: 'US Female 3', regionZh: '美式', regionEn: 'US', gender: 'female' },
+  'en-us-x-iol': { zh: '美式男声 1', en: 'US Male 1', regionZh: '美式', regionEn: 'US', gender: 'male' },
+  'en-us-x-iom': { zh: '美式男声 2', en: 'US Male 2', regionZh: '美式', regionEn: 'US', gender: 'male' },
+  'en-us-x-tpd': { zh: '美式男声 3', en: 'US Male 3', regionZh: '美式', regionEn: 'US', gender: 'male' },
+};
+
+const KNOWN_CHINESE_FRIENDLY_NAMES: ReadonlyArray<
+  [RegExp, { zh: string; regionZh?: string; regionEn?: string; gender?: 'female' | 'male' }]
+> = [
+  [/xiaoxiao/i, { zh: '晓晓', gender: 'female' }],
+  [/xiaoyi/i, { zh: '晓伊', gender: 'female' }],
+  [/huihui/i, { zh: '慧慧', gender: 'female' }],
+  [/yaoyao/i, { zh: '瑶瑶', gender: 'female' }],
+  [/tingting/i, { zh: '婷婷', gender: 'female' }],
+  [/yunxi/i, { zh: '云希', gender: 'male' }],
+  [/yunyang/i, { zh: '云扬', gender: 'male' }],
+  [/kangkang/i, { zh: '康康', gender: 'male' }],
+  [/yunjian/i, { zh: '云健', gender: 'male' }],
+  [/yunxia/i, { zh: '云夏', gender: 'male' }],
+  [/hsiaochen/i, { zh: '晓臻', regionZh: '台湾', regionEn: 'TW', gender: 'female' }],
+  [/hsiaoyu/i, { zh: '晓雨', regionZh: '台湾', regionEn: 'TW', gender: 'female' }],
+  [/yunjhe/i, { zh: '云哲', regionZh: '台湾', regionEn: 'TW', gender: 'male' }],
+  [/meijia/i, { zh: '美佳', regionZh: '台湾', regionEn: 'TW', gender: 'female' }],
+  [/sinji/i, { zh: '善怡', regionZh: '粤语', regionEn: 'HK', gender: 'female' }],
+  [/hiujin/i, { zh: '晓曼', regionZh: '粤语', regionEn: 'HK', gender: 'female' }],
+  [/hiugaa/i, { zh: '晓佳', regionZh: '粤语', regionEn: 'HK', gender: 'female' }],
+  [/wanlung/i, { zh: '云龙', regionZh: '粤语', regionEn: 'HK', gender: 'male' }],
+];
+
+function detectRegionLabel(lang: string, targetLocale: Locale): string | undefined {
+  const lower = lang.toLowerCase();
+  if (lower.includes('tw') || lower.includes('hant-tw')) {
+    return targetLocale === 'zh-CN' ? '台湾' : 'TW';
   }
-  return trimmed || `${language} #${indexInLang}`;
+  if (lower.includes('hk') || lower.startsWith('yue')) {
+    return targetLocale === 'zh-CN' ? '粤语' : 'HK';
+  }
+  if (lower.includes('en-gb') || lower.includes('en_gb')) {
+    return targetLocale === 'zh-CN' ? '英式' : 'UK';
+  }
+  if (lower.includes('en-au') || lower.includes('en_au')) {
+    return targetLocale === 'zh-CN' ? '澳式' : 'AU';
+  }
+  if (lower.includes('en-us') || lower.includes('en_us')) {
+    return targetLocale === 'zh-CN' ? '美式' : 'US';
+  }
+  return undefined;
 }
 
-export async function listAvailableSystemVoices(locale: Locale): Promise<SystemTtsVoice[]> {
-  const preferZh = locale === 'zh-CN';
-  const matchesPreferred = (lang: string) =>
-    preferZh ? isChineseLangTag(lang) : lang.toLowerCase().startsWith('en');
+function parseFriendlySystemVoice(
+  rawName: string,
+  identifier: string,
+  language: string,
+  targetLocale: Locale,
+  indexInGroup: number,
+): SystemTtsVoice {
+  const combinedLower = `${identifier} ${rawName}`.toLowerCase();
+  const isOffline = !(
+    combinedLower.includes('network') ||
+    combinedLower.includes('online') ||
+    combinedLower.includes('cloud')
+  );
+  const isZhTarget = targetLocale === 'zh-CN';
+  const regionFallback = detectRegionLabel(language, targetLocale);
+
+  // 1. Check verified Android Google TTS base key (e.g. cmn-cn-x-ccc-local / en-us-x-sfg#female_2-local)
+  const androidMatch = combinedLower.match(/((?:zh|cmn|yue|en)[-_][a-z]{2}[-_]x[-_][a-z0-9]+)/);
+  if (androidMatch) {
+    const baseKey = androidMatch[1]!.replace(/_/g, '-');
+    const mapped = KNOWN_ANDROID_VOICE_MAP[baseKey];
+    const hashGender: 'female' | 'male' | undefined = combinedLower.includes('#female')
+      ? 'female'
+      : combinedLower.includes('#male')
+        ? 'male'
+        : undefined;
+    if (mapped) {
+      return {
+        identifier,
+        name: isZhTarget ? mapped.zh : mapped.en,
+        language,
+        isOffline,
+        regionLabel: isZhTarget ? mapped.regionZh : mapped.regionEn,
+        gender: hashGender ?? mapped.gender,
+      };
+    }
+
+    const genderLabel =
+      hashGender === 'female'
+        ? isZhTarget
+          ? '女声'
+          : 'Female'
+        : hashGender === 'male'
+          ? isZhTarget
+            ? '男声'
+            : 'Male'
+          : isZhTarget
+            ? '声音'
+            : 'Voice';
+    const prefix =
+      regionFallback === '台湾'
+        ? '国语'
+        : regionFallback === '粤语'
+          ? '粤语'
+          : isZhTarget
+            ? '普通话'
+            : regionFallback ?? 'English';
+    return {
+      identifier,
+      name: `${prefix}${isZhTarget ? '' : ' '}${genderLabel} ${indexInGroup}`,
+      language,
+      isOffline,
+      regionLabel: regionFallback,
+      gender: hashGender,
+    };
+  }
+
+  // 2. Check known Microsoft / Apple Chinese names
+  for (const [pattern, info] of KNOWN_CHINESE_FRIENDLY_NAMES) {
+    if (pattern.test(rawName) || pattern.test(identifier)) {
+      return {
+        identifier,
+        name: isZhTarget ? info.zh : rawName.replace(/^(Microsoft|Apple|Google)\s+/i, '').replace(/\s*(Online\s*)?\(Natural\)/gi, '').split(/\s+-\s+/)[0]!.trim(),
+        language,
+        isOffline,
+        regionLabel: (isZhTarget ? info.regionZh : info.regionEn) ?? regionFallback,
+        gender: info.gender,
+      };
+    }
+  }
+
+  // 3. Clean noisy vendor / locale suffixes for all other voices
+  const cleanedRaw = (rawName || '')
+    .replace(/^(Microsoft|Google|Apple)\s+/i, '')
+    .replace(/\s*\(Enhanced\)|\s*\(Compact\)|\s*\(Premium\)/gi, '')
+    .replace(/\s*Online\s*\(Natural\)/gi, '')
+    .replace(/\s*-\s*(Chinese|English|Mandarin|Cantonese).*$/i, '')
+    .replace(/\s*[（(](中国大陆|臺灣|台灣|台湾|香港|澳門|澳门|United States|United Kingdom|China|Taiwan|Hong Kong|Australia|Mainland)[^）)]*[）)]/gi, '')
+    .trim();
+  const cleaned =
+    isZhTarget && cleanedRaw === '國語'
+      ? '国语'
+      : isZhTarget && cleanedRaw === '粵語'
+        ? '粤语'
+        : cleanedRaw;
+
+  const fallbackName =
+    cleaned && !/^((zh|cmn|yue|en)[-_][a-z]{2})/i.test(cleaned)
+      ? cleaned
+      : isZhTarget
+        ? `中文声音 ${indexInGroup}`
+        : `Voice ${indexInGroup}`;
+
+  return {
+    identifier,
+    name: fallbackName,
+    language,
+    isOffline,
+    regionLabel: regionFallback,
+  };
+}
+
+export async function listAvailableSystemVoices(targetLocale: Locale): Promise<SystemTtsVoice[]> {
+  const wantZh = targetLocale === 'zh-CN';
+  const matchesTarget = (lang: string) =>
+    wantZh ? isChineseLangTag(lang) : lang.toLowerCase().startsWith('en');
+
+  const isPrimaryRegion = (lang: string) => {
+    const l = lang.toLowerCase();
+    if (wantZh) {
+      return l.startsWith('zh-cn') || l.startsWith('zh_cn') || l.startsWith('cmn-cn') || l.startsWith('zh-hans');
+    }
+    return l.startsWith('en-us') || l.startsWith('en_us');
+  };
 
   if (Platform.OS === 'web') {
     if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
@@ -151,20 +335,39 @@ export async function listAvailableSystemVoices(locale: Locale): Promise<SystemT
       raw = readWebVoices();
     }
 
-    const mapped = raw
-      .filter((v) => v.lang && (isChineseLangTag(v.lang) || v.lang.toLowerCase().startsWith('en')))
+    const filtered = raw
+      .filter((v) => v.lang && matchesTarget(v.lang))
       .map((v) => ({
         identifier: v.voiceURI || v.name,
-        name: v.name,
+        rawName: v.name,
         language: v.lang,
+        isOffline: v.localService !== false,
       }));
-    mapped.sort((a, b) => {
-      const aMatch = matchesPreferred(a.language) ? 0 : 1;
-      const bMatch = matchesPreferred(b.language) ? 0 : 1;
-      if (aMatch !== bMatch) return aMatch - bMatch;
-      return a.name.localeCompare(b.name);
+
+    filtered.sort((a, b) => {
+      const aOff = a.isOffline ? 0 : 1;
+      const bOff = b.isOffline ? 0 : 1;
+      if (aOff !== bOff) return aOff - bOff;
+      const aPri = isPrimaryRegion(a.language) ? 0 : 1;
+      const bPri = isPrimaryRegion(b.language) ? 0 : 1;
+      if (aPri !== bPri) return aPri - bPri;
+      return a.rawName.localeCompare(b.rawName);
     });
-    return mapped.slice(0, 16);
+
+    const seenNames = new Set<string>();
+    const results: SystemTtsVoice[] = [];
+    let counter = 0;
+    for (const v of filtered) {
+      counter += 1;
+      const parsed = parseFriendlySystemVoice(v.rawName, v.identifier, v.language, targetLocale, counter);
+      parsed.isOffline = v.isOffline;
+      const dedupKey = `${parsed.name}|${parsed.regionLabel ?? ''}|${parsed.isOffline ? 'local' : 'cloud'}`;
+      if (seenNames.has(dedupKey)) continue;
+      seenNames.add(dedupKey);
+      results.push(parsed);
+      if (results.length >= 16) break;
+    }
+    return results;
   }
 
   try {
@@ -173,9 +376,7 @@ export async function listAvailableSystemVoices(locale: Locale): Promise<SystemT
     const rawFiltered: Array<{ identifier: string; name: string; language: string }> = [];
     for (const v of voices) {
       const lang = (v.language || '').toLowerCase();
-      if (!isChineseLangTag(lang) && !lang.startsWith('en')) {
-        continue;
-      }
+      if (!matchesTarget(lang)) continue;
       if (!v.identifier || seen.has(v.identifier)) continue;
       seen.add(v.identifier);
       rawFiltered.push({
@@ -185,26 +386,28 @@ export async function listAvailableSystemVoices(locale: Locale): Promise<SystemT
       });
     }
     rawFiltered.sort((a, b) => {
-      const aMatch = matchesPreferred(a.language) ? 0 : 1;
-      const bMatch = matchesPreferred(b.language) ? 0 : 1;
-      if (aMatch !== bMatch) return aMatch - bMatch;
-      // Prefer local voices before network voices on Android for offline reliability
-      const aLocal = a.identifier.toLowerCase().includes('local') ? 0 : 1;
-      const bLocal = b.identifier.toLowerCase().includes('local') ? 0 : 1;
+      const aLocal = a.identifier.toLowerCase().includes('network') ? 1 : 0;
+      const bLocal = b.identifier.toLowerCase().includes('network') ? 1 : 0;
       if (aLocal !== bLocal) return aLocal - bLocal;
+      const aPri = isPrimaryRegion(a.language) ? 0 : 1;
+      const bPri = isPrimaryRegion(b.language) ? 0 : 1;
+      if (aPri !== bPri) return aPri - bPri;
       return a.name.localeCompare(b.name);
     });
-    let zhIdx = 0;
-    let enIdx = 0;
-    return rawFiltered.slice(0, 16).map((v) => {
-      const isZhV = isChineseLangTag(v.language);
-      const idx = isZhV ? ++zhIdx : ++enIdx;
-      return {
-        identifier: v.identifier,
-        name: formatSystemVoiceDisplayName(v.name, v.language, idx),
-        language: v.language,
-      };
-    });
+
+    const seenNames = new Set<string>();
+    const results: SystemTtsVoice[] = [];
+    let counter = 0;
+    for (const v of rawFiltered) {
+      counter += 1;
+      const parsed = parseFriendlySystemVoice(v.name, v.identifier, v.language, targetLocale, counter);
+      const dedupKey = `${parsed.name}|${parsed.regionLabel ?? ''}|${parsed.isOffline ? 'local' : 'cloud'}`;
+      if (seenNames.has(dedupKey)) continue;
+      seenNames.add(dedupKey);
+      results.push(parsed);
+      if (results.length >= 16) break;
+    }
+    return results;
   } catch {
     return [];
   }
@@ -502,6 +705,7 @@ export class AudioCoach {
     pitch?: number;
     locale?: Locale;
     customText?: string;
+    onDone?: () => void;
   }): Promise<void> {
     const rate = override?.rate ?? this.config.rate;
     const pitch = override?.pitch ?? this.config.pitch;
@@ -537,11 +741,19 @@ export class AudioCoach {
     const sampleText =
       override?.customText ??
       (effectiveLocale === 'zh-CN'
-        ? '当前坡度配速五分三十秒，节奏很稳，保持轻松呼吸。'
-        : 'Grade adjusted pace five thirty per kilometer. Smooth rhythm, stay relaxed.');
+        ? '已完成第 3 公里，配速 5 分 20 秒，节奏很好。'
+        : 'Kilometer 3 complete, pace 5:20, right on target.');
 
     await this.stop();
     const lang = getSpeechLanguageTag(effectiveLocale, voiceLang);
+    const finishOnce = (() => {
+      let called = false;
+      return () => {
+        if (called) return;
+        called = true;
+        override?.onDone?.();
+      };
+    })();
 
     if (Platform.OS === 'web') {
       if (
@@ -561,17 +773,21 @@ export class AudioCoach {
           utterance.rate = rate;
           utterance.pitch = pitch;
           utterance.volume = this.config.volume;
+          utterance.onend = finishOnce;
+          utterance.onerror = finishOnce;
           // Small tick after cancel avoids Chrome dropping the first queued utterance
           setTimeout(() => {
             try {
               window.speechSynthesis.speak(utterance);
             } catch {
-              // Ignore browser speech errors
+              finishOnce();
             }
           }, 30);
         } catch {
-          // Ignore browser speech errors
+          finishOnce();
         }
+      } else {
+        finishOnce();
       }
       return;
     }
@@ -583,9 +799,12 @@ export class AudioCoach {
         rate,
         pitch,
         volume: this.config.volume,
+        onDone: finishOnce,
+        onStopped: finishOnce,
+        onError: finishOnce,
       });
     } catch {
-      // Ignore native speech errors
+      finishOnce();
     }
   }
 

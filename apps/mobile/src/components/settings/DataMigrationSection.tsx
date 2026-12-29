@@ -20,11 +20,13 @@ import {
   detectBestEfforts,
   escapeXml,
   evaluateNewPrs,
+  findMatchingExistingActivity,
   formatDistance,
   formatDuration,
   formatPace,
   isDuplicateActivity,
   matchActivityToPlannedWorkout,
+  mergeIntoExistingActivity,
   parseOpenRunnerBackup,
   parseStravaArchiveZip,
   serializeActivityToGpx,
@@ -283,6 +285,7 @@ export function DataMigrationSection(): React.ReactElement {
       const runningPrMap = buildPrMap();
 
       let importedCount = 0;
+      let mergedExistingCount = 0;
       let skippedDuplicateCount = 0;
       let matchedCount = 0;
       let newPrCount = 0;
@@ -290,6 +293,24 @@ export function DataMigrationSection(): React.ReactElement {
       let lastMatchedLabel: string | null = null;
 
       for (const act of consolidated) {
+        const existingMatch = findMatchingExistingActivity(act, knownActivities);
+        if (existingMatch) {
+          const { merged, changed } = mergeIntoExistingActivity(existingMatch, act);
+          if (changed) {
+            const savedMerged = await saveActivity(merged);
+            const idx = knownActivities.findIndex((a) => a.id === savedMerged.id);
+            if (idx >= 0) {
+              knownActivities[idx] = savedMerged;
+            }
+            lastSaved = savedMerged;
+            mergedExistingCount += 1;
+            newPrCount += await detectAndSavePrsForActivity(savedMerged, runningPrMap);
+          } else {
+            skippedDuplicateCount += 1;
+          }
+          continue;
+        }
+
         if (isDuplicateActivity(act, knownActivities)) {
           skippedDuplicateCount += 1;
           continue;
@@ -322,12 +343,26 @@ export function DataMigrationSection(): React.ReactElement {
         newPrCount += await detectAndSavePrsForActivity(saved, runningPrMap);
       }
 
-      if (importedCount === 0 && parseErrors.length > 0) {
+      if (importedCount === 0 && mergedExistingCount === 0 && parseErrors.length > 0) {
         setStatusBanner({
           kind: 'error',
           text: isZh
             ? `未能导入新记录（${parseErrors.length} 个失败，${skippedDuplicateCount} 个重复）。`
             : `No new runs imported (${parseErrors.length} failed, ${skippedDuplicateCount} duplicate).`,
+        });
+        return;
+      }
+
+      // Single-file merge-enriched message (e.g. .gpx uploaded earlier, .fit/.tcx uploaded now)
+      if (assets.length === 1 && lastSaved && mergedExistingCount === 1 && importedCount === 0) {
+        const distStr = formatDistance(lastSaved.distanceMeters, unitSystem, 2);
+        const paceStr = formatPace(lastSaved.avgPaceSecPerKm, unitSystem);
+        const hrStr = lastSaved.avgHr ? ` · ${lastSaved.avgHr} bpm` : '';
+        setStatusBanner({
+          kind: 'success',
+          text: isZh
+            ? `已自动融合补全已有跑步记录（${distStr} @ ${paceStr}${hrStr}）${newPrCount > 0 ? `，刷新 ${newPrCount} 项 PR！` : '。'}`
+            : `Merged into existing run (${distStr} @ ${paceStr}${hrStr})${newPrCount > 0 ? ` · ${newPrCount} new PR(s)!` : '.'}`,
         });
         return;
       }
@@ -353,8 +388,16 @@ export function DataMigrationSection(): React.ReactElement {
       }
 
       // Multi-file batch summary message
-      const partsZh = [`已导入 ${importedCount} 条跑步`];
-      const partsEn = [`Imported ${importedCount} run(s)`];
+      const partsZh: string[] = [];
+      const partsEn: string[] = [];
+      if (importedCount > 0) {
+        partsZh.push(`已导入 ${importedCount} 条跑步`);
+        partsEn.push(`Imported ${importedCount} run(s)`);
+      }
+      if (mergedExistingCount > 0) {
+        partsZh.push(`融合补全 ${mergedExistingCount} 条已有记录`);
+        partsEn.push(`enriched ${mergedExistingCount} existing run(s)`);
+      }
       if (mergedCompanionCount > 0) {
         partsZh.push(`自动融合 ${mergedCompanionCount} 份同次跑步文件`);
         partsEn.push(`merged ${mergedCompanionCount} companion file(s)`);
@@ -377,7 +420,10 @@ export function DataMigrationSection(): React.ReactElement {
       }
 
       setStatusBanner({
-        kind: importedCount > 0 || skippedDuplicateCount > 0 ? 'success' : 'error',
+        kind:
+          importedCount > 0 || mergedExistingCount > 0 || skippedDuplicateCount > 0
+            ? 'success'
+            : 'error',
         text: isZh
           ? `批量导入完成：${partsZh.join('，')}。`
           : `Batch import done: ${partsEn.join(' · ')}.`,
@@ -790,9 +836,6 @@ export function DataMigrationSection(): React.ReactElement {
             <Text style={[styles.sectionTag, { color: colors.accent }]}>
               ↓ IMPORT · 导入
             </Text>
-            <Text style={[styles.headerHint, { color: colors.textMuted }]}>
-              {isZh ? '通用开放格式' : 'Open formats'}
-            </Text>
           </View>
 
           {/* Import Row 1: Activity File (.gpx / .fit / .tcx) */}
@@ -941,9 +984,6 @@ export function DataMigrationSection(): React.ReactElement {
               ↑ EXPORT · 导出
             </Text>
             <View style={[styles.dividerLine, { backgroundColor: lineColor }]} />
-            <Text style={[styles.headerHint, { color: colors.textMuted }]}>
-              {isZh ? '本地数据自主权' : '100% Portable'}
-            </Text>
           </View>
 
           {/* Export Row 1: Export Full Backup */}
@@ -1209,11 +1249,6 @@ export function DataMigrationSection(): React.ReactElement {
                 <Ionicons name="close" size={20} color={colors.textSecondary} />
               </Pressable>
             </View>
-            <Text style={[styles.modalDesc, { color: colors.textSecondary }]}>
-              {isZh
-                ? '粘贴此前导出的 openRunner JSON 备份内容，点击下方即可无损还原。'
-                : 'Paste a previously exported openRunner backup JSON payload to restore all data.'}
-            </Text>
 
             <TextInput
               value={restoreJsonText}

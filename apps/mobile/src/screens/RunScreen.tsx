@@ -1676,15 +1676,13 @@ export function RunScreen({
       }
       if (liveTelemetry.isAutoPaused && !isManualPaused) {
         return locale === 'zh-CN'
-          ? '语音：检测到停顿，已自动暂停计时'
-          : 'Coach: Stopped at light, auto-paused';
+          ? '语音：已自动暂停'
+          : 'Coach: Auto-paused';
       }
       if (isManualPaused) {
-        return locale === 'zh-CN' ? '语音：跑步已暂停，点击继续恢复' : 'Coach: Run paused — tap Resume';
+        return locale === 'zh-CN' ? '语音：已暂停' : 'Coach: Paused';
       }
-      return locale === 'zh-CN'
-        ? '语音：节奏稳健，配速教练实时监控中'
-        : 'Coach: Locked smoothly on pace';
+      return null;
     })();
 
     const col1Label =
@@ -1720,7 +1718,7 @@ export function RunScreen({
             ? '总爬升'
             : 'ELEV'
           : locale === 'zh-CN'
-            ? '自校准步幅'
+            ? '步幅'
             : 'STRIDE';
     const col2Value =
       telemetryStripMode === 0
@@ -1753,7 +1751,9 @@ export function RunScreen({
             ? formatPace(overallPaceVal, unitSystem, false)
             : '--:--'
           : liveTelemetry.paceConfidence === 'imu_bridge'
-            ? 'IMU'
+            ? locale === 'zh-CN'
+              ? '步频'
+              : 'CAD'
             : liveTelemetry.gpsAccuracyM !== undefined
               ? liveTelemetry.satellitesUsed
                 ? `${Math.round(liveTelemetry.gpsAccuracyM)}m·${liveTelemetry.satellitesUsed}★`
@@ -1904,33 +1904,35 @@ export function RunScreen({
 
           {/* ZONE 4: Compact Voice Whisper + Slim Sim/Treadmill Pills + Balanced 3-Column Controls */}
           <View style={styles.zone4}>
-            {/* Single 1-Line Compact Voice Whisper Pill */}
-            <View
-              style={[
-                styles.whisperPill,
-                {
-                  backgroundColor: hud.pillBg,
-                  borderRadius: hud.whisperRadius,
-                  borderWidth: hud.isZine ? 1.5 : 0,
-                  borderColor: hud.isZine ? colors.hudBorder : 'transparent',
-                },
-              ]}
-            >
-              <View style={[styles.whisperDot, { backgroundColor: cueDotColor }]} />
-              <Text
+            {/* Single 1-Line Compact Voice Whisper Pill (hidden when idle) */}
+            {whisperText ? (
+              <View
                 style={[
-                  styles.whisperText,
+                  styles.whisperPill,
                   {
-                    color: hud.isHybridDarkHud
-                      ? colors.hudTextPrimary
-                      : colors.hudTextSecondary,
+                    backgroundColor: hud.pillBg,
+                    borderRadius: hud.whisperRadius,
+                    borderWidth: hud.isZine ? 1.5 : 0,
+                    borderColor: hud.isZine ? colors.hudBorder : 'transparent',
                   },
                 ]}
-                numberOfLines={1}
               >
-                {whisperText}
-              </Text>
-            </View>
+                <View style={[styles.whisperDot, { backgroundColor: cueDotColor }]} />
+                <Text
+                  style={[
+                    styles.whisperText,
+                    {
+                      color: hud.isHybridDarkHud
+                        ? colors.hudTextPrimary
+                        : colors.hudTextSecondary,
+                    },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {whisperText}
+                </Text>
+              </View>
+            ) : null}
 
             {/* Sleek 1-Row 4-Button Simulator Strip (ONLY in Simulator mode) */}
             {isSimulatorMode && (
@@ -2592,11 +2594,6 @@ export function RunScreen({
               </Text>
               <Text style={[styles.workoutTss, { color: colors.textMuted }]}>GAP + PR</Text>
             </View>
-            <Text style={[styles.freeRunSub, { color: colors.textSecondary }]}>
-              {locale === 'zh-CN'
-                ? '实时配速、坡度等强配速、分段播报与 PR 识别。'
-                : 'Live pace, GAP, split cues & PR detection.'}
-            </Text>
           </View>
         )}
 
@@ -2760,11 +2757,11 @@ export function RunScreen({
                           }`
                       : preRunGpsLock.state === 'needs_permission'
                         ? locale === 'zh-CN'
-                          ? '点击授予定位，开跑前自动热启动搜星'
-                          : 'Tap to grant GPS for pre-run satellite lock'
+                          ? '需要定位权限'
+                          : 'Grant GPS'
                         : locale === 'zh-CN'
-                          ? 'GPS 预热搜星中 · 空旷处锁定更快'
-                          : 'Warming up GPS satellite lock...'}
+                          ? '搜星中...'
+                          : 'Locking GPS...'}
                 </Text>
               </View>
             </Pressable>
@@ -2852,8 +2849,8 @@ export function RunScreen({
             >
               {coachingSettings.autoPause
                 ? locale === 'zh-CN'
-                  ? '开启 · < 0.7 m/s'
-                  : 'ON · < 0.7 m/s'
+                  ? '开启'
+                  : 'ON'
                 : locale === 'zh-CN'
                   ? '关闭'
                   : 'OFF'}
@@ -2948,11 +2945,11 @@ export function RunScreen({
             >
               {coachingSettings.keepScreenOn
                 ? locale === 'zh-CN'
-                  ? '常亮（适合跑台）'
-                  : 'ON (Treadmill)'
+                  ? '开启'
+                  : 'ON'
                 : locale === 'zh-CN'
-                  ? '关闭（锁屏省电）'
-                  : 'OFF (Pocket)'}
+                  ? '关闭'
+                  : 'OFF'}
             </Text>
           </Pressable>
 

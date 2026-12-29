@@ -332,19 +332,6 @@ export function AiCoachScreen({
                 );
               })}
             </ScrollView>
-
-            <View
-              style={[
-                styles.pickerFooter,
-                { borderTopColor: hairlineColor },
-              ]}
-            >
-              <Text style={[styles.pickerHint, { color: colors.textMuted }]}>
-                {isZh
-                  ? '在「设置 → 当前 AI 网关」中可添加或编辑 API Key / 局域网 Ollama。'
-                  : 'Edit API keys or add local Ollama endpoints in Settings → Active AI Provider.'}
-              </Text>
-            </View>
           </Pressable>
         </Pressable>
       </Modal>

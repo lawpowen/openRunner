@@ -401,8 +401,8 @@ export function PostRunSummaryModal({
               <Ionicons name="shield-checkmark-outline" size={16} color={colors.amber} />
               <Text style={[typography.caption, { color: colors.textSecondary, flex: 1 }]}>
                 {locale === 'zh-CN'
-                  ? '模拟测试模式：保存后不计入真实 PR 墙、跑鞋里程或计划完课状态。'
-                  : 'Simulator test run: excluded from official PR Wall, shoe mileage, and plan completion.'}
+                  ? '模拟模式 · 不计入 PR 与跑鞋里程'
+                  : 'Simulator · Excluded from PRs & Shoes'}
               </Text>
             </View>
           )}
@@ -427,11 +427,6 @@ export function PostRunSummaryModal({
                     {locale === 'zh-CN'
                       ? `恭喜解锁 ${newPrs.length} 项历史最佳 PR`
                       : `${newPrs.length} New All-Time PR${newPrs.length > 1 ? 's' : ''} Unlocked`}
-                  </Text>
-                  <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                    {locale === 'zh-CN'
-                      ? '基于严格总耗时（含暂停时间）的 GPS 最佳分段校验。'
-                      : 'Verified via strict wall-clock elapsed time (pauses included).'}
                   </Text>
                 </View>
               </View>
@@ -575,9 +570,6 @@ export function PostRunSummaryModal({
                   {t('run.treadmillFinalDistance', { unit: distanceUnitLabel(unitSystem) })}
                 </Text>
               </View>
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {t('run.treadmillDesc')}
-              </Text>
               <View style={styles.treadmillInputRow}>
                 <TextInput
                   value={treadmillDistInput}

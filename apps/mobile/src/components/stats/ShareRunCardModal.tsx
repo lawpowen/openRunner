@@ -337,12 +337,9 @@ export function ShareRunCardModal({
         <View style={[surface.cardStyle, styles.sheet]}>
           {/* Header */}
           <View style={[styles.header, { borderBottomColor: colors.border }]}>
-            <View style={{ flex: 1, gap: 2 }}>
+            <View style={{ flex: 1 }}>
               <Text style={[typography.h2, { color: colors.textPrimary }]}>
                 {t('stats.shareCardTitle')}
-              </Text>
-              <Text style={[typography.caption, { color: colors.textSecondary }]}>
-                {t('stats.shareCardDesc')}
               </Text>
             </View>
             <Pressable onPress={onClose} hitSlop={10}>

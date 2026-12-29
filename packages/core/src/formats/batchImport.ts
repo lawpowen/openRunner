@@ -92,7 +92,12 @@ function fuseCompanionIntoPrimary(
 
   // 2. Carry over summary HR / cadence / elevation / calibrated distance if primary is missing them
   const nextAvgHr = result.avgHr && result.avgHr > 0 ? result.avgHr : companion.avgHr;
-  const nextMaxHr = result.maxHr && result.maxHr > 0 ? result.maxHr : companion.maxHr;
+  const nextMaxHr =
+    result.maxHr && companion.maxHr
+      ? Math.max(result.maxHr, companion.maxHr)
+      : result.maxHr && result.maxHr > 0
+        ? result.maxHr
+        : companion.maxHr;
   const nextAvgCadence =
     result.avgCadenceSpm && result.avgCadenceSpm > 0
       ? result.avgCadenceSpm
@@ -138,6 +143,104 @@ function fuseCompanionIntoPrimary(
     elevationLossMeters: nextElevLoss,
     laps: nextLaps,
   };
+}
+
+export interface MergeExistingActivityResult {
+  merged: ActivityRecord;
+  changed: boolean;
+}
+
+function isSamePhysicalRun(a: ActivityRecord, b: ActivityRecord): boolean {
+  if (a.externalId && b.externalId && a.externalId === b.externalId) {
+    return true;
+  }
+  const aMs = parseStartMs(a);
+  const bMs = parseStartMs(b);
+  if (aMs === null || bMs === null) return false;
+  if (Math.abs(aMs - bMs) > 180_000) return false;
+  const maxDist = Math.max(a.distanceMeters, b.distanceMeters, 1);
+  const diffDist = Math.abs(a.distanceMeters - b.distanceMeters);
+  return diffDist <= 400 || diffDist / maxDist <= 0.15;
+}
+
+/**
+ * Finds an already-saved activity representing the same physical run
+ * (matching `externalId`, or `startedAt` within +/- 3 min AND distance within +/- 400 m or 15%).
+ */
+export function findMatchingExistingActivity(
+  candidate: ActivityRecord,
+  existingList: ReadonlyArray<ActivityRecord>,
+): ActivityRecord | null {
+  for (const existing of existingList) {
+    if (isSamePhysicalRun(candidate, existing)) {
+      return existing;
+    }
+  }
+  return null;
+}
+
+/**
+ * Merges a separately uploaded companion file (e.g. `.gpx` uploaded first, `.fit`/`.tcx` later,
+ * or vice versa) into the existing activity record without creating a duplicate or dropping user metadata.
+ */
+export function mergeIntoExistingActivity(
+  existing: ActivityRecord,
+  incoming: ActivityRecord,
+): MergeExistingActivityResult {
+  const existingGeo = countGeoPoints(existing);
+  const incomingGeo = countGeoPoints(incoming);
+  const base = incomingGeo > existingGeo ? incoming : existing;
+  const other = incomingGeo > existingGeo ? existing : incoming;
+
+  const fused = fuseCompanionIntoPrimary(base, other);
+
+  const hasExistingTitle = Boolean(existing.title && existing.title.trim().length > 0);
+  const isGenericTitle = /^(gpx|tcx|fit)\s+run\b|^run\b|^outdoor run\b/i.test(
+    (existing.title ?? '').trim(),
+  );
+  const mergedTitle =
+    hasExistingTitle && !isGenericTitle
+      ? existing.title
+      : existing.title || incoming.title;
+
+  const merged: ActivityRecord = {
+    ...fused,
+    id: existing.id,
+    plannedWorkoutId: existing.plannedWorkoutId ?? incoming.plannedWorkoutId,
+    shoeId: existing.shoeId ?? incoming.shoeId,
+    rpe: existing.rpe ?? incoming.rpe,
+    notes: existing.notes ?? incoming.notes,
+    title: mergedTitle,
+    externalId: existing.externalId ?? incoming.externalId,
+    hrSource: fused.hrSource ?? existing.hrSource ?? incoming.hrSource,
+  };
+
+  const gainedGeo = countGeoPoints(merged) > existingGeo;
+  const gainedHrPoints = countHrPoints(merged) > countHrPoints(existing);
+  const gainedAvgHr = !(existing.avgHr && existing.avgHr > 0) && Boolean(merged.avgHr && merged.avgHr > 0);
+  const gainedMaxHr = !(existing.maxHr && existing.maxHr > 0) && Boolean(merged.maxHr && merged.maxHr > 0);
+  const gainedCadence =
+    !(existing.avgCadenceSpm && existing.avgCadenceSpm > 0) &&
+    Boolean(merged.avgCadenceSpm && merged.avgCadenceSpm > 0);
+  const gainedElevation =
+    (existing.elevationGainMeters <= 0 && merged.elevationGainMeters > 0) ||
+    (existing.elevationLossMeters <= 0 && merged.elevationLossMeters > 0);
+  const gainedLaps = merged.laps.length > existing.laps.length;
+  const gainedDistance =
+    merged.distanceMeters > existing.distanceMeters &&
+    merged.distanceMeters - existing.distanceMeters >= 10;
+
+  const changed =
+    gainedGeo ||
+    gainedHrPoints ||
+    gainedAvgHr ||
+    gainedMaxHr ||
+    gainedCadence ||
+    gainedElevation ||
+    gainedLaps ||
+    gainedDistance;
+
+  return { merged, changed };
 }
 
 /**

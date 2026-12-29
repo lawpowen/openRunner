@@ -12,6 +12,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
+import { InfoTipButton } from '../common/InfoTipButton';
 import * as DocumentPicker from 'expo-document-picker';
 import {
   computeTrimp,
@@ -41,83 +42,6 @@ interface PreviewBundle {
   hrSource: HrMergeSource;
   mergeResult: SensorMergeResult;
   computedTrimp: number;
-}
-
-/**
- * Builds a realistic optical HR & cadence telemetry stream (.fit simulation)
- * covering the activity's [startedAt, endedAt] window with a simulated +3s clock drift
- * so the real `mergeWatchSensorsIntoActivity` auto-offset detector & linear interpolator
- * are exercised end-to-end.
- */
-function buildDemoOpticalHrSamples(
-  activity: ActivityRecord,
-  restingHr: number,
-  maxHr: number,
-): WatchSensorSample[] {
-  const startMs = Date.parse(activity.startedAt);
-  const endMs = Date.parse(activity.endedAt);
-  const totalMs = Math.max(60_000, endMs - startMs);
-  const simulatedClockShiftMs = -3000; // Sensor clock lags phone by 3s -> auto-detector yields +3s
-
-  // Estimate effort intensity from pace (faster pace -> higher HR reserve)
-  const pace = activity.avgPaceSecPerKm || 300;
-  const effortRatio = Math.max(0.56, Math.min(0.88, (375 - pace) / 155));
-  const targetBaseHr = restingHr + effortRatio * (maxHr - restingHr);
-  const baseCadence = pace <= 265 ? 182 : pace <= 295 ? 178 : 174;
-
-  const trackpoints = activity.trackpoints ?? [];
-  const sampleCount = Math.min(240, Math.max(60, Math.round(totalMs / 15_000)));
-  const samples: WatchSensorSample[] = [];
-
-  for (let i = 0; i <= sampleCount; i++) {
-    const progress = i / sampleCount;
-    const phoneTimeMs = startMs + Math.round(progress * totalMs);
-
-    // Correlate with trackpoint pace/elevation if available
-    let localGradeBoost = 0;
-    let localSpeedBoost = 0;
-    if (trackpoints.length > 2) {
-      const tpIdx = Math.min(
-        trackpoints.length - 1,
-        Math.round(progress * (trackpoints.length - 1)),
-      );
-      const tp = trackpoints[tpIdx];
-      const prevTp = trackpoints[Math.max(0, tpIdx - 1)];
-      if (tp && prevTp && tp.elevationM !== undefined && prevTp.elevationM !== undefined) {
-        const dEle = tp.elevationM - prevTp.elevationM;
-        localGradeBoost = Math.max(-4, Math.min(10, dEle * 1.4));
-      }
-      if (tp?.smoothedPaceSecPerKm && activity.avgPaceSecPerKm > 0) {
-        localSpeedBoost = Math.max(
-          -6,
-          Math.min(10, (activity.avgPaceSecPerKm - tp.smoothedPaceSecPerKm) * 0.25),
-        );
-      }
-    }
-
-    // Physiological warmup curve (first 12%) + mild cardiac drift (+8 bpm) + interval wave
-    const warmupRamp = progress < 0.12 ? -18 * (1 - progress / 0.12) : 0;
-    const cardiacDrift = progress * 8.5;
-    const wave = Math.sin(progress * Math.PI * 8) * 3.5;
-
-    const hrBpm = Math.round(
-      Math.max(
-        restingHr + 35,
-        Math.min(maxHr - 2, targetBaseHr + warmupRamp + cardiacDrift + localGradeBoost + localSpeedBoost + wave),
-      ),
-    );
-    const cadenceSpm = Math.round(
-      Math.max(164, Math.min(196, baseCadence + Math.cos(progress * Math.PI * 6) * 2.5 + localSpeedBoost * 0.3)),
-    );
-
-    samples.push({
-      timestampMs: phoneTimeMs + simulatedClockShiftMs,
-      hrBpm,
-      cadenceSpm,
-    });
-  }
-
-  return samples;
 }
 
 export function WatchHrMergeModal({
@@ -197,25 +121,6 @@ export function WatchHrMergeModal({
       mergeResult,
       computedTrimp: trimp,
     });
-  };
-
-  const handleRunDemoOpticalHrMerge = () => {
-    setIsProcessing(true);
-    setErrorMsg(null);
-    try {
-      const samples = buildDemoOpticalHrSamples(activity, restingHr, maxHr);
-      buildPreviewFromInput(
-        samples,
-        locale === 'zh-CN'
-          ? '光学心率与步频传感器 (.fit 模拟流)'
-          : 'Optical HR & Cadence Sensor (.fit Demo Stream)',
-        'fit_merge',
-      );
-    } catch (err) {
-      setErrorMsg(err instanceof Error ? err.message : String(err));
-    } finally {
-      setIsProcessing(false);
-    }
   };
 
   const handlePickSensorFile = async () => {
@@ -378,11 +283,6 @@ export function WatchHrMergeModal({
     }
   };
 
-  const formatOffset = (sec: number): string => {
-    if (sec === 0) return locale === 'zh-CN' ? '0s（已精准对齐）' : '0s (Synced)';
-    return `${sec > 0 ? '+' : ''}${sec}s`;
-  };
-
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
       <KeyboardSafeView isModal style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
@@ -395,6 +295,14 @@ export function WatchHrMergeModal({
                 <Text style={[typography.h2, { color: colors.textPrimary }]}>
                   {t('stats.watchHrMergeTitle')}
                 </Text>
+                <InfoTipButton
+                  title={locale === 'zh-CN' ? '心率与步频融合' : 'Sensor Merge'}
+                  items={
+                    locale === 'zh-CN'
+                      ? ['支持同时多选 .gpx / .fit / .tcx，按时间戳自动对齐并合并至本次记录。']
+                      : ['Select one or more .gpx / .fit / .tcx files to align and merge by timestamp.']
+                  }
+                />
               </View>
               <Text numberOfLines={1} style={[typography.caption, { color: colors.textSecondary }]}>
                 {activity.title || 'Run'} · {formatDistance(activity.distanceMeters, unitSystem, 2)} ·{' '}
@@ -407,45 +315,8 @@ export function WatchHrMergeModal({
           </View>
 
           <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
-            <Text style={[typography.body, { color: colors.textSecondary }]}>
-              {t('stats.watchHrMergeDesc')}
-            </Text>
-
             {/* Primary Source Actions */}
             <View style={styles.actionsStack}>
-              {/* 1-Tap Demo .fit Optical HR Stream */}
-              <Pressable
-                onPress={handleRunDemoOpticalHrMerge}
-                disabled={isProcessing}
-                style={({ pressed }) => [
-                  styles.demoBtn,
-                  {
-                    backgroundColor: pressed ? colors.accentPressed : colors.accent,
-                    borderRadius: surface.buttonRadius,
-                    opacity: isProcessing ? 0.65 : 1,
-                  },
-                ]}
-              >
-                <Ionicons name="heart-circle-outline" size={20} color={colors.accentText} />
-                <View style={{ flex: 1, gap: 2 }}>
-                  <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
-                    {locale === 'zh-CN'
-                      ? '演示：模拟融合 .fit 心率与步频流'
-                      : 'Demo: Simulate .fit Optical HR Stream'}
-                  </Text>
-                  <Text
-                    style={[
-                      typography.micro,
-                      { color: colors.accentText, opacity: 0.82 },
-                    ]}
-                  >
-                    {locale === 'zh-CN'
-                      ? '生成时间戳对齐的心率/步频样本并通过真实传感器融合引擎回填'
-                      : 'Generates timestamp-aligned HR & cadence via real sensor merge engine'}
-                  </Text>
-                </View>
-              </Pressable>
-
               {/* Pick Local .GPX / .FIT / .TCX File */}
               <View style={styles.secondaryActionRow}>
                 <Pressable
@@ -593,39 +464,6 @@ export function WatchHrMergeModal({
                   {preview.sourceLabel}
                 </Text>
 
-                {/* Alignment Diagnostics Ledger */}
-                <View
-                  style={[
-                    styles.previewLedgerRow,
-                    {
-                      borderTopWidth: StyleSheet.hairlineWidth,
-                      borderBottomWidth: StyleSheet.hairlineWidth,
-                      borderColor: colors.border,
-                    },
-                  ]}
-                >
-                  <View style={styles.previewLedgerCol}>
-                    <Text style={[typography.micro, { color: colors.textMuted }]}>
-                      {locale === 'zh-CN' ? '匹配轨迹点' : 'MATCHED POINTS'}
-                    </Text>
-                    <Text style={[typography.monoStrong, { color: colors.emerald }]}>
-                      {preview.mergeResult.matchedHrPoints} / {preview.mergeResult.totalTrackpoints}{' '}
-                      ({Math.round(preview.mergeResult.coverageRatio * 100)}%)
-                    </Text>
-                  </View>
-
-                  <View style={[styles.previewVerticalRule, { backgroundColor: colors.border }]} />
-
-                  <View style={styles.previewLedgerCol}>
-                    <Text style={[typography.micro, { color: colors.textMuted }]}>
-                      {locale === 'zh-CN' ? '时钟偏移对齐' : 'CLOCK OFFSET'}
-                    </Text>
-                    <Text style={[typography.monoStrong, { color: colors.sky }]}>
-                      {formatOffset(preview.mergeResult.detectedOffsetSec)}
-                    </Text>
-                  </View>
-                </View>
-
                 {/* Before -> After Telemetry Metrics (2x2 Ledger) */}
                 <View>
                   <View
@@ -707,8 +545,8 @@ export function WatchHrMergeModal({
                     {isCommitting
                       ? t('common.loading')
                       : locale === 'zh-CN'
-                        ? '确认写入本次跑步记录并更新 TRIMP'
-                        : 'Confirm & Commit HR into Run'}
+                        ? '确认写入'
+                        : 'Commit HR'}
                   </Text>
                 </Pressable>
               </View>

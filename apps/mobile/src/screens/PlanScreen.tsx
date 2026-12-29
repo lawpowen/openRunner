@@ -486,19 +486,7 @@ export function PlanScreen({
           <View style={[styles.emptyCard, surface.cardStyle]}>
             <Ionicons name="calendar-outline" size={32} color={colors.textMuted} />
             <Text style={[theme.typography.h3, { color: colors.textPrimary }]}>
-              {t('plan.noActivePlan')}
-            </Text>
-            <Text
-              style={[
-                theme.typography.body,
-                { color: colors.textSecondary, textAlign: 'center' },
-              ]}
-            >
-              {pl(
-                locale,
-                'Import an OpenRunnerPlanV1 JSON template or generate a periodized block with AI Coach.',
-                '导入一份 OpenRunnerPlanV1 JSON 课表模板，或通过 AI 教练生成周期化训练计划。',
-              )}
+              {pl(locale, 'No training plan yet', '暂无训练计划')}
             </Text>
             <View style={styles.emptyActionsRow}>
               <Pressable
@@ -625,10 +613,7 @@ export function PlanScreen({
             {selectedDayHasNoWorkout && (
               <View style={[styles.restNoticeCard, surface.cardStyle]}>
                 <Text style={[styles.restNoticeLabel, { color: colors.textSecondary }]}>
-                  {pl(locale, 'REST / OPEN DAY', '休息日 / 无排期')}
-                </Text>
-                <Text style={[styles.restNoticeText, { color: colors.textMuted }]}>
-                  {t('plan.restDayTip')}
+                  {pl(locale, 'REST DAY', '休息日')}
                 </Text>
               </View>
             )}

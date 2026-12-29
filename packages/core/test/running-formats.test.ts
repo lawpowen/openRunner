@@ -8,7 +8,9 @@ import {
 } from '../src/formats/backup';
 import {
   consolidateCompanionActivities,
+  findMatchingExistingActivity,
   isDuplicateActivity,
+  mergeIntoExistingActivity,
 } from '../src/formats/batchImport';
 import { parseGpxActivity, serializeActivityToGpx } from '../src/formats/gpx';
 import {
@@ -1938,5 +1940,77 @@ describe('batchImport: consolidateCompanionActivities & isDuplicateActivity', ()
         existing,
       ),
     ).toBe(false);
+  });
+
+  it('sequentially enriches existing GPX run when companion FIT/TCX is uploaded later', () => {
+    const existingGpx: ActivityRecord = {
+      id: 'act-saved-gpx',
+      plannedWorkoutId: 'wo-tue-1',
+      shoeId: 'shoe-main',
+      rpe: 7,
+      notes: 'Felt good',
+      source: 'gpx_import',
+      title: 'Evening Park Run',
+      startedAt: '2026-12-22T10:00:00.000Z',
+      endedAt: '2026-12-22T10:39:18.000Z',
+      elapsedSec: 2358,
+      movingSec: 2358,
+      distanceMeters: 5820,
+      avgPaceSecPerKm: 405,
+      elevationGainMeters: 18,
+      elevationLossMeters: 16,
+      laps: [],
+      trackpoints: [
+        { seq: 0, timestampMs: Date.parse('2026-12-22T10:00:00.000Z'), lat: 3.02915, lon: 101.62191, elevationM: 57.6, cumDistanceM: 0 },
+        { seq: 1, timestampMs: Date.parse('2026-12-22T10:05:00.000Z'), lat: 3.03015, lon: 101.62291, elevationM: 60.0, cumDistanceM: 750 },
+      ],
+    };
+
+    const incomingFit: ActivityRecord = {
+      id: 'act-new-fit',
+      source: 'fit_import',
+      title: 'FIT Run 2026-12-22',
+      startedAt: '2026-12-22T10:00:20.000Z',
+      endedAt: '2026-12-22T10:39:38.000Z',
+      elapsedSec: 2358,
+      movingSec: 2358,
+      distanceMeters: 6000,
+      avgPaceSecPerKm: 393,
+      avgHr: 152,
+      maxHr: 171,
+      avgCadenceSpm: 174,
+      elevationGainMeters: 20,
+      elevationLossMeters: 18,
+      laps: [
+        { lapIndex: 0, label: 'Lap 1', distanceMeters: 1000, elapsedSec: 393, movingSec: 393, avgPaceSecPerKm: 393 },
+      ],
+      trackpoints: [
+        { seq: 0, timestampMs: Date.parse('2026-12-22T10:00:00.000Z'), cumDistanceM: 0, hrBpm: 145, cadenceSpm: 170 },
+        { seq: 1, timestampMs: Date.parse('2026-12-22T10:05:00.000Z'), cumDistanceM: 750, hrBpm: 158, cadenceSpm: 178 },
+      ],
+    };
+
+    const match = findMatchingExistingActivity(incomingFit, [existingGpx]);
+    expect(match?.id).toBe('act-saved-gpx');
+
+    const { merged, changed } = mergeIntoExistingActivity(match!, incomingFit);
+    expect(changed).toBe(true);
+    expect(merged.id).toBe('act-saved-gpx');
+    expect(merged.plannedWorkoutId).toBe('wo-tue-1');
+    expect(merged.shoeId).toBe('shoe-main');
+    expect(merged.rpe).toBe(7);
+    expect(merged.notes).toBe('Felt good');
+    expect(merged.title).toBe('Evening Park Run');
+    expect(merged.distanceMeters).toBe(6000);
+    expect(merged.avgHr).toBe(152);
+    expect(merged.maxHr).toBe(171);
+    expect(merged.avgCadenceSpm).toBe(174);
+    expect(merged.laps).toHaveLength(1);
+    expect(merged.trackpoints?.some((tp) => tp.lat !== undefined)).toBe(true);
+    expect(merged.trackpoints?.some((tp) => tp.hrBpm !== undefined)).toBe(true);
+
+    // Re-uploading the exact same FIT again yields changed: false
+    const second = mergeIntoExistingActivity(merged, incomingFit);
+    expect(second.changed).toBe(false);
   });
 });
