@@ -28,8 +28,40 @@ function splitTableRow(line: string): string[] {
   return trimmed.split('|').map((cell) => cell.trim());
 }
 
+function sanitizeMarkdownInput(raw: string): string {
+  return raw
+    .replace(/\r\n/g, '\n')
+    .replace(/<think>[\s\S]*?<\/think>/gi, '')
+    .replace(/<br\s*\/?>/gi, '\n')
+    .replace(/\n{3,}/g, '\n\n');
+}
+
+function estimateTextWidthPx(raw: string): number {
+  const plain = raw
+    .replace(/\*\*|__|~~|`/g, '')
+    .replace(/\[([^\]]+)\]\([^)]+\)/g, '$1')
+    .trim();
+  const longestLine = plain.split('\n').reduce((best, line) => (line.length > best.length ? line : best), '');
+  let width = 0;
+  for (const ch of longestLine) {
+    width += ch.charCodeAt(0) > 127 ? 13 : 7.5;
+  }
+  return width;
+}
+
+function computeTableColWidths(headers: string[], rows: string[][]): number[] {
+  return headers.map((header, colIdx) => {
+    let maxEst = estimateTextWidthPx(header);
+    for (const row of rows) {
+      const cellEst = estimateTextWidthPx(row[colIdx] ?? '');
+      if (cellEst > maxEst) maxEst = cellEst;
+    }
+    return Math.max(72, Math.min(176, Math.ceil(maxEst + 20)));
+  });
+}
+
 function parseMarkdownBlocks(raw: string): MdBlock[] {
-  const lines = raw.replace(/\r\n/g, '\n').split('\n');
+  const lines = sanitizeMarkdownInput(raw).split('\n');
   const blocks: MdBlock[] = [];
   let i = 0;
 
@@ -52,7 +84,15 @@ function parseMarkdownBlocks(raw: string): MdBlock[] {
         i += 1;
       }
       if (i < lines.length) i += 1; // skip closing ```
-      blocks.push({ type: 'code', lang, code: codeLines.join('\n') });
+      while (codeLines.length > 0 && codeLines[0]!.trim() === '') {
+        codeLines.shift();
+      }
+      while (codeLines.length > 0 && codeLines[codeLines.length - 1]!.trim() === '') {
+        codeLines.pop();
+      }
+      if (codeLines.length > 0) {
+        blocks.push({ type: 'code', lang, code: codeLines.join('\n') });
+      }
       continue;
     }
 
@@ -63,8 +103,8 @@ function parseMarkdownBlocks(raw: string): MdBlock[] {
       continue;
     }
 
-    // Heading (# .. ####)
-    const headingMatch = /^(#{1,4})\s+(.+)$/.exec(trimmed);
+    // Heading (# .. ######)
+    const headingMatch = /^(#{1,6})\s+(.+)$/.exec(trimmed);
     if (headingMatch) {
       blocks.push({
         type: 'heading',
@@ -85,10 +125,15 @@ function parseMarkdownBlocks(raw: string): MdBlock[] {
       i += 2; // skip header + separator
       const rows: string[][] = [];
       while (i < lines.length && lines[i]!.trim().includes('|')) {
-        rows.push(splitTableRow(lines[i]!));
+        const parsedRow = splitTableRow(lines[i]!);
+        if (parsedRow.some((cell) => cell.length > 0)) {
+          rows.push(parsedRow);
+        }
         i += 1;
       }
-      blocks.push({ type: 'table', headers, rows });
+      if (headers.some((h) => h.length > 0)) {
+        blocks.push({ type: 'table', headers, rows });
+      }
       continue;
     }
 
@@ -135,7 +180,7 @@ function parseMarkdownBlocks(raw: string): MdBlock[] {
       if (
         !nextTrimmed ||
         nextTrimmed.startsWith('```') ||
-        /^(#{1,4})\s+/.test(nextTrimmed) ||
+        /^(#{1,6})\s+/.test(nextTrimmed) ||
         /^(-{3,}|\*{3,}|_{3,})$/.test(nextTrimmed) ||
         nextTrimmed.startsWith('>') ||
         /^[-*+•]\s+/.test(nextTrimmed) ||
@@ -265,11 +310,18 @@ export function MarkdownText({
         switch (block.type) {
           case 'heading': {
             const fontSize =
-              block.level === 1 ? 16.5 : block.level === 2 ? 15 : block.level === 3 ? 13.5 : 13;
+              block.level === 1
+                ? 16.5
+                : block.level === 2
+                  ? 15
+                  : block.level === 3
+                    ? 13.5
+                    : block.level === 4
+                      ? 13
+                      : 12.5;
             return (
               <Text
                 key={idx}
-                selectable
                 style={[
                   styles.heading,
                   {
@@ -305,7 +357,7 @@ export function MarkdownText({
                   },
                 ]}
               >
-                <Text selectable style={[styles.body, { color: colors.textSecondary }]}>
+                <Text style={[styles.body, { color: colors.textSecondary }]}>
                   {renderInlineMarkdown(block.lines.join('\n'), inlineOpts)}
                 </Text>
               </View>
@@ -336,9 +388,14 @@ export function MarkdownText({
                     {block.lang}
                   </Text>
                 ) : null}
-                <ScrollView horizontal showsHorizontalScrollIndicator={false}>
+                <ScrollView
+                  horizontal
+                  nestedScrollEnabled
+                  showsHorizontalScrollIndicator={false}
+                  style={styles.horizontalScroll}
+                  contentContainerStyle={styles.horizontalScrollContent}
+                >
                   <Text
-                    selectable
                     style={[
                       styles.codeText,
                       {
@@ -359,7 +416,7 @@ export function MarkdownText({
                 {block.items.map((item, j) => (
                   <View key={j} style={styles.listRow}>
                     <Text style={[styles.listBullet, { color: colors.accent }]}>•</Text>
-                    <Text selectable style={[styles.body, styles.listText, { color: textColor }]}>
+                    <Text style={[styles.body, styles.listText, { color: textColor }]}>
                       {renderInlineMarkdown(item, inlineOpts)}
                     </Text>
                   </View>
@@ -380,7 +437,7 @@ export function MarkdownText({
                     >
                       {item.num}
                     </Text>
-                    <Text selectable style={[styles.body, styles.listText, { color: textColor }]}>
+                    <Text style={[styles.body, styles.listText, { color: textColor }]}>
                       {renderInlineMarkdown(item.text, inlineOpts)}
                     </Text>
                   </View>
@@ -388,13 +445,16 @@ export function MarkdownText({
               </View>
             );
 
-          case 'table':
+          case 'table': {
+            const colWidths = computeTableColWidths(block.headers, block.rows);
             return (
               <ScrollView
                 key={idx}
                 horizontal
+                nestedScrollEnabled
                 showsHorizontalScrollIndicator={false}
                 style={[styles.tableScroll, { borderColor: colors.border }]}
+                contentContainerStyle={styles.horizontalScrollContent}
               >
                 <View>
                   <View
@@ -409,7 +469,11 @@ export function MarkdownText({
                     {block.headers.map((h, ci) => (
                       <Text
                         key={ci}
-                        style={[styles.tableCell, styles.tableHeaderText, { color: textColor }]}
+                        style={[
+                          styles.tableCell,
+                          styles.tableHeaderText,
+                          { width: colWidths[ci], color: textColor },
+                        ]}
                       >
                         {renderInlineMarkdown(h, inlineOpts)}
                       </Text>
@@ -429,8 +493,10 @@ export function MarkdownText({
                       {block.headers.map((_, ci) => (
                         <Text
                           key={ci}
-                          selectable
-                          style={[styles.tableCell, { color: textColor }]}
+                          style={[
+                            styles.tableCell,
+                            { width: colWidths[ci], color: textColor },
+                          ]}
                         >
                           {renderInlineMarkdown(row[ci] ?? '', inlineOpts)}
                         </Text>
@@ -440,11 +506,12 @@ export function MarkdownText({
                 </View>
               </ScrollView>
             );
+          }
 
           case 'paragraph':
           default:
             return (
-              <Text key={idx} selectable style={[styles.body, { color: textColor }]}>
+              <Text key={idx} style={[styles.body, { color: textColor }]}>
                 {renderInlineMarkdown(block.text, inlineOpts)}
               </Text>
             );
@@ -456,7 +523,16 @@ export function MarkdownText({
 
 const styles = StyleSheet.create({
   root: {
+    width: '100%',
+    alignSelf: 'stretch',
     gap: 6,
+  },
+  horizontalScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+  },
+  horizontalScrollContent: {
+    flexGrow: 0,
   },
   heading: {
     fontWeight: '800',
@@ -515,6 +591,9 @@ const styles = StyleSheet.create({
     flex: 1,
   },
   tableScroll: {
+    flexGrow: 0,
+    flexShrink: 0,
+    alignSelf: 'stretch',
     borderWidth: StyleSheet.hairlineWidth,
     borderRadius: 8,
     overflow: 'hidden',
@@ -524,8 +603,6 @@ const styles = StyleSheet.create({
     borderBottomWidth: StyleSheet.hairlineWidth,
   },
   tableCell: {
-    minWidth: 78,
-    maxWidth: 180,
     paddingHorizontal: 9,
     paddingVertical: 6,
     fontSize: 12,

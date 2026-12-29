@@ -1,6 +1,7 @@
-import React, { useMemo, useRef, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
+  Keyboard,
   Platform,
   Pressable,
   ScrollView,
@@ -8,6 +9,8 @@ import {
   Text,
   TextInput,
   View,
+  type NativeScrollEvent,
+  type NativeSyntheticEvent,
 } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { File as ExpoFile, Paths } from 'expo-file-system';
@@ -23,6 +26,7 @@ import {
 } from '@openrunner/core';
 import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
 import {
+  cancelAiChatRequest,
   createNewChatSession,
   deleteChatSession,
   expandMacroOutlineInBackground,
@@ -112,9 +116,19 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
   ).length;
 
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
+  const shouldAutoScrollRef = useRef(true);
+  const scrollMetricsRef = useRef({ y: 0, contentH: 0, layoutH: 0 });
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [exportFlash, setExportFlash] = useState<string | null>(null);
+
+  useEffect(() => {
+    shouldAutoScrollRef.current = true;
+    const timer = setTimeout(() => {
+      scrollRef.current?.scrollToEnd({ animated: false });
+    }, 60);
+    return () => clearTimeout(timer);
+  }, [sessionId]);
 
   const athleteContext = useMemo(
     () =>
@@ -182,10 +196,41 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
     [isZh],
   );
 
-  const scrollToEnd = () => {
+  const scrollToEnd = (animated = true) => {
+    shouldAutoScrollRef.current = true;
+    if (typeof requestAnimationFrame === 'function') {
+      requestAnimationFrame(() => {
+        scrollRef.current?.scrollToEnd({ animated });
+      });
+    }
     setTimeout(() => {
-      scrollRef.current?.scrollToEnd({ animated: true });
+      scrollRef.current?.scrollToEnd({ animated });
     }, 80);
+  };
+
+  const handleFeedScroll = (event: NativeSyntheticEvent<NativeScrollEvent>) => {
+    const { contentOffset, contentSize, layoutMeasurement } = event.nativeEvent;
+    scrollMetricsRef.current = {
+      y: contentOffset.y,
+      contentH: contentSize.height,
+      layoutH: layoutMeasurement.height,
+    };
+    const distanceFromBottom =
+      contentSize.height - (contentOffset.y + layoutMeasurement.height);
+    shouldAutoScrollRef.current = distanceFromBottom < 96;
+  };
+
+  const handleFeedContentSizeChange = (_w: number, h: number) => {
+    scrollMetricsRef.current.contentH = h;
+    if (shouldAutoScrollRef.current) {
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(() => {
+          scrollRef.current?.scrollToEnd({ animated: true });
+        });
+      } else {
+        scrollRef.current?.scrollToEnd({ animated: true });
+      }
+    }
   };
 
   const handleApproveFeaturedProposal = async (): Promise<void> => {
@@ -227,7 +272,8 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
     if (!raw || isSending) return;
     if (!overrideText) setChatDraft(sessionId, '');
     setHistoryOpen(false);
-    scrollToEnd();
+    Keyboard.dismiss();
+    scrollToEnd(true);
 
     // Runs in module-level aiChatStore so switching tabs NEVER aborts or drops the reply!
     void sendAiChatMessageInBackground({
@@ -240,7 +286,9 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
       activePlanSummary,
       locale,
     }).finally(() => {
-      scrollToEnd();
+      if (shouldAutoScrollRef.current) {
+        scrollToEnd(true);
+      }
     });
   };
 
@@ -518,7 +566,12 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         ref={scrollRef}
         style={styles.feed}
         contentContainerStyle={styles.feedContent}
+        nestedScrollEnabled
+        keyboardDismissMode="on-drag"
         keyboardShouldPersistTaps="handled"
+        scrollEventThrottle={100}
+        onScroll={handleFeedScroll}
+        onContentSizeChange={handleFeedContentSizeChange}
         showsVerticalScrollIndicator={false}
       >
         {/* Pending Proposal Diff Card */}
@@ -602,7 +655,11 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
               key={item.id}
               style={[styles.msgContainer, isUser ? styles.msgRight : styles.msgLeft]}
             >
-              {item.text ? (
+              {item.text ||
+              (!isUser &&
+                !item.macroOutline &&
+                !item.generatedPlan &&
+                !item.patchData) ? (
                 <View
                   style={[
                     styles.bubble,
@@ -613,18 +670,23 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                           borderWidth: isZine ? 1.5 : 0,
                           borderColor: '#0D0D0D',
                         }
-                      : [surface.cardStyle, { maxWidth: '96%' }],
+                      : [surface.cardStyle, styles.assistantBubble],
                   ]}
                 >
                   {isUser ? (
-                    <Text
-                      selectable
-                      style={[styles.bubbleText, { color: colors.accentText }]}
-                    >
+                    <Text style={[styles.bubbleText, { color: colors.accentText }]}>
                       {item.text}
                     </Text>
                   ) : (
-                    <MarkdownText content={item.text} baseColor={colors.textPrimary} />
+                    <MarkdownText
+                      content={
+                        item.text ||
+                        (isZh
+                          ? '（模型未返回正文内容，请重试）'
+                          : '(Model returned empty text. Please retry.)')
+                      }
+                      baseColor={colors.textPrimary}
+                    />
                   )}
 
                   {item.errorText ? (
@@ -824,12 +886,33 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
 
         {isSending ? (
           <View style={[surface.cardStyle, styles.thinkingRow]}>
-            <ActivityIndicator size="small" color={colors.accent} />
-            <Text style={[styles.thinkingText, { color: colors.textSecondary }]}>
-              {isZh
-                ? '正在后台生成回复（切换其他页面不会中断，完成后自动保存）…'
-                : 'Generating in background (safe to switch tabs)…'}
-            </Text>
+            <View style={styles.thinkingLeft}>
+              <ActivityIndicator size="small" color={colors.accent} />
+              <Text style={[styles.thinkingText, { color: colors.textSecondary }]}>
+                {isZh
+                  ? '正在后台生成回复（切换其他页面不会中断）…'
+                  : 'Generating in background (safe to switch tabs)…'}
+              </Text>
+            </View>
+            <Pressable
+              onPress={() => cancelAiChatRequest(sessionId)}
+              hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={isZh ? '停止生成' : 'Stop generation'}
+              style={({ pressed }) => [
+                styles.stopBtn,
+                {
+                  backgroundColor: colors.surfaceMuted,
+                  borderColor: hairlineColor,
+                  opacity: pressed ? 0.7 : 1,
+                },
+              ]}
+            >
+              <Ionicons name="stop-circle-outline" size={14} color={colors.danger} />
+              <Text style={[styles.stopBtnText, { color: colors.danger }]}>
+                {isZh ? '停止' : 'Stop'}
+              </Text>
+            </Pressable>
           </View>
         ) : null}
       </ScrollView>
@@ -902,6 +985,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
 const styles = StyleSheet.create({
   root: {
     flex: 1,
+    minHeight: 0,
   },
   toolbarRow: {
     flexDirection: 'row',
@@ -958,6 +1042,7 @@ const styles = StyleSheet.create({
   },
   feed: {
     flex: 1,
+    minHeight: 0,
   },
   feedContent: {
     paddingHorizontal: 16,
@@ -1010,9 +1095,13 @@ const styles = StyleSheet.create({
     alignItems: 'flex-end',
   },
   bubble: {
-    maxWidth: '90%',
+    maxWidth: '86%',
     paddingHorizontal: 12,
     paddingVertical: 10,
+  },
+  assistantBubble: {
+    width: '100%',
+    maxWidth: '100%',
   },
   bubbleText: {
     fontSize: 13,
@@ -1104,17 +1193,39 @@ const styles = StyleSheet.create({
     fontWeight: '700',
   },
   thinkingRow: {
+    width: '100%',
     flexDirection: 'row',
     alignItems: 'center',
-    alignSelf: 'flex-start',
+    justifyContent: 'space-between',
     paddingHorizontal: 12,
-    paddingVertical: 8,
+    paddingVertical: 9,
+    gap: 10,
+  },
+  thinkingLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
     gap: 8,
   },
   thinkingText: {
     fontSize: 12,
     lineHeight: 16,
     flexShrink: 1,
+  },
+  stopBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    minHeight: 30,
+    paddingHorizontal: 10,
+    borderRadius: 8,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  stopBtnText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '700',
   },
   composerBar: {
     flexDirection: 'row',

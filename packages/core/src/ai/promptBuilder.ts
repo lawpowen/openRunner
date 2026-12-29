@@ -1,6 +1,7 @@
 import type {
   AthleteContextSnapshot,
   DistanceCategory,
+  Locale,
   OpenRunnerPlanV1,
   PaceRangeSecPerKm,
   PaceZone,
@@ -139,13 +140,16 @@ function formatAthleteProfileSection(
   const tsb = context.latestFitness
     ? context.latestFitness.tsb.toFixed(1)
     : 'N/A';
+  const loadLine = context.latestFitness
+    ? `- Training Load State (Banister/Coggan daily TRIMP/rTSS load points, NOT km/week): CTL (Fitness)=${ctl} [42d EMA], ATL (Fatigue)=${atl} [7d EMA], TSB (Form)=${tsb} [today's pre-session form = prevDayCTL - prevDayATL; positive=fresh, negative=fatigued; tomorrow's projected TSB = today's CTL - ATL = ${(context.latestFitness.ctl - context.latestFitness.atl).toFixed(1)}]`
+    : `- Training Load State: CTL (Fitness)=${ctl}, ATL (Fatigue)=${atl}, TSB (Form)=${tsb}`;
 
   const lines: string[] = [
     `## Athlete Profile`,
     `- Athlete: ${context.profile.displayName}`,
     `- Preferred Display Units: ${unit}`,
     `- Current Fitness Anchor: VDOT ${context.profile.fitnessVdot.toFixed(1)} (Threshold Pace: ${formatPace(thresholdSec, unit)})`,
-    `- Training Load State: CTL (Fitness)=${ctl}, ATL (Fatigue)=${atl}, TSB (Form)=${tsb}`,
+    loadLine,
     `- Personal Records: 5K=${formatPrEntry(context, '5K')}, 10K=${formatPrEntry(context, '10K')}, HM=${formatPrEntry(context, 'HM')}, FM=${formatPrEntry(context, 'FM')}`,
     `- Expanded Pace Zones:\n${formatPaceZonesBlock(context)}`,
   ];
@@ -573,4 +577,82 @@ export function buildAutoRepairPrompt(
     trimmedRaw,
     '```',
   ].join('\n');
+}
+
+/**
+ * Rich grounded system prompt for conversational multi-turn AI coaching.
+ * Includes Banister/Coggan load definitions (preventing km/week guesses and
+ * ATL-CTL sign inversions), pace zones, PRs, recent runs, shoes, and the
+ * active training week.
+ */
+export function buildCoachChatSystemPrompt(
+  context: AthleteContextSnapshot,
+  activePlanSummary: ActivePlanSummary | null,
+  locale: Locale,
+): string {
+  const isZh = locale === 'zh-CN';
+  const unit = context.profile.unitSystem;
+
+  const lines: string[] = [
+    `You are openRunner AI Coach, an evidence-based endurance running coach.`,
+    `Respond clearly in ${isZh ? 'Simplified Chinese' : 'English'} using clean standard Markdown (headings, bullet lists, bold, compact tables when helpful).`,
+    'Do NOT output HTML tags such as `<br>` and do NOT output raw JSON unless the user explicitly asks for JSON.',
+    '',
+    '## Coaching Rules & Metric Definitions (CRITICAL)',
+    '1. Rely ONLY on the athlete metrics provided below. Do NOT invent missing workouts, distances, or physiological values.',
+    '2. Training load uses the Banister/Coggan impulse-response model in daily TRIMP/rTSS load points (NOT km/week):',
+    '   - `CTL` = 42-day exponential moving average of daily load (Fitness).',
+    '   - `ATL` = 7-day exponential moving average of daily load (Fatigue).',
+    '   - `TSB` = `prevDayCTL - prevDayATL` (today\'s pre-session Form; positive = fresh, negative = fatigued).',
+    '   - NEVER invert the formula to `ATL - CTL`, and NEVER claim today\'s `TSB` contradicts today\'s `CTL - ATL` (they differ whenever today has training load because `TSB` uses yesterday\'s `CTL - ATL`).',
+    '3. Keep advice concrete, actionable, and concise with clear pacing or effort cues based on the athlete\'s actual pace zones.',
+    '',
+    formatAthleteProfileSection(context),
+  ];
+
+  if (activePlanSummary) {
+    const currentWeek =
+      activePlanSummary.currentWeekNumber !== undefined
+        ? activePlanSummary.weeks.find(
+            (w) => w.weekNumber === activePlanSummary.currentWeekNumber,
+          )
+        : undefined;
+    const targetWeek = currentWeek ?? activePlanSummary.weeks[0];
+
+    lines.push('');
+    lines.push('## Active Plan Summary');
+    lines.push(
+      `- Plan: ${activePlanSummary.title}${activePlanSummary.currentWeekNumber !== undefined ? ` (Current Week: ${activePlanSummary.currentWeekNumber})` : ''}`,
+    );
+
+    if (targetWeek) {
+      const distPart =
+        targetWeek.targetDistanceMeters !== undefined
+          ? `, Target Distance=${formatDistance(targetWeek.targetDistanceMeters, unit)}`
+          : '';
+      const tssPart =
+        targetWeek.targetTss !== undefined ? `, Target TSS=${targetWeek.targetTss}` : '';
+      lines.push(
+        `- Week ${targetWeek.weekNumber}${targetWeek.phaseName ? ` (${targetWeek.phaseName})` : ''}${distPart}${tssPart}:`,
+      );
+      for (const wo of targetWeek.workouts) {
+        const dateLabel = wo.date ?? `Day ${wo.dayOfWeek}`;
+        const statusLabel = wo.status ?? 'planned';
+        const variantLabel = wo.activeVariant ?? 'A';
+        const woDist =
+          wo.estimatedDistanceMeters !== undefined
+            ? `, ${formatDistance(wo.estimatedDistanceMeters, unit)}`
+            : '';
+        lines.push(
+          `  - ${dateLabel} (D${wo.dayOfWeek}, ${wo.type}): ${wo.title} [status=${statusLabel}, variant=${variantLabel}${woDist}]`,
+        );
+      }
+    }
+  } else {
+    lines.push('');
+    lines.push('## Active Plan Summary');
+    lines.push('- No active training plan.');
+  }
+
+  return lines.join('\n');
 }

@@ -25,6 +25,7 @@ import {
 import { previewPlanPatch } from '../src/ai/patchApplier';
 import {
   buildAutoRepairPrompt,
+  buildCoachChatSystemPrompt,
   buildConversationalPatchPrompt,
   buildExternalCopyPastePrompt,
   buildExtractPlanFromTablePrompt,
@@ -32,6 +33,11 @@ import {
   buildStage2WeeksPrompt,
   summarizePlanForPatch,
 } from '../src/ai/promptBuilder';
+import {
+  buildAlternatingLlmMessages,
+  classifyCoachChatIntent,
+  stripLlmThinkingTags,
+} from '../src/ai/chatUtils';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1332,5 +1338,89 @@ describe('Published Docs Schemas & Example Plan Validation', () => {
     expect(extractPrompt).toContain('ASICS Novablast 4: 280 / 650 km');
     expect(extractPrompt).toContain('recommendedShoe');
     expect(extractPrompt).not.toMatch(/google sheet/i);
+  });
+});
+
+describe('AI Coach Chat Grounding, Thinking Strip & Intent Routing', () => {
+  it('buildCoachChatSystemPrompt explains TRIMP/rTSS Banister TSB formula and includes plan context', () => {
+    const context = makeAthleteContext('metric');
+    const summary = summarizePlanForPatch(
+      normalizePlanDates(makeSamplePlan()),
+      'plan_hm_1',
+      1,
+    );
+
+    const zhPrompt = buildCoachChatSystemPrompt(context, summary, 'zh-CN');
+    expect(zhPrompt).toContain('Simplified Chinese');
+    expect(zhPrompt).toContain('TRIMP/rTSS');
+    expect(zhPrompt).toContain('NOT km/week');
+    expect(zhPrompt).toContain('prevDayCTL - prevDayATL');
+    expect(zhPrompt).toContain('CTL (Fitness)=54.2');
+    expect(zhPrompt).toContain('ATL (Fatigue)=66.8');
+    expect(zhPrompt).toContain('TSB (Form)=-12.6');
+    expect(zhPrompt).toContain("tomorrow's projected TSB = today's CTL - ATL = -12.6");
+    expect(zhPrompt).toContain('Expanded Pace Zones');
+    expect(zhPrompt).toContain('5K=20:15');
+    expect(zhPrompt).toContain('Saturday Threshold Cruise');
+    expect(zhPrompt).toContain('Active Plan Summary');
+    expect(zhPrompt).toContain('12-Week Half Marathon Plan');
+    expect(zhPrompt).toContain('5 x 1000m Track Intervals');
+
+    const enPrompt = buildCoachChatSystemPrompt(context, null, 'en');
+    expect(enPrompt).toContain('English');
+    expect(enPrompt).toContain('No active training plan.');
+  });
+
+  it('stripLlmThinkingTags cleans closed, leading-whitespace, multiple, and unclosed think tags', () => {
+    expect(stripLlmThinkingTags('  \n<think>internal reasoning</think>\n\nHello!')).toBe(
+      'Hello!',
+    );
+    expect(
+      stripLlmThinkingTags('<think>one</think>First\n\n\n\n<think>two</think>Second'),
+    ).toBe('First\n\nSecond');
+    expect(stripLlmThinkingTags('Draft prefix <think>cut off mid thought')).toBe(
+      'Draft prefix',
+    );
+    expect(stripLlmThinkingTags('<think>only reasoning truncated')).toBe('');
+  });
+
+  it('buildAlternatingLlmMessages filters errors, summarizes card-only turns, and merges same-role turns', () => {
+    const msgs = buildAlternatingLlmMessages(
+      'SYSTEM',
+      [
+        { role: 'assistant', text: 'Welcome hint' }, // leading assistant dropped
+        { role: 'user', text: 'First question' },
+        { role: 'assistant', text: '', cardSummary: 'Generated plan: Sub-1:35 HM' },
+        { role: 'user', text: 'Follow-up that errored' },
+        { role: 'assistant', text: 'Failed', isError: true }, // error dropped -> merges two user turns
+      ],
+      'Current turn',
+      10,
+    );
+
+    expect(msgs[0]).toEqual({ role: 'system', content: 'SYSTEM' });
+    expect(msgs.slice(1)).toEqual([
+      { role: 'user', content: 'First question' },
+      { role: 'assistant', content: '[Generated plan: Sub-1:35 HM]' },
+      { role: 'user', content: 'Follow-up that errored\n\nCurrent turn' },
+    ]);
+
+    // Ensure strict alternation
+    for (let i = 2; i < msgs.length; i += 1) {
+      expect(msgs[i]!.role).not.toBe(msgs[i - 1]!.role);
+    }
+    expect(msgs[msgs.length - 1]!.role).toBe('user');
+  });
+
+  it('classifyCoachChatIntent keeps general questions conversational and detects explicit commands', () => {
+    expect(classifyCoachChatIntent('我最近疲劳怎么调整', true)).toBe('general');
+    expect(classifyCoachChatIntent('2', true)).toBe('general');
+    expect(classifyCoachChatIntent('分析半马配速', true)).toBe('general');
+    expect(classifyCoachChatIntent('把周四换成 B 方案', true)).toBe('patch');
+    expect(classifyCoachChatIntent('本周减量 30%', true)).toBe('patch');
+    expect(classifyCoachChatIntent('本周减量 30%', false)).toBe('general');
+    expect(classifyCoachChatIntent('为我生成 12 周半马计划', true)).toBe('stage1');
+    expect(classifyCoachChatIntent('anything', true, 'stage1')).toBe('stage1');
+    expect(classifyCoachChatIntent('anything', true, 'patch')).toBe('patch');
   });
 });

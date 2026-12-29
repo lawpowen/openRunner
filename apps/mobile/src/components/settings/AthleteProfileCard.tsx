@@ -177,6 +177,12 @@ export function AthleteProfileCard(): React.ReactElement {
       const parsedMaxHr = Number(maxHrText);
       const parsedRestingHr = Number(restingHrText);
 
+      const nextVdot =
+        Number.isFinite(parsedVdot) && parsedVdot >= 20 && parsedVdot <= 90
+          ? Math.round(parsedVdot * 10) / 10
+          : profile.fitnessVdot;
+      const vdotChanged = Math.abs(nextVdot - profile.fitnessVdot) >= 0.05;
+
       await updateProfile({
         displayName: displayName.trim() || profile.displayName,
         gender,
@@ -193,10 +199,10 @@ export function AthleteProfileCard(): React.ReactElement {
             ? Math.round(parsedWeight * 10) / 10
             : undefined,
         bio: bio.trim() || undefined,
-        fitnessVdot:
-          Number.isFinite(parsedVdot) && parsedVdot >= 20 && parsedVdot <= 90
-            ? Math.round(parsedVdot * 10) / 10
-            : profile.fitnessVdot,
+        fitnessVdot: nextVdot,
+        ...(vdotChanged
+          ? { thresholdPaceSecPerKm: estimateThresholdPaceFromVdot(nextVdot) }
+          : {}),
         maxHr:
           maxHrText.trim() && Number.isFinite(parsedMaxHr) && parsedMaxHr >= 120 && parsedMaxHr <= 230
             ? Math.round(parsedMaxHr)

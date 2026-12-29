@@ -342,6 +342,7 @@ export function AiCoachScreen({
 const styles = StyleSheet.create({
   container: {
     flex: 1,
+    minHeight: 0,
   },
   headerWrap: {
     paddingHorizontal: 16,
@@ -408,6 +409,7 @@ const styles = StyleSheet.create({
   },
   body: {
     flex: 1,
+    minHeight: 0,
   },
   modalOverlay: {
     flex: 1,

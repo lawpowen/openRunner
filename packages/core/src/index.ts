@@ -6,6 +6,7 @@ export * from './schema/patch.schema';
 export * from './schema/validator';
 export * from './ai/patchApplier';
 export * from './ai/promptBuilder';
+export * from './ai/chatUtils';
 
 // Pace, VDOT, GAP, Plan Expansion, PRs & Training Load / Fitness Curve
 export * from './pace/units';

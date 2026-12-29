@@ -1,10 +1,11 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
-import type {
-  AiProviderConfig,
-  Locale,
-  OpenRunnerPatchV1,
-  OpenRunnerPlanV1,
+import {
+  stripLlmThinkingTags,
+  type AiProviderConfig,
+  type Locale,
+  type OpenRunnerPatchV1,
+  type OpenRunnerPlanV1,
 } from '@openrunner/core';
 import { addDaysIso, formatIsoDate } from '../db/seedData';
 
@@ -18,6 +19,7 @@ export interface AiCompletionOptions {
   maxTokens?: number;
   jsonMode?: boolean;
   timeoutMs?: number;
+  signal?: AbortSignal;
   forceMock?: boolean;
   allowReasoningFallback?: boolean;
   activePlanId?: string;
@@ -719,17 +721,41 @@ function normalizeBaseUrl(baseUrl: string): string {
   return baseUrl.trim().replace(/\/+$/, '');
 }
 
+function createAbortError(message = 'Request aborted'): Error {
+  const err = new Error(message);
+  err.name = 'AbortError';
+  return err;
+}
+
 async function fetchWithTimeout(
   url: string,
   init: RequestInit,
   timeoutMs: number,
+  externalSignal?: AbortSignal,
 ): Promise<Response> {
+  if (externalSignal?.aborted) {
+    throw createAbortError('Request cancelled by user');
+  }
+
   const controller = new AbortController();
+  let abortedByUser = false;
+  const onExternalAbort = () => {
+    abortedByUser = true;
+    controller.abort();
+  };
+  externalSignal?.addEventListener('abort', onExternalAbort, { once: true });
+
   const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     return await fetch(url, { ...init, signal: controller.signal });
+  } catch (err) {
+    if (abortedByUser || externalSignal?.aborted) {
+      throw createAbortError('Request cancelled by user');
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
+    externalSignal?.removeEventListener('abort', onExternalAbort);
   }
 }
 
@@ -770,6 +796,7 @@ async function callOpenAiCompat(
     url,
     { method: 'POST', headers, body: JSON.stringify(body) },
     options.timeoutMs ?? defaultTimeoutMs,
+    options.signal,
   );
 
   if (!res.ok) {
@@ -784,12 +811,12 @@ async function callOpenAiCompat(
 
   const msg = json.choices?.[0]?.message;
   const rawContent = typeof msg?.content === 'string' ? msg.content : '';
-  const strippedContent = rawContent.replace(/^<think>[\s\S]*?<\/think>\s*/i, '').trim();
+  const strippedContent = stripLlmThinkingTags(rawContent);
   const reasoningText = typeof msg?.reasoning_content === 'string' ? msg.reasoning_content.trim() : '';
+  const strippedReasoning = reasoningText ? stripLlmThinkingTags(reasoningText) || reasoningText : '';
   const content =
     strippedContent ||
-    rawContent.trim() ||
-    (options.allowReasoningFallback || isLocal ? reasoningText : '');
+    (options.allowReasoningFallback || isLocal ? strippedReasoning : '');
   if (!content) {
     throw new Error('Empty response content from OpenAI-compatible provider.');
   }
@@ -853,6 +880,7 @@ async function callAnthropic(
     url,
     { method: 'POST', headers, body: JSON.stringify(body) },
     options.timeoutMs ?? defaultTimeoutMs,
+    options.signal,
   );
 
   if (!res.ok) {
@@ -937,6 +965,7 @@ async function callGemini(
     url,
     { method: 'POST', headers, body: JSON.stringify(body) },
     options.timeoutMs ?? defaultTimeoutMs,
+    options.signal,
   );
 
   if (!res.ok) {

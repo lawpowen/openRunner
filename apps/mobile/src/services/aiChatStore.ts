@@ -2,14 +2,18 @@ import { useSyncExternalStore } from 'react';
 import { Platform } from 'react-native';
 import { File as ExpoFile, Paths } from 'expo-file-system';
 import {
+  buildAlternatingLlmMessages,
   buildAutoRepairPrompt,
+  buildCoachChatSystemPrompt,
   buildConversationalPatchPrompt,
   buildStage1MacroPrompt,
   buildStage2WeeksPrompt,
+  classifyCoachChatIntent,
   parseAndRepairMacroOutlineJson,
   parseAndRepairPatchJson,
   parseAndRepairPlanJson,
   previewPlanPatch,
+  stripLlmThinkingTags,
   type ActivePlanSummary,
   type AiProviderConfig,
   type AthleteContextSnapshot,
@@ -92,18 +96,6 @@ function getNextMondayIso(): string {
   return formatIsoDate(nextMon);
 }
 
-function isPlanGenerationIntent(text: string): boolean {
-  return /2-stage|two-stage|generate.*plan|build.*plan|12-wk|hm plan|hm build|half marathon|5k build|10k build|marathon plan|macro|生成.*计划|制定.*计划|两阶段|半马.*计划/i.test(
-    text,
-  );
-}
-
-function isPatchIntent(text: string): boolean {
-  return /fatigu|cut|reduce|scale|swap|plan b|reschedule|skip|cold|sick|tired|sore|injured|deload|taper|-30%|-20%|-10%|调整|减量|降量|B\s*方案|备选|感冒|疲劳|跳过|改期/i.test(
-    text,
-  );
-}
-
 function tryCombineStage2Output(rawContent: string, outline: MacroOutline): string {
   const candidate = extractJsonCandidate(rawContent) ?? rawContent;
   try {
@@ -141,7 +133,26 @@ let state: AiChatStoreState = {
 };
 
 const listeners = new Set<() => void>();
+const activeControllers = new Map<string, AbortController>();
 let hydrationStarted = false;
+
+export function cancelAiChatRequest(sessionId: string): void {
+  const controller = activeControllers.get(sessionId);
+  if (controller) {
+    activeControllers.delete(sessionId);
+    controller.abort();
+  }
+  if (state.sendingSessionIds[sessionId]) {
+    setState(
+      (prev) => {
+        const nextSending = { ...prev.sendingSessionIds };
+        delete nextSending[sessionId];
+        return { ...prev, sendingSessionIds: nextSending };
+      },
+      false,
+    );
+  }
+}
 
 function emit(): void {
   for (const listener of listeners) {
@@ -431,15 +442,11 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
     false,
   );
 
+  const controller = new AbortController();
+  activeControllers.set(sessionId, controller);
+
   try {
-    const mode =
-      forcedMode && forcedMode !== 'auto'
-        ? forcedMode
-        : isPlanGenerationIntent(raw)
-          ? 'stage1'
-          : isPatchIntent(raw) && activePlanSummary
-            ? 'patch'
-            : 'general';
+    const mode = classifyCoachChatIntent(raw, Boolean(activePlanSummary), forcedMode);
 
     let llmMessages: AiChatMessage[];
     let jsonMode = false;
@@ -485,62 +492,65 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
       ];
       jsonMode = true;
     } else {
-      const latestFit = athleteContext.latestFitness;
-      const sysSummary = [
-        `You are openRunner AI Coach. Respond cleanly using Markdown formatting (headings, bullet lists, bold, tables when helpful) in ${isZh ? 'Simplified Chinese' : 'English'}.`,
-        `Athlete: ${athleteContext.profile.displayName}, VDOT ${athleteContext.profile.fitnessVdot.toFixed(1)}, units=${athleteContext.profile.unitSystem}.`,
-        latestFit
-          ? `Current Load: CTL=${latestFit.ctl.toFixed(1)}, ATL=${latestFit.atl.toFixed(1)}, TSB=${latestFit.tsb.toFixed(1)}.`
-          : 'No fitness history yet.',
-        activePlan
-          ? `Active Plan: ${activePlan.plan.meta.title} (${activePlan.plan.weeks.length} weeks).`
-          : 'No active plan.',
-      ].join(' ');
-
-      const recentHistory: AiChatMessage[] = priorMessages
-        .filter((m) => m.text.trim().length > 0)
-        .slice(-8)
-        .map((m) => ({ role: m.role, content: m.text }));
-
-      llmMessages = [
-        { role: 'system', content: sysSummary },
-        ...recentHistory,
-        { role: 'user', content: raw },
-      ];
+      const sysPrompt = buildCoachChatSystemPrompt(
+        athleteContext,
+        activePlanSummary,
+        locale,
+      );
+      llmMessages = buildAlternatingLlmMessages(
+        sysPrompt,
+        priorMessages.map((m) => ({
+          role: m.role,
+          text: m.text,
+          isError: Boolean(m.errorText) || m.id.startsWith('err-'),
+          cardSummary: m.generatedPlan
+            ? `Generated plan: ${m.generatedPlan.meta.title}`
+            : m.patchData
+              ? `Proposed plan patch: ${m.patchData.patch.rationale}`
+              : m.macroOutline
+                ? `Proposed macro outline: ${m.macroOutline.meta.title}`
+                : undefined,
+        })),
+        raw,
+        10,
+      );
     }
 
     const completion = await sendChatCompletion(activeAiProvider, llmMessages, {
       jsonMode,
+      signal: controller.signal,
       activePlanId: activePlan?.id,
       activePlan: activePlan?.plan,
       locale,
     });
 
+    const cleanedContent = stripLlmThinkingTags(completion.content) || completion.content.trim();
+
     const assistantItem: ChatItem = {
       id: `asst-${Date.now()}`,
       role: 'assistant',
-      text: completion.content,
+      text: cleanedContent,
       createdAt: new Date().toISOString(),
       providerLabel: completion.providerName,
       latencyMs: completion.latencyMs,
       isMock: completion.isMock,
     };
 
-    const candidateJson = extractJsonCandidate(completion.content);
+    const candidateJson = extractJsonCandidate(cleanedContent);
 
     if (mode === 'stage1' && candidateJson) {
       const macroRes = parseAndRepairMacroOutlineJson(candidateJson);
       if (macroRes.ok) {
         assistantItem.macroOutline = macroRes.data;
         assistantItem.macroStatus = 'pending';
-        assistantItem.text = stripJsonFencesForDisplay(completion.content);
+        assistantItem.text = stripJsonFencesForDisplay(cleanedContent);
       } else {
         const fullRes = parseAndRepairPlanJson(candidateJson);
         if (fullRes.ok) {
           assistantItem.generatedPlan = fullRes.data;
           assistantItem.generatedPlanWarnings = fullRes.warnings;
           assistantItem.planStatus = 'pending';
-          assistantItem.text = stripJsonFencesForDisplay(completion.content);
+          assistantItem.text = stripJsonFencesForDisplay(cleanedContent);
         }
       }
     } else if (candidateJson) {
@@ -555,31 +565,60 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
           targetPlanId: activePlan.id,
         };
         assistantItem.patchStatus = 'pending';
-        assistantItem.text = stripJsonFencesForDisplay(completion.content);
+        assistantItem.text = stripJsonFencesForDisplay(cleanedContent);
       } else {
         const planRes = parseAndRepairPlanJson(candidateJson);
         if (planRes.ok) {
           assistantItem.generatedPlan = planRes.data;
           assistantItem.generatedPlanWarnings = planRes.warnings;
           assistantItem.planStatus = 'pending';
-          assistantItem.text = stripJsonFencesForDisplay(completion.content);
+          assistantItem.text = stripJsonFencesForDisplay(cleanedContent);
         }
       }
     }
 
+    // Never allow an invisible empty assistant bubble.
+    if (
+      !assistantItem.text.trim() &&
+      !assistantItem.macroOutline &&
+      !assistantItem.generatedPlan &&
+      !assistantItem.patchData
+    ) {
+      assistantItem.text =
+        completion.content.trim() ||
+        (isZh
+          ? '（模型未返回正文内容，请重试）'
+          : '(Model returned empty text. Please retry.)');
+    }
+
     appendChatMessage(sessionId, assistantItem);
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    appendChatMessage(sessionId, {
-      id: `err-${Date.now()}`,
-      role: 'assistant',
-      text: isZh
-        ? '请求 AI 服务失败，请检查模型地址或 API Key。'
-        : 'AI request failed. Check your provider base URL or API key.',
-      errorText: msg,
-      createdAt: new Date().toISOString(),
-    });
+    if (
+      controller.signal.aborted ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      appendChatMessage(sessionId, {
+        id: `stop-${Date.now()}`,
+        role: 'assistant',
+        text: isZh ? '已停止本次生成。' : 'Generation stopped.',
+        createdAt: new Date().toISOString(),
+      });
+    } else {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendChatMessage(sessionId, {
+        id: `err-${Date.now()}`,
+        role: 'assistant',
+        text: isZh
+          ? '请求 AI 服务失败，请检查模型地址或 API Key。'
+          : 'AI request failed. Check your provider base URL or API key.',
+        errorText: msg,
+        createdAt: new Date().toISOString(),
+      });
+    }
   } finally {
+    if (activeControllers.get(sessionId) === controller) {
+      activeControllers.delete(sessionId);
+    }
     setState(
       (prev) => {
         const nextSending = { ...prev.sendingSessionIds };
@@ -620,6 +659,9 @@ export async function expandMacroOutlineInBackground(ctx: {
     false,
   );
 
+  const controller = new AbortController();
+  activeControllers.set(sessionId, controller);
+
   try {
     const weekNums = outline.weekOutlines.map((w) => w.weekNumber);
     const startWk = Math.min(...weekNums);
@@ -638,6 +680,7 @@ export async function expandMacroOutlineInBackground(ctx: {
       {
         jsonMode: true,
         maxTokens: 3800,
+        signal: controller.signal,
         activePlanId: activePlan?.id,
         activePlan: activePlan?.plan,
         locale,
@@ -652,7 +695,7 @@ export async function expandMacroOutlineInBackground(ctx: {
       const repairRes = await sendChatCompletion(
         activeAiProvider,
         [{ role: 'user', content: repairPrompt }],
-        { jsonMode: true, maxTokens: 6144, locale },
+        { jsonMode: true, maxTokens: 6144, signal: controller.signal, locale },
       );
       combinedRaw = tryCombineStage2Output(repairRes.content, outline);
       validated = parseAndRepairPlanJson(combinedRaw);
@@ -685,16 +728,31 @@ export async function expandMacroOutlineInBackground(ctx: {
       });
     }
   } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
     updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
-    appendChatMessage(sessionId, {
-      id: `stage2-fail-${Date.now()}`,
-      role: 'assistant',
-      createdAt: new Date().toISOString(),
-      text: isZh ? '展开课表失败。' : 'Failed to expand Stage 2 workouts.',
-      errorText: msg,
-    });
+    if (
+      controller.signal.aborted ||
+      (err instanceof Error && err.name === 'AbortError')
+    ) {
+      appendChatMessage(sessionId, {
+        id: `stage2-stop-${Date.now()}`,
+        role: 'assistant',
+        createdAt: new Date().toISOString(),
+        text: isZh ? '已停止展开课表。' : 'Plan expansion stopped.',
+      });
+    } else {
+      const msg = err instanceof Error ? err.message : String(err);
+      appendChatMessage(sessionId, {
+        id: `stage2-fail-${Date.now()}`,
+        role: 'assistant',
+        createdAt: new Date().toISOString(),
+        text: isZh ? '展开课表失败。' : 'Failed to expand Stage 2 workouts.',
+        errorText: msg,
+      });
+    }
   } finally {
+    if (activeControllers.get(sessionId) === controller) {
+      activeControllers.delete(sessionId);
+    }
     setState(
       (prev) => {
         const nextSending = { ...prev.sendingSessionIds };

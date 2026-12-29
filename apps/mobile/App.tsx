@@ -421,6 +421,7 @@ const styles = StyleSheet.create({
   },
   screenHost: {
     flex: 1,
+    minHeight: 0,
   },
   hiddenScreen: {
     display: 'none',
