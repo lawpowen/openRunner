@@ -1,3 +1,4 @@
+import { computeActivityAverageGap } from '../pace/gap';
 import { computeElevationGainLoss, haversineMeters } from '../running/paceSmoother';
 import type { ActivityRecord, ActivitySource, LapSplit, TrackPoint } from '../types';
 
@@ -288,6 +289,7 @@ export function buildKmSplitsFromTrackpoints(
     const movingSec = Math.round(moving);
     const elapsedSec = Math.round(elapsed);
     const paceTime = movingSec > 0 ? movingSec : elapsedSec;
+    const rawLapGap = computeActivityAverageGap(trackpoints.slice(startIdx, endIdx + 1));
 
     return {
       lapIndex: laps.length,
@@ -296,6 +298,7 @@ export function buildKmSplitsFromTrackpoints(
       elapsedSec,
       movingSec,
       avgPaceSecPerKm: dist > 0 ? Math.round((paceTime / dist) * 1000) : 0,
+      avgGapSecPerKm: rawLapGap !== null ? Math.round(rawLapGap) : undefined,
       avgHr: hrCount > 0 ? Math.round(hrSum / hrCount) : undefined,
       maxHr: hrCount > 0 ? Math.round(maxHr) : undefined,
       avgCadenceSpm: cadCount > 0 ? Math.round(cadSum / cadCount) : undefined,
@@ -497,6 +500,8 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
     distanceMeters > 0 && paceBaseSec > 0
       ? Math.round((paceBaseSec / distanceMeters) * 1000)
       : stats.avgPaceSecPerKm;
+  const rawAvgGap = computeActivityAverageGap(trackpoints);
+  const avgGapSecPerKm = rawAvgGap !== null ? Math.round(rawAvgGap) : undefined;
 
   return {
     id: options.id ?? `gpx_${trackpoints[0]!.timestampMs}`,
@@ -510,6 +515,7 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
     movingSec: stats.movingSec,
     distanceMeters,
     avgPaceSecPerKm,
+    avgGapSecPerKm,
     elevationGainMeters,
     elevationLossMeters,
     avgHr: stats.avgHr,

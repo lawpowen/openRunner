@@ -1,3 +1,4 @@
+import { computeActivityAverageGap } from '../pace/gap';
 import { haversineMeters } from '../running/paceSmoother';
 import type { ActivityRecord, ActivitySource, LapSplit, TrackPoint } from '../types';
 import {
@@ -417,10 +418,14 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
 
   const startedAt = new Date(trackpoints[0]!.timestampMs).toISOString();
   const endedAt = new Date(trackpoints[trackpoints.length - 1]!.timestampMs).toISOString();
+  const rawAvgGap = computeActivityAverageGap(trackpoints);
+  const avgGapSecPerKm = rawAvgGap !== null ? Math.round(rawAvgGap) : undefined;
+  const resolvedAvgHr = stats.avgHr ?? summaryAvgHr;
 
   return {
     id: options.id ?? `tcx_${trackpoints[0]!.timestampMs}`,
     source: options.source ?? 'tcx_import',
+    hrSource: resolvedAvgHr !== undefined && resolvedAvgHr > 0 ? 'tcx_merge' : undefined,
     externalId: options.externalId,
     title,
     notes,
@@ -430,9 +435,10 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     movingSec,
     distanceMeters,
     avgPaceSecPerKm,
+    avgGapSecPerKm,
     elevationGainMeters: lapTotalClimbM ?? stats.elevationGainMeters,
     elevationLossMeters: lapTotalDecreaseM ?? stats.elevationLossMeters,
-    avgHr: stats.avgHr ?? summaryAvgHr,
+    avgHr: resolvedAvgHr,
     maxHr: stats.maxHr ?? lapMaxHr,
     avgCadenceSpm: stats.avgCadenceSpm ?? summaryAvgCadence,
     laps,
@@ -997,10 +1003,13 @@ export function parseFitActivity(
 
   const startedAt = new Date(startMs).toISOString();
   const endedAt = new Date(endMs).toISOString();
+  const rawFitGap = computeActivityAverageGap(trackpoints);
+  const avgGapSecPerKm = rawFitGap !== null ? Math.round(rawFitGap) : undefined;
 
   return {
     id: options.id ?? `fit_${startMs}`,
     source: options.source ?? 'fit_import',
+    hrSource: avgHr !== undefined && avgHr > 0 ? 'fit_merge' : undefined,
     externalId: options.externalId,
     title: options.title ?? `Imported FIT Run ${startedAt.slice(0, 10)}`,
     startedAt,
@@ -1009,6 +1018,7 @@ export function parseFitActivity(
     movingSec,
     distanceMeters,
     avgPaceSecPerKm,
+    avgGapSecPerKm,
     elevationGainMeters,
     elevationLossMeters,
     avgHr,

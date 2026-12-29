@@ -740,7 +740,11 @@ async function callOpenAiCompat(
   options: AiCompletionOptions,
 ): Promise<{ content: string; usage?: AiCompletionResult['usage'] }> {
   const base = normalizeBaseUrl(provider.baseUrl);
-  const url = base.endsWith('/chat/completions') ? base : `${base}/chat/completions`;
+  const url = base.endsWith('/chat/completions')
+    ? base
+    : /^https?:\/\/[^/]+$/i.test(base)
+      ? `${base}/v1/chat/completions`
+      : `${base}/chat/completions`;
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -785,7 +789,7 @@ async function callOpenAiCompat(
   const content =
     strippedContent ||
     rawContent.trim() ||
-    (options.allowReasoningFallback ? reasoningText : '');
+    (options.allowReasoningFallback || isLocal ? reasoningText : '');
   if (!content) {
     throw new Error('Empty response content from OpenAI-compatible provider.');
   }

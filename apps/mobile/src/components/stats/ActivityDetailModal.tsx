@@ -192,6 +192,9 @@ export function ActivityDetailModal({
   if (!activity) return null;
 
   const hasHr = activity.avgHr !== undefined && activity.avgHr > 0;
+  const hasPerSecondHr = Boolean(
+    activity.trackpoints?.some((tp) => tp.hrBpm !== undefined && tp.hrBpm > 0),
+  );
   const primaryLoadLabel =
     activity.computedTrimp !== undefined
       ? `TRIMP ${Math.round(activity.computedTrimp)}`
@@ -263,7 +266,11 @@ export function ActivityDetailModal({
       {
         label: t('common.heartRate'),
         value: hasHr
-          ? `${activity.avgHr} / ${activity.maxHr ?? '--'} ${t('common.bpm')}`
+          ? activity.maxHr
+            ? `${activity.avgHr} / ${activity.maxHr} ${t('common.bpm')}`
+            : locale === 'zh-CN'
+              ? `均 ${activity.avgHr} ${t('common.bpm')}`
+              : `Avg ${activity.avgHr} ${t('common.bpm')}`
           : locale === 'zh-CN'
             ? '待融合'
             : 'Missing',
@@ -876,10 +883,10 @@ export function ActivityDetailModal({
               <View style={styles.eleHeaderRow}>
                 <Text style={[typography.h3, { color: colors.textPrimary }]}>
                   {locale === 'zh-CN'
-                    ? hasHr
+                    ? hasPerSecondHr
                       ? '海拔与心率剖面'
                       : '海拔剖面图'
-                    : hasHr
+                    : hasPerSecondHr
                       ? 'Elevation & Heart Rate Profile'
                       : 'Elevation Profile'}
                 </Text>
@@ -889,7 +896,8 @@ export function ActivityDetailModal({
                   </Text>
                   {hasHr && (
                     <Text style={[typography.micro, { color: colors.charts.hrLine }]}>
-                      ♥ {activity.avgHr} {t('common.bpm')}
+                      ♥ {hasPerSecondHr ? '' : locale === 'zh-CN' ? '均 ' : 'Avg '}
+                      {activity.avgHr} {t('common.bpm')}
                     </Text>
                   )}
                 </View>
@@ -899,8 +907,15 @@ export function ActivityDetailModal({
                 width={Math.max(240, mapWidth)}
                 height={114}
                 unitSystem={unitSystem}
-                showHrOverlay={hasHr}
+                showHrOverlay={hasPerSecondHr}
               />
+              {hasHr && !hasPerSecondHr ? (
+                <Text style={[typography.micro, { color: colors.textMuted, marginTop: 6 }]}>
+                  {locale === 'zh-CN'
+                    ? '说明：此导出文件仅含全程平均心率与总步数，不含逐秒心率曲线与单公里心率。'
+                    : 'Note: This export contains summary average HR/steps only, without per-second HR samples.'}
+                </Text>
+              ) : null}
             </View>
           )}
 
