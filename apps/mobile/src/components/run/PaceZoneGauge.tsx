@@ -1,5 +1,6 @@
 import React from 'react';
 import { StyleSheet, Text, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import {
   formatPace,
   formatPaceRange,
@@ -202,20 +203,34 @@ export function PaceZoneGauge({
       : 'TARGET';
   const rightScaleLabel = `${locale === 'zh-CN' ? '快' : 'FAST'} ${formatPace(rightEdgePace, unitSystem, false)}`;
 
+  const statusIcon: keyof typeof Ionicons.glyphMap =
+    status === 'in_zone'
+      ? 'checkmark-circle'
+      : status === 'too_fast'
+        ? 'arrow-up-circle'
+        : status === 'too_slow'
+          ? 'arrow-down-circle'
+          : status === 'paused'
+            ? 'pause-circle'
+            : status === 'free'
+              ? 'radio-button-on'
+              : 'time-outline';
+
   return (
     <View style={styles.container}>
-      {/* Centered Subtle Status Pill */}
+      {/* Centered Status Tag (6px radius + explicit semantic icon per interface-craft-25 Rules 1, 3, 21) */}
       <View
         style={[
           styles.statusPill,
           {
             backgroundColor: hud.pillBg,
+            borderRadius: hud.statusTagRadius,
             borderWidth: hud.isZine ? 1.5 : 0,
             borderColor: hud.isZine ? colors.hudBorder : 'transparent',
           },
         ]}
       >
-        <View style={[styles.statusDot, { backgroundColor: statusColor }]} />
+        <Ionicons name={statusIcon} size={14} color={statusColor} />
         <Text style={[styles.statusText, { color: statusColor }]} numberOfLines={1}>
           {statusLabel}
         </Text>
@@ -318,21 +333,16 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
+    gap: 8,
+    height: 28,
     paddingHorizontal: 12,
-    paddingVertical: 4,
-    borderRadius: 9999,
-  },
-  statusDot: {
-    width: 8,
-    height: 8,
-    borderRadius: 4,
+    borderRadius: 6,
   },
   statusText: {
-    fontSize: 11,
-    lineHeight: 14,
-    fontWeight: '700',
-    letterSpacing: 0.4,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+    letterSpacing: 0.2,
   },
   heroPace: {
     fontSize: 72,
@@ -345,23 +355,22 @@ const styles = StyleSheet.create({
     textAlign: 'center',
   },
   subtitle: {
-    fontSize: 11,
-    lineHeight: 15,
-    fontWeight: '600',
-    letterSpacing: 1.0,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+    letterSpacing: 0.8,
     textTransform: 'uppercase',
     marginTop: 4,
     textAlign: 'center',
   },
   gaugeWrap: {
     width: '100%',
-    marginTop: 20,
-    paddingHorizontal: 8,
+    marginTop: 16,
   },
   gaugeTrack: {
     width: '100%',
     height: 8,
-    borderRadius: 9999,
+    borderRadius: 4,
     position: 'relative',
     justifyContent: 'center',
     overflow: 'visible',
@@ -370,7 +379,7 @@ const styles = StyleSheet.create({
     position: 'absolute',
     top: 0,
     bottom: 0,
-    borderRadius: 9999,
+    borderRadius: 4,
     opacity: 0.35,
   },
   needleDot: {
@@ -386,11 +395,11 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginTop: 7,
+    marginTop: 8,
   },
   scaleText: {
-    fontSize: 10,
-    lineHeight: 13,
+    fontSize: 11,
+    lineHeight: 14,
     fontWeight: '500',
     fontVariant: ['tabular-nums'],
   },

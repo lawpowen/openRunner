@@ -295,8 +295,9 @@ export function WorkoutDetailModal({
     expanded.estimatedTss > 0 ? expanded.estimatedTss : (workout.estimatedTss ?? 0),
   );
 
-  const btnRadius = theme.surface.buttonRadius;
-  const chipRadius = Math.max(5, btnRadius - 4);
+  const isAngularSkin = theme.skinId === 'zine' || theme.skinId === 'chrono';
+  const btnRadius = isAngularSkin ? 6 : 10;
+  const chipRadius = isAngularSkin ? 6 : 8;
 
   /**
    * Vertical Transit-Rail Timeline Step Renderer
@@ -1326,6 +1327,7 @@ export function WorkoutDetailModal({
                     color={theme.colors.accent}
                   />
                   <Text
+                    numberOfLines={1}
                     style={[
                       theme.typography.captionStrong,
                       { color: theme.colors.accent },
@@ -1333,7 +1335,7 @@ export function WorkoutDetailModal({
                   >
                     {linkedActivity
                       ? pl(locale, 'Edit Result', '修改实跑')
-                      : pl(locale, 'Log / Bind', '补录 / 绑定')}
+                      : pl(locale, 'Log / Bind', '补录实跑')}
                   </Text>
                 </Pressable>
               ) : null}
@@ -1358,6 +1360,7 @@ export function WorkoutDetailModal({
                   color={isCompleted ? theme.colors.textSecondary : theme.colors.emerald}
                 />
                 <Text
+                  numberOfLines={1}
                   style={[
                     theme.typography.captionStrong,
                     {
@@ -1652,11 +1655,12 @@ const styles = StyleSheet.create({
     gap: 8,
   },
   primaryCta: {
+    height: 48,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 8,
-    paddingVertical: 12,
+    paddingHorizontal: 16,
   },
   secondaryActionsRow: {
     flexDirection: 'row',
@@ -1664,10 +1668,11 @@ const styles = StyleSheet.create({
   },
   secondaryBtn: {
     flex: 1,
+    height: 44,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    gap: 6,
-    paddingVertical: 9,
+    gap: 4,
+    paddingHorizontal: 8,
   },
 });

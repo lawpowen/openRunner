@@ -405,8 +405,8 @@ const styles = StyleSheet.create({
   },
   barDockOuter: {},
   floatingDockOuter: {
-    paddingHorizontal: 12,
-    paddingBottom: 10,
+    paddingHorizontal: 16,
+    paddingBottom: 12,
     paddingTop: 4,
   },
   floatingDockInner: {

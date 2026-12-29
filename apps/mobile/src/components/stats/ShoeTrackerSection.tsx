@@ -198,13 +198,23 @@ export function ShoeTrackerSection(): React.ReactElement {
             </Text>
             <Pressable
               hitSlop={6}
+              accessibilityRole="button"
+              accessibilityLabel={locale === 'zh-CN' ? '编辑跑鞋' : 'Edit shoe'}
               onPress={(e) => {
                 e.stopPropagation();
                 openEditModal(shoe);
               }}
-              style={{ paddingHorizontal: 2 }}
+              style={({ pressed }) => ({
+                width: 32,
+                height: 32,
+                borderRadius: 8,
+                backgroundColor: colors.surfaceMuted,
+                alignItems: 'center',
+                justifyContent: 'center',
+                opacity: pressed ? 0.72 : 1,
+              })}
             >
-              <Ionicons name="create-outline" size={14} color={colors.accent} />
+              <Ionicons name="create-outline" size={16} color={colors.textSecondary} />
             </Pressable>
           </View>
         </View>

@@ -7,6 +7,7 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import { useApp } from '../store/AppContext';
 import { THEME_SKINS } from '../theme/tokens';
 import { ProviderManagerModal } from '../components/settings/ProviderManagerModal';
@@ -47,7 +48,7 @@ export function SettingsScreen(): React.ReactElement {
   const isZine = skinId === 'zine';
   const isChrono = skinId === 'chrono';
   const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
-  const pillRadius = isZine || isChrono ? 6 : 999;
+  const pillRadius = isZine || isChrono ? 6 : 8;
   const blockRadius = isZine || isChrono ? 6 : 10;
 
   const [showAllSkins, setShowAllSkins] = useState(false);
@@ -679,11 +680,20 @@ export function SettingsScreen(): React.ReactElement {
                   },
                 ]}
               >
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                {/* Spoken language concentric 3-way segmented control (10px outer, 4px inset -> 6px inner) */}
+                <View style={{ gap: 8 }}>
                   <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
                     {isZh ? '播报语言（独立于界面语言）' : 'Spoken Language'}
                   </Text>
-                  <View style={{ flexDirection: 'row', gap: 5 }}>
+                  <View
+                    style={{
+                      flexDirection: 'row',
+                      padding: 4,
+                      gap: 4,
+                      borderRadius: isZine || isChrono ? 8 : 10,
+                      backgroundColor: colors.surface,
+                    }}
+                  >
                     {(
                       [
                         { id: 'auto' as const, label: isZh ? '跟随界面' : 'Auto' },
@@ -725,18 +735,19 @@ export function SettingsScreen(): React.ReactElement {
                             });
                           }}
                           style={{
-                            paddingHorizontal: 9,
-                            paddingVertical: 4,
-                            borderRadius: blockRadius,
-                            backgroundColor: active ? colors.accent : colors.surface,
-                            borderWidth: StyleSheet.hairlineWidth,
-                            borderColor: active ? colors.accent : hairlineColor,
+                            flex: 1,
+                            height: 36,
+                            borderRadius: isZine || isChrono ? 4 : 6,
+                            backgroundColor: active ? colors.accent : 'transparent',
+                            alignItems: 'center',
+                            justifyContent: 'center',
                           }}
                         >
                           <Text
                             style={{
-                              fontSize: 11,
-                              fontWeight: '700',
+                              fontSize: 12,
+                              lineHeight: 16,
+                              fontWeight: active ? '700' : '500',
                               color: active ? colors.accentText : colors.textPrimary,
                             }}
                           >
@@ -748,109 +759,134 @@ export function SettingsScreen(): React.ReactElement {
                   </View>
                 </View>
 
-                <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
-                  <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
-                    {isZh ? '风格音色（点选即刻试播）' : 'Coach Timbre (tap to preview)'}
-                  </Text>
-                  <Pressable
-                    onPress={() =>
-                      triggerVoicePreview(
-                        isZh ? activeVoicePreset.nameZh : activeVoicePreset.nameEn,
-                        {
-                          voiceLocale: effectiveVoiceLocale,
-                          voiceIdentifier: coachingSettings.voiceIdentifier,
-                          voiceLanguage: coachingSettings.voiceLanguage,
-                          rate: coachingSettings.voiceRate ?? 1.0,
-                          pitch: coachingSettings.voicePitch ?? 1.0,
-                        },
-                      )
-                    }
-                    style={{
-                      paddingHorizontal: 9,
-                      paddingVertical: 4,
-                      borderRadius: blockRadius,
-                      backgroundColor: colors.accentSoft,
-                    }}
-                  >
-                    <Text style={{ fontSize: 11, fontWeight: '700', color: colors.accent }}>
-                      {previewingLabel
-                        ? isZh
-                          ? `🔊 正在试播：${previewingLabel}`
-                          : `🔊 Playing: ${previewingLabel}`
-                        : effectiveVoiceLocale === 'zh-CN'
-                          ? isZh
-                            ? '🔊 试播中文语音'
-                            : '🔊 Test Chinese Voice'
-                          : isZh
-                            ? '🔊 试播英文语音'
-                            : '🔊 Test English Voice'}
+                {/* Audition action + Hairline-divided Timbre List (zero jagged 5th card, zero nested borders) */}
+                <View style={{ gap: 8 }}>
+                  <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between', gap: 8 }}>
+                    <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
+                      {isZh ? '风格音色（点选试播）' : 'Coach Timbre (tap to preview)'}
                     </Text>
-                  </Pressable>
-                </View>
-
-                <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
-                  {VOICE_TIMBRE_PRESETS.map((preset) => {
-                    const active = activeVoicePreset.id === preset.id;
-                    const label = isZh ? preset.nameZh : preset.nameEn;
-                    return (
-                      <Pressable
-                        key={preset.id}
-                        onPress={() => {
-                          updateCoachingSettings({
-                            voicePresetId: preset.id,
-                            voiceRate: preset.rate,
-                            voicePitch: preset.pitch,
-                          });
-                          triggerVoicePreview(label, {
+                    <Pressable
+                      onPress={() =>
+                        triggerVoicePreview(
+                          isZh ? activeVoicePreset.nameZh : activeVoicePreset.nameEn,
+                          {
                             voiceLocale: effectiveVoiceLocale,
                             voiceIdentifier: coachingSettings.voiceIdentifier,
                             voiceLanguage: coachingSettings.voiceLanguage,
-                            rate: preset.rate,
-                            pitch: preset.pitch,
-                          });
-                        }}
-                        style={{
-                          paddingHorizontal: 10,
-                          paddingVertical: 7,
-                          borderRadius: blockRadius,
-                          backgroundColor: active ? colors.accent : colors.surface,
-                          borderWidth: StyleSheet.hairlineWidth,
-                          borderColor: active ? colors.accent : hairlineColor,
-                          minWidth: '47%',
-                          flexGrow: 1,
-                        }}
-                      >
-                        <Text
-                          style={{
-                            fontSize: 12,
-                            fontWeight: '700',
-                            color: active ? colors.accentText : colors.textPrimary,
+                            rate: coachingSettings.voiceRate ?? 1.0,
+                            pitch: coachingSettings.voicePitch ?? 1.0,
+                          },
+                        )
+                      }
+                      style={{
+                        flexDirection: 'row',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                        gap: 8,
+                        height: 36,
+                        paddingHorizontal: 12,
+                        borderRadius: blockRadius,
+                        backgroundColor: colors.accentSoft,
+                      }}
+                    >
+                      <Ionicons name="volume-high-outline" size={16} color={colors.accent} />
+                      <Text style={{ fontSize: 12, lineHeight: 16, fontWeight: '600', color: colors.accent }}>
+                        {previewingLabel
+                          ? isZh
+                            ? `试播：${previewingLabel}`
+                            : `Playing: ${previewingLabel}`
+                          : effectiveVoiceLocale === 'zh-CN'
+                            ? isZh
+                              ? '试播中文'
+                              : 'Test Chinese'
+                            : isZh
+                              ? '试播英文'
+                              : 'Test English'}
+                      </Text>
+                    </Pressable>
+                  </View>
+
+                  <View
+                    style={{
+                      borderRadius: isZine || isChrono ? 6 : 12,
+                      backgroundColor: colors.surface,
+                      overflow: 'hidden',
+                    }}
+                  >
+                    {VOICE_TIMBRE_PRESETS.map((preset, idx) => {
+                      const active = activeVoicePreset.id === preset.id;
+                      const label = isZh ? preset.nameZh : preset.nameEn;
+                      return (
+                        <Pressable
+                          key={preset.id}
+                          onPress={() => {
+                            updateCoachingSettings({
+                              voicePresetId: preset.id,
+                              voiceRate: preset.rate,
+                              voicePitch: preset.pitch,
+                            });
+                            triggerVoicePreview(label, {
+                              voiceLocale: effectiveVoiceLocale,
+                              voiceIdentifier: coachingSettings.voiceIdentifier,
+                              voiceLanguage: coachingSettings.voiceLanguage,
+                              rate: preset.rate,
+                              pitch: preset.pitch,
+                            });
                           }}
+                          style={({ pressed }) => ({
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            minHeight: 48,
+                            paddingHorizontal: 12,
+                            paddingVertical: 8,
+                            gap: 12,
+                            borderTopWidth: idx === 0 ? 0 : StyleSheet.hairlineWidth,
+                            borderTopColor: hairlineColor,
+                            backgroundColor: active ? colors.accentSoft : 'transparent',
+                            opacity: pressed ? 0.72 : 1,
+                          })}
                         >
-                          {active ? '🔊 ' : ''}{label}
-                        </Text>
-                        <Text
-                          style={{
-                            fontSize: 10,
-                            marginTop: 1,
-                            color: active ? colors.accentText : colors.textMuted,
-                            opacity: active ? 0.88 : 1,
-                          }}
-                        >
-                          {isZh ? preset.descZh : preset.descEn}
-                        </Text>
-                      </Pressable>
-                    );
-                  })}
+                          <View style={{ flex: 1, gap: 2 }}>
+                            <Text
+                              style={{
+                                fontSize: 13,
+                                lineHeight: 18,
+                                fontWeight: active ? '700' : '500',
+                                color: active ? colors.accent : colors.textPrimary,
+                              }}
+                            >
+                              {label}
+                            </Text>
+                            <Text
+                              style={{
+                                fontSize: 11,
+                                lineHeight: 14,
+                                fontWeight: '400',
+                                color: colors.textMuted,
+                              }}
+                            >
+                              {isZh ? preset.descZh : preset.descEn}
+                            </Text>
+                          </View>
+                          <Ionicons
+                            name={active ? 'checkmark-circle' : 'play-circle-outline'}
+                            size={18}
+                            color={active ? colors.accent : colors.textMuted}
+                          />
+                        </Pressable>
+                      );
+                    })}
+                  </View>
                 </View>
 
-                <View style={{ gap: 6, marginTop: 4 }}>
+                <View style={{ gap: 8 }}>
                   <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
                     {isZh
-                      ? `本机系统语音引擎音色（${systemVoices.length} 个可用，点选试播）`
-                      : `Device TTS Voices (${systemVoices.length} available, tap to preview)`}
+                      ? `本机系统语音引擎（${systemVoices.length} 个可用）`
+                      : `Device TTS Voices (${systemVoices.length} available)`}
                   </Text>
-                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 6 }}>
+                  <View style={{ flexDirection: 'row', flexWrap: 'wrap', gap: 8 }}>
                     <Pressable
                       onPress={() => {
                         updateCoachingSettings({
@@ -866,22 +902,21 @@ export function SettingsScreen(): React.ReactElement {
                         });
                       }}
                       style={{
-                        paddingHorizontal: 10,
-                        paddingVertical: 6,
-                        borderRadius: blockRadius,
+                        height: 36,
+                        paddingHorizontal: 12,
+                        borderRadius: isZine || isChrono ? 6 : 8,
                         backgroundColor: !coachingSettings.voiceIdentifier
                           ? colors.accent
                           : colors.surface,
-                        borderWidth: StyleSheet.hairlineWidth,
-                        borderColor: !coachingSettings.voiceIdentifier
-                          ? colors.accent
-                          : hairlineColor,
+                        alignItems: 'center',
+                        justifyContent: 'center',
                       }}
                     >
                       <Text
                         style={{
-                          fontSize: 11,
-                          fontWeight: '700',
+                          fontSize: 12,
+                          lineHeight: 16,
+                          fontWeight: !coachingSettings.voiceIdentifier ? '700' : '500',
                           color: !coachingSettings.voiceIdentifier
                             ? colors.accentText
                             : colors.textPrimary,
@@ -912,20 +947,21 @@ export function SettingsScreen(): React.ReactElement {
                             });
                           }}
                           style={{
-                            paddingHorizontal: 10,
-                            paddingVertical: 6,
-                            borderRadius: blockRadius,
+                            height: 36,
+                            paddingHorizontal: 12,
+                            borderRadius: isZine || isChrono ? 6 : 8,
                             backgroundColor: selected ? colors.accent : colors.surface,
-                            borderWidth: StyleSheet.hairlineWidth,
-                            borderColor: selected ? colors.accent : hairlineColor,
+                            alignItems: 'center',
+                            justifyContent: 'center',
                             maxWidth: '100%',
                           }}
                         >
                           <Text
                             numberOfLines={1}
                             style={{
-                              fontSize: 11,
-                              fontWeight: selected ? '700' : '600',
+                              fontSize: 12,
+                              lineHeight: 16,
+                              fontWeight: selected ? '700' : '500',
                               color: selected ? colors.accentText : colors.textPrimary,
                             }}
                           >

@@ -18,10 +18,11 @@ export interface HudSemanticPalette {
   /** Soft accent chip background & foreground (e.g. GAP ON, 5x ON) */
   softAccentBg: string;
   softAccentFg: string;
-  /** Consistent HUD corner radii matching ui_styles_showcase.html */
+  /** Consistent HUD corner radii following interface-craft-25 ladder (6/8/10/12px) */
   hudButtonRadius: number;
   simPillRadius: number;
   whisperRadius: number;
+  statusTagRadius: number;
   /** Hero pace numeral color — ALWAYS crisp hudTextPrimary (never neon volt text) */
   heroActiveColor: string;
   good: string;
@@ -95,9 +96,10 @@ export function getHudSemanticPalette(theme: ThemeTokens): HudSemanticPalette {
     trackBg: pillBg,
     softAccentBg,
     softAccentFg,
-    hudButtonRadius: isZine || isChrono ? 6 : 16,
+    hudButtonRadius: isZine || isChrono ? 6 : 10,
     simPillRadius: isZine || isChrono ? 6 : 8,
     whisperRadius: isZine || isChrono ? 8 : 12,
+    statusTagRadius: 6,
     heroActiveColor: colors.hudTextPrimary,
     good,
     goodSolid: good,

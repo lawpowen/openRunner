@@ -1,5 +1,6 @@
 import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import type { UnitSystem } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
 import { getHudSemanticPalette } from './hudPalette';
@@ -39,6 +40,7 @@ export function SimulatorControlStrip({
   const items: Array<{
     key: string;
     label: string;
+    icon: keyof typeof Ionicons.glyphMap;
     active: boolean;
     activeBg: string;
     activeFg: string;
@@ -47,6 +49,7 @@ export function SimulatorControlStrip({
     {
       key: 'on_pace',
       label: locale === 'zh-CN' ? '达标' : 'On Pace',
+      icon: 'checkmark',
       active: onPaceActive,
       activeBg: hud.good,
       activeFg: hud.onGoodFg,
@@ -55,6 +58,7 @@ export function SimulatorControlStrip({
     {
       key: 'fast',
       label: locale === 'zh-CN' ? '偏快' : 'Fast',
+      icon: 'arrow-up',
       active: tooFastActive,
       activeBg: hud.danger,
       activeFg: hud.onDangerFg,
@@ -63,6 +67,7 @@ export function SimulatorControlStrip({
     {
       key: 'slow',
       label: locale === 'zh-CN' ? '偏慢' : 'Slow',
+      icon: 'arrow-down',
       active: tooSlowActive,
       activeBg: hud.warn,
       activeFg: hud.onWarnFg,
@@ -70,7 +75,8 @@ export function SimulatorControlStrip({
     },
     {
       key: 'pause',
-      label: locale === 'zh-CN' ? '红绿灯' : 'Pause',
+      label: locale === 'zh-CN' ? '红绿灯' : 'Stop',
+      icon: 'pause',
       active: isStopped,
       activeBg: hud.warn,
       activeFg: hud.onWarnFg,
@@ -80,35 +86,33 @@ export function SimulatorControlStrip({
 
   return (
     <View style={styles.row}>
-      {items.map((item) => (
-        <Pressable
-          key={item.key}
-          onPress={item.onPress}
-          hitSlop={4}
-          accessibilityRole="button"
-          style={({ pressed }) => [
-            styles.pill,
-            {
-              backgroundColor: item.active ? item.activeBg : hud.pillBg,
-              borderRadius: hud.hudButtonRadius,
-              borderWidth: hud.isZine ? 1.5 : 1,
-              borderColor: item.active ? item.activeBg : colors.hudBorder,
-              opacity: pressed ? 0.78 : 1,
-              transform: [{ scale: pressed ? 0.97 : 1 }],
-            },
-          ]}
-        >
-          <Text
-            style={[
-              styles.label,
-              { color: item.active ? item.activeFg : colors.hudTextPrimary },
+      {items.map((item) => {
+        const fg = item.active ? item.activeFg : colors.hudTextPrimary;
+        return (
+          <Pressable
+            key={item.key}
+            onPress={item.onPress}
+            hitSlop={4}
+            accessibilityRole="button"
+            style={({ pressed }) => [
+              styles.pill,
+              {
+                backgroundColor: item.active ? item.activeBg : hud.pillBg,
+                borderRadius: hud.simPillRadius,
+                borderWidth: hud.isZine ? 1.5 : 0,
+                borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+                opacity: pressed ? 0.78 : 1,
+                transform: [{ scale: pressed ? 0.98 : 1 }],
+              },
             ]}
-            numberOfLines={1}
           >
-            {item.label}
-          </Text>
-        </Pressable>
-      ))}
+            <Ionicons name={item.icon} size={14} color={fg} />
+            <Text style={[styles.label, { color: fg }]} numberOfLines={1}>
+              {item.label}
+            </Text>
+          </Pressable>
+        );
+      })}
     </View>
   );
 }
@@ -121,15 +125,16 @@ const styles = StyleSheet.create({
   },
   pill: {
     flex: 1,
-    minHeight: 48,
-    paddingVertical: 12,
-    paddingHorizontal: 6,
+    height: 48,
+    flexDirection: 'row',
+    gap: 4,
+    paddingHorizontal: 8,
     alignItems: 'center',
     justifyContent: 'center',
   },
   label: {
-    fontSize: 14,
-    lineHeight: 18,
-    fontWeight: '800',
+    fontSize: 13,
+    lineHeight: 16,
+    fontWeight: '600',
   },
 });

@@ -143,12 +143,15 @@ export function StepProgressPanel({
           {runMode !== 'treadmill' && (
             <Pressable
               onPress={onToggleGap}
-              hitSlop={10}
+              hitSlop={8}
               accessibilityRole="button"
               style={({ pressed }) => [
-                styles.compactPill,
+                styles.actionShell,
                 {
                   backgroundColor: useGapAlerts ? hud.softAccentBg : hud.pillBg,
+                  borderRadius: hud.hudButtonRadius,
+                  borderWidth: hud.isZine ? 1.5 : 0,
+                  borderColor: hud.isZine ? colors.hudBorder : 'transparent',
                   opacity: pressed ? 0.72 : 1,
                 },
               ]}
@@ -175,12 +178,15 @@ export function StepProgressPanel({
           {isSimulatorMode && onToggleSpeed5x && (
             <Pressable
               onPress={onToggleSpeed5x}
-              hitSlop={10}
+              hitSlop={8}
               accessibilityRole="button"
               style={({ pressed }) => [
-                styles.compactPill,
+                styles.actionShell,
                 {
                   backgroundColor: is5x ? hud.softAccentBg : hud.pillBg,
+                  borderRadius: hud.hudButtonRadius,
+                  borderWidth: hud.isZine ? 1.5 : 0,
+                  borderColor: hud.isZine ? colors.hudBorder : 'transparent',
                   opacity: pressed ? 0.72 : 1,
                 },
               ]}
@@ -198,7 +204,17 @@ export function StepProgressPanel({
             </Pressable>
           )}
 
-          <View style={[styles.compactPill, { backgroundColor: hud.pillBg }]}>
+          <View
+            style={[
+              styles.statusTagShell,
+              {
+                backgroundColor: hud.pillBg,
+                borderRadius: hud.statusTagRadius,
+                borderWidth: hud.isZine ? 1.5 : 0,
+                borderColor: hud.isZine ? colors.hudBorder : 'transparent',
+              },
+            ]}
+          >
             <Text style={[styles.pillText, { color: colors.hudTextPrimary }]}>
               {modePillLabel}
             </Text>
@@ -206,7 +222,7 @@ export function StepProgressPanel({
 
           <Pressable
             onPress={onToggleVoice}
-            hitSlop={10}
+            hitSlop={8}
             accessibilityRole="button"
             accessibilityLabel={
               voiceEnabled
@@ -218,9 +234,12 @@ export function StepProgressPanel({
                   : 'Unmute voice coach'
             }
             style={({ pressed }) => [
-              styles.mutePill,
+              styles.iconActionShell,
               {
                 backgroundColor: hud.pillBg,
+                borderRadius: hud.hudButtonRadius,
+                borderWidth: hud.isZine ? 1.5 : 0,
+                borderColor: hud.isZine ? colors.hudBorder : 'transparent',
                 opacity: pressed ? 0.72 : 1,
               },
             ]}
@@ -288,12 +307,13 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     gap: 8,
+    minHeight: 40,
   },
   eyebrow: {
-    fontSize: 11,
-    lineHeight: 14,
-    fontWeight: '700',
-    letterSpacing: 0.6,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+    letterSpacing: 0.4,
     textTransform: 'uppercase',
     flexShrink: 1,
   },
@@ -303,27 +323,28 @@ const styles = StyleSheet.create({
     gap: 8,
     flexShrink: 0,
   },
-  compactPill: {
-    minHeight: 38,
+  actionShell: {
+    height: 40,
     paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 9999,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  mutePill: {
-    minWidth: 44,
-    minHeight: 38,
+  statusTagShell: {
+    height: 40,
     paddingHorizontal: 12,
-    paddingVertical: 8,
-    borderRadius: 9999,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  iconActionShell: {
+    width: 40,
+    height: 40,
     alignItems: 'center',
     justifyContent: 'center',
   },
   pillText: {
     fontSize: 12,
     lineHeight: 16,
-    fontWeight: '700',
+    fontWeight: '600',
     letterSpacing: 0.2,
   },
   row2: {
@@ -331,29 +352,29 @@ const styles = StyleSheet.create({
     alignItems: 'baseline',
     justifyContent: 'space-between',
     gap: 12,
-    marginTop: 6,
+    marginTop: 8,
   },
   stepTitle: {
-    fontSize: 16,
+    fontSize: 17,
     lineHeight: 22,
-    fontWeight: '800',
+    fontWeight: '700',
     flex: 1,
   },
   remainingValue: {
-    fontSize: 14,
-    lineHeight: 18,
+    fontSize: 15,
+    lineHeight: 20,
     fontWeight: '700',
     fontVariant: ['tabular-nums'],
   },
   progressTrack: {
     width: '100%',
     height: 4,
-    borderRadius: 9999,
+    borderRadius: 2,
     overflow: 'hidden',
     marginTop: 8,
   },
   progressFill: {
     height: '100%',
-    borderRadius: 9999,
+    borderRadius: 2,
   },
 });
