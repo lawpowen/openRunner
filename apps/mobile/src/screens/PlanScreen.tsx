@@ -18,6 +18,7 @@ import { PhaseTimelineBar } from '../components/plan/PhaseTimelineBar';
 import { QuickJsonImportModal } from '../components/plan/QuickJsonImportModal';
 import { WorkoutCard } from '../components/plan/WorkoutCard';
 import { WorkoutDetailModal } from '../components/plan/WorkoutDetailModal';
+import { WorkoutLogModal } from '../components/plan/WorkoutLogModal';
 import {
   findInitialWeekNumber,
   getTodayIso,
@@ -56,6 +57,7 @@ export function PlanScreen({
   const [selectedDayOfWeek, setSelectedDayOfWeek] = useState<number>(2);
   const [expandedWorkoutId, setExpandedWorkoutId] = useState<string | null>(null);
   const [detailWorkoutId, setDetailWorkoutId] = useState<string | null>(null);
+  const [logWorkoutId, setLogWorkoutId] = useState<string | null>(null);
   const [importModalVisible, setImportModalVisible] = useState(false);
   const [zonesExpanded, setZonesExpanded] = useState(false);
   const [planPickerOpen, setPlanPickerOpen] = useState(false);
@@ -176,6 +178,27 @@ export function PlanScreen({
     }
     return null;
   }, [activePlan, detailWorkoutId]);
+
+  // Live selected workout for WorkoutLogModal
+  const logWorkout = useMemo<PlannedWorkout | null>(() => {
+    if (!activePlan || !logWorkoutId) return null;
+    for (const week of activePlan.plan.weeks) {
+      const found = week.workouts.find((w) => w.id === logWorkoutId);
+      if (found) return found;
+    }
+    return null;
+  }, [activePlan, logWorkoutId]);
+
+  const findLinkedActivity = (wo: PlannedWorkout | null) => {
+    if (!wo) return null;
+    return (
+      (wo.linkedActivityId
+        ? activities.find((a) => a.id === wo.linkedActivityId)
+        : undefined) ??
+      activities.find((a) => a.plannedWorkoutId === wo.id) ??
+      null
+    );
+  };
 
   const handleToggleVariant = (workoutId: string, choice: VariantChoice) => {
     if (!activePlan) return;
@@ -508,6 +531,7 @@ export function PlanScreen({
                   workout={workout}
                   expanded={expanded}
                   paceZones={paceZones}
+                  linkedActivity={findLinkedActivity(workout)}
                   isToday={workout.date === todayIso}
                   isExpanded={expandedWorkoutId === workout.id}
                   onToggleExpand={() =>
@@ -516,6 +540,7 @@ export function PlanScreen({
                     )
                   }
                   onOpenDetails={() => setDetailWorkoutId(workout.id)}
+                  onOpenLogModal={() => setLogWorkoutId(workout.id)}
                   onStartWorkout={() => onStartWorkout(workout)}
                   onToggleVariant={(choice) => handleToggleVariant(workout.id, choice)}
                   onUpdateStatus={(status) => handleUpdateStatus(workout.id, status)}
@@ -531,6 +556,7 @@ export function PlanScreen({
         visible={detailWorkout !== null}
         workout={detailWorkout}
         paceZones={paceZones}
+        linkedActivity={findLinkedActivity(detailWorkout)}
         onClose={() => setDetailWorkoutId(null)}
         onToggleVariant={(choice) => {
           if (detailWorkout) {
@@ -542,7 +568,23 @@ export function PlanScreen({
             handleUpdateStatus(detailWorkout.id, status);
           }
         }}
+        onOpenLogModal={() => {
+          if (detailWorkout) {
+            const targetId = detailWorkout.id;
+            setDetailWorkoutId(null);
+            setLogWorkoutId(targetId);
+          }
+        }}
         onStartWorkout={onStartWorkout}
+      />
+
+      {/* Manual Log / File Import / Bind Existing Run Modal */}
+      <WorkoutLogModal
+        visible={logWorkout !== null}
+        workout={logWorkout}
+        paceZones={paceZones}
+        linkedActivity={findLinkedActivity(logWorkout)}
+        onClose={() => setLogWorkoutId(null)}
       />
 
       {/* Quick JSON Plan Import Modal */}

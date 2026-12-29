@@ -10,112 +10,42 @@ import {
   TextInput,
   View,
 } from 'react-native';
+import * as Clipboard from 'expo-clipboard';
+import { File as ExpoFile, Paths } from 'expo-file-system';
+import * as Sharing from 'expo-sharing';
 import { Ionicons } from '@expo/vector-icons';
 import {
-  buildAutoRepairPrompt,
-  buildConversationalPatchPrompt,
-  buildStage1MacroPrompt,
-  buildStage2WeeksPrompt,
   formatDistance,
-  parseAndRepairMacroOutlineJson,
   parseAndRepairPatchJson,
-  parseAndRepairPlanJson,
   previewPlanPatch,
   type AiProposal,
   type MacroOutline,
-  type OpenRunnerPatchV1,
   type OpenRunnerPlanV1,
-  type PlanDiffItem,
-  type PlanWeek,
 } from '@openrunner/core';
 import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
 import {
-  sendChatCompletion,
-  type AiChatMessage,
-} from '../../services/aiClient';
-import { addDaysIso, formatIsoDate } from '../../db/seedData';
+  createNewChatSession,
+  deleteChatSession,
+  expandMacroOutlineInBackground,
+  exportChatSessionToMarkdown,
+  selectChatSession,
+  sendAiChatMessageInBackground,
+  setChatDraft,
+  updateChatMessage,
+  useAiChatStore,
+  type ChatItem,
+} from '../../services/aiChatStore';
 import {
   buildActivePlanSummary,
   buildAthleteContextSnapshot,
   estimatePlanStats,
-  extractJsonCandidate,
-  stripJsonFencesForDisplay,
 } from './athleteContext';
 import { MacroOutlineCard } from './MacroOutlineCard';
+import { MarkdownText } from './MarkdownText';
 import { PlanDiffCard } from './PlanDiffCard';
 
 export interface CoachChatPaneProps {
   onPlanApplied?: () => void;
-}
-
-interface ChatItem {
-  id: string;
-  role: 'user' | 'assistant';
-  text: string;
-  createdAt: string;
-  providerLabel?: string;
-  latencyMs?: number;
-  isMock?: boolean;
-  errorText?: string;
-  macroOutline?: MacroOutline;
-  macroStatus?: 'pending' | 'expanding' | 'expanded' | 'rejected';
-  generatedPlan?: OpenRunnerPlanV1;
-  generatedPlanWarnings?: string[];
-  planStatus?: 'pending' | 'applied' | 'rejected';
-  patchData?: {
-    patch: OpenRunnerPatchV1;
-    updatedPlan: OpenRunnerPlanV1;
-    diffs: PlanDiffItem[];
-    errors: string[];
-    targetPlanId: string;
-  };
-  patchStatus?: 'pending' | 'applied' | 'rejected';
-}
-
-function getNextMondayIso(): string {
-  const now = new Date();
-  const jsDay = now.getDay();
-  const offset = jsDay === 0 ? 1 : 8 - jsDay;
-  const nextMon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 12, 0, 0);
-  return formatIsoDate(nextMon);
-}
-
-function isPlanGenerationIntent(text: string): boolean {
-  return /2-stage|two-stage|generate.*plan|build.*plan|12-wk|hm plan|hm build|half marathon|5k build|10k build|marathon plan|macro|生成.*计划|制定.*计划|两阶段|半马.*计划/i.test(
-    text,
-  );
-}
-
-function isPatchIntent(text: string): boolean {
-  return /fatigu|cut|reduce|scale|swap|plan b|reschedule|skip|cold|sick|tired|sore|injured|deload|taper|-30%|-20%|-10%|调整|减量|降量|B\s*方案|备选|感冒|疲劳|跳过|改期/i.test(
-    text,
-  );
-}
-
-function tryCombineStage2Output(rawContent: string, outline: MacroOutline): string {
-  const candidate = extractJsonCandidate(rawContent) ?? rawContent;
-  try {
-    const cleaned = candidate.replace(/,\s*([}\]])/g, '$1');
-    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
-    if (
-      parsed &&
-      typeof parsed === 'object' &&
-      Array.isArray(parsed.weeks) &&
-      !('meta' in parsed) &&
-      !('phases' in parsed)
-    ) {
-      const assembled: OpenRunnerPlanV1 = {
-        schemaVersion: '1.0.0',
-        meta: outline.meta,
-        phases: outline.phases,
-        weeks: parsed.weeks as PlanWeek[],
-      };
-      return JSON.stringify(assembled);
-    }
-  } catch {
-    // Let parseAndRepairPlanJson handle full repair & error reporting
-  }
-  return rawContent;
 }
 
 function getProposalOriginTitle(
@@ -132,6 +62,16 @@ function getProposalOriginTitle(
     default:
       return isZh ? 'AI 教练建议' : 'AI Coach Proposal';
   }
+}
+
+function formatSessionTime(iso: string): string {
+  const dt = new Date(iso);
+  if (Number.isNaN(dt.getTime())) return '';
+  const m = String(dt.getMonth() + 1).padStart(2, '0');
+  const d = String(dt.getDate()).padStart(2, '0');
+  const hh = String(dt.getHours()).padStart(2, '0');
+  const mm = String(dt.getMinutes()).padStart(2, '0');
+  return `${m}-${d} ${hh}:${mm}`;
 }
 
 export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.ReactElement {
@@ -160,11 +100,22 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
   const chipRadius = isZine || isChrono ? 6 : 999;
   const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
 
+  const chatState = useAiChatStore();
+  const activeSession =
+    chatState.sessions.find((s) => s.id === chatState.activeSessionId) ??
+    chatState.sessions[0]!;
+  const sessionId = activeSession.id;
+  const messages = activeSession.messages;
+  const isSending = Boolean(chatState.sendingSessionIds[sessionId]);
+  const inputText = chatState.draftBySession[sessionId] ?? '';
+  const otherBackgroundJobs = Object.entries(chatState.sendingSessionIds).filter(
+    ([id, running]) => running && id !== sessionId,
+  ).length;
+
   const scrollRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
-  const [inputText, setInputText] = useState('');
-  const [isSending, setIsSending] = useState(false);
   const [applyingId, setApplyingId] = useState<string | null>(null);
-  const [messages, setMessages] = useState<ChatItem[]>([]);
+  const [historyOpen, setHistoryOpen] = useState(false);
+  const [exportFlash, setExportFlash] = useState<string | null>(null);
 
   const athleteContext = useMemo(
     () =>
@@ -183,7 +134,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
     [activePlan],
   );
 
-  // Featured top pending patch proposal (mirrors the HTML showcase cleanly!)
+  // Featured top pending patch proposal
   const featuredProposalPreview = useMemo(() => {
     const firstPatch = pendingProposals.find((p) => p.proposalType === 'plan_patch');
     if (!firstPatch) return null;
@@ -269,270 +220,43 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
     }
   };
 
-  const handleSend = async (
+  const handleSend = (
     overrideText?: string,
     forcedMode?: 'stage1' | 'patch' | 'auto',
-  ): Promise<void> => {
+  ): void => {
     const raw = (overrideText ?? inputText).trim();
     if (!raw || isSending) return;
-
-    const userMsg: ChatItem = {
-      id: `user-${Date.now()}`,
-      role: 'user',
-      text: raw,
-      createdAt: new Date().toISOString(),
-    };
-    setMessages((prev) => [...prev, userMsg]);
-    if (!overrideText) setInputText('');
-    setIsSending(true);
+    if (!overrideText) setChatDraft(sessionId, '');
+    setHistoryOpen(false);
     scrollToEnd();
 
-    try {
-      const mode =
-        forcedMode && forcedMode !== 'auto'
-          ? forcedMode
-          : isPlanGenerationIntent(raw)
-            ? 'stage1'
-            : isPatchIntent(raw) && activePlanSummary
-              ? 'patch'
-              : 'general';
-
-      let llmMessages: AiChatMessage[];
-      let jsonMode = false;
-
-      if (mode === 'stage1') {
-        const startDate = getNextMondayIso();
-        const is5k = /5k|5公里/i.test(raw);
-        const is10k = /10k|10公里/i.test(raw);
-        const isFm = /full marathon|marathon(?!.*half)|全马/i.test(raw);
-        const weeksCount = /12/.test(raw) ? 12 : 4;
-        const goalInput = {
-          goalRaceName: is5k
-            ? 'Target 5K Race'
-            : is10k
-              ? 'Target 10K Race'
-              : isFm
-                ? 'Target Marathon'
-                : 'City Waterfront Half Marathon',
-          goalDistanceMeters: is5k ? 5000 : is10k ? 10000 : isFm ? 42195 : 21097.5,
-          goalDistanceLabel: is5k ? '5K' : is10k ? '10K' : isFm ? 'Marathon' : 'Half Marathon',
-          startDate,
-          goalDate: addDaysIso(startDate, weeksCount * 7 - 1),
-          totalWeeks: weeksCount,
-          daysPerWeek: 4,
-          longRunDay: 'Saturday',
-          notes: raw,
-        };
-        const stage1Prompt = buildStage1MacroPrompt(athleteContext, goalInput);
-        llmMessages = [
-          { role: 'system', content: stage1Prompt },
-          { role: 'user', content: raw },
-        ];
-        jsonMode = true;
-      } else if (mode === 'patch' && activePlanSummary) {
-        const patchPrompt = buildConversationalPatchPrompt(
-          athleteContext,
-          activePlanSummary,
-          raw,
-        );
-        llmMessages = [
-          { role: 'system', content: patchPrompt },
-          { role: 'user', content: raw },
-        ];
-        jsonMode = true;
-      } else {
-        const latestFit = athleteContext.latestFitness;
-        const sysSummary = [
-          `You are openRunner AI Coach. Respond concisely in ${isZh ? 'Simplified Chinese' : 'English'}.`,
-          `Athlete: ${profile.displayName}, VDOT ${profile.fitnessVdot.toFixed(1)}, units=${profile.unitSystem}.`,
-          latestFit
-            ? `Current Load: CTL=${latestFit.ctl.toFixed(1)}, ATL=${latestFit.atl.toFixed(1)}, TSB=${latestFit.tsb.toFixed(1)}.`
-            : 'No fitness history yet.',
-          activePlan
-            ? `Active Plan: ${activePlan.plan.meta.title} (${activePlan.plan.weeks.length} weeks).`
-            : 'No active plan.',
-        ].join(' ');
-
-        const recentHistory: AiChatMessage[] = messages
-          .filter((m) => m.text.trim().length > 0)
-          .slice(-6)
-          .map((m) => ({ role: m.role, content: m.text }));
-
-        llmMessages = [
-          { role: 'system', content: sysSummary },
-          ...recentHistory,
-          { role: 'user', content: raw },
-        ];
-      }
-
-      const completion = await sendChatCompletion(activeAiProvider, llmMessages, {
-        jsonMode,
-        activePlanId: activePlan?.id,
-        activePlan: activePlan?.plan,
-        locale,
-      });
-
-      const assistantItem: ChatItem = {
-        id: `asst-${Date.now()}`,
-        role: 'assistant',
-        text: completion.content,
-        createdAt: new Date().toISOString(),
-        providerLabel: completion.providerName,
-        latencyMs: completion.latencyMs,
-        isMock: completion.isMock,
-      };
-
-      const candidateJson = extractJsonCandidate(completion.content);
-
-      if (mode === 'stage1' && candidateJson) {
-        const macroRes = parseAndRepairMacroOutlineJson(candidateJson);
-        if (macroRes.ok) {
-          assistantItem.macroOutline = macroRes.data;
-          assistantItem.macroStatus = 'pending';
-          assistantItem.text = stripJsonFencesForDisplay(completion.content);
-        } else {
-          const fullRes = parseAndRepairPlanJson(candidateJson);
-          if (fullRes.ok) {
-            assistantItem.generatedPlan = fullRes.data;
-            assistantItem.generatedPlanWarnings = fullRes.warnings;
-            assistantItem.planStatus = 'pending';
-            assistantItem.text = stripJsonFencesForDisplay(completion.content);
-          }
-        }
-      } else if (candidateJson) {
-        const patchRes = parseAndRepairPatchJson(candidateJson);
-        if (patchRes.ok && activePlan) {
-          const preview = previewPlanPatch(activePlan.plan, patchRes.data);
-          assistantItem.patchData = {
-            patch: patchRes.data,
-            updatedPlan: preview.updatedPlan,
-            diffs: preview.diffs,
-            errors: preview.errors,
-            targetPlanId: activePlan.id,
-          };
-          assistantItem.patchStatus = 'pending';
-          assistantItem.text = stripJsonFencesForDisplay(completion.content);
-        } else {
-          const planRes = parseAndRepairPlanJson(candidateJson);
-          if (planRes.ok) {
-            assistantItem.generatedPlan = planRes.data;
-            assistantItem.generatedPlanWarnings = planRes.warnings;
-            assistantItem.planStatus = 'pending';
-            assistantItem.text = stripJsonFencesForDisplay(completion.content);
-          }
-        }
-      }
-
-      setMessages((prev) => [...prev, assistantItem]);
+    // Runs in module-level aiChatStore so switching tabs NEVER aborts or drops the reply!
+    void sendAiChatMessageInBackground({
+      sessionId,
+      rawText: raw,
+      forcedMode,
+      activeAiProvider,
+      athleteContext,
+      activePlan,
+      activePlanSummary,
+      locale,
+    }).finally(() => {
       scrollToEnd();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setMessages((prev) => [
-        ...prev,
-        {
-          id: `err-${Date.now()}`,
-          role: 'assistant',
-          text: isZh
-            ? '请求 AI 服务失败，请检查模型地址或 API Key。'
-            : 'AI request failed. Check your provider base URL or API key.',
-          errorText: msg,
-          createdAt: new Date().toISOString(),
-        },
-      ]);
-      scrollToEnd();
-    } finally {
-      setIsSending(false);
-    }
+    });
   };
 
-  const handleExpandMacro = async (messageId: string, outline: MacroOutline): Promise<void> => {
-    setMessages((prev) =>
-      prev.map((m) => (m.id === messageId ? { ...m, macroStatus: 'expanding' } : m)),
-    );
-
-    try {
-      const weekNums = outline.weekOutlines.map((w) => w.weekNumber);
-      const startWk = Math.min(...weekNums);
-      const endWk = Math.max(...weekNums);
-      const stage2Prompt = buildStage2WeeksPrompt(athleteContext, outline, startWk, endWk);
-
-      const res = await sendChatCompletion(
-        activeAiProvider,
-        [
-          { role: 'system', content: stage2Prompt },
-          {
-            role: 'user',
-            content: `Stage 2: Expand approved Weeks ${startWk}-${endWk} for "${outline.meta.title}" into valid OpenRunnerPlanV1 JSON.`,
-          },
-        ],
-        {
-          jsonMode: true,
-          maxTokens: 3800,
-          activePlanId: activePlan?.id,
-          activePlan: activePlan?.plan,
-          locale,
-        },
-      );
-
-      let combinedRaw = tryCombineStage2Output(res.content, outline);
-      let validated = parseAndRepairPlanJson(combinedRaw);
-
-      if (!validated.ok && !res.isMock) {
-        const repairPrompt = buildAutoRepairPrompt(combinedRaw, validated.errors);
-        const repairRes = await sendChatCompletion(
-          activeAiProvider,
-          [{ role: 'user', content: repairPrompt }],
-          { jsonMode: true, maxTokens: 6144, locale },
-        );
-        combinedRaw = tryCombineStage2Output(repairRes.content, outline);
-        validated = parseAndRepairPlanJson(combinedRaw);
-      }
-
-      if (validated.ok) {
-        setMessages((prev) => [
-          ...prev.map((m) => (m.id === messageId ? { ...m, macroStatus: 'expanded' as const } : m)),
-          {
-            id: `stage2-${Date.now()}`,
-            role: 'assistant',
-            createdAt: new Date().toISOString(),
-            providerLabel: res.providerName,
-            latencyMs: res.latencyMs,
-            isMock: res.isMock,
-            text: '',
-            generatedPlan: validated.data,
-            generatedPlanWarnings: validated.warnings,
-            planStatus: 'pending',
-          },
-        ]);
-      } else {
-        setMessages((prev) => [
-          ...prev.map((m) => (m.id === messageId ? { ...m, macroStatus: 'pending' as const } : m)),
-          {
-            id: `stage2-err-${Date.now()}`,
-            role: 'assistant',
-            createdAt: new Date().toISOString(),
-            text: isZh
-              ? '阶段 2 展开结果未能通过 Schema 校验：'
-              : 'Stage 2 output failed schema validation:',
-            errorText: validated.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
-          },
-        ]);
-      }
+  const handleExpandMacro = (messageId: string, outline: MacroOutline): void => {
+    void expandMacroOutlineInBackground({
+      sessionId,
+      messageId,
+      outline,
+      activeAiProvider,
+      athleteContext,
+      activePlan,
+      locale,
+    }).finally(() => {
       scrollToEnd();
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      setMessages((prev) => [
-        ...prev.map((m) => (m.id === messageId ? { ...m, macroStatus: 'pending' as const } : m)),
-        {
-          id: `stage2-fail-${Date.now()}`,
-          role: 'assistant',
-          createdAt: new Date().toISOString(),
-          text: isZh ? '展开课表失败。' : 'Failed to expand Stage 2 workouts.',
-          errorText: msg,
-        },
-      ]);
-      scrollToEnd();
-    }
+    });
   };
 
   const handleApplyGeneratedPlan = async (
@@ -551,9 +275,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         updatedAt: nowIso,
       };
       await savePlan(storedPlan, { setActive: true });
-      setMessages((prev) =>
-        prev.map((m) => (m.id === messageId ? { ...m, planStatus: 'applied' } : m)),
-      );
+      updateChatMessage(sessionId, messageId, { planStatus: 'applied' });
       onPlanApplied?.();
     } finally {
       setApplyingId(null);
@@ -574,16 +296,73 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         updatedAt: new Date().toISOString(),
       };
       await savePlan(updatedStored, { setActive: true });
-      setMessages((prev) =>
-        prev.map((m) => (m.id === messageId ? { ...m, patchStatus: 'applied' } : m)),
-      );
+      updateChatMessage(sessionId, messageId, { patchStatus: 'applied' });
       onPlanApplied?.();
     } finally {
       setApplyingId(null);
     }
   };
 
+  const handleExportMarkdown = async (): Promise<void> => {
+    if (messages.length === 0) return;
+    const md = exportChatSessionToMarkdown(activeSession, isZh);
+    const filename = `openrunner-coach-${new Date().toISOString().slice(0, 10)}.md`;
+
+    if (Platform.OS === 'web') {
+      try {
+        const doc = (globalThis as unknown as {
+          document?: {
+            createElement(tag: string): {
+              href: string;
+              download: string;
+              click(): void;
+            };
+            body: { appendChild(n: unknown): void; removeChild(n: unknown): void };
+          };
+        }).document;
+        if (doc && typeof Blob !== 'undefined' && typeof URL !== 'undefined') {
+          const blob = new Blob([md], { type: 'text/markdown;charset=utf-8' });
+          const url = URL.createObjectURL(blob);
+          const a = doc.createElement('a');
+          a.href = url;
+          a.download = filename;
+          doc.body.appendChild(a);
+          a.click();
+          doc.body.removeChild(a);
+          setTimeout(() => URL.revokeObjectURL(url), 1000);
+          setExportFlash(isZh ? '已下载 .md' : 'Saved .md');
+          setTimeout(() => setExportFlash(null), 2000);
+          return;
+        }
+      } catch {
+        // Fall through to clipboard
+      }
+    } else {
+      try {
+        const file = new ExpoFile(Paths.cache, filename);
+        file.write(md);
+        const canShare = await Sharing.isAvailableAsync();
+        if (canShare) {
+          await Sharing.shareAsync(file.uri, {
+            mimeType: 'text/markdown',
+            dialogTitle: filename,
+          });
+          setExportFlash(isZh ? '已导出 .md' : 'Shared .md');
+          setTimeout(() => setExportFlash(null), 2000);
+          return;
+        }
+      } catch {
+        // Fall through to clipboard
+      }
+    }
+
+    await Clipboard.setStringAsync(md);
+    setExportFlash(isZh ? '已复制 Markdown' : 'Copied MD');
+    setTimeout(() => setExportFlash(null), 2000);
+  };
+
   const latestFit = athleteContext.latestFitness;
+  const nonEmptyCount = chatState.sessions.filter((s) => s.messages.length > 0).length;
 
   return (
     <KeyboardAvoidingView
@@ -591,6 +370,155 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
       behavior={Platform.OS === 'ios' ? 'padding' : undefined}
       keyboardVerticalOffset={96}
     >
+      {/* Slim Top History / New Chat / Export .md Bar */}
+      <View style={[styles.toolbarRow, { borderBottomColor: hairlineColor }]}>
+        <Pressable
+          onPress={() => setHistoryOpen((v) => !v)}
+          style={({ pressed }) => [
+            styles.toolbarBtn,
+            {
+              backgroundColor: historyOpen ? colors.accentSoft : colors.surfaceMuted,
+              borderRadius: chipRadius,
+              opacity: pressed ? 0.72 : 1,
+            },
+          ]}
+        >
+          <Ionicons
+            name="time-outline"
+            size={13}
+            color={historyOpen ? colors.accent : colors.textSecondary}
+          />
+          <Text
+            style={[
+              styles.toolbarBtnText,
+              { color: historyOpen ? colors.accent : colors.textPrimary },
+            ]}
+          >
+            {isZh ? `历史对话 (${nonEmptyCount})` : `History (${nonEmptyCount})`}
+          </Text>
+          {otherBackgroundJobs > 0 ? (
+            <View style={[styles.liveDot, { backgroundColor: colors.accent }]} />
+          ) : null}
+        </Pressable>
+
+        <View style={styles.toolbarRight}>
+          {messages.length > 0 ? (
+            <Pressable
+              onPress={() => void handleExportMarkdown()}
+              style={({ pressed }) => [
+                styles.toolbarBtn,
+                {
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: chipRadius,
+                  opacity: pressed ? 0.72 : 1,
+                },
+              ]}
+            >
+              <Ionicons name="document-text-outline" size={13} color={colors.textSecondary} />
+              <Text style={[styles.toolbarBtnText, { color: colors.textSecondary }]}>
+                {exportFlash ?? (isZh ? '导出 .md' : 'Export .md')}
+              </Text>
+            </Pressable>
+          ) : null}
+
+          <Pressable
+            onPress={() => {
+              createNewChatSession();
+              setHistoryOpen(false);
+            }}
+            style={({ pressed }) => [
+              styles.toolbarBtn,
+              {
+                backgroundColor: colors.accentSoft,
+                borderRadius: chipRadius,
+                opacity: pressed ? 0.72 : 1,
+              },
+            ]}
+          >
+            <Ionicons name="add" size={14} color={colors.accent} />
+            <Text style={[styles.toolbarBtnText, { color: colors.accent }]}>
+              {isZh ? '新对话' : 'New Chat'}
+            </Text>
+          </Pressable>
+        </View>
+      </View>
+
+      {/* Expandable Persisted Chat History Switcher */}
+      {historyOpen ? (
+        <View
+          style={[
+            styles.historyDrawer,
+            {
+              backgroundColor: colors.surface,
+              borderBottomColor: hairlineColor,
+            },
+          ]}
+        >
+          <ScrollView style={{ maxHeight: 210 }} nestedScrollEnabled>
+            {chatState.sessions.map((sess) => {
+              const isSelected = sess.id === sessionId;
+              const sessRunning = Boolean(chatState.sendingSessionIds[sess.id]);
+              return (
+                <Pressable
+                  key={sess.id}
+                  onPress={() => {
+                    selectChatSession(sess.id);
+                    setHistoryOpen(false);
+                  }}
+                  style={({ pressed }) => [
+                    styles.historyRow,
+                    {
+                      backgroundColor: isSelected ? colors.accentSoft : 'transparent',
+                      borderBottomColor: hairlineColor,
+                      opacity: pressed ? 0.75 : 1,
+                    },
+                  ]}
+                >
+                  <View style={{ flex: 1, gap: 2 }}>
+                    <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6 }}>
+                      <Text
+                        numberOfLines={1}
+                        style={[
+                          styles.historyTitle,
+                          {
+                            color: isSelected ? colors.accent : colors.textPrimary,
+                            fontWeight: isSelected ? '700' : '600',
+                          },
+                        ]}
+                      >
+                        {sess.title || (isZh ? '新对话（未发送）' : 'New Conversation')}
+                      </Text>
+                      {sessRunning ? (
+                        <Text style={[styles.historyRunningBadge, { color: colors.accent }]}>
+                          {isZh ? '后台运行中…' : 'Running…'}
+                        </Text>
+                      ) : null}
+                    </View>
+                    <Text style={[styles.historyMeta, { color: colors.textMuted }]}>
+                      {formatSessionTime(sess.updatedAt)} · {sess.messages.length}{' '}
+                      {isZh ? '条消息' : 'msgs'}
+                    </Text>
+                  </View>
+
+                  {chatState.sessions.length > 1 ? (
+                    <Pressable
+                      onPress={(e) => {
+                        e.stopPropagation();
+                        deleteChatSession(sess.id);
+                      }}
+                      hitSlop={8}
+                      style={{ padding: 4 }}
+                    >
+                      <Ionicons name="trash-outline" size={14} color={colors.textMuted} />
+                    </Pressable>
+                  ) : null}
+                </Pressable>
+              );
+            })}
+          </ScrollView>
+        </View>
+      ) : null}
+
       <ScrollView
         ref={scrollRef}
         style={styles.feed}
@@ -598,7 +526,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         keyboardShouldPersistTaps="handled"
         showsVerticalScrollIndicator={false}
       >
-        {/* Pending Proposal Diff Card (matches HTML showcase hero card when pending) */}
+        {/* Pending Proposal Diff Card */}
         {featuredProposalPreview ? (
           <PlanDiffCard
             patch={featuredProposalPreview.patch}
@@ -620,7 +548,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           />
         ) : null}
 
-        {/* Clean Quick Prompt Chips Card (exact match to ui_styles_showcase.html) */}
+        {/* Clean Quick Prompt Chips Card */}
         <View style={[surface.cardStyle, styles.quickCard]}>
           <View style={styles.quickCardHeader}>
             <Text style={[styles.quickCardTitle, { color: colors.textPrimary }]}>
@@ -648,7 +576,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                 key={chip.id}
                 disabled={isSending}
                 onPress={() => {
-                  void handleSend(chip.prompt, chip.mode);
+                  handleSend(chip.prompt, chip.mode);
                 }}
                 style={({ pressed }) => [
                   styles.quickChip,
@@ -669,7 +597,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           </View>
         </View>
 
-        {/* Uncluttered Conversation Feed */}
+        {/* Persisted Conversation Feed with Full Markdown Support */}
         {messages.map((item) => {
           const isUser = item.role === 'user';
           const planStats = item.generatedPlan ? estimatePlanStats(item.generatedPlan) : null;
@@ -690,17 +618,19 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                           borderWidth: isZine ? 1.5 : 0,
                           borderColor: '#0D0D0D',
                         }
-                      : surface.cardStyle,
+                      : [surface.cardStyle, { maxWidth: '96%' }],
                   ]}
                 >
-                  <Text
-                    style={[
-                      styles.bubbleText,
-                      { color: isUser ? colors.accentText : colors.textPrimary },
-                    ]}
-                  >
-                    {item.text}
-                  </Text>
+                  {isUser ? (
+                    <Text
+                      selectable
+                      style={[styles.bubbleText, { color: colors.accentText }]}
+                    >
+                      {item.text}
+                    </Text>
+                  ) : (
+                    <MarkdownText content={item.text} baseColor={colors.textPrimary} />
+                  )}
 
                   {item.errorText ? (
                     <Text style={[styles.errorText, { color: colors.danger }]}>
@@ -708,11 +638,25 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                     </Text>
                   ) : null}
 
-                  {!isUser && item.providerLabel ? (
-                    <Text style={[styles.metaTiny, { color: colors.textMuted }]}>
-                      {item.providerLabel}
-                      {item.latencyMs !== undefined ? ` · ${item.latencyMs}ms` : ''}
-                    </Text>
+                  {!isUser ? (
+                    <View style={styles.msgMetaRow}>
+                      <Text style={[styles.metaTiny, { color: colors.textMuted }]}>
+                        {item.providerLabel ?? ''}
+                        {item.latencyMs !== undefined
+                          ? `${item.providerLabel ? ' · ' : ''}${(item.latencyMs / 1000).toFixed(1)}s`
+                          : ''}
+                      </Text>
+                      <Pressable
+                        onPress={() => {
+                          void Clipboard.setStringAsync(item.text);
+                        }}
+                        hitSlop={8}
+                      >
+                        <Text style={[styles.metaTiny, { color: colors.textMuted }]}>
+                          {isZh ? '复制 MD' : 'Copy MD'}
+                        </Text>
+                      </Pressable>
+                    </View>
                   ) : null}
                 </View>
               ) : null}
@@ -726,18 +670,14 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                     onApproveAndExpand={
                       item.macroStatus === 'pending'
                         ? () => {
-                            void handleExpandMacro(item.id, item.macroOutline!);
+                            handleExpandMacro(item.id, item.macroOutline!);
                           }
                         : undefined
                     }
                     onReject={
                       item.macroStatus === 'pending'
                         ? () => {
-                            setMessages((prev) =>
-                              prev.map((m) =>
-                                m.id === item.id ? { ...m, macroStatus: 'rejected' } : m,
-                              ),
-                            );
+                            updateChatMessage(sessionId, item.id, { macroStatus: 'rejected' });
                           }
                         : undefined
                     }
@@ -876,11 +816,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                     onReject={
                       item.patchStatus === 'pending'
                         ? () => {
-                            setMessages((prev) =>
-                              prev.map((m) =>
-                                m.id === item.id ? { ...m, patchStatus: 'rejected' } : m,
-                              ),
-                            );
+                            updateChatMessage(sessionId, item.id, { patchStatus: 'rejected' });
                           }
                         : undefined
                     }
@@ -895,7 +831,9 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           <View style={[surface.cardStyle, styles.thinkingRow]}>
             <ActivityIndicator size="small" color={colors.accent} />
             <Text style={[styles.thinkingText, { color: colors.textSecondary }]}>
-              {isZh ? '正在结合 VDOT 与负荷生成建议...' : 'Analyzing VDOT & load...'}
+              {isZh
+                ? '正在后台生成回复（切换其他页面不会中断，完成后自动保存）…'
+                : 'Generating in background (safe to switch tabs)…'}
             </Text>
           </View>
         ) : null}
@@ -913,14 +851,14 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
       >
         <TextInput
           value={inputText}
-          onChangeText={setInputText}
+          onChangeText={(txt) => setChatDraft(sessionId, txt)}
           placeholder={t('coach.chatPlaceholder')}
           placeholderTextColor={colors.textMuted}
           multiline
-          maxLength={1000}
+          maxLength={4000}
           returnKeyType="send"
           onSubmitEditing={() => {
-            void handleSend();
+            handleSend();
           }}
           style={[
             styles.input,
@@ -933,7 +871,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         />
         <Pressable
           onPress={() => {
-            void handleSend();
+            handleSend();
           }}
           disabled={isSending || inputText.trim().length === 0}
           style={({ pressed }) => [
@@ -970,12 +908,65 @@ const styles = StyleSheet.create({
   root: {
     flex: 1,
   },
+  toolbarRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 7,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  toolbarRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  toolbarBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    paddingVertical: 5,
+  },
+  toolbarBtnText: {
+    fontSize: 11,
+    fontWeight: '700',
+  },
+  liveDot: {
+    width: 6,
+    height: 6,
+    borderRadius: 3,
+  },
+  historyDrawer: {
+    borderBottomWidth: StyleSheet.hairlineWidth,
+  },
+  historyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  historyTitle: {
+    fontSize: 12.5,
+    flexShrink: 1,
+  },
+  historyRunningBadge: {
+    fontSize: 10,
+    fontWeight: '700',
+  },
+  historyMeta: {
+    fontSize: 10.5,
+  },
   feed: {
     flex: 1,
   },
   feedContent: {
     paddingHorizontal: 16,
-    paddingTop: 4,
+    paddingTop: 8,
     paddingBottom: 16,
     gap: 14,
   },
@@ -1026,21 +1017,27 @@ const styles = StyleSheet.create({
   bubble: {
     maxWidth: '90%',
     paddingHorizontal: 12,
-    paddingVertical: 9,
+    paddingVertical: 10,
   },
   bubbleText: {
     fontSize: 13,
-    lineHeight: 18,
+    lineHeight: 19,
   },
   errorText: {
     fontSize: 11,
     lineHeight: 15,
     marginTop: 6,
   },
+  msgMetaRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    marginTop: 6,
+  },
   metaTiny: {
     fontSize: 10,
     lineHeight: 13,
-    marginTop: 4,
   },
   cardWrap: {
     width: '100%',
@@ -1122,6 +1119,7 @@ const styles = StyleSheet.create({
   thinkingText: {
     fontSize: 12,
     lineHeight: 16,
+    flexShrink: 1,
   },
   composerBar: {
     flexDirection: 'row',
@@ -1138,7 +1136,7 @@ const styles = StyleSheet.create({
     fontSize: 13,
     lineHeight: 18,
     minHeight: 38,
-    maxHeight: 88,
+    maxHeight: 96,
   },
   sendBtn: {
     width: 38,

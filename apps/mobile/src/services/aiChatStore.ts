@@ -1,0 +1,742 @@
+import { useSyncExternalStore } from 'react';
+import { Platform } from 'react-native';
+import { File as ExpoFile, Paths } from 'expo-file-system';
+import {
+  buildAutoRepairPrompt,
+  buildConversationalPatchPrompt,
+  buildStage1MacroPrompt,
+  buildStage2WeeksPrompt,
+  parseAndRepairMacroOutlineJson,
+  parseAndRepairPatchJson,
+  parseAndRepairPlanJson,
+  previewPlanPatch,
+  type ActivePlanSummary,
+  type AiProviderConfig,
+  type AthleteContextSnapshot,
+  type Locale,
+  type MacroOutline,
+  type OpenRunnerPatchV1,
+  type OpenRunnerPlanV1,
+  type PlanDiffItem,
+  type PlanWeek,
+} from '@openrunner/core';
+import { sendChatCompletion, type AiChatMessage } from './aiClient';
+import { addDaysIso, formatIsoDate } from '../db/seedData';
+import {
+  extractJsonCandidate,
+  stripJsonFencesForDisplay,
+} from '../components/ai/athleteContext';
+import type { StoredTrainingPlan } from '../store/AppContext';
+
+export interface ChatItem {
+  id: string;
+  role: 'user' | 'assistant';
+  text: string;
+  createdAt: string;
+  providerLabel?: string;
+  latencyMs?: number;
+  isMock?: boolean;
+  errorText?: string;
+  macroOutline?: MacroOutline;
+  macroStatus?: 'pending' | 'expanding' | 'expanded' | 'rejected';
+  generatedPlan?: OpenRunnerPlanV1;
+  generatedPlanWarnings?: string[];
+  planStatus?: 'pending' | 'applied' | 'rejected';
+  patchData?: {
+    patch: OpenRunnerPatchV1;
+    updatedPlan: OpenRunnerPlanV1;
+    diffs: PlanDiffItem[];
+    errors: string[];
+    targetPlanId: string;
+  };
+  patchStatus?: 'pending' | 'applied' | 'rejected';
+}
+
+export interface ChatSession {
+  id: string;
+  title: string;
+  createdAt: string;
+  updatedAt: string;
+  messages: ChatItem[];
+}
+
+export interface AiChatStoreState {
+  hydrated: boolean;
+  sessions: ChatSession[];
+  activeSessionId: string;
+  sendingSessionIds: Record<string, boolean>;
+  draftBySession: Record<string, string>;
+}
+
+const WEB_CHAT_STORAGE_KEY = 'openrunner_ai_chat_sessions_v1';
+const NATIVE_CHAT_FILENAME = 'openrunner_ai_chat_sessions_v1.json';
+const MAX_SESSIONS = 30;
+const MAX_MESSAGES_PER_SESSION = 80;
+
+function createEmptySession(title = ''): ChatSession {
+  const now = new Date().toISOString();
+  return {
+    id: `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    title,
+    createdAt: now,
+    updatedAt: now,
+    messages: [],
+  };
+}
+
+function getNextMondayIso(): string {
+  const now = new Date();
+  const jsDay = now.getDay();
+  const offset = jsDay === 0 ? 1 : 8 - jsDay;
+  const nextMon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offset, 12, 0, 0);
+  return formatIsoDate(nextMon);
+}
+
+function isPlanGenerationIntent(text: string): boolean {
+  return /2-stage|two-stage|generate.*plan|build.*plan|12-wk|hm plan|hm build|half marathon|5k build|10k build|marathon plan|macro|生成.*计划|制定.*计划|两阶段|半马.*计划/i.test(
+    text,
+  );
+}
+
+function isPatchIntent(text: string): boolean {
+  return /fatigu|cut|reduce|scale|swap|plan b|reschedule|skip|cold|sick|tired|sore|injured|deload|taper|-30%|-20%|-10%|调整|减量|降量|B\s*方案|备选|感冒|疲劳|跳过|改期/i.test(
+    text,
+  );
+}
+
+function tryCombineStage2Output(rawContent: string, outline: MacroOutline): string {
+  const candidate = extractJsonCandidate(rawContent) ?? rawContent;
+  try {
+    const cleaned = candidate.replace(/,\s*([}\]])/g, '$1');
+    const parsed = JSON.parse(cleaned) as Record<string, unknown>;
+    if (
+      parsed &&
+      typeof parsed === 'object' &&
+      Array.isArray(parsed.weeks) &&
+      !('meta' in parsed) &&
+      !('phases' in parsed)
+    ) {
+      const assembled: OpenRunnerPlanV1 = {
+        schemaVersion: '1.0.0',
+        meta: outline.meta,
+        phases: outline.phases,
+        weeks: parsed.weeks as PlanWeek[],
+      };
+      return JSON.stringify(assembled);
+    }
+  } catch {
+    // Let parseAndRepairPlanJson handle full repair & error reporting
+  }
+  return rawContent;
+}
+
+const initialSession = createEmptySession();
+
+let state: AiChatStoreState = {
+  hydrated: false,
+  sessions: [initialSession],
+  activeSessionId: initialSession.id,
+  sendingSessionIds: {},
+  draftBySession: {},
+};
+
+const listeners = new Set<() => void>();
+let hydrationStarted = false;
+
+function emit(): void {
+  for (const listener of listeners) {
+    listener();
+  }
+}
+
+function setState(updater: (prev: AiChatStoreState) => AiChatStoreState, persist = true): void {
+  state = updater(state);
+  emit();
+  if (persist) {
+    void persistSessionsToDisk(state.sessions, state.activeSessionId);
+  }
+}
+
+async function persistSessionsToDisk(
+  sessions: ChatSession[],
+  activeSessionId: string,
+): Promise<void> {
+  const trimmed = sessions.slice(0, MAX_SESSIONS).map((s) => ({
+    ...s,
+    messages: s.messages.slice(-MAX_MESSAGES_PER_SESSION),
+  }));
+  const payload = JSON.stringify({
+    version: 1,
+    activeSessionId,
+    sessions: trimmed,
+  });
+
+  if (Platform.OS === 'web') {
+    try {
+      const storage = (
+        globalThis as unknown as { localStorage?: { setItem(k: string, v: string): void } }
+      ).localStorage;
+      storage?.setItem(WEB_CHAT_STORAGE_KEY, payload);
+    } catch {
+      // Ignore quota / private browsing errors
+    }
+    return;
+  }
+
+  try {
+    const file = new ExpoFile(Paths.document, NATIVE_CHAT_FILENAME);
+    file.write(payload);
+  } catch {
+    // Ignore native disk write issues
+  }
+}
+
+async function loadSessionsFromDisk(): Promise<{
+  sessions: ChatSession[];
+  activeSessionId?: string;
+} | null> {
+  let raw: string | null = null;
+  if (Platform.OS === 'web') {
+    try {
+      const storage = (
+        globalThis as unknown as { localStorage?: { getItem(k: string): string | null } }
+      ).localStorage;
+      raw = storage?.getItem(WEB_CHAT_STORAGE_KEY) ?? null;
+    } catch {
+      return null;
+    }
+  } else {
+    try {
+      const file = new ExpoFile(Paths.document, NATIVE_CHAT_FILENAME);
+      if (file.exists) {
+        raw = await file.text();
+      }
+    } catch {
+      return null;
+    }
+  }
+
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as {
+      sessions?: ChatSession[];
+      activeSessionId?: string;
+    };
+    if (!Array.isArray(parsed.sessions) || parsed.sessions.length === 0) {
+      return null;
+    }
+    const valid = parsed.sessions.filter(
+      (s) => s && typeof s.id === 'string' && Array.isArray(s.messages),
+    );
+    if (valid.length === 0) return null;
+    return {
+      sessions: valid.slice(0, MAX_SESSIONS),
+      activeSessionId: parsed.activeSessionId,
+    };
+  } catch {
+    return null;
+  }
+}
+
+export function hydrateAiChatStore(): void {
+  if (hydrationStarted) return;
+  hydrationStarted = true;
+  void loadSessionsFromDisk().then((loaded) => {
+    setState((prev) => {
+      if (!loaded) {
+        return { ...prev, hydrated: true };
+      }
+      // Preserve any messages already sent before hydration finished
+      const activeNow = prev.sessions.find((s) => s.id === prev.activeSessionId);
+      const hasInFlightOrNew =
+        Boolean(activeNow && activeNow.messages.length > 0) ||
+        Object.values(prev.sendingSessionIds).some(Boolean);
+
+      if (hasInFlightOrNew && activeNow) {
+        const merged = [
+          activeNow,
+          ...loaded.sessions.filter((s) => s.id !== activeNow.id),
+        ].slice(0, MAX_SESSIONS);
+        return {
+          ...prev,
+          hydrated: true,
+          sessions: merged,
+          activeSessionId: activeNow.id,
+        };
+      }
+
+      const nextActiveId =
+        loaded.activeSessionId && loaded.sessions.some((s) => s.id === loaded.activeSessionId)
+          ? loaded.activeSessionId
+          : loaded.sessions[0]!.id;
+      return {
+        ...prev,
+        hydrated: true,
+        sessions: loaded.sessions,
+        activeSessionId: nextActiveId,
+      };
+    }, false);
+  });
+}
+
+export function getAiChatSnapshot(): AiChatStoreState {
+  return state;
+}
+
+export function subscribeAiChatStore(listener: () => void): () => void {
+  listeners.add(listener);
+  return () => {
+    listeners.delete(listener);
+  };
+}
+
+export function useAiChatStore(): AiChatStoreState {
+  hydrateAiChatStore();
+  return useSyncExternalStore(subscribeAiChatStore, getAiChatSnapshot, getAiChatSnapshot);
+}
+
+export function setChatDraft(sessionId: string, text: string): void {
+  setState(
+    (prev) => ({
+      ...prev,
+      draftBySession: { ...prev.draftBySession, [sessionId]: text },
+    }),
+    false,
+  );
+}
+
+export function createNewChatSession(): string {
+  const fresh = createEmptySession();
+  setState((prev) => ({
+    ...prev,
+    sessions: [fresh, ...prev.sessions].slice(0, MAX_SESSIONS),
+    activeSessionId: fresh.id,
+  }));
+  return fresh.id;
+}
+
+export function selectChatSession(sessionId: string): void {
+  if (!state.sessions.some((s) => s.id === sessionId)) return;
+  setState((prev) => ({ ...prev, activeSessionId: sessionId }));
+}
+
+export function deleteChatSession(sessionId: string): void {
+  setState((prev) => {
+    const remaining = prev.sessions.filter((s) => s.id !== sessionId);
+    if (remaining.length === 0) {
+      const fresh = createEmptySession();
+      return {
+        ...prev,
+        sessions: [fresh],
+        activeSessionId: fresh.id,
+      };
+    }
+    const nextActive =
+      prev.activeSessionId === sessionId ? remaining[0]!.id : prev.activeSessionId;
+    return {
+      ...prev,
+      sessions: remaining,
+      activeSessionId: nextActive,
+    };
+  });
+}
+
+export function updateChatMessage(
+  sessionId: string,
+  messageId: string,
+  patch: Partial<ChatItem>,
+): void {
+  const nowIso = new Date().toISOString();
+  setState((prev) => ({
+    ...prev,
+    sessions: prev.sessions.map((s) =>
+      s.id !== sessionId
+        ? s
+        : {
+            ...s,
+            updatedAt: nowIso,
+            messages: s.messages.map((m) => (m.id === messageId ? { ...m, ...patch } : m)),
+          },
+    ),
+  }));
+}
+
+function appendChatMessage(sessionId: string, item: ChatItem, maybeTitle?: string): void {
+  const nowIso = new Date().toISOString();
+  setState((prev) => {
+    const updated = prev.sessions.map((s) => {
+      if (s.id !== sessionId) return s;
+      const nextTitle =
+        s.title.trim().length > 0
+          ? s.title
+          : (maybeTitle ?? item.text).replace(/\s+/g, ' ').trim().slice(0, 28);
+      return {
+        ...s,
+        title: nextTitle,
+        updatedAt: nowIso,
+        messages: [...s.messages, item].slice(-MAX_MESSAGES_PER_SESSION),
+      };
+    });
+    // Bubble updated session to top so history is ordered by most recently active
+    updated.sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+    return { ...prev, sessions: updated };
+  });
+}
+
+export interface SendChatContext {
+  sessionId: string;
+  rawText: string;
+  forcedMode?: 'stage1' | 'patch' | 'auto';
+  activeAiProvider: AiProviderConfig | null;
+  athleteContext: AthleteContextSnapshot;
+  activePlan: StoredTrainingPlan | null;
+  activePlanSummary: ActivePlanSummary | null;
+  locale: Locale;
+}
+
+/**
+ * Dispatches an AI chat request in the module-level store so it continues running
+ * cleanly in the background even if the user navigates away to another tab!
+ */
+export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promise<void> {
+  const {
+    sessionId,
+    rawText,
+    forcedMode,
+    activeAiProvider,
+    athleteContext,
+    activePlan,
+    activePlanSummary,
+    locale,
+  } = ctx;
+  const raw = rawText.trim();
+  const isZh = locale === 'zh-CN';
+  if (!raw || state.sendingSessionIds[sessionId]) return;
+
+  const existingSession = state.sessions.find((s) => s.id === sessionId);
+  const priorMessages = existingSession?.messages ?? [];
+
+  const userMsg: ChatItem = {
+    id: `user-${Date.now()}`,
+    role: 'user',
+    text: raw,
+    createdAt: new Date().toISOString(),
+  };
+  appendChatMessage(sessionId, userMsg, raw);
+  setState(
+    (prev) => ({
+      ...prev,
+      sendingSessionIds: { ...prev.sendingSessionIds, [sessionId]: true },
+    }),
+    false,
+  );
+
+  try {
+    const mode =
+      forcedMode && forcedMode !== 'auto'
+        ? forcedMode
+        : isPlanGenerationIntent(raw)
+          ? 'stage1'
+          : isPatchIntent(raw) && activePlanSummary
+            ? 'patch'
+            : 'general';
+
+    let llmMessages: AiChatMessage[];
+    let jsonMode = false;
+
+    if (mode === 'stage1') {
+      const startDate = getNextMondayIso();
+      const is5k = /5k|5公里/i.test(raw);
+      const is10k = /10k|10公里/i.test(raw);
+      const isFm = /full marathon|marathon(?!.*half)|全马/i.test(raw);
+      const weeksCount = /12/.test(raw) ? 12 : 4;
+      const goalInput = {
+        goalRaceName: is5k
+          ? 'Target 5K Race'
+          : is10k
+            ? 'Target 10K Race'
+            : isFm
+              ? 'Target Marathon'
+              : 'City Waterfront Half Marathon',
+        goalDistanceMeters: is5k ? 5000 : is10k ? 10000 : isFm ? 42195 : 21097.5,
+        goalDistanceLabel: is5k ? '5K' : is10k ? '10K' : isFm ? 'Marathon' : 'Half Marathon',
+        startDate,
+        goalDate: addDaysIso(startDate, weeksCount * 7 - 1),
+        totalWeeks: weeksCount,
+        daysPerWeek: 4,
+        longRunDay: 'Saturday',
+        notes: raw,
+      };
+      const stage1Prompt = buildStage1MacroPrompt(athleteContext, goalInput);
+      llmMessages = [
+        { role: 'system', content: stage1Prompt },
+        { role: 'user', content: raw },
+      ];
+      jsonMode = true;
+    } else if (mode === 'patch' && activePlanSummary) {
+      const patchPrompt = buildConversationalPatchPrompt(
+        athleteContext,
+        activePlanSummary,
+        raw,
+      );
+      llmMessages = [
+        { role: 'system', content: patchPrompt },
+        { role: 'user', content: raw },
+      ];
+      jsonMode = true;
+    } else {
+      const latestFit = athleteContext.latestFitness;
+      const sysSummary = [
+        `You are openRunner AI Coach. Respond cleanly using Markdown formatting (headings, bullet lists, bold, tables when helpful) in ${isZh ? 'Simplified Chinese' : 'English'}.`,
+        `Athlete: ${athleteContext.profile.displayName}, VDOT ${athleteContext.profile.fitnessVdot.toFixed(1)}, units=${athleteContext.profile.unitSystem}.`,
+        latestFit
+          ? `Current Load: CTL=${latestFit.ctl.toFixed(1)}, ATL=${latestFit.atl.toFixed(1)}, TSB=${latestFit.tsb.toFixed(1)}.`
+          : 'No fitness history yet.',
+        activePlan
+          ? `Active Plan: ${activePlan.plan.meta.title} (${activePlan.plan.weeks.length} weeks).`
+          : 'No active plan.',
+      ].join(' ');
+
+      const recentHistory: AiChatMessage[] = priorMessages
+        .filter((m) => m.text.trim().length > 0)
+        .slice(-8)
+        .map((m) => ({ role: m.role, content: m.text }));
+
+      llmMessages = [
+        { role: 'system', content: sysSummary },
+        ...recentHistory,
+        { role: 'user', content: raw },
+      ];
+    }
+
+    const completion = await sendChatCompletion(activeAiProvider, llmMessages, {
+      jsonMode,
+      activePlanId: activePlan?.id,
+      activePlan: activePlan?.plan,
+      locale,
+    });
+
+    const assistantItem: ChatItem = {
+      id: `asst-${Date.now()}`,
+      role: 'assistant',
+      text: completion.content,
+      createdAt: new Date().toISOString(),
+      providerLabel: completion.providerName,
+      latencyMs: completion.latencyMs,
+      isMock: completion.isMock,
+    };
+
+    const candidateJson = extractJsonCandidate(completion.content);
+
+    if (mode === 'stage1' && candidateJson) {
+      const macroRes = parseAndRepairMacroOutlineJson(candidateJson);
+      if (macroRes.ok) {
+        assistantItem.macroOutline = macroRes.data;
+        assistantItem.macroStatus = 'pending';
+        assistantItem.text = stripJsonFencesForDisplay(completion.content);
+      } else {
+        const fullRes = parseAndRepairPlanJson(candidateJson);
+        if (fullRes.ok) {
+          assistantItem.generatedPlan = fullRes.data;
+          assistantItem.generatedPlanWarnings = fullRes.warnings;
+          assistantItem.planStatus = 'pending';
+          assistantItem.text = stripJsonFencesForDisplay(completion.content);
+        }
+      }
+    } else if (candidateJson) {
+      const patchRes = parseAndRepairPatchJson(candidateJson);
+      if (patchRes.ok && activePlan) {
+        const preview = previewPlanPatch(activePlan.plan, patchRes.data);
+        assistantItem.patchData = {
+          patch: patchRes.data,
+          updatedPlan: preview.updatedPlan,
+          diffs: preview.diffs,
+          errors: preview.errors,
+          targetPlanId: activePlan.id,
+        };
+        assistantItem.patchStatus = 'pending';
+        assistantItem.text = stripJsonFencesForDisplay(completion.content);
+      } else {
+        const planRes = parseAndRepairPlanJson(candidateJson);
+        if (planRes.ok) {
+          assistantItem.generatedPlan = planRes.data;
+          assistantItem.generatedPlanWarnings = planRes.warnings;
+          assistantItem.planStatus = 'pending';
+          assistantItem.text = stripJsonFencesForDisplay(completion.content);
+        }
+      }
+    }
+
+    appendChatMessage(sessionId, assistantItem);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    appendChatMessage(sessionId, {
+      id: `err-${Date.now()}`,
+      role: 'assistant',
+      text: isZh
+        ? '请求 AI 服务失败，请检查模型地址或 API Key。'
+        : 'AI request failed. Check your provider base URL or API key.',
+      errorText: msg,
+      createdAt: new Date().toISOString(),
+    });
+  } finally {
+    setState(
+      (prev) => {
+        const nextSending = { ...prev.sendingSessionIds };
+        delete nextSending[sessionId];
+        return { ...prev, sendingSessionIds: nextSending };
+      },
+      false,
+    );
+  }
+}
+
+export async function expandMacroOutlineInBackground(ctx: {
+  sessionId: string;
+  messageId: string;
+  outline: MacroOutline;
+  activeAiProvider: AiProviderConfig | null;
+  athleteContext: AthleteContextSnapshot;
+  activePlan: StoredTrainingPlan | null;
+  locale: Locale;
+}): Promise<void> {
+  const {
+    sessionId,
+    messageId,
+    outline,
+    activeAiProvider,
+    athleteContext,
+    activePlan,
+    locale,
+  } = ctx;
+  const isZh = locale === 'zh-CN';
+
+  updateChatMessage(sessionId, messageId, { macroStatus: 'expanding' });
+  setState(
+    (prev) => ({
+      ...prev,
+      sendingSessionIds: { ...prev.sendingSessionIds, [sessionId]: true },
+    }),
+    false,
+  );
+
+  try {
+    const weekNums = outline.weekOutlines.map((w) => w.weekNumber);
+    const startWk = Math.min(...weekNums);
+    const endWk = Math.max(...weekNums);
+    const stage2Prompt = buildStage2WeeksPrompt(athleteContext, outline, startWk, endWk);
+
+    const res = await sendChatCompletion(
+      activeAiProvider,
+      [
+        { role: 'system', content: stage2Prompt },
+        {
+          role: 'user',
+          content: `Stage 2: Expand approved Weeks ${startWk}-${endWk} for "${outline.meta.title}" into valid OpenRunnerPlanV1 JSON.`,
+        },
+      ],
+      {
+        jsonMode: true,
+        maxTokens: 3800,
+        activePlanId: activePlan?.id,
+        activePlan: activePlan?.plan,
+        locale,
+      },
+    );
+
+    let combinedRaw = tryCombineStage2Output(res.content, outline);
+    let validated = parseAndRepairPlanJson(combinedRaw);
+
+    if (!validated.ok && !res.isMock) {
+      const repairPrompt = buildAutoRepairPrompt(combinedRaw, validated.errors);
+      const repairRes = await sendChatCompletion(
+        activeAiProvider,
+        [{ role: 'user', content: repairPrompt }],
+        { jsonMode: true, maxTokens: 6144, locale },
+      );
+      combinedRaw = tryCombineStage2Output(repairRes.content, outline);
+      validated = parseAndRepairPlanJson(combinedRaw);
+    }
+
+    if (validated.ok) {
+      updateChatMessage(sessionId, messageId, { macroStatus: 'expanded' });
+      appendChatMessage(sessionId, {
+        id: `stage2-${Date.now()}`,
+        role: 'assistant',
+        createdAt: new Date().toISOString(),
+        providerLabel: res.providerName,
+        latencyMs: res.latencyMs,
+        isMock: res.isMock,
+        text: '',
+        generatedPlan: validated.data,
+        generatedPlanWarnings: validated.warnings,
+        planStatus: 'pending',
+      });
+    } else {
+      updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
+      appendChatMessage(sessionId, {
+        id: `stage2-err-${Date.now()}`,
+        role: 'assistant',
+        createdAt: new Date().toISOString(),
+        text: isZh
+          ? '阶段 2 展开结果未能通过 Schema 校验：'
+          : 'Stage 2 output failed schema validation:',
+        errorText: validated.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
+      });
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
+    appendChatMessage(sessionId, {
+      id: `stage2-fail-${Date.now()}`,
+      role: 'assistant',
+      createdAt: new Date().toISOString(),
+      text: isZh ? '展开课表失败。' : 'Failed to expand Stage 2 workouts.',
+      errorText: msg,
+    });
+  } finally {
+    setState(
+      (prev) => {
+        const nextSending = { ...prev.sendingSessionIds };
+        delete nextSending[sessionId];
+        return { ...prev, sendingSessionIds: nextSending };
+      },
+      false,
+    );
+  }
+}
+
+export function exportChatSessionToMarkdown(session: ChatSession, isZh: boolean): string {
+  const lines: string[] = [
+    `# ${session.title || (isZh ? 'openRunner AI 教练对话' : 'openRunner AI Coach Chat')}`,
+    '',
+    `> ${isZh ? '导出时间' : 'Exported'}: ${new Date().toISOString()}`,
+    '',
+    '---',
+    '',
+  ];
+
+  for (const msg of session.messages) {
+    const who = msg.role === 'user' ? (isZh ? '## 跑者' : '## Runner') : (isZh ? '## AI 教练' : '## AI Coach');
+    lines.push(who);
+    lines.push('');
+    if (msg.text.trim()) {
+      lines.push(msg.text.trim());
+      lines.push('');
+    }
+    if (msg.generatedPlan) {
+      lines.push(`\`\`\`json\n${JSON.stringify(msg.generatedPlan, null, 2)}\n\`\`\``);
+      lines.push('');
+    }
+    if (msg.patchData?.patch) {
+      lines.push(`\`\`\`json\n${JSON.stringify(msg.patchData.patch, null, 2)}\n\`\`\``);
+      lines.push('');
+    }
+    if (msg.errorText) {
+      lines.push(`> Error: ${msg.errorText}`);
+      lines.push('');
+    }
+  }
+
+  return lines.join('\n');
+}

@@ -2,6 +2,7 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type {
+  ActivityRecord,
   AtomicStep,
   ExpandedWorkout,
   PaceZoneTable,
@@ -34,10 +35,12 @@ export interface WorkoutCardProps {
   workout: PlannedWorkout;
   expanded: ExpandedWorkout;
   paceZones: PaceZoneTable | null;
+  linkedActivity?: ActivityRecord | null;
   isToday: boolean;
   isExpanded: boolean;
   onToggleExpand: () => void;
   onOpenDetails: () => void;
+  onOpenLogModal: () => void;
   onStartWorkout: () => void;
   onToggleVariant: (choice: VariantChoice) => void;
   onUpdateStatus: (status: WorkoutStatus) => void;
@@ -47,10 +50,12 @@ export function WorkoutCard({
   workout,
   expanded,
   paceZones,
+  linkedActivity,
   isToday,
   isExpanded,
   onToggleExpand,
   onOpenDetails,
+  onOpenLogModal,
   onStartWorkout,
   onToggleVariant,
   onUpdateStatus,
@@ -664,13 +669,62 @@ export function WorkoutCard({
               </Pressable>
             )}
 
-            {/* Quiet Secondary Links: Full Details + Quick Complete Toggle */}
+            {/* Actual Completed Activity Summary Strip (when manually logged or bound to TCX/GPX/FIT) */}
+            {linkedActivity ? (
+              <Pressable
+                onPress={onOpenLogModal}
+                style={({ pressed }) => [
+                  {
+                    flexDirection: 'row',
+                    alignItems: 'center',
+                    justifyContent: 'space-between',
+                    gap: 8,
+                    paddingHorizontal: 10,
+                    paddingVertical: 7,
+                    borderRadius: ctaRadius,
+                    backgroundColor: colors.emeraldSoft,
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+              >
+                <Text
+                  numberOfLines={1}
+                  style={{
+                    fontSize: 11.5,
+                    fontWeight: '700',
+                    color: colors.emerald,
+                    fontFamily: numericFont,
+                    flex: 1,
+                  }}
+                >
+                  {pl(locale, 'Logged: ', '实跑：')}
+                  {formatDistance(linkedActivity.distanceMeters, unitSystem, 2)} ·{' '}
+                  {formatPace(linkedActivity.avgPaceSecPerKm, unitSystem)}
+                  {linkedActivity.avgHr ? ` · ♥ ${linkedActivity.avgHr}` : ''}
+                </Text>
+                <Text style={{ fontSize: 11, fontWeight: '700', color: colors.emerald }}>
+                  {pl(locale, 'Edit', '修改')}
+                </Text>
+              </Pressable>
+            ) : null}
+
+            {/* Quiet Secondary Links: Full Details + Log/Bind Actual + Quick Complete Toggle */}
             <View style={styles.footerLinksRow}>
               <Pressable onPress={onOpenDetails} hitSlop={6} accessibilityRole="button">
                 <Text style={[styles.footerLinkText, { color: colors.textSecondary }]}>
                   {pl(locale, 'Full Details', '完整详情')}
                 </Text>
               </Pressable>
+
+              {!isRest && (
+                <Pressable onPress={onOpenLogModal} hitSlop={6} accessibilityRole="button">
+                  <Text style={[styles.footerLinkText, { color: colors.accent }]}>
+                    {linkedActivity
+                      ? pl(locale, 'Edit Result', '修改实跑')
+                      : pl(locale, 'Log / Bind', '补录成绩')}
+                  </Text>
+                </Pressable>
+              )}
 
               <Pressable
                 onPress={() => onUpdateStatus(isCompleted ? 'planned' : 'completed')}

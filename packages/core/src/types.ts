@@ -223,7 +223,7 @@ export interface PersonalRecord {
   avgPaceSecPerKm: number;
   estimatedVdot: number;
   achievedAt: string;
-  source: 'gps_auto' | 'manual_race' | 'imported_gpx';
+  source: 'gps_auto' | 'manual_race' | 'manual_training' | 'imported_gpx';
   activityId?: string;
   raceName?: string;
   isAllTimeBest: boolean;
@@ -274,6 +274,7 @@ export interface LapSplit {
 export type ActivitySource =
   | 'phone_gps'
   | 'treadmill'
+  | 'manual'
   | 'gpx_import'
   | 'fit_import'
   | 'tcx_import'

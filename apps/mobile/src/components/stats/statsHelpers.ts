@@ -120,6 +120,8 @@ export function formatActivitySourceLabel(source: ActivitySource, locale: Locale
       return zh ? '手机 GPS' : 'Phone GPS';
     case 'treadmill':
       return zh ? '跑步机' : 'Treadmill';
+    case 'manual':
+      return zh ? '手动补录' : 'Manual';
     case 'gpx_import':
       return 'GPX';
     case 'fit_import':

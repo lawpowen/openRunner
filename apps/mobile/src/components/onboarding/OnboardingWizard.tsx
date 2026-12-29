@@ -39,6 +39,7 @@ import {
   saveSyncConfig,
 } from '../../services/syncClient';
 import { formatIsoDateLocal, parseRaceTimeString } from '../stats/statsHelpers';
+import { formatDigitsAsDuration } from '../../utils/digitTimeInput';
 import { AppIconArtwork } from '../settings/AppIconPickerCard';
 
 export interface OnboardingWizardProps {
@@ -745,14 +746,14 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
                     </View>
                     <TextInput
                       value={raceTimeText}
-                      onChangeText={setRaceTimeText}
+                      onChangeText={(txt) => setRaceTimeText(formatDigitsAsDuration(txt))}
                       placeholder={
                         isZh
-                          ? `输入用时，如 ${RACE_OPTIONS.find((r) => r.key === raceCategory)?.placeholder ?? '46:30'}（可先留空）`
-                          : `Finish time e.g. ${RACE_OPTIONS.find((r) => r.key === raceCategory)?.placeholder ?? '46:30'} (optional)`
+                          ? `直接打数字自动补冒号，如 ${RACE_OPTIONS.find((r) => r.key === raceCategory)?.placeholder.replace(/:/g, '') ?? '4630'} → ${RACE_OPTIONS.find((r) => r.key === raceCategory)?.placeholder ?? '46:30'}（选填）`
+                          : `Digits only e.g. ${RACE_OPTIONS.find((r) => r.key === raceCategory)?.placeholder.replace(/:/g, '') ?? '4630'} -> ${RACE_OPTIONS.find((r) => r.key === raceCategory)?.placeholder ?? '46:30'} (optional)`
                       }
                       placeholderTextColor={colors.textMuted}
-                      keyboardType="numbers-and-punctuation"
+                      keyboardType="number-pad"
                       style={[
                         styles.input,
                         {

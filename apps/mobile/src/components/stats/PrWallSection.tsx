@@ -25,6 +25,7 @@ import {
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
 import { formatIsoDateLocal, parseRaceTimeString } from './statsHelpers';
+import { formatDigitsAsDuration } from '../../utils/digitTimeInput';
 
 const PR_CATEGORIES: readonly DistanceCategory[] = ['5K', '10K', 'HM', 'FM'];
 const PR_ROWS: readonly [
@@ -98,6 +99,7 @@ export function PrWallSection({
   // Manual Race PR Modal state
   const [prModalVisible, setPrModalVisible] = useState(false);
   const [selectedCategory, setSelectedCategory] = useState<DistanceCategory>('10K');
+  const [prSourceType, setPrSourceType] = useState<'manual_training' | 'manual_race'>('manual_training');
   const [timeInput, setTimeInput] = useState('');
   const [raceNameInput, setRaceNameInput] = useState('');
   const [dateInput, setDateInput] = useState(() => formatIsoDateLocal(new Date()));
@@ -143,6 +145,7 @@ export function PrWallSection({
 
   const openPrModal = (category: DistanceCategory = '5K') => {
     setSelectedCategory(category);
+    setPrSourceType('manual_training');
     setTimeInput('');
     setRaceNameInput('');
     setDateInput(formatIsoDateLocal(new Date()));
@@ -169,8 +172,8 @@ export function PrWallSection({
     if (!prLivePreview) {
       setPrFormError(
         locale === 'zh-CN'
-          ? '请输入有效完赛时间（例如 19:45 或 1:31:20）'
-          : 'Enter a valid chip time (e.g. 19:45 or 1:31:20).',
+          ? '请输入有效用时数字（如输入 2230 自动变为 22:30，14200 自动变为 1:42:00）'
+          : 'Enter valid time digits (e.g. 2230 -> 22:30, 14200 -> 1:42:00).',
       );
       return;
     }
@@ -181,20 +184,25 @@ export function PrWallSection({
     setIsSavingPr(true);
     try {
       const existingBest = bestPrByCategory[selectedCategory];
+      const isRace = prSourceType === 'manual_race';
       const newPr: PersonalRecord = {
-        id: `pr-${selectedCategory.toLowerCase()}-race-${Date.now()}`,
+        id: `pr-${selectedCategory.toLowerCase()}-${isRace ? 'race' : 'self'}-${Date.now()}`,
         distanceCategory: selectedCategory,
         distanceMeters: prLivePreview.distanceMeters,
         durationSec: prLivePreview.durationSec,
         avgPaceSecPerKm: prLivePreview.avgPaceSecPerKm,
         estimatedVdot: prLivePreview.vdot,
         achievedAt: `${cleanDate}T08:00:00.000Z`,
-        source: 'manual_race',
+        source: prSourceType,
         raceName:
           raceNameInput.trim() ||
           (locale === 'zh-CN'
-            ? `${selectedCategory} 正式比赛`
-            : `Official ${selectedCategory} Race`),
+            ? isRace
+              ? `${selectedCategory} 正式赛事`
+              : `${selectedCategory} 个人自测`
+            : isRace
+              ? `Official ${selectedCategory} Race`
+              : `${selectedCategory} Self-Timed`),
         isAllTimeBest: !existingBest || prLivePreview.durationSec < existingBest.durationSec,
       };
 
@@ -287,6 +295,9 @@ export function PrWallSection({
   const getShortSourceLabel = (source: PersonalRecord['source']): string => {
     if (source === 'manual_race') {
       return locale === 'zh-CN' ? '认证赛事' : 'Race';
+    }
+    if (source === 'manual_training') {
+      return locale === 'zh-CN' ? '个人自测' : 'Self';
     }
     if (source === 'imported_gpx') {
       return locale === 'zh-CN' ? '历史最佳' : 'All-Time';
@@ -636,22 +647,75 @@ export function PrWallSection({
               </View>
 
               <Text style={[typography.label, { color: colors.textMuted }]}>
-                {t('common.duration')} (mm:ss / hh:mm:ss)
+                {locale === 'zh-CN' ? '成绩类型' : 'Record Type'}
+              </Text>
+              <View style={[surface.subtleWellStyle, styles.categoryPickerRow]}>
+                {(
+                  [
+                    {
+                      id: 'manual_training' as const,
+                      label: locale === 'zh-CN' ? '日常自测 / 训练' : 'Self-Timed / Training',
+                    },
+                    {
+                      id: 'manual_race' as const,
+                      label: locale === 'zh-CN' ? '正式赛事' : 'Official Race',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = prSourceType === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => setPrSourceType(opt.id)}
+                      style={[
+                        styles.catOption,
+                        {
+                          backgroundColor: active ? colors.accent : 'transparent',
+                          borderRadius: surface.buttonRadius,
+                        },
+                      ]}
+                    >
+                      <Text
+                        style={[
+                          typography.captionStrong,
+                          { color: active ? colors.accentText : colors.textPrimary },
+                        ]}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+
+              <Text style={[typography.label, { color: colors.textMuted }]}>
+                {locale === 'zh-CN'
+                  ? '用时（直接打数字，自动补冒号）'
+                  : 'Duration (digits only, auto-formatted)'}
               </Text>
               <TextInput
                 value={timeInput}
                 onChangeText={(txt) => {
-                  setTimeInput(txt);
+                  setTimeInput(formatDigitsAsDuration(txt));
                   setPrFormError(null);
                 }}
+                keyboardType="number-pad"
                 placeholder={
                   selectedCategory === '5K'
-                    ? '19:30'
+                    ? locale === 'zh-CN'
+                      ? '输入 2230 → 22:30'
+                      : 'e.g. 2230 -> 22:30'
                     : selectedCategory === '10K'
-                      ? '40:45'
+                      ? locale === 'zh-CN'
+                        ? '输入 4630 → 46:30'
+                        : 'e.g. 4630 -> 46:30'
                       : selectedCategory === 'HM'
-                        ? '1:30:15'
-                        : '3:12:00'
+                        ? locale === 'zh-CN'
+                          ? '输入 14200 → 1:42:00'
+                          : 'e.g. 14200 -> 1:42:00'
+                        : locale === 'zh-CN'
+                          ? '输入 33500 → 3:35:00'
+                          : 'e.g. 33500 -> 3:35:00'
                 }
                 placeholderTextColor={colors.textMuted}
                 style={[
@@ -685,7 +749,7 @@ export function PrWallSection({
               )}
 
               <Text style={[typography.label, { color: colors.textMuted }]}>
-                {locale === 'zh-CN' ? '赛事名称' : 'Race Name'}
+                {locale === 'zh-CN' ? '备注 / 赛事名称（选填）' : 'Notes / Race Name (Optional)'}
               </Text>
               <TextInput
                 value={raceNameInput}
@@ -704,7 +768,7 @@ export function PrWallSection({
               />
 
               <Text style={[typography.label, { color: colors.textMuted }]}>
-                {locale === 'zh-CN' ? '比赛日期 (YYYY-MM-DD)' : 'Race Date (YYYY-MM-DD)'}
+                {locale === 'zh-CN' ? '达成日期（选填，YYYY-MM-DD）' : 'Date Achieved (Optional, YYYY-MM-DD)'}
               </Text>
               <TextInput
                 value={dateInput}

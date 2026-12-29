@@ -25,6 +25,7 @@ import { AiCoachScreen } from './src/screens/AiCoachScreen';
 import { SettingsScreen } from './src/screens/SettingsScreen';
 import { OnboardingWizard } from './src/components/onboarding/OnboardingWizard';
 import { restoreSavedWebAppIcon } from './src/services/appIconSwitcher';
+import { useAiChatStore } from './src/services/aiChatStore';
 import { SPACING, THEME_SKINS, TYPOGRAPHY } from './src/theme/tokens';
 
 type TabKey = 'plan' | 'run' | 'stats' | 'ai' | 'settings';
@@ -42,6 +43,8 @@ function OpenRunnerShell(): React.ReactElement {
   } = useApp();
   const { theme, skinId, setSkinId } = useTheme();
   const { colors, surface } = theme;
+  const aiChatState = useAiChatStore();
+  const hasRunningAiJob = Object.values(aiChatState.sendingSessionIds).some(Boolean);
 
   const [activeTab, setActiveTab] = useState<TabKey>('plan');
   const [selectedWorkout, setSelectedWorkout] = useState<PlannedWorkout | null>(null);
@@ -165,6 +168,7 @@ function OpenRunnerShell(): React.ReactElement {
     icon: keyof typeof Ionicons.glyphMap;
     activeIcon: keyof typeof Ionicons.glyphMap;
     badge?: number;
+    isWorking?: boolean;
     isPrimary?: boolean;
   }> = [
     { key: 'plan', label: t('tabs.plan'), icon: 'reorder-three-outline', activeIcon: 'reorder-three' },
@@ -176,6 +180,7 @@ function OpenRunnerShell(): React.ReactElement {
       icon: 'sparkles-outline',
       activeIcon: 'sparkles',
       badge: pendingProposals.length,
+      isWorking: hasRunningAiJob,
     },
     { key: 'settings', label: t('tabs.settings'), icon: 'ellipse-outline', activeIcon: 'settings-outline' },
   ];
@@ -439,6 +444,10 @@ function OpenRunnerShell(): React.ReactElement {
                         <Text style={[styles.badgeText, { color: colors.accentText }]}>
                           {tab.badge > 9 ? '9+' : String(tab.badge)}
                         </Text>
+                      </View>
+                    ) : tab.isWorking ? (
+                      <View style={[styles.badgeDot, { backgroundColor: colors.emerald }]}>
+                        <Text style={[styles.badgeText, { color: '#FFFFFF' }]}>…</Text>
                       </View>
                     ) : null}
                   </View>
