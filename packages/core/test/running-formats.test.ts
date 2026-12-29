@@ -1388,4 +1388,61 @@ describe('createOpenRunnerBackup & parseOpenRunnerBackup', () => {
     const v2Res = parseOpenRunnerBackup(v2Json);
     expect(v2Res.ok).toBe(false);
   });
+
+  it('parses indoor/treadmill summary-only TCX files without Trackpoints (flat HeartRateBpm & Steps)', () => {
+    const treadmillTcx = `<?xml version='1.0' encoding='UTF-8' standalone='yes' ?>
+<TrainingCenterDatabase creator="Watch Export" version="1.0" xmlns="http://www.garmin.com/xmlschemas/TrainingCenterDatabase/v2">
+  <Activities>
+    <Activity Sport="">
+      <Id>2026-12-27T11:03:58.000Z</Id>
+      <Calories>828</Calories>
+      <Lap>
+        <TotalTimeSeconds>4930</TotalTimeSeconds>
+        <DistanceMeters>12990</DistanceMeters>
+        <Calories>720</Calories>
+        <HeartRateBpm>140</HeartRateBpm>
+        <Steps>14491</Steps>
+      </Lap>
+    </Activity>
+  </Activities>
+</TrainingCenterDatabase>`;
+
+    const act = parseTcxActivity(treadmillTcx, { title: '20261227Treadmill' });
+    expect(act.title).toBe('20261227Treadmill');
+    expect(act.source).toBe('tcx_import');
+    expect(act.startedAt).toBe('2026-12-27T11:03:58.000Z');
+    expect(act.endedAt).toBe('2026-12-27T12:26:08.000Z');
+    expect(act.elapsedSec).toBe(4930);
+    expect(act.movingSec).toBe(4930);
+    expect(act.distanceMeters).toBe(12990);
+    expect(act.avgPaceSecPerKm).toBe(380); // 6:20/km
+    expect(act.avgHr).toBe(140);
+    expect(act.avgCadenceSpm).toBe(176); // 14491 / (4930 / 60) = 176.36
+    expect(act.trackpoints).toHaveLength(0);
+    expect(act.laps).toHaveLength(1);
+    expect(act.laps[0]?.distanceMeters).toBe(12990);
+    expect(act.laps[0]?.avgHr).toBe(140);
+    expect(act.laps[0]?.avgCadenceSpm).toBe(176);
+
+    // Also verifies merging summary-only watch HR/cadence into an existing phone activity
+    const phoneOnly: ActivityRecord = {
+      id: 'phone_1',
+      source: 'phone_gps',
+      startedAt: '2026-12-27T11:04:00.000Z',
+      endedAt: '2026-12-27T12:26:10.000Z',
+      elapsedSec: 4930,
+      movingSec: 4930,
+      distanceMeters: 12990,
+      avgPaceSecPerKm: 380,
+      elevationGainMeters: 0,
+      elevationLossMeters: 0,
+      laps: [],
+      trackpoints: [],
+    };
+    const merged = mergeWatchSensorsIntoActivity(phoneOnly, act, { source: 'tcx_merge' });
+    expect(merged.activity.avgHr).toBe(140);
+    expect(merged.activity.avgCadenceSpm).toBe(176);
+    expect(merged.activity.hrSource).toBe('tcx_merge');
+    expect(merged.matchedHrPoints).toBe(1);
+  });
 });

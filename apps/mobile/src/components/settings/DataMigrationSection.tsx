@@ -256,27 +256,50 @@ export function DataMigrationSection(): React.ReactElement {
       const asset = picked.assets[0];
       if (!asset) return;
 
-      const lowerName = asset.name.toLowerCase();
+      const lowerName = (asset.name || '').toLowerCase();
+      const baseTitle = (asset.name || '').replace(/\.(fit|tcx|gpx)$/i, '').trim() || undefined;
       let parsedActivity: ActivityRecord;
 
       if (lowerName.endsWith('.fit')) {
         const bytes = await readPickedAssetBytes(asset);
         parsedActivity = parseFitActivity(bytes, {
-          title: asset.name.replace(/\.fit$/i, ''),
+          title: baseTitle,
           ignoreCrc: true,
         });
       } else if (lowerName.endsWith('.tcx')) {
         const xml = await readPickedAssetText(asset);
-        parsedActivity = parseTcxActivity(xml);
+        parsedActivity = parseTcxActivity(xml, { title: baseTitle });
       } else if (lowerName.endsWith('.gpx')) {
         const xml = await readPickedAssetText(asset);
         parsedActivity = parseGpxActivity(xml);
       } else {
-        throw new Error(
-          isZh
-            ? `不支持的文件 "${asset.name}"，请选择 .gpx / .fit / .tcx 文件。`
-            : `Unsupported file "${asset.name}". Select a .gpx, .fit, or .tcx file.`,
-        );
+        // Content-based sniffing fallback (handles cloud pickers like Google Drive that strip file extensions)
+        const bytes = await readPickedAssetBytes(asset);
+        const isFitMagic =
+          bytes.byteLength >= 12 &&
+          bytes[8] === 0x2e &&
+          bytes[9] === 0x46 &&
+          bytes[10] === 0x49 &&
+          bytes[11] === 0x54;
+        if (isFitMagic) {
+          parsedActivity = parseFitActivity(bytes, {
+            title: baseTitle,
+            ignoreCrc: true,
+          });
+        } else {
+          const text = new TextDecoder('utf-8').decode(bytes);
+          if (/<TrainingCenterDatabase\b|<Activities\b|<Lap\b/i.test(text)) {
+            parsedActivity = parseTcxActivity(text, { title: baseTitle });
+          } else if (/<gpx\b|<trkpt\b/i.test(text)) {
+            parsedActivity = parseGpxActivity(text);
+          } else {
+            throw new Error(
+              isZh
+                ? `不支持的文件 "${asset.name}"，请选择 .gpx / .fit / .tcx 文件。`
+                : `Unsupported file "${asset.name}". Select a .gpx, .fit, or .tcx file.`,
+            );
+          }
+        }
       }
 
       let matchedLabel: string | null = null;
@@ -304,12 +327,17 @@ export function DataMigrationSection(): React.ReactElement {
       const distStr = formatDistance(saved.distanceMeters, unitSystem, 2);
       const paceStr = formatPace(saved.avgPaceSecPerKm, unitSystem);
       const hrStr = saved.avgHr ? ` · ${saved.avgHr} bpm` : '';
+      const cadStr = saved.avgCadenceSpm
+        ? isZh
+          ? ` · ${saved.avgCadenceSpm} 步频`
+          : ` · ${saved.avgCadenceSpm} spm`
+        : '';
 
       setStatusBanner({
         kind: 'success',
         text: isZh
-          ? `已导入轨迹（${distStr} @ ${paceStr}${hrStr}）${matchedLabel ? `，匹配「${matchedLabel}」` : ''}${newPrCount > 0 ? `，刷新 ${newPrCount} 项 PR！` : '。'}`
-          : `Imported (${distStr} @ ${paceStr}${hrStr})${matchedLabel ? ` · Matched "${matchedLabel}"` : ''}${newPrCount > 0 ? ` · ${newPrCount} new PR(s)!` : '.'}`,
+          ? `已导入跑步记录（${distStr} @ ${paceStr}${hrStr}${cadStr}）${matchedLabel ? `，匹配「${matchedLabel}」` : ''}${newPrCount > 0 ? `，刷新 ${newPrCount} 项 PR！` : '。'}`
+          : `Imported (${distStr} @ ${paceStr}${hrStr}${cadStr})${matchedLabel ? ` · Matched "${matchedLabel}"` : ''}${newPrCount > 0 ? ` · ${newPrCount} new PR(s)!` : '.'}`,
       });
     } catch (err) {
       setStatusBanner({

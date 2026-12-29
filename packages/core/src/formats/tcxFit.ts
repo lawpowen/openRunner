@@ -41,6 +41,7 @@ export interface ParseTcxOptions {
   id?: string;
   source?: ActivitySource;
   externalId?: string;
+  title?: string;
   normalizeHalfCadence?: boolean;
   elevationDeadbandM?: number;
 }
@@ -78,18 +79,51 @@ function extractNumberTag(xml: string, tagName: string): number | undefined {
   return Number.isFinite(num) ? num : undefined;
 }
 
+function extractAttr(attrs: string, attrName: string): string | undefined {
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const match = re.exec(attrs);
+  const val = match?.[1] ?? match?.[2];
+  return val && val.trim().length > 0 ? unescapeXml(val.trim()) : undefined;
+}
+
+/**
+ * Extracts heart-rate BPM from either standard nested TCX (`<HeartRateBpm><Value>140</Value></HeartRateBpm>`)
+ * or flat numeric exports (`<HeartRateBpm>140</HeartRateBpm>`).
+ */
+function extractHrTag(xml: string, tagName: string): number | undefined {
+  const block = extractTag(xml, tagName);
+  if (block === undefined) {
+    return undefined;
+  }
+  const nested = extractNumberTag(block, 'Value');
+  const direct = nested ?? Number(block.trim());
+  return Number.isFinite(direct) && direct > 0 ? Math.round(direct) : undefined;
+}
+
+function deriveCadenceFromSteps(steps: number | undefined, durationSec: number | undefined): number | undefined {
+  if (steps === undefined || durationSec === undefined || steps <= 0 || durationSec <= 0) {
+    return undefined;
+  }
+  const spm = Math.round(steps / (durationSec / 60));
+  return spm >= 60 && spm <= 260 ? spm : undefined;
+}
+
 /**
  * Pure TypeScript TCX (Training Center XML) parser with zero DOM / Node dependencies.
- * Extracts Trackpoints (Position, AltitudeMeters, DistanceMeters, Time, HeartRateBpm, RunCadence)
- * and Lap summaries.
+ * Supports full GPS/sensor Trackpoints as well as indoor/treadmill summary-only `<Lap>` exports
+ * (including flat `<HeartRateBpm>` and `<Steps>` tags).
  */
 export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}): ActivityRecord {
   const normalizeHalfCadence = options.normalizeHalfCadence ?? true;
   const elevationDeadbandM = options.elevationDeadbandM ?? 2;
 
   const activityIdText = extractTag(tcxXml, 'Id');
+  const activityStartMs = activityIdText ? Date.parse(activityIdText) : Number.NaN;
   const notes = extractTag(tcxXml, 'Notes');
-  const title = notes || (activityIdText ? `TCX Run ${activityIdText.slice(0, 10)}` : 'Imported TCX Run');
+  const title =
+    notes ||
+    options.title?.trim() ||
+    (activityIdText ? `TCX Run ${activityIdText.slice(0, 10)}` : 'Imported TCX Run');
 
   const lapRegex = /<Lap\b([^>]*)>([\s\S]*?)<\/Lap>/gi;
   const lapBlocks: Array<{ attrs: string; body: string }> = [];
@@ -110,10 +144,13 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
   }> = [];
 
   const parsedLapMeta: Array<{
+    startTimeMs?: number;
     totalTimeSeconds?: number;
     distanceMeters?: number;
     avgHr?: number;
     maxHr?: number;
+    avgCadenceSpm?: number;
+    steps?: number;
   }> = [];
 
   const parseTrackpointsFromBlock = (blockXml: string, lapIndex: number): void => {
@@ -136,9 +173,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
       const elevationM = extractNumberTag(body, 'AltitudeMeters');
       const distanceM = extractNumberTag(body, 'DistanceMeters');
 
-      const hrBlock = extractTag(body, 'HeartRateBpm');
-      const hrVal = hrBlock ? extractNumberTag(hrBlock, 'Value') : undefined;
-      const hrBpm = hrVal !== undefined && hrVal > 0 ? Math.round(hrVal) : undefined;
+      const hrBpm = extractHrTag(body, 'HeartRateBpm');
 
       const cadRaw =
         extractNumberTag(body, 'RunCadence') ?? extractNumberTag(body, 'Cadence');
@@ -164,13 +199,30 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     lapBlocks.forEach((lapBlock, idx) => {
       // Strip <Track> elements to read lap-level summary tags cleanly
       const headerOnly = lapBlock.body.replace(/<Track\b[\s\S]*?<\/Track>/gi, '');
-      const avgHrBlock = extractTag(headerOnly, 'AverageHeartRateBpm');
-      const maxHrBlock = extractTag(headerOnly, 'MaximumHeartRateBpm');
+      const lapStartText = extractAttr(lapBlock.attrs, 'StartTime');
+      const lapStartMs = lapStartText ? Date.parse(lapStartText) : Number.NaN;
+      const totalTimeSeconds = extractNumberTag(headerOnly, 'TotalTimeSeconds');
+      const distanceMeters = extractNumberTag(headerOnly, 'DistanceMeters');
+      const avgHr =
+        extractHrTag(headerOnly, 'AverageHeartRateBpm') ??
+        extractHrTag(headerOnly, 'HeartRateBpm');
+      const maxHr = extractHrTag(headerOnly, 'MaximumHeartRateBpm');
+      const cadRaw =
+        extractNumberTag(headerOnly, 'RunCadence') ?? extractNumberTag(headerOnly, 'Cadence');
+      const steps = extractNumberTag(headerOnly, 'Steps');
+      const avgCadenceSpm =
+        cadRaw !== undefined && cadRaw > 0
+          ? normalizeCadenceToSpm(cadRaw, normalizeHalfCadence)
+          : deriveCadenceFromSteps(steps, totalTimeSeconds);
+
       parsedLapMeta.push({
-        totalTimeSeconds: extractNumberTag(headerOnly, 'TotalTimeSeconds'),
-        distanceMeters: extractNumberTag(headerOnly, 'DistanceMeters'),
-        avgHr: avgHrBlock ? extractNumberTag(avgHrBlock, 'Value') : undefined,
-        maxHr: maxHrBlock ? extractNumberTag(maxHrBlock, 'Value') : undefined,
+        startTimeMs: Number.isFinite(lapStartMs) ? lapStartMs : undefined,
+        totalTimeSeconds,
+        distanceMeters,
+        avgHr,
+        maxHr,
+        avgCadenceSpm,
+        steps,
       });
       parseTrackpointsFromBlock(lapBlock.body, idx);
     });
@@ -178,8 +230,95 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     parseTrackpointsFromBlock(tcxXml, 0);
   }
 
+  // Compute lap-level aggregate summary for indoor/treadmill fallback
+  const lapTotalTimeSec = parsedLapMeta.reduce((acc, m) => acc + (m.totalTimeSeconds ?? 0), 0);
+  const lapTotalDistM = parsedLapMeta.reduce((acc, m) => acc + (m.distanceMeters ?? 0), 0);
+  const lapTotalSteps = parsedLapMeta.reduce((acc, m) => acc + (m.steps ?? 0), 0);
+
+  let lapHrWeightedSum = 0;
+  let lapHrWeight = 0;
+  let lapMaxHr: number | undefined;
+  let lapCadWeightedSum = 0;
+  let lapCadWeight = 0;
+
+  for (const m of parsedLapMeta) {
+    const weight = m.totalTimeSeconds && m.totalTimeSeconds > 0 ? m.totalTimeSeconds : 1;
+    if (m.avgHr !== undefined && m.avgHr > 0) {
+      lapHrWeightedSum += m.avgHr * weight;
+      lapHrWeight += weight;
+    }
+    if (m.maxHr !== undefined && (lapMaxHr === undefined || m.maxHr > lapMaxHr)) {
+      lapMaxHr = m.maxHr;
+    }
+    if (m.avgCadenceSpm !== undefined && m.avgCadenceSpm > 0) {
+      lapCadWeightedSum += m.avgCadenceSpm * weight;
+      lapCadWeight += weight;
+    }
+  }
+
+  const summaryAvgHr = lapHrWeight > 0 ? Math.round(lapHrWeightedSum / lapHrWeight) : undefined;
+  const summaryAvgCadence =
+    lapCadWeight > 0
+      ? Math.round(lapCadWeightedSum / lapCadWeight)
+      : deriveCadenceFromSteps(lapTotalSteps, lapTotalTimeSec);
+
+  // Path A: Summary-only TCX (e.g. indoor / treadmill watch export with <Lap> metrics but no <Trackpoint>s)
   if (rawPoints.length === 0) {
-    throw new Error('TCX contains no valid trackpoints');
+    const hasLapMetrics =
+      parsedLapMeta.length > 0 && (lapTotalTimeSec > 0 || lapTotalDistM > 0);
+    if (!hasLapMetrics) {
+      throw new Error('TCX contains no valid trackpoints or lap summary data');
+    }
+
+    const startMs =
+      parsedLapMeta.find((m) => m.startTimeMs !== undefined)?.startTimeMs ??
+      (Number.isFinite(activityStartMs) ? activityStartMs : Date.now());
+    const elapsedSec = Math.max(0, Math.round(lapTotalTimeSec));
+    const movingSec = elapsedSec;
+    const distanceMeters = Math.round(lapTotalDistM * 100) / 100;
+    const avgPaceSecPerKm =
+      distanceMeters > 0 && elapsedSec > 0 ? Math.round((elapsedSec / distanceMeters) * 1000) : 0;
+
+    const laps: LapSplit[] = parsedLapMeta.map((meta, idx) => {
+      const dist = Math.round((meta.distanceMeters ?? 0) * 100) / 100;
+      const sec = Math.max(0, Math.round(meta.totalTimeSeconds ?? 0));
+      return {
+        lapIndex: idx,
+        label: parsedLapMeta.length === 1 ? 'Total' : `Lap ${idx + 1}`,
+        stepIndex: idx,
+        distanceMeters: dist,
+        elapsedSec: sec,
+        movingSec: sec,
+        avgPaceSecPerKm: dist > 0 && sec > 0 ? Math.round((sec / dist) * 1000) : 0,
+        avgHr: meta.avgHr,
+        maxHr: meta.maxHr,
+        avgCadenceSpm: meta.avgCadenceSpm,
+      };
+    });
+
+    const startedAt = new Date(startMs).toISOString();
+    const endedAt = new Date(startMs + elapsedSec * 1000).toISOString();
+
+    return {
+      id: options.id ?? `tcx_${startMs}`,
+      source: options.source ?? 'tcx_import',
+      externalId: options.externalId,
+      title,
+      notes,
+      startedAt,
+      endedAt,
+      elapsedSec,
+      movingSec,
+      distanceMeters,
+      avgPaceSecPerKm,
+      elevationGainMeters: 0,
+      elevationLossMeters: 0,
+      avgHr: summaryAvgHr,
+      maxHr: lapMaxHr,
+      avgCadenceSpm: summaryAvgCadence,
+      laps,
+      trackpoints: [],
+    };
   }
 
   rawPoints.sort((a, b) => a.timestampMs - b.timestampMs);
@@ -220,6 +359,22 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
 
   const stats = computeTrackpointMetrics(trackpoints, elevationDeadbandM);
 
+  // Indoor/treadmill fallback when trackpoints record HR/time without GPS or per-point distance
+  const distanceMeters =
+    stats.distanceMeters > 0
+      ? stats.distanceMeters
+      : lapTotalDistM > 0
+        ? Math.round(lapTotalDistM * 100) / 100
+        : 0;
+  const elapsedSec = stats.elapsedSec > 0 ? stats.elapsedSec : Math.round(lapTotalTimeSec);
+  const movingSec = stats.movingSec > 0 ? stats.movingSec : elapsedSec;
+  const avgPaceSecPerKm =
+    stats.avgPaceSecPerKm > 0
+      ? stats.avgPaceSecPerKm
+      : distanceMeters > 0 && movingSec > 0
+        ? Math.round((movingSec / distanceMeters) * 1000)
+        : 0;
+
   // Use TCX <Lap> metadata when multiple laps are present; otherwise compute 1km splits
   let laps: LapSplit[];
   if (parsedLapMeta.length > 1) {
@@ -240,7 +395,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
         avgPaceSecPerKm: dist > 0 ? Math.round((moving / dist) * 1000) : 0,
         avgHr: meta.avgHr !== undefined ? Math.round(meta.avgHr) : lapStats.avgHr,
         maxHr: meta.maxHr !== undefined ? Math.round(meta.maxHr) : lapStats.maxHr,
-        avgCadenceSpm: lapStats.avgCadenceSpm,
+        avgCadenceSpm: lapStats.avgCadenceSpm ?? meta.avgCadenceSpm,
       };
     });
   } else {
@@ -258,15 +413,15 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     notes,
     startedAt,
     endedAt,
-    elapsedSec: stats.elapsedSec,
-    movingSec: stats.movingSec,
-    distanceMeters: stats.distanceMeters,
-    avgPaceSecPerKm: stats.avgPaceSecPerKm,
+    elapsedSec,
+    movingSec,
+    distanceMeters,
+    avgPaceSecPerKm,
     elevationGainMeters: stats.elevationGainMeters,
     elevationLossMeters: stats.elevationLossMeters,
-    avgHr: stats.avgHr,
-    maxHr: stats.maxHr,
-    avgCadenceSpm: stats.avgCadenceSpm,
+    avgHr: stats.avgHr ?? summaryAvgHr,
+    maxHr: stats.maxHr ?? lapMaxHr,
+    avgCadenceSpm: stats.avgCadenceSpm ?? summaryAvgCadence,
     laps,
     trackpoints,
   };

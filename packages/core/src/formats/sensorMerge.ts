@@ -348,6 +348,41 @@ export function mergeWatchSensorsIntoActivity(
       };
     }
 
+    // Fallback 2: watch input is a summary-only ActivityRecord (e.g. indoor treadmill TCX with avgHr/cadence but no per-second trackpoints)
+    if (watchSamples.length === 0 && !Array.isArray(watchSamplesInput)) {
+      const summaryAct = watchSamplesInput as ActivityRecord;
+      const hasSummaryHr = summaryAct.avgHr !== undefined && summaryAct.avgHr > 0;
+      const hasSummaryCad = summaryAct.avgCadenceSpm !== undefined && summaryAct.avgCadenceSpm > 0;
+      if (hasSummaryHr || hasSummaryCad) {
+        const updatedActivity: ActivityRecord = {
+          ...phoneActivity,
+          hrSource: hasSummaryHr ? hrSource : phoneActivity.hrSource,
+          avgHr:
+            hasSummaryHr && (overwriteExisting || phoneActivity.avgHr === undefined)
+              ? summaryAct.avgHr
+              : phoneActivity.avgHr,
+          maxHr:
+            summaryAct.maxHr !== undefined &&
+            summaryAct.maxHr > 0 &&
+            (overwriteExisting || phoneActivity.maxHr === undefined)
+              ? summaryAct.maxHr
+              : phoneActivity.maxHr,
+          avgCadenceSpm:
+            hasSummaryCad && (overwriteExisting || phoneActivity.avgCadenceSpm === undefined)
+              ? summaryAct.avgCadenceSpm
+              : phoneActivity.avgCadenceSpm,
+        };
+        return {
+          activity: updatedActivity,
+          matchedHrPoints: hasSummaryHr ? 1 : 0,
+          matchedCadencePoints: hasSummaryCad ? 1 : 0,
+          totalTrackpoints: phoneTrackpoints.length,
+          coverageRatio: 0,
+          detectedOffsetSec: 0,
+        };
+      }
+    }
+
     return {
       activity: { ...phoneActivity },
       matchedHrPoints: 0,
