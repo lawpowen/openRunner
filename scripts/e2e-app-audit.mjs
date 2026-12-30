@@ -806,11 +806,16 @@ async function runProfileAudit(browser, baseUrl, profile) {
     // Expand BLE drawer cleanly
     await clickVisibleText(page, '蓝牙心率 / 步频传感器', { exact: false });
     await wait(250);
+
+    // Regression check: Data Migration export controls render & execute cleanly (no clipboard crash)
+    assert(settingsText.includes('导出全量开放备份'), 'Settings must include full backup export row');
+    await clickVisibleText(page, '导出文件', { exact: false });
+    await wait(300);
     await checkNoHorizontalOverflow(page, `${name}:J7-settings`);
-    await recordShot('J7_settings_audit', 'Settings themes, voice HR/cadence toggles, integrations');
+    await recordShot('J7_settings_audit', 'Settings themes, voice HR/cadence toggles, integrations, export');
     journeyResults.push({
       id: 'J7',
-      name: 'AI Coach Chat Shortcut + Model Switcher & Settings (Themes, Voice HR/Cadence, BLE, HC, Strava, Sync)',
+      name: 'AI Coach Chat Shortcut + Model Switcher & Settings (Themes, Voice HR/Cadence, BLE, HC, Strava, Sync, Export)',
       ok: true,
     });
 

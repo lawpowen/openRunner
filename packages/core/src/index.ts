@@ -32,6 +32,7 @@ export * from './formats/sensorMerge';
 export * from './formats/batchImport';
 export * from './formats/stravaImport';
 export * from './formats/backup';
+export * from './formats/exportGuard';
 export * from './formats/syncMerge';
 export * from './formats/healthConnectSync';
 export * from './formats/stravaApiSync';

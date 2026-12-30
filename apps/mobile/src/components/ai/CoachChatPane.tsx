@@ -17,6 +17,7 @@ import { File as ExpoFile, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
 import { Ionicons } from '@expo/vector-icons';
 import {
+  decideTextExportDelivery,
   formatDistance,
   parseAndRepairPatchJson,
   previewPlanPatch,
@@ -555,7 +556,8 @@ export function CoachChatPane({
     } else {
       try {
         const file = new ExpoFile(Paths.cache, filename);
-        file.write(md);
+        file.create({ overwrite: true, intermediates: true });
+        await file.write(md);
         const canShare = await Sharing.isAvailableAsync();
         if (canShare) {
           await Sharing.shareAsync(file.uri, {
@@ -567,12 +569,25 @@ export function CoachChatPane({
           return;
         }
       } catch {
-        // Fall through to clipboard
+        // Fall through to guarded clipboard fallback
       }
     }
 
-    await Clipboard.setStringAsync(md);
-    setExportFlash(isZh ? '已复制 Markdown' : 'Copied MD');
+    if (
+      Platform.OS === 'android' &&
+      decideTextExportDelivery({ platform: Platform.OS, text: md, copyOnly: true })
+        .exceededClipboardLimit
+    ) {
+      setExportFlash(isZh ? '对话过大，请用文件分享' : 'Too large to copy');
+      setTimeout(() => setExportFlash(null), 2500);
+      return;
+    }
+    try {
+      await Clipboard.setStringAsync(md);
+      setExportFlash(isZh ? '已复制 Markdown' : 'Copied MD');
+    } catch {
+      setExportFlash(isZh ? '复制失败，请重试' : 'Copy failed');
+    }
     setTimeout(() => setExportFlash(null), 2000);
   };
 

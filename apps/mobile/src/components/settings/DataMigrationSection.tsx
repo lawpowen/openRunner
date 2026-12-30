@@ -17,6 +17,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
   consolidateCompanionActivities,
+  decideTextExportDelivery,
   detectBestEfforts,
   escapeXml,
   evaluateNewPrs,
@@ -24,11 +25,13 @@ import {
   formatDistance,
   formatDuration,
   formatPace,
+  isAndroidTransactionTooLargeError,
   isDuplicateActivity,
   matchActivityToPlannedWorkout,
   mergeIntoExistingActivity,
   parseOpenRunnerBackup,
   parseStravaArchiveZip,
+  sanitizeAndroidShareMimeType,
   serializeActivityToGpx,
   type ActivityRecord,
   type DistanceCategory,
@@ -626,6 +629,25 @@ export function DataMigrationSection(): React.ReactElement {
     }
   };
 
+  const writeAndShareCacheFile = async (
+    filename: string,
+    content: string,
+    mimeType: string,
+  ): Promise<{ shared: boolean; uri: string }> => {
+    const outFile = new ExpoFile(Paths.cache, filename);
+    outFile.create({ overwrite: true, intermediates: true });
+    await outFile.write(content);
+    const canShare = await Sharing.isAvailableAsync();
+    if (canShare) {
+      await Sharing.shareAsync(outFile.uri, {
+        mimeType: sanitizeAndroidShareMimeType(mimeType),
+        dialogTitle: filename,
+      });
+      return { shared: true, uri: outFile.uri };
+    }
+    return { shared: false, uri: outFile.uri };
+  };
+
   const deliverExportedFile = async (
     filename: string,
     content: string,
@@ -634,18 +656,44 @@ export function DataMigrationSection(): React.ReactElement {
     labelZh: string,
     labelEn: string,
   ): Promise<void> => {
-    if (copyOnly) {
-      await Clipboard.setStringAsync(content);
-      setStatusBanner({
-        kind: 'success',
-        text: isZh
-          ? `已复制 ${labelZh}（${Math.max(1, Math.round(content.length / 1024))} KB）。`
-          : `Copied ${labelEn} (${Math.max(1, Math.round(content.length / 1024))} KB).`,
-      });
-      return;
+    const decision = decideTextExportDelivery({
+      platform: Platform.OS,
+      text: content,
+      copyOnly,
+    });
+    const sizeMb = (decision.byteSize / (1024 * 1024)).toFixed(2);
+    const sizeKb = Math.max(1, Math.round(decision.byteSize / 1024));
+
+    if (decision.strategy === 'clipboard') {
+      try {
+        await Clipboard.setStringAsync(content);
+        setStatusBanner({
+          kind: 'success',
+          text: isZh
+            ? `已复制 ${labelZh}（${sizeKb} KB）。`
+            : `Copied ${labelEn} (${sizeKb} KB).`,
+        });
+        return;
+      } catch (err) {
+        if (Platform.OS !== 'web' && isAndroidTransactionTooLargeError(err)) {
+          const result = await writeAndShareCacheFile(filename, content, mimeType);
+          setStatusBanner({
+            kind: 'success',
+            text: result.shared
+              ? isZh
+                ? `内容体积 ${sizeMb} MB 超出 Android 剪贴板上限，已自动切换为文件导出（${filename}）。`
+                : `Payload (${sizeMb} MB) exceeds Android clipboard limit — exported as file (${filename}) instead.`
+              : isZh
+                ? `内容体积 ${sizeMb} MB 超出剪贴板上限，已保存至 ${filename}。`
+                : `Payload (${sizeMb} MB) exceeds clipboard limit — saved to ${filename}.`,
+          });
+          return;
+        }
+        throw err;
+      }
     }
 
-    if (Platform.OS === 'web') {
+    if (decision.strategy === 'web_download') {
       const downloaded = triggerWebDownload(filename, content, mimeType);
       if (downloaded) {
         setStatusBanner({
@@ -662,17 +710,32 @@ export function DataMigrationSection(): React.ReactElement {
       return;
     }
 
-    const outFile = new ExpoFile(Paths.cache, filename);
-    await outFile.write(content);
-    const canShare = await Sharing.isAvailableAsync();
-    if (canShare) {
-      await Sharing.shareAsync(outFile.uri, {
-        mimeType,
-        dialogTitle: filename,
+    const result = await writeAndShareCacheFile(filename, content, mimeType);
+    if (decision.exceededClipboardLimit) {
+      setStatusBanner({
+        kind: 'success',
+        text: result.shared
+          ? isZh
+            ? `备份体积 ${sizeMb} MB 超出 Android 剪贴板上限，已自动切换为文件导出（${filename}）。`
+            : `Backup (${sizeMb} MB) exceeds Android clipboard limit — exported as file (${filename}) instead.`
+          : isZh
+            ? `备份体积 ${sizeMb} MB 超出剪贴板上限，已保存至缓存文件 ${filename}。`
+            : `Backup (${sizeMb} MB) exceeds clipboard limit — saved to cache file ${filename}.`,
       });
+      return;
+    }
+
+    if (result.shared) {
       setStatusBanner({
         kind: 'success',
         text: isZh ? `已导出 ${filename}。` : `Exported ${filename}.`,
+      });
+    } else if (Platform.OS === 'android') {
+      setStatusBanner({
+        kind: 'success',
+        text: isZh
+          ? `系统分享不可用，已保存至缓存文件 ${filename}。`
+          : `Share unavailable — saved to cache file ${filename}.`,
       });
     } else {
       await Clipboard.setStringAsync(content);

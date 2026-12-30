@@ -1,0 +1,35 @@
+---
+trigger: always_on
+description: Mandatory regression test gate for every user-reported bug or issue in openRunner
+---
+
+# Bug Regression Test Gate (Mandatory)
+
+Whenever the user reports a bug, crash, data error, UI flaw, or broken flow in `openRunner`:
+
+1. **Always add a corresponding automated regression test** in the same change:
+   - Pure logic / format / schema / sync / math / export guard bugs → unit test in `packages/core/test/*.test.ts` (Vitest).
+   - Hub / proxy / snapshot API bugs → test in `apps/sync-server/test/server.test.mjs` (`node --test`).
+   - UI / navigation / lifecycle / end-to-end flow bugs → assertion in `scripts/e2e-app-audit.mjs` (headless Chrome across mobile dark `volt 390×844` and desktop light `ekiden 1280×800`).
+   - Name or comment each regression test with the exact symptom/error message so future failures immediately pinpoint the guarded behavior.
+2. **Never mark a bug fixed without running the relevant test gates** and confirming green output:
+   - `npm.cmd test --workspace=@openrunner/core`
+   - `node --test apps/sync-server/test/server.test.mjs`
+   - `npm.cmd run typecheck`
+   - `node scripts/e2e-app-audit.mjs` (when UI, export, or user flows change)
+3. **Update the Regression Registry below** in the same commit whenever a user-reported bug is fixed.
+
+---
+
+## Regression Registry
+
+| Version | Reported Bug / Symptom | Root Cause | Automated Regression Test |
+| --- | --- | --- | --- |
+| `v0.1.24` | Android export/copy full backup crashes with `ExpoClipboard.setStringAsync` `TransactionTooLargeException: data parcel size 4039780 bytes` | Android Binder IPC rejects large clipboard parcels (~1 MB limit), and `deliverExportedFile` called `Clipboard.setStringAsync` directly on 4 MB backups | `packages/core/test/export-guard.test.ts`; `scripts/e2e-app-audit.mjs` (Journey 7 Data Migration export controls) |
+| `v0.1.23` | Stage 2 week expansion fails schema validation on rest/cross-training days (`duration.seconds >= 5`, `target: received null`) | LLMs emit `seconds: 0`, `target: null`, `alternative: null`, or empty `steps` on rest/cross-training workouts | `packages/core/test/schema-ai.test.ts` (Stage 2 rest-day & null-field repair tests); `scripts/e2e-app-audit.mjs` (Journey 4 dirty rest-day JSON import) |
+| `v0.1.23` | "Create Plan with AI" hijacked into blind chat / fake `City Waterfront Half Marathon` title instead of parameter form -> In-App / Copy Prompt | Missing structured builder entry, over-eager regex intent routing, hardcoded fallback race title | `packages/core/test/schema-ai.test.ts`; `scripts/e2e-app-audit.mjs` (Journey 2 & Journey 3) |
+| `v0.1.22` | Run HUD elapsed/moving timer only updates every ~5s on real outdoor GPS | `distanceIntervalM: 1` + MIUI/HyperOS batching background GPS fixes without a wall-clock HUD heartbeat | `scripts/e2e-app-audit.mjs` (Journey 5 Simulator live timer ticking) |
+| `v0.1.21` | AI chat-generated plans and patches did not appear in Proposals Inbox | Chat generation saved locally in `aiChatStore` without persisting `ai_proposals` or syncing status | `scripts/e2e-app-audit.mjs` (Journey 2 & Journey 3 bidirectional proposal sync) |
+| `v0.1.16` | Shoe mileage double-counted and reverted on Homelab sync; AI could silently overwrite shoe totals | Missing `mileageBaselineDate`/`mileageLocked`, `mergeShoes` used `Math.max(initialDistanceMeters)` | `packages/core/test/shoe-mileage-lock.test.ts`; `scripts/e2e-app-audit.mjs` (Journey 6 Shoe Lock modal) |
+| `v0.1.16` | Completed workouts still showed `Start Workout` and could be re-started on `RunScreen` | Lifecycle guards missing on `WorkoutCard`, `WorkoutDetailModal`, `PlanScreen`, and `RunScreen` auto-loader | `scripts/e2e-app-audit.mjs` (Journey 4 & Journey 5) |
+| `v0.1.15` | Multi-route recap posters lacked templates, shape stacking, and multi-country pins | Single-city heatmap only | `packages/core/test/recap-v2.test.ts`; `scripts/e2e-app-audit.mjs` (Journey 6 Recap Studio v2) |

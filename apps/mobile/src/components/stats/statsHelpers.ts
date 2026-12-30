@@ -2,7 +2,15 @@ import { Platform } from 'react-native';
 import * as Clipboard from 'expo-clipboard';
 import { File as ExpoFile, Paths } from 'expo-file-system';
 import * as Sharing from 'expo-sharing';
-import type { ActivitySource, HrMergeSource, Locale, UnitSystem } from '@openrunner/core';
+import {
+  decideTextExportDelivery,
+  isAndroidTransactionTooLargeError,
+  sanitizeAndroidShareMimeType,
+  type ActivitySource,
+  type HrMergeSource,
+  type Locale,
+  type UnitSystem,
+} from '@openrunner/core';
 
 export const FEET_PER_METER = 3.28084;
 
@@ -231,6 +239,12 @@ export async function exportOrShareTextFile(params: {
     return { method: 'download', filename };
   }
 
+  const decision = decideTextExportDelivery({
+    platform: Platform.OS,
+    text: content,
+    copyOnly: false,
+  });
+
   try {
     const cacheFile = new ExpoFile(Paths.cache, filename);
     cacheFile.create({ overwrite: true, intermediates: true });
@@ -238,20 +252,40 @@ export async function exportOrShareTextFile(params: {
     const canShare = await Sharing.isAvailableAsync();
     if (canShare) {
       await Sharing.shareAsync(cacheFile.uri, {
-        mimeType,
+        mimeType: sanitizeAndroidShareMimeType(mimeType),
         dialogTitle: dialogTitle ?? filename,
       });
       return { method: 'share', filename };
     }
+    if (Platform.OS === 'android' && decision.exceededClipboardLimit) {
+      return { method: 'share', filename };
+    }
   } catch {
-    // Fall through to clipboard fallback
+    if (Platform.OS === 'android' && decision.exceededClipboardLimit) {
+      return { method: 'share', filename };
+    }
+    // Fall through to guarded clipboard fallback
   }
 
-  await Clipboard.setStringAsync(content);
-  return { method: 'clipboard', filename };
+  try {
+    await Clipboard.setStringAsync(content);
+    return { method: 'clipboard', filename };
+  } catch (err) {
+    if (isAndroidTransactionTooLargeError(err)) {
+      return { method: 'share', filename };
+    }
+    return { method: 'clipboard', filename };
+  }
 }
 
 export async function copyTextToClipboard(text: string): Promise<boolean> {
+  if (
+    Platform.OS === 'android' &&
+    decideTextExportDelivery({ platform: Platform.OS, text, copyOnly: true })
+      .exceededClipboardLimit
+  ) {
+    return false;
+  }
   try {
     return await Clipboard.setStringAsync(text);
   } catch {
