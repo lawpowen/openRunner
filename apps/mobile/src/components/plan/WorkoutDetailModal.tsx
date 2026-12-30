@@ -56,6 +56,8 @@ export interface WorkoutDetailModalProps {
   onUpdateStatus: (status: WorkoutStatus) => void;
   onOpenLogModal: () => void;
   onStartWorkout: (workout: PlannedWorkout) => void;
+  onViewActivity?: (activity: ActivityRecord) => void;
+  onShareActivity?: (activity: ActivityRecord) => void;
 }
 
 const KM_PER_MILE = 1.609344;
@@ -145,6 +147,8 @@ export function WorkoutDetailModal({
   onUpdateStatus,
   onOpenLogModal,
   onStartWorkout,
+  onViewActivity,
+  onShareActivity,
 }: WorkoutDetailModalProps): React.ReactElement | null {
   const { activePlan, savePlan, unitSystem, locale, t } = useApp();
   const { theme } = useTheme();
@@ -179,6 +183,8 @@ export function WorkoutDetailModal({
   const status: WorkoutStatus = workout.status ?? 'planned';
   const isCompleted = status === 'completed';
   const isSkipped = status === 'skipped';
+  const isRest = workout.type === 'rest';
+  const isCrossTraining = workout.type === 'cross_training';
   const typeToken = theme.colors.paceZones[getWorkoutTypePaceZone(workout.type)];
   const surfaceLabel = getSurfaceLabel(activeVariantObj.surface, locale);
 
@@ -1280,129 +1286,309 @@ export function WorkoutDetailModal({
             </View>
           </ScrollView>
 
-          {/* Footer Action Buttons */}
+          {/* Footer Action Buttons — State-aware lifecycle */}
           <View
             style={[
               styles.footerActions,
               { borderTopColor: theme.colors.border },
             ]}
           >
-            <Pressable
-              onPress={() => {
-                onClose();
-                onStartWorkout(workout);
-              }}
-              style={({ pressed }) => [
-                styles.primaryCta,
-                {
-                  backgroundColor: pressed
-                    ? theme.colors.accentPressed
-                    : theme.colors.accent,
-                  borderRadius: btnRadius,
-                },
-              ]}
-              accessibilityRole="button"
-              accessibilityLabel={t('plan.startWorkout')}
-            >
-              <Ionicons name="play" size={15} color={theme.colors.accentText} />
-              <Text style={[theme.typography.bodyStrong, { color: theme.colors.accentText }]}>
-                {t('plan.startWorkout')}
-              </Text>
-            </Pressable>
+            {isCompleted ? (
+              <>
+                {linkedActivity ? (
+                  <Pressable
+                    onPress={() => {
+                      onClose();
+                      if (onViewActivity) {
+                        onViewActivity(linkedActivity);
+                      } else {
+                        onOpenLogModal();
+                      }
+                    }}
+                    style={({ pressed }) => [
+                      styles.primaryCta,
+                      {
+                        backgroundColor: pressed
+                          ? theme.colors.accentPressed
+                          : theme.colors.accent,
+                        borderRadius: btnRadius,
+                      },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel={pl(locale, 'View Activity', '查看本次记录')}
+                  >
+                    <Ionicons name="stats-chart-outline" size={16} color={theme.colors.accentText} />
+                    <Text style={[theme.typography.bodyStrong, { color: theme.colors.accentText }]}>
+                      {pl(locale, 'View Activity', '查看本次记录')}
+                    </Text>
+                  </Pressable>
+                ) : (
+                  <Pressable
+                    onPress={onOpenLogModal}
+                    style={({ pressed }) => [
+                      styles.primaryCta,
+                      {
+                        backgroundColor: pressed
+                          ? theme.colors.accentPressed
+                          : theme.colors.accent,
+                        borderRadius: btnRadius,
+                      },
+                    ]}
+                    accessibilityRole="button"
+                    accessibilityLabel={pl(locale, 'Log / Bind Import File', '补录成绩 / 绑定导入文件')}
+                  >
+                    <Ionicons name="create-outline" size={16} color={theme.colors.accentText} />
+                    <Text style={[theme.typography.bodyStrong, { color: theme.colors.accentText }]}>
+                      {pl(locale, 'Log / Bind Import File', '补录成绩 / 绑定导入文件')}
+                    </Text>
+                  </Pressable>
+                )}
 
-            <View style={styles.secondaryActionsRow}>
-              {workout.type !== 'rest' ? (
-                <Pressable
-                  onPress={onOpenLogModal}
-                  style={({ pressed }) => [
-                    styles.secondaryBtn,
-                    theme.surface.subtleWellStyle,
-                    {
-                      backgroundColor: theme.colors.accentSoft,
-                      borderRadius: btnRadius,
-                      opacity: pressed ? 0.8 : 1,
-                    },
-                  ]}
-                >
-                  <Ionicons
-                    name="create-outline"
-                    size={15}
-                    color={theme.colors.accent}
-                  />
-                  <Text
-                    numberOfLines={1}
-                    style={[
-                      theme.typography.captionStrong,
-                      { color: theme.colors.accent },
+                <View style={styles.secondaryActionsRow}>
+                  {linkedActivity && onShareActivity ? (
+                    <Pressable
+                      onPress={() => {
+                        onClose();
+                        onShareActivity(linkedActivity);
+                      }}
+                      style={({ pressed }) => [
+                        styles.secondaryBtn,
+                        theme.surface.subtleWellStyle,
+                        {
+                          backgroundColor: theme.colors.accentSoft,
+                          borderRadius: btnRadius,
+                          opacity: pressed ? 0.8 : 1,
+                        },
+                      ]}
+                    >
+                      <Ionicons name="share-outline" size={15} color={theme.colors.accent} />
+                      <Text
+                        numberOfLines={1}
+                        style={[theme.typography.captionStrong, { color: theme.colors.accent }]}
+                      >
+                        {pl(locale, 'Share Card', '分享卡片')}
+                      </Text>
+                    </Pressable>
+                  ) : null}
+
+                  <Pressable
+                    onPress={() => onUpdateStatus('planned')}
+                    style={({ pressed }) => [
+                      styles.secondaryBtn,
+                      theme.surface.subtleWellStyle,
+                      {
+                        borderRadius: btnRadius,
+                        opacity: pressed ? 0.8 : 1,
+                      },
                     ]}
                   >
-                    {linkedActivity
-                      ? pl(locale, 'Edit Result', '修改实跑')
-                      : pl(locale, 'Log / Bind', '补录实跑')}
+                    <Ionicons
+                      name="refresh-outline"
+                      size={15}
+                      color={theme.colors.textSecondary}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        theme.typography.captionStrong,
+                        { color: theme.colors.textSecondary },
+                      ]}
+                    >
+                      {pl(locale, 'Reset to Planned', '恢复为待执行')}
+                    </Text>
+                  </Pressable>
+                </View>
+              </>
+            ) : isSkipped ? (
+              <Pressable
+                onPress={() => onUpdateStatus('planned')}
+                style={({ pressed }) => [
+                  styles.primaryCta,
+                  theme.surface.subtleWellStyle,
+                  {
+                    borderRadius: btnRadius,
+                    opacity: pressed ? 0.8 : 1,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={pl(locale, 'Reset to Planned', '恢复为待执行')}
+              >
+                <Ionicons name="refresh-outline" size={16} color={theme.colors.textPrimary} />
+                <Text style={[theme.typography.bodyStrong, { color: theme.colors.textPrimary }]}>
+                  {pl(locale, 'Reset to Planned', '恢复为待执行')}
+                </Text>
+              </Pressable>
+            ) : isRest || isCrossTraining ? (
+              <>
+                <Pressable
+                  onPress={() => onUpdateStatus('completed')}
+                  style={({ pressed }) => [
+                    styles.primaryCta,
+                    {
+                      backgroundColor: pressed
+                        ? theme.colors.surfaceMuted
+                        : theme.colors.emeraldSoft,
+                      borderRadius: btnRadius,
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    isRest
+                      ? pl(locale, 'Complete Rest Day', '打卡完成休息')
+                      : pl(locale, 'Complete Cross-Training', '打卡完成交叉训练')
+                  }
+                >
+                  <Ionicons
+                    name="checkmark-circle-outline"
+                    size={16}
+                    color={theme.colors.emerald}
+                  />
+                  <Text style={[theme.typography.bodyStrong, { color: theme.colors.emerald }]}>
+                    {isRest
+                      ? pl(locale, 'Complete Rest Day', '打卡完成休息')
+                      : pl(locale, 'Complete Cross-Training', '打卡完成交叉训练')}
                   </Text>
                 </Pressable>
-              ) : null}
-
-              <Pressable
-                onPress={() => onUpdateStatus(isCompleted ? 'planned' : 'completed')}
-                style={({ pressed }) => [
-                  styles.secondaryBtn,
-                  theme.surface.subtleWellStyle,
-                  {
-                    backgroundColor: isCompleted
-                      ? theme.colors.surfaceMuted
-                      : theme.colors.emeraldSoft,
-                    borderRadius: btnRadius,
-                    opacity: pressed ? 0.8 : 1,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name={isCompleted ? 'refresh-outline' : 'checkmark-circle-outline'}
-                  size={15}
-                  color={isCompleted ? theme.colors.textSecondary : theme.colors.emerald}
-                />
-                <Text
-                  numberOfLines={1}
-                  style={[
-                    theme.typography.captionStrong,
+                <View style={styles.secondaryActionsRow}>
+                  <Pressable
+                    onPress={() => onUpdateStatus('skipped')}
+                    style={({ pressed }) => [
+                      styles.secondaryBtn,
+                      theme.surface.subtleWellStyle,
+                      {
+                        borderRadius: btnRadius,
+                        opacity: pressed ? 0.8 : 1,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="play-skip-forward-outline"
+                      size={15}
+                      color={theme.colors.textSecondary}
+                    />
+                    <Text
+                      style={[
+                        theme.typography.captionStrong,
+                        { color: theme.colors.textSecondary },
+                      ]}
+                    >
+                      {t('plan.markSkipped')}
+                    </Text>
+                  </Pressable>
+                </View>
+              </>
+            ) : (
+              <>
+                <Pressable
+                  onPress={() => {
+                    onClose();
+                    onStartWorkout(workout);
+                  }}
+                  style={({ pressed }) => [
+                    styles.primaryCta,
                     {
-                      color: isCompleted ? theme.colors.textSecondary : theme.colors.emerald,
+                      backgroundColor: pressed
+                        ? theme.colors.accentPressed
+                        : theme.colors.accent,
+                      borderRadius: btnRadius,
                     },
                   ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={t('plan.startWorkout')}
                 >
-                  {isCompleted ? t('plan.markPlanned') : t('plan.markCompleted')}
-                </Text>
-              </Pressable>
+                  <Ionicons name="play" size={15} color={theme.colors.accentText} />
+                  <Text style={[theme.typography.bodyStrong, { color: theme.colors.accentText }]}>
+                    {t('plan.startWorkout')}
+                  </Text>
+                </Pressable>
 
-              <Pressable
-                onPress={() => onUpdateStatus(isSkipped ? 'planned' : 'skipped')}
-                style={({ pressed }) => [
-                  styles.secondaryBtn,
-                  theme.surface.subtleWellStyle,
-                  {
-                    borderRadius: btnRadius,
-                    opacity: pressed ? 0.8 : 1,
-                  },
-                ]}
-              >
-                <Ionicons
-                  name={isSkipped ? 'refresh-outline' : 'play-skip-forward-outline'}
-                  size={15}
-                  color={isSkipped ? theme.colors.amber : theme.colors.textSecondary}
-                />
-                <Text
-                  style={[
-                    theme.typography.captionStrong,
-                    {
-                      color: isSkipped ? theme.colors.amber : theme.colors.textSecondary,
-                    },
-                  ]}
-                >
-                  {isSkipped ? t('plan.markPlanned') : t('plan.markSkipped')}
-                </Text>
-              </Pressable>
-            </View>
+                <View style={styles.secondaryActionsRow}>
+                  <Pressable
+                    onPress={onOpenLogModal}
+                    style={({ pressed }) => [
+                      styles.secondaryBtn,
+                      theme.surface.subtleWellStyle,
+                      {
+                        backgroundColor: theme.colors.accentSoft,
+                        borderRadius: btnRadius,
+                        opacity: pressed ? 0.8 : 1,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="create-outline"
+                      size={15}
+                      color={theme.colors.accent}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        theme.typography.captionStrong,
+                        { color: theme.colors.accent },
+                      ]}
+                    >
+                      {linkedActivity
+                        ? pl(locale, 'Edit Result', '修改实跑')
+                        : pl(locale, 'Log / Bind', '补录实跑')}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={() => onUpdateStatus('completed')}
+                    style={({ pressed }) => [
+                      styles.secondaryBtn,
+                      theme.surface.subtleWellStyle,
+                      {
+                        backgroundColor: theme.colors.emeraldSoft,
+                        borderRadius: btnRadius,
+                        opacity: pressed ? 0.8 : 1,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="checkmark-circle-outline"
+                      size={15}
+                      color={theme.colors.emerald}
+                    />
+                    <Text
+                      numberOfLines={1}
+                      style={[
+                        theme.typography.captionStrong,
+                        { color: theme.colors.emerald },
+                      ]}
+                    >
+                      {t('plan.markCompleted')}
+                    </Text>
+                  </Pressable>
+
+                  <Pressable
+                    onPress={() => onUpdateStatus('skipped')}
+                    style={({ pressed }) => [
+                      styles.secondaryBtn,
+                      theme.surface.subtleWellStyle,
+                      {
+                        borderRadius: btnRadius,
+                        opacity: pressed ? 0.8 : 1,
+                      },
+                    ]}
+                  >
+                    <Ionicons
+                      name="play-skip-forward-outline"
+                      size={15}
+                      color={theme.colors.textSecondary}
+                    />
+                    <Text
+                      style={[
+                        theme.typography.captionStrong,
+                        { color: theme.colors.textSecondary },
+                      ]}
+                    >
+                      {t('plan.markSkipped')}
+                    </Text>
+                  </Pressable>
+                </View>
+              </>
+            )}
           </View>
         </View>
       </KeyboardSafeView>

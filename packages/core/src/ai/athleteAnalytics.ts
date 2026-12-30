@@ -3,6 +3,7 @@ import {
   type RealisticFitnessForecast,
 } from '../pace/racePredictor';
 import { calculatePaceZonesFromVdot } from '../pace/vdot';
+import { computeShoeMileageStats } from '../stats/shoeMileage';
 import type {
   ActivityRecord,
   AthleteProfile,
@@ -60,6 +61,18 @@ export interface DataQualityAlert {
   detail: string;
 }
 
+export interface ShoeDigestItem {
+  id: string;
+  name: string;
+  totalKm: number;
+  maxKm: number;
+  totalRuns: number;
+  wearPct: number;
+  isRetired: boolean;
+  isLocked: boolean;
+  baselineDate?: string;
+}
+
 export interface FullAthleteDigest {
   referenceDate: string;
   totalActivities: number;
@@ -89,6 +102,7 @@ export interface FullAthleteDigest {
       isAllTimeBest: boolean;
     }>
   >;
+  shoeSummary?: ShoeDigestItem[];
   dataQualityAlerts: DataQualityAlert[];
 }
 
@@ -375,15 +389,30 @@ export function buildFullAthleteDigest(params: {
       detail: `Stored VDOT ${safeVdot.toFixed(1)} differs from calibrated effective VDOT ${realisticForecast.effectiveVdot.toFixed(1)} (${vdotDrift >= 0 ? '+' : ''}${vdotDrift.toFixed(1)}).`,
     });
   }
+  const shoeSummary: ShoeDigestItem[] = [];
   for (const shoe of shoes) {
+    const stats = computeShoeMileageStats(shoe, activities);
+    const totalKm = Math.round(stats.totalMeters / 10) / 100;
+    const maxKm = Math.round(shoe.maxDistanceMeters / 10) / 100;
+    shoeSummary.push({
+      id: shoe.id,
+      name: shoe.name,
+      totalKm,
+      maxKm,
+      totalRuns: stats.totalRuns,
+      wearPct: stats.wearPct,
+      isRetired: shoe.isRetired,
+      isLocked: stats.isLocked,
+      ...(stats.baselineDate ? { baselineDate: stats.baselineDate } : {}),
+    });
+
     if (shoe.isRetired || shoe.maxDistanceMeters <= 0) continue;
-    const used = shoe.initialDistanceMeters + shoe.loggedDistanceMeters;
-    const ratio = used / shoe.maxDistanceMeters;
+    const ratio = stats.totalMeters / shoe.maxDistanceMeters;
     if (ratio >= 0.85) {
       dataQualityAlerts.push({
         code: 'shoe_near_retire',
         severity: ratio >= 1 ? 'warning' : 'info',
-        detail: `${shoe.name} is at ${Math.round(ratio * 100)}% lifespan (${(used / 1000).toFixed(0)}/${(shoe.maxDistanceMeters / 1000).toFixed(0)} km).`,
+        detail: `${shoe.name} is at ${Math.round(ratio * 100)}% lifespan (${(stats.totalMeters / 1000).toFixed(2)}/${(shoe.maxDistanceMeters / 1000).toFixed(0)} km).`,
       });
     }
   }
@@ -406,6 +435,7 @@ export function buildFullAthleteDigest(params: {
     },
     realisticForecast,
     prProgression,
+    shoeSummary,
     dataQualityAlerts,
   };
 }
@@ -461,6 +491,21 @@ export function formatFullDigestForPrompt(
   lines.push(
     `- Predicted Finish Times: 5K ${formatDurationCompact(pred['5K'].predictedSec)} (${pred['5K'].readiness}), 10K ${formatDurationCompact(pred['10K'].predictedSec)} (${pred['10K'].readiness}), HM ${formatDurationCompact(pred.HM.predictedSec)} (${pred.HM.readiness}), FM ${formatDurationCompact(pred.FM.predictedSec)} (${pred.FM.readiness})`,
   );
+
+  if (digest.shoeSummary && digest.shoeSummary.length > 0) {
+    const shoeItems = digest.shoeSummary.map((s) => {
+      const statusTags: string[] = [];
+      if (s.isLocked) {
+        statusTags.push(s.baselineDate ? `[LOCKED thru ${s.baselineDate}]` : '[LOCKED]');
+      }
+      if (s.isRetired) {
+        statusTags.push('[RETIRED]');
+      }
+      const suffix = statusTags.length > 0 ? ` ${statusTags.join(' ')}` : '';
+      return `${s.name}: ${s.totalKm.toFixed(2)}/${s.maxKm.toFixed(0)}km (${s.totalRuns}r)${suffix}`;
+    });
+    lines.push(`- Shoe Rotation Ledger: ${shoeItems.join(' | ')}`);
+  }
 
   if (digest.dataQualityAlerts.length > 0) {
     lines.push(

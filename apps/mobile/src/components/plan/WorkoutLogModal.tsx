@@ -26,6 +26,7 @@ import {
   kmToMeters,
   matchActivityToPlannedWorkout,
   milesToMeters,
+  resolveShoeIdByName,
   type ActivityRecord,
   type PaceZoneTable,
   type PlannedWorkout,
@@ -117,17 +118,17 @@ export function WorkoutLogModal({
     setBusy(false);
     setTab('manual');
 
+    const activeVariantObj =
+      workout.activeVariant === 'B' && workout.alternative ? workout.alternative : workout.primary;
+    const recommendedShoeId = resolveShoeIdByName(
+      activeShoes,
+      activeVariantObj.recommendedShoe ?? workout.recommendedShoe,
+    );
     const defaultShoe =
       (linkedActivity?.shoeId
         ? activeShoes.find((s) => s.id === linkedActivity.shoeId)
         : undefined) ??
-      (workout.recommendedShoe
-        ? activeShoes.find(
-            (s) =>
-              s.id === workout.recommendedShoe ||
-              s.name.toLowerCase() === workout.recommendedShoe?.toLowerCase(),
-          )
-        : undefined) ??
+      (recommendedShoeId ? activeShoes.find((s) => s.id === recommendedShoeId) : undefined) ??
       activeShoes.find((s) => s.defaultForTypes.includes(workout.type));
 
     setSelectedShoeId(defaultShoe?.id);
@@ -330,44 +331,51 @@ export function WorkoutLogModal({
       const startedAt = new Date(startMs).toISOString();
       const endedAt = new Date(startMs + resolvedPreview.elapsedSec * 1000).toISOString();
 
-      // Reuse ID if editing an existing manual record linked to this workout
-      const reuseId =
-        linkedActivity && linkedActivity.source === 'manual'
-          ? linkedActivity.id
-          : `manual_${workout.id}_${Date.now()}`;
+      // Always update an existing linked activity instead of creating a duplicate manual_* record
+      const reuseId = linkedActivity ? linkedActivity.id : `manual_${workout.id}_${Date.now()}`;
+      const isUpdatingExistingNonManual = Boolean(linkedActivity && linkedActivity.source !== 'manual');
 
       const record: ActivityRecord = {
         id: reuseId,
         plannedWorkoutId: workout.id,
         shoeId: selectedShoeId,
-        source: 'manual',
-        title: activeVariantObj.title,
-        startedAt,
-        endedAt,
+        source: isUpdatingExistingNonManual ? linkedActivity!.source : 'manual',
+        hrSource: isUpdatingExistingNonManual ? linkedActivity!.hrSource : undefined,
+        externalId: isUpdatingExistingNonManual ? linkedActivity!.externalId : undefined,
+        title: linkedActivity?.title || activeVariantObj.title,
+        startedAt: isUpdatingExistingNonManual ? linkedActivity!.startedAt : startedAt,
+        endedAt: isUpdatingExistingNonManual ? linkedActivity!.endedAt : endedAt,
         elapsedSec: resolvedPreview.elapsedSec,
         movingSec: resolvedPreview.elapsedSec,
         distanceMeters: resolvedPreview.meters,
         avgPaceSecPerKm: resolvedPreview.avgPaceSecPerKm,
-        elevationGainMeters: 0,
-        elevationLossMeters: 0,
-        avgHr,
-        avgCadenceSpm,
+        avgGapSecPerKm: isUpdatingExistingNonManual ? linkedActivity!.avgGapSecPerKm : undefined,
+        elevationGainMeters: isUpdatingExistingNonManual ? linkedActivity!.elevationGainMeters : 0,
+        elevationLossMeters: isUpdatingExistingNonManual ? linkedActivity!.elevationLossMeters : 0,
+        avgHr: avgHr ?? (isUpdatingExistingNonManual ? linkedActivity!.avgHr : undefined),
+        maxHr: isUpdatingExistingNonManual ? linkedActivity!.maxHr : undefined,
+        avgCadenceSpm:
+          avgCadenceSpm ?? (isUpdatingExistingNonManual ? linkedActivity!.avgCadenceSpm : undefined),
         rpe,
         computedRtss: resolvedPreview.rtss,
+        computedTrimp: isUpdatingExistingNonManual ? linkedActivity!.computedTrimp : undefined,
         notes: notesInput.trim() || undefined,
-        laps: [
-          {
-            lapIndex: 0,
-            label: isZh ? '全程' : 'Total',
-            distanceMeters: resolvedPreview.meters,
-            elapsedSec: resolvedPreview.elapsedSec,
-            movingSec: resolvedPreview.elapsedSec,
-            avgPaceSecPerKm: resolvedPreview.avgPaceSecPerKm,
-            avgHr,
-            avgCadenceSpm,
-          },
-        ],
-        trackpoints: [],
+        laps:
+          isUpdatingExistingNonManual && (linkedActivity!.laps?.length ?? 0) > 0
+            ? linkedActivity!.laps
+            : [
+                {
+                  lapIndex: 0,
+                  label: isZh ? '全程' : 'Total',
+                  distanceMeters: resolvedPreview.meters,
+                  elapsedSec: resolvedPreview.elapsedSec,
+                  movingSec: resolvedPreview.elapsedSec,
+                  avgPaceSecPerKm: resolvedPreview.avgPaceSecPerKm,
+                  avgHr,
+                  avgCadenceSpm,
+                },
+              ],
+        trackpoints: isUpdatingExistingNonManual ? linkedActivity!.trackpoints : [],
       };
 
       const saved = await saveActivity(record);

@@ -1,4 +1,5 @@
-import type { ActivityRecord } from '../types';
+import { resolveShoeIdByName } from '../stats/shoeMileage';
+import type { ActivityRecord, PlannedWorkout, ShoeRecord } from '../types';
 import { mergeWatchSensorsIntoActivity } from './sensorMerge';
 
 export interface ConsolidatedBatchResult {
@@ -133,6 +134,7 @@ function fuseCompanionIntoPrimary(
 
   return {
     ...result,
+    shoeId: result.shoeId ?? companion.shoeId,
     distanceMeters: nextDistance,
     avgPaceSecPerKm: nextAvgPace,
     avgGapSecPerKm: nextAvgGap,
@@ -179,6 +181,46 @@ export function findMatchingExistingActivity(
   return null;
 }
 
+export interface ImportShoeAssignmentOptions {
+  existingShoeId?: string;
+  matchedWorkout?: Pick<
+    PlannedWorkout,
+    'type' | 'recommendedShoe' | 'activeVariant' | 'primary' | 'alternative'
+  >;
+  shoes?: ReadonlyArray<ShoeRecord>;
+}
+
+/**
+ * Resolves the shoeId for an imported activity while strictly preserving any
+ * existing assignment. Falls back to the matched workout's recommended shoe
+ * (active variant first, then workout level), then non-retired defaultForTypes.
+ */
+export function resolveImportedActivityShoeId(
+  activity: Pick<ActivityRecord, 'shoeId'>,
+  options?: ImportShoeAssignmentOptions,
+): string | undefined {
+  if (options?.existingShoeId) return options.existingShoeId;
+  if (activity.shoeId) return activity.shoeId;
+  const shoes = options?.shoes;
+  if (!shoes || shoes.length === 0) return undefined;
+
+  const wo = options?.matchedWorkout;
+  if (wo) {
+    const activeVariant =
+      wo.activeVariant === 'B' && wo.alternative ? wo.alternative : wo.primary;
+    const recommendedName = activeVariant?.recommendedShoe ?? wo.recommendedShoe;
+    const matchedByName = resolveShoeIdByName(shoes, recommendedName);
+    if (matchedByName) return matchedByName;
+
+    const matchedByType = shoes.find(
+      (s) => !s.isRetired && s.defaultForTypes.includes(wo.type),
+    );
+    if (matchedByType) return matchedByType.id;
+  }
+
+  return undefined;
+}
+
 /**
  * Merges a separately uploaded companion file (e.g. `.gpx` uploaded first, `.fit`/`.tcx` later,
  * or vice versa) into the existing activity record without creating a duplicate or dropping user metadata.
@@ -186,6 +228,7 @@ export function findMatchingExistingActivity(
 export function mergeIntoExistingActivity(
   existing: ActivityRecord,
   incoming: ActivityRecord,
+  options?: Pick<ImportShoeAssignmentOptions, 'shoes' | 'matchedWorkout'>,
 ): MergeExistingActivityResult {
   const existingGeo = countGeoPoints(existing);
   const incomingGeo = countGeoPoints(incoming);
@@ -203,11 +246,19 @@ export function mergeIntoExistingActivity(
       ? existing.title
       : existing.title || incoming.title;
 
+  const resolvedShoeId =
+    existing.shoeId ??
+    incoming.shoeId ??
+    resolveImportedActivityShoeId(fused, {
+      shoes: options?.shoes,
+      matchedWorkout: options?.matchedWorkout,
+    });
+
   const merged: ActivityRecord = {
     ...fused,
     id: existing.id,
     plannedWorkoutId: existing.plannedWorkoutId ?? incoming.plannedWorkoutId,
-    shoeId: existing.shoeId ?? incoming.shoeId,
+    shoeId: resolvedShoeId,
     rpe: existing.rpe ?? incoming.rpe,
     notes: existing.notes ?? incoming.notes,
     title: mergedTitle,
@@ -229,6 +280,7 @@ export function mergeIntoExistingActivity(
   const gainedDistance =
     merged.distanceMeters > existing.distanceMeters &&
     merged.distanceMeters - existing.distanceMeters >= 10;
+  const gainedShoe = !existing.shoeId && Boolean(merged.shoeId);
 
   const changed =
     gainedGeo ||
@@ -238,7 +290,8 @@ export function mergeIntoExistingActivity(
     gainedCadence ||
     gainedElevation ||
     gainedLaps ||
-    gainedDistance;
+    gainedDistance ||
+    gainedShoe;
 
   return { merged, changed };
 }

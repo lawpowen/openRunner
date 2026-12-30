@@ -66,6 +66,10 @@ CREATE TABLE IF NOT EXISTS shoes (
   max_distance_meters REAL NOT NULL DEFAULT 600000,
   default_for_types_json TEXT,
   is_retired INTEGER NOT NULL DEFAULT 0,
+  mileage_baseline_date TEXT,
+  mileage_baseline_runs INTEGER,
+  mileage_locked INTEGER NOT NULL DEFAULT 0,
+  updated_at TEXT,
   created_at TEXT NOT NULL
 );
 

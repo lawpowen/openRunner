@@ -15,6 +15,7 @@ import {
   evaluateNewPrs,
   matchActivityToPlannedWorkout,
   mergeSyncSnapshots,
+  resolveImportedActivityShoeId,
   sha256Hex,
   type ActivityRecord,
   type AiProposal,
@@ -781,26 +782,40 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
         silent: options?.silent ?? false,
         onImportActivities: async (items) => {
           for (const activity of items) {
-            const saved = await repoSaveActivity(activity);
+            let candidate = activity;
+            let matchedWorkout: PlannedWorkout | undefined;
+            if (active && mutableWorkouts.length > 0) {
+              const match = matchActivityToPlannedWorkout(candidate, mutableWorkouts);
+              if (match) {
+                matchedWorkout = match.workout;
+                candidate = { ...candidate, plannedWorkoutId: match.workoutId };
+              }
+            }
+            const assignedShoeId = resolveImportedActivityShoeId(candidate, {
+              shoes: current.shoes,
+              matchedWorkout,
+            });
+            if (assignedShoeId && !candidate.shoeId) {
+              candidate = { ...candidate, shoeId: assignedShoeId };
+            }
+
+            const saved = await repoSaveActivity(candidate);
             didMutate = true;
 
-            if (active && mutableWorkouts.length > 0) {
-              const match = matchActivityToPlannedWorkout(saved, mutableWorkouts);
-              if (match) {
-                await repoUpdateWorkoutStatus(
-                  active.id,
-                  match.workoutId,
-                  'completed',
-                  saved.id,
-                );
-                const idx = mutableWorkouts.findIndex((w) => w.id === match.workoutId);
-                if (idx >= 0) {
-                  mutableWorkouts[idx] = {
-                    ...mutableWorkouts[idx]!,
-                    status: 'completed',
-                    linkedActivityId: saved.id,
-                  };
-                }
+            if (active && matchedWorkout) {
+              await repoUpdateWorkoutStatus(
+                active.id,
+                matchedWorkout.id,
+                'completed',
+                saved.id,
+              );
+              const idx = mutableWorkouts.findIndex((w) => w.id === matchedWorkout!.id);
+              if (idx >= 0) {
+                mutableWorkouts[idx] = {
+                  ...mutableWorkouts[idx]!,
+                  status: 'completed',
+                  linkedActivityId: saved.id,
+                };
               }
             }
 

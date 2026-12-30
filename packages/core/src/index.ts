@@ -36,6 +36,7 @@ export * from './formats/syncMerge';
 export * from './formats/healthConnectSync';
 export * from './formats/stravaApiSync';
 
-// Recap & Multi-Route Heatmap Posters
+// Recap & Multi-Route Heatmap Posters & Gear Mileage Ledger
 export * from './stats/worldGeoData';
 export * from './stats/recapEngine';
+export * from './stats/shoeMileage';

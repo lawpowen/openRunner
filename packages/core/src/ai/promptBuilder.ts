@@ -165,7 +165,18 @@ function formatAthleteProfileSection(
     const shoeLines = context.shoesSummary.map((shoe) => {
       const types =
         shoe.defaultForTypes.length > 0 ? ` [default: ${shoe.defaultForTypes.join(', ')}]` : '';
-      return `  - ${shoe.name}: ${shoe.usedKm.toFixed(0)} / ${shoe.maxKm.toFixed(0)} km${types}`;
+      const runs = shoe.totalRuns !== undefined ? `, ${shoe.totalRuns} runs` : '';
+      const lockTag = shoe.mileageLocked
+        ? shoe.mileageBaselineDate
+          ? ` [LOCKED thru ${shoe.mileageBaselineDate}]`
+          : ' [LOCKED]'
+        : '';
+      const retiredTag = shoe.isRetired ? ' [RETIRED]' : '';
+      const usedLabel =
+        Math.abs(shoe.usedKm - Math.round(shoe.usedKm)) < 1e-6
+          ? String(Math.round(shoe.usedKm))
+          : shoe.usedKm.toFixed(2);
+      return `  - ${shoe.name}: ${usedLabel} / ${shoe.maxKm.toFixed(0)} km${runs}${lockTag}${retiredTag}${types}`;
     });
     lines.push(`- Current Running Shoe Rotation:\n${shoeLines.join('\n')}`);
   }
@@ -616,6 +627,7 @@ export function buildCoachChatSystemPrompt(
     '   - `TSB` = `prevDayCTL - prevDayATL` (today\'s pre-session Form; positive = fresh, negative = fatigued).',
     '   - NEVER invert the formula to `ATL - CTL`, and NEVER claim today\'s `TSB` contradicts today\'s `CTL - ATL` (they differ whenever today has training load because `TSB` uses yesterday\'s `CTL - ATL`).',
     '3. Keep advice concrete, actionable, and concise with clear pacing or effort cues based on the athlete\'s actual pace zones.',
+    '4. Shoe mileage uses the deterministic locked ledger (`initialDistanceMeters` thru `mileageBaselineDate` + activities strictly after `mileageBaselineDate`). NEVER guess, re-sum pre-baseline runs, or silently overwrite/unlock a locked shoe\'s mileage without explicit user confirmation.',
     '',
     formatAthleteProfileSection(context),
   ];

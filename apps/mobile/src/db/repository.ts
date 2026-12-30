@@ -11,6 +11,8 @@ import {
   estimateThresholdPaceFromVdot,
   evaluateNewPrs,
   extractPlanShoeSpecs,
+  reconcileShoesWithActivities,
+  resolveShoeIdByName,
   sanitizeAiProvidersForSync,
   type ActivityRecord,
   type ActivitySource,
@@ -265,16 +267,7 @@ function recomputeShoesAndFitness(
   const activities = state.activities.map((act) =>
     enrichActivityDerivedMetrics(act, state.profile, forceActivityLoad),
   );
-  const loggedByShoe = new Map<string, number>();
-  for (const act of activities) {
-    if (act.shoeId) {
-      loggedByShoe.set(act.shoeId, (loggedByShoe.get(act.shoeId) ?? 0) + act.distanceMeters);
-    }
-  }
-  const shoes = state.shoes.map((shoe) => ({
-    ...shoe,
-    loggedDistanceMeters: Math.round(loggedByShoe.get(shoe.id) ?? 0),
-  }));
+  const shoes = reconcileShoesWithActivities(state.shoes, activities);
 
   const todayIso = formatIsoDate(new Date());
   const startIso = addDaysIso(todayIso, -89);
@@ -397,8 +390,10 @@ async function upsertShoeSqlite(db: SQLite.SQLiteDatabase, shoe: ShoeRecord): Pr
   await db.runAsync(
     `INSERT OR REPLACE INTO shoes (
       id, name, brand, initial_distance_meters, logged_distance_meters,
-      max_distance_meters, default_for_types_json, is_retired, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      max_distance_meters, default_for_types_json, is_retired,
+      mileage_baseline_date, mileage_baseline_runs, mileage_locked, updated_at,
+      created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     shoe.id,
     shoe.name,
     shoe.brand ?? null,
@@ -407,6 +402,10 @@ async function upsertShoeSqlite(db: SQLite.SQLiteDatabase, shoe: ShoeRecord): Pr
     shoe.maxDistanceMeters,
     JSON.stringify(shoe.defaultForTypes),
     shoe.isRetired ? 1 : 0,
+    shoe.mileageBaselineDate ?? null,
+    shoe.mileageBaselineRuns ?? null,
+    shoe.mileageLocked ? 1 : 0,
+    shoe.updatedAt ?? null,
     shoe.createdAt,
   );
 }
@@ -784,7 +783,60 @@ interface ShoeRow {
   max_distance_meters: number;
   default_for_types_json: string | null;
   is_retired: number;
+  mileage_baseline_date: string | null;
+  mileage_baseline_runs: number | null;
+  mileage_locked: number | null;
+  updated_at: string | null;
   created_at: string;
+}
+
+function mapShoeRow(row: ShoeRow): ShoeRecord {
+  return {
+    id: row.id,
+    name: row.name,
+    brand: row.brand ?? undefined,
+    initialDistanceMeters: row.initial_distance_meters,
+    loggedDistanceMeters: row.logged_distance_meters,
+    maxDistanceMeters: row.max_distance_meters,
+    defaultForTypes: safeJsonParse<WorkoutType[]>(row.default_for_types_json, []),
+    isRetired: row.is_retired === 1,
+    mileageBaselineDate: row.mileage_baseline_date ?? undefined,
+    mileageBaselineRuns: row.mileage_baseline_runs ?? undefined,
+    mileageLocked: row.mileage_locked === 1,
+    updatedAt: row.updated_at ?? undefined,
+    createdAt: row.created_at,
+  };
+}
+
+const SHOE_MIGRATION_COLUMNS: Array<{ name: string; sqlType: string }> = [
+  { name: 'mileage_baseline_date', sqlType: 'TEXT' },
+  { name: 'mileage_baseline_runs', sqlType: 'INTEGER' },
+  { name: 'mileage_locked', sqlType: 'INTEGER NOT NULL DEFAULT 0' },
+  { name: 'updated_at', sqlType: 'TEXT' },
+];
+
+async function migrateShoeColumns(db: NativeSqliteDb): Promise<void> {
+  try {
+    const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(shoes)');
+    const existing = new Set(columns.map((c) => c.name));
+    for (const col of SHOE_MIGRATION_COLUMNS) {
+      if (existing.has(col.name)) continue;
+      try {
+        await db.execAsync(`ALTER TABLE shoes ADD COLUMN ${col.name} ${col.sqlType};`);
+      } catch {
+        // Column may already exist on upgraded database
+      }
+    }
+  } catch {
+    // Fallback per-column attempt if PRAGMA fails
+    for (const col of SHOE_MIGRATION_COLUMNS) {
+      try {
+        await db.execAsync(`ALTER TABLE shoes ADD COLUMN ${col.name} ${col.sqlType};`);
+      } catch {
+        // Ignore duplicate column errors
+      }
+    }
+  }
 }
 
 interface FitnessRow {
@@ -956,17 +1008,8 @@ async function loadStateFromSqlite(db: SQLite.SQLiteDatabase): Promise<AppStateS
   }));
 
   const shoeRows = await db.getAllAsync<ShoeRow>('SELECT * FROM shoes ORDER BY is_retired ASC, created_at DESC');
-  const shoes: ShoeRecord[] = shoeRows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    brand: row.brand ?? undefined,
-    initialDistanceMeters: row.initial_distance_meters,
-    loggedDistanceMeters: row.logged_distance_meters,
-    maxDistanceMeters: row.max_distance_meters,
-    defaultForTypes: safeJsonParse<WorkoutType[]>(row.default_for_types_json, []),
-    isRetired: row.is_retired === 1,
-    createdAt: row.created_at,
-  }));
+  const rawShoes: ShoeRecord[] = shoeRows.map(mapShoeRow);
+  const shoes: ShoeRecord[] = reconcileShoesWithActivities(rawShoes, activities);
 
   const fitnessRows = await db.getAllAsync<FitnessRow>('SELECT * FROM daily_fitness_metrics ORDER BY date ASC');
   const dailyFitness: DailyFitnessMetric[] = fitnessRows.map((row) => ({
@@ -1063,6 +1106,7 @@ export async function initDb(): Promise<void> {
   }
 
   const db = await getNativeDb();
+  await migrateShoeColumns(db);
   const countRow = await db.getFirstAsync<{ count: number }>(
     'SELECT COUNT(*) as count FROM athlete_profiles',
   );
@@ -1078,6 +1122,10 @@ export async function loadAppState(): Promise<AppStateSnapshot> {
   if (isWeb) {
     const existing = readWebStore();
     if (existing) {
+      const reconciledShoes = reconcileShoesWithActivities(existing.shoes, existing.activities);
+      const shoeStale = reconciledShoes.some(
+        (s, idx) => s.loggedDistanceMeters !== existing.shoes[idx]?.loggedDistanceMeters,
+      );
       const needsBackfill = existing.activities.some(
         (a) =>
           (a.computedRtss === undefined && a.avgPaceSecPerKm > 0 && (a.movingSec > 0 || a.elapsedSec > 0)) ||
@@ -1088,6 +1136,11 @@ export async function loadAppState(): Promise<AppStateSnapshot> {
         const enriched = recomputeShoesAndFitness(existing);
         writeWebStore(enriched);
         return cloneState(enriched);
+      }
+      if (shoeStale) {
+        const reconciled = { ...existing, shoes: reconciledShoes };
+        writeWebStore(reconciled);
+        return cloneState(reconciled);
       }
       return existing;
     }
@@ -1136,25 +1189,30 @@ export async function savePlan(
   const planShoes = extractPlanShoeSpecs(normalized.plan);
 
   const buildMissingShoes = (existingShoes: ShoeRecord[]): ShoeRecord[] => {
-    const existingNames = new Set(existingShoes.map((s) => s.name.trim().toLowerCase()));
+    const knownShoes: ShoeRecord[] = [...existingShoes];
     const created: ShoeRecord[] = [];
     for (let i = 0; i < planShoes.length; i += 1) {
       const spec = planShoes[i]!;
-      const key = spec.name.trim().toLowerCase();
-      if (!key || existingNames.has(key)) continue;
-      existingNames.add(key);
+      const trimmedName = spec.name.trim();
+      if (!trimmedName) continue;
+      // Never modify or overwrite an existing shoe matched by normalized name
+      if (resolveShoeIdByName(knownShoes, trimmedName)) continue;
+      const key = trimmedName.toLowerCase();
       const slug = key.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'shoe';
-      created.push({
+      const newShoe: ShoeRecord = {
         id: `shoe-auto-${slug}-${Date.now()}-${i}`,
-        name: spec.name.trim(),
+        name: trimmedName,
         brand: spec.brand?.trim() || undefined,
         initialDistanceMeters: Math.max(0, Math.round(spec.initialDistanceMeters ?? 0)),
         loggedDistanceMeters: 0,
         maxDistanceMeters: Math.max(1000, Math.round(spec.maxDistanceMeters ?? 600_000)),
         defaultForTypes: spec.defaultForTypes ?? [],
         isRetired: false,
+        updatedAt: nowIso,
         createdAt: nowIso,
-      });
+      };
+      knownShoes.push(newShoe);
+      created.push(newShoe);
     }
     return created;
   };
@@ -1183,17 +1241,7 @@ export async function savePlan(
 
   const db = await getNativeDb();
   const existingShoeRows = await db.getAllAsync<ShoeRow>('SELECT * FROM shoes');
-  const existingShoes: ShoeRecord[] = existingShoeRows.map((row) => ({
-    id: row.id,
-    name: row.name,
-    brand: row.brand ?? undefined,
-    initialDistanceMeters: row.initial_distance_meters,
-    loggedDistanceMeters: row.logged_distance_meters,
-    maxDistanceMeters: row.max_distance_meters,
-    defaultForTypes: safeJsonParse<WorkoutType[]>(row.default_for_types_json, []),
-    isRetired: row.is_retired === 1,
-    createdAt: row.created_at,
-  }));
+  const existingShoes: ShoeRecord[] = existingShoeRows.map(mapShoeRow);
   const autoShoes = buildMissingShoes(existingShoes);
 
   await db.withTransactionAsync(async () => {
@@ -1392,15 +1440,19 @@ export async function deletePr(prId: string): Promise<boolean> {
 
 export async function saveShoe(shoe: ShoeRecord): Promise<ShoeRecord> {
   await initDb();
+  const stampedShoe: ShoeRecord = {
+    ...shoe,
+    updatedAt: new Date().toISOString(),
+  };
   const state = await loadAppState();
-  const idx = state.shoes.findIndex((s) => s.id === shoe.id);
+  const idx = state.shoes.findIndex((s) => s.id === stampedShoe.id);
   if (idx >= 0) {
-    state.shoes[idx] = shoe;
+    state.shoes[idx] = stampedShoe;
   } else {
-    state.shoes.unshift(shoe);
+    state.shoes.unshift(stampedShoe);
   }
   const recomputed = recomputeShoesAndFitness(state);
-  const savedShoe = recomputed.shoes.find((s) => s.id === shoe.id) ?? shoe;
+  const savedShoe = recomputed.shoes.find((s) => s.id === stampedShoe.id) ?? stampedShoe;
 
   if (isWeb) {
     writeWebStore(recomputed);
@@ -1422,6 +1474,7 @@ export async function retireShoe(shoeId: string, isRetired = true): Promise<Shoe
   const updated: ShoeRecord = {
     ...existing,
     isRetired,
+    updatedAt: new Date().toISOString(),
   };
   return saveShoe(updated);
 }

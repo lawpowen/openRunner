@@ -21,6 +21,7 @@ import { QuickJsonImportModal } from '../components/plan/QuickJsonImportModal';
 import { WorkoutCard } from '../components/plan/WorkoutCard';
 import { WorkoutDetailModal } from '../components/plan/WorkoutDetailModal';
 import { WorkoutLogModal } from '../components/plan/WorkoutLogModal';
+import { ActivityDetailModal } from '../components/stats/ActivityDetailModal';
 import { ShareRunCardModal } from '../components/stats/ShareRunCardModal';
 import {
   findInitialWeekNumber,
@@ -61,6 +62,7 @@ export function PlanScreen({
   const [expandedWorkoutId, setExpandedWorkoutId] = useState<string | null>(null);
   const [detailWorkoutId, setDetailWorkoutId] = useState<string | null>(null);
   const [logWorkoutId, setLogWorkoutId] = useState<string | null>(null);
+  const [detailActivityId, setDetailActivityId] = useState<string | null>(null);
   const [shareActivity, setShareActivity] = useState<ActivityRecord | null>(null);
   const [importModalVisible, setImportModalVisible] = useState(false);
   const [zonesExpanded, setZonesExpanded] = useState(false);
@@ -289,6 +291,11 @@ export function PlanScreen({
     }
     return null;
   }, [activePlan, logWorkoutId]);
+
+  const detailActivity = useMemo(
+    () => (detailActivityId ? activities.find((a) => a.id === detailActivityId) ?? null : null),
+    [activities, detailActivityId],
+  );
 
   const findLinkedActivity = (wo: PlannedWorkout | null) => {
     if (!wo) return null;
@@ -661,6 +668,7 @@ export function PlanScreen({
                     onStartWorkout={() => onStartWorkout(workout)}
                     onToggleVariant={(choice) => handleToggleVariant(workout.id, choice)}
                     onUpdateStatus={(status) => handleUpdateStatus(workout.id, status)}
+                    onViewActivity={(act) => setDetailActivityId(act.id)}
                     onShareActivity={(act) => setShareActivity(act)}
                   />
                 </View>
@@ -672,7 +680,7 @@ export function PlanScreen({
 
       {/* Full Details Modal (Complete Transit-Rail & Status Controls) */}
       <WorkoutDetailModal
-        visible={detailWorkout !== null}
+        visible={detailWorkout !== null && detailActivity === null && shareActivity === null}
         workout={detailWorkout}
         paceZones={paceZones}
         linkedActivity={findLinkedActivity(detailWorkout)}
@@ -695,6 +703,20 @@ export function PlanScreen({
           }
         }}
         onStartWorkout={onStartWorkout}
+        onViewActivity={(act) => setDetailActivityId(act.id)}
+        onShareActivity={(act) => setShareActivity(act)}
+      />
+
+      {/* Activity Detail Modal when opening completed run directly from Plan */}
+      <ActivityDetailModal
+        visible={detailActivity !== null && shareActivity === null}
+        activity={detailActivity}
+        onClose={() => setDetailActivityId(null)}
+        onOpenWatchHrMerge={() => setDetailActivityId(null)}
+        onOpenShareCard={(act) => {
+          setDetailActivityId(null);
+          setShareActivity(act);
+        }}
       />
 
       {/* Manual Log / File Import / Bind Existing Run Modal */}

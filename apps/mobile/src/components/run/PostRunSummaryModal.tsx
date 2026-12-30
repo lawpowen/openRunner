@@ -11,6 +11,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import {
   computeRtss,
+  computeShoeMileageStats,
   computeTrimp,
   distanceUnitLabel,
   estimateThresholdPaceFromVdot,
@@ -102,6 +103,7 @@ export function PostRunSummaryModal({
 }: PostRunSummaryModalProps): React.ReactElement {
   const {
     profile,
+    activities,
     shoes,
     unitSystem,
     locale,
@@ -859,7 +861,7 @@ export function PostRunSummaryModal({
               >
                 {activeShoes.map((shoe) => {
                   const selected = selectedShoeId === shoe.id;
-                  const usedDist = shoe.initialDistanceMeters + shoe.loggedDistanceMeters;
+                  const usedDist = computeShoeMileageStats(shoe, activities).totalMeters;
                   return (
                     <Pressable
                       key={shoe.id}

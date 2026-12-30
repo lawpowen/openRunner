@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
   Platform,
@@ -47,6 +47,13 @@ import {
   formatElevation,
   sanitizeFilenameSegment,
 } from './statsHelpers';
+import {
+  capturePosterViewToPng,
+  isNativePosterPngExportSupported,
+  savePngUriToGallery,
+  sharePngUri,
+  type PosterCaptureViewNode,
+} from '../../services/posterExport';
 
 export interface RecapPosterModalProps {
   visible: boolean;
@@ -1040,6 +1047,9 @@ export function RecapPosterModal({
   const [showReflection, setShowReflection] = useState<boolean>(true);
   const [noteDrafts, setNoteDrafts] = useState<Record<string, string>>({});
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+  const [isExportingPng, setIsExportingPng] = useState<boolean>(false);
+  const posterCaptureRef = useRef<PosterCaptureViewNode>(null);
+  const canNativePngExport = isNativePosterPngExportSupported();
 
   useEffect(() => {
     if (visible) {
@@ -1176,18 +1186,69 @@ export function RecapPosterModal({
     });
 
   const handleExportPngOrShare = async () => {
-    const svg = buildCurrentSvg();
+    if (isExportingPng) return;
     const baseName = `openrunner-recap-${sanitizeFilenameSegment(summary.id)}-${activeTemplate}-${paletteId}`;
 
     if (Platform.OS === 'web') {
+      const svg = buildCurrentSvg();
       const pngName = `${baseName}.png`;
       const ok = await tryDownloadPngOnWeb(svg, 540, 960, pngName);
       if (ok) {
         showNotice(isZh ? `已导出 ${pngName}` : `Exported ${pngName}`);
         return;
       }
+      const res = await exportOrShareTextFile({
+        filename: `${baseName}.svg`,
+        content: svg,
+        mimeType: 'image/svg+xml',
+        dialogTitle: isZh ? '分享运动海报' : 'Share Recap Poster',
+      });
+      showNotice(
+        res.method === 'download'
+          ? isZh
+            ? `已保存 ${res.filename}`
+            : `Saved ${res.filename}`
+          : isZh
+            ? '已复制'
+            : 'Copied',
+      );
+      return;
     }
 
+    if (canNativePngExport) {
+      setIsExportingPng(true);
+      try {
+        const captured = await capturePosterViewToPng(posterCaptureRef, {
+          filename: `${baseName}.png`,
+          targetWidth: 1080,
+          backgroundColorHex: palette.bg,
+        });
+        if (captured) {
+          const shared = await sharePngUri(
+            captured.uri,
+            isZh ? '分享高清海报 PNG' : 'Share Poster PNG',
+          );
+          showNotice(
+            shared
+              ? isZh
+                ? `已生成 ${captured.width}×${captured.height} 高清 PNG`
+                : `Shared ${captured.width}×${captured.height} PNG`
+              : isZh
+                ? '当前设备不支持系统分享'
+                : 'Sharing unavailable on this device',
+          );
+          return;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showNotice(isZh ? `PNG 生成失败：${msg}` : `PNG export failed: ${msg}`);
+        return;
+      } finally {
+        setIsExportingPng(false);
+      }
+    }
+
+    const svg = buildCurrentSvg();
     const res = await exportOrShareTextFile({
       filename: `${baseName}.svg`,
       content: svg,
@@ -1207,6 +1268,41 @@ export function RecapPosterModal({
             ? '已复制'
             : 'Copied',
     );
+  };
+
+  const handleSavePngToGallery = async () => {
+    if (isExportingPng || !canNativePngExport) return;
+    const baseName = `openrunner-recap-${sanitizeFilenameSegment(summary.id)}-${activeTemplate}-${paletteId}`;
+    setIsExportingPng(true);
+    try {
+      const captured = await capturePosterViewToPng(posterCaptureRef, {
+        filename: `${baseName}.png`,
+        targetWidth: 1080,
+        backgroundColorHex: palette.bg,
+      });
+      if (!captured) {
+        showNotice(isZh ? '当前环境不支持保存相册' : 'Gallery save unavailable');
+        return;
+      }
+      const res = await savePngUriToGallery(captured.uri, `${baseName}.png`);
+      if (res.saved) {
+        showNotice(
+          isZh
+            ? '已保存高清 PNG 至相册 Pictures/openRunner'
+            : 'Saved PNG to Pictures/openRunner',
+        );
+      } else {
+        showNotice(
+          res.message ||
+            (isZh ? '保存相册失败，请改用分享' : 'Could not save to gallery; try Share'),
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showNotice(isZh ? `保存相册失败：${msg}` : `Gallery save failed: ${msg}`);
+    } finally {
+      setIsExportingPng(false);
+    }
   };
 
   const handleExportSvg = async () => {
@@ -2034,6 +2130,8 @@ export function RecapPosterModal({
   const posterPreview = (
     <View style={[styles.posterCenterWrap, isWide && styles.posterCenterWrapWide]}>
       <View
+        ref={posterCaptureRef}
+        collapsable={false}
         testID="recap-poster-card"
         style={[
           styles.posterCard,
@@ -2176,28 +2274,61 @@ export function RecapPosterModal({
       {/* Export & Copy Actions */}
       <View style={[styles.actionsStack, isWide && styles.actionsStackWide]}>
         <Pressable
+          disabled={isExportingPng}
           onPress={() => void handleExportPngOrShare()}
           style={({ pressed }) => [
             styles.primaryBtn,
             {
               backgroundColor: pressed ? colors.accentPressed : colors.accent,
               borderRadius: controlRadius,
+              opacity: isExportingPng ? 0.68 : 1,
             },
           ]}
         >
           <Ionicons name="share-outline" size={17} color={colors.accentText} />
           <Text style={[styles.primaryBtnText, { color: colors.accentText }]}>
-            {Platform.OS === 'web'
+            {isExportingPng
               ? isZh
-                ? '导出高清海报 PNG'
-                : 'Export Poster PNG'
-              : isZh
-                ? '分享海报'
-                : 'Share Poster'}
+                ? '正在生成高清 PNG…'
+                : 'Rendering PNG…'
+              : Platform.OS === 'web'
+                ? isZh
+                  ? '导出高清海报 PNG'
+                  : 'Export Poster PNG'
+                : canNativePngExport
+                  ? isZh
+                    ? '分享高清海报 PNG'
+                    : 'Share Poster PNG'
+                  : isZh
+                    ? '分享海报'
+                    : 'Share Poster'}
           </Text>
         </Pressable>
 
         <View style={styles.secondaryActionRow}>
+          {canNativePngExport ? (
+            <Pressable
+              disabled={isExportingPng}
+              onPress={() => void handleSavePngToGallery()}
+              style={({ pressed }) => [
+                styles.secondaryBtn,
+                {
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: controlRadius,
+                  opacity: isExportingPng ? 0.56 : pressed ? 0.72 : 1,
+                },
+              ]}
+            >
+              <Ionicons name="download-outline" size={14} color={colors.textPrimary} />
+              <Text
+                numberOfLines={1}
+                style={[styles.secondaryBtnText, { color: colors.textPrimary }]}
+              >
+                {isZh ? '存相册' : 'Gallery'}
+              </Text>
+            </Pressable>
+          ) : null}
+
           <Pressable
             onPress={() => void handleExportSvg()}
             style={({ pressed }) => [
@@ -2210,8 +2341,11 @@ export function RecapPosterModal({
             ]}
           >
             <Ionicons name="code-slash-outline" size={14} color={colors.textPrimary} />
-            <Text style={[styles.secondaryBtnText, { color: colors.textPrimary }]}>
-              {isZh ? '导出 SVG' : 'Export SVG'}
+            <Text
+              numberOfLines={1}
+              style={[styles.secondaryBtnText, { color: colors.textPrimary }]}
+            >
+              {isZh ? '导出 SVG' : canNativePngExport ? 'SVG' : 'Export SVG'}
             </Text>
           </Pressable>
 
@@ -2227,8 +2361,11 @@ export function RecapPosterModal({
             ]}
           >
             <Ionicons name="copy-outline" size={14} color={colors.textPrimary} />
-            <Text style={[styles.secondaryBtnText, { color: colors.textPrimary }]}>
-              {isZh ? '复制文案' : 'Copy Text'}
+            <Text
+              numberOfLines={1}
+              style={[styles.secondaryBtnText, { color: colors.textPrimary }]}
+            >
+              {isZh ? '复制文案' : canNativePngExport ? 'Copy' : 'Copy Text'}
             </Text>
           </Pressable>
         </View>

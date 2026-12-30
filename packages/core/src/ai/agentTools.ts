@@ -233,15 +233,22 @@ export const OPENRUNNER_AGENT_TOOLS: readonly AgentToolDefinition[] = [
   {
     name: 'manage_shoe',
     category: 'write',
-    description: 'Creates, updates, retires, or unretires a running shoe in the gear rotation.',
+    description:
+      'Creates, updates, retires, unretires, locks, or unlocks a running shoe in the gear rotation. Locked shoes (mileageLocked=true) hold an authoritative mileage checkpoint thru mileageBaselineDate — ALWAYS obtain explicit user confirmation before changing mileage or unlocking a locked shoe.',
     parameters: {
       type: 'object',
       properties: {
-        action: { type: 'string', enum: ['create', 'update', 'retire', 'unretire'] },
+        action: {
+          type: 'string',
+          enum: ['create', 'update', 'retire', 'unretire', 'lock_mileage', 'unlock_mileage'],
+        },
         shoeId: { type: 'string' },
         name: { type: 'string' },
         brand: { type: 'string' },
-        initialDistanceKm: { type: 'number' },
+        initialDistanceKm: { type: 'number', description: 'Baseline distance in km (requires user confirmation when shoe is locked).' },
+        totalDistanceKm: { type: 'number', description: 'Authoritative cumulative distance in km for lock_mileage checkpoint.' },
+        mileageBaselineDate: { type: 'string', description: 'Inclusive YYYY-MM-DD baseline cutoff date; only runs strictly after this date add on top.' },
+        mileageBaselineRuns: { type: 'integer', description: 'Authoritative run count up to and including mileageBaselineDate.' },
         maxDistanceKm: { type: 'number' },
         defaultForTypes: { type: 'array', items: { type: 'string' } },
       },

@@ -1,0 +1,6 @@
+{
+  "name": "openrunner-poster-export",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Expo module for Android high-res PNG view capture and MediaStore gallery export in openRunner"
+}

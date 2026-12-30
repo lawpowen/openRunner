@@ -328,6 +328,14 @@ export interface ShoeRecord {
   defaultForTypes: WorkoutType[];
   isRetired: boolean;
   createdAt: string;
+  /** YYYY-MM-DD inclusive cutoff; when set, initialDistanceMeters is the authoritative mileage thru this date and only activities strictly after it sum into loggedDistanceMeters */
+  mileageBaselineDate?: string;
+  /** Authoritative run count up to & including mileageBaselineDate */
+  mileageBaselineRuns?: number;
+  /** When true, historical mileage is locked against accidental drift & silent AI overwrites */
+  mileageLocked?: boolean;
+  /** ISO timestamp for deterministic newest-wins sync merge */
+  updatedAt?: string;
 }
 
 export interface DailyFitnessMetric {
@@ -393,6 +401,10 @@ export interface AthleteContextSnapshot {
     usedKm: number;
     maxKm: number;
     defaultForTypes: WorkoutType[];
+    totalRuns?: number;
+    isRetired?: boolean;
+    mileageLocked?: boolean;
+    mileageBaselineDate?: string;
   }>;
   recentActivitiesSummary: Array<{
     date: string;

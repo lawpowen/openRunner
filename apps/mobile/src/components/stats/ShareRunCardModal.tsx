@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
   Platform,
@@ -30,6 +30,13 @@ import {
   formatShortDate,
   sanitizeFilenameSegment,
 } from './statsHelpers';
+import {
+  capturePosterViewToPng,
+  isNativePosterPngExportSupported,
+  savePngUriToGallery,
+  sharePngUri,
+  type PosterCaptureViewNode,
+} from '../../services/posterExport';
 
 export type ShareCardTemplate = 'card' | 'route' | 'stats';
 type InkPalette = 'white_orange' | 'pure_white' | 'obsidian';
@@ -319,6 +326,9 @@ export function ShareRunCardModal({
   const [inkPalette, setInkPalette] = useState<InkPalette>('white_orange');
   const [metrics, setMetrics] = useState<MetricFlags>({ hr: true, gap: true, elev: true });
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+  const [isExportingPng, setIsExportingPng] = useState<boolean>(false);
+  const cardCaptureRef = useRef<PosterCaptureViewNode>(null);
+  const canNativePngExport = isNativePosterPngExportSupported();
 
   useEffect(() => {
     if (visible) {
@@ -347,12 +357,80 @@ export function ShareRunCardModal({
   };
 
   const handleSaveCard = async () => {
-    const dims =
-      template === 'card'
-        ? { w: 640, h: 800 }
-        : template === 'route'
-          ? { w: 640, h: 560 }
-          : { w: 640, h: 420 };
+    if (isExportingPng) return;
+    const pngName = `openrunner-${baseName}-${template}.png`;
+
+    if (Platform.OS === 'web') {
+      const dims =
+        template === 'card'
+          ? { w: 640, h: 800 }
+          : template === 'route'
+            ? { w: 640, h: 560 }
+            : { w: 640, h: 420 };
+      const svg = buildStandaloneSvg({
+        activity,
+        template,
+        inkPalette,
+        metrics,
+        unitSystem,
+        matchedPr,
+        shoe,
+      });
+      const ok = await tryDownloadPngOnWeb(svg, dims.w, dims.h, pngName);
+      if (ok) {
+        showNotice(isZh ? `已保存 ${pngName}` : `Saved ${pngName}`);
+        return;
+      }
+      const res = await exportOrShareTextFile({
+        filename: `openrunner-${baseName}-${template}.svg`,
+        content: svg,
+        mimeType: 'image/svg+xml',
+        dialogTitle: isZh ? '分享卡片' : 'Share Card',
+      });
+      showNotice(
+        res.method === 'download'
+          ? isZh
+            ? `已保存 ${res.filename}`
+            : `Saved ${res.filename}`
+          : t('common.copied'),
+      );
+      return;
+    }
+
+    if (canNativePngExport) {
+      setIsExportingPng(true);
+      try {
+        const isTransparentSticker = template !== 'card';
+        const captured = await capturePosterViewToPng(cardCaptureRef, {
+          filename: pngName,
+          targetWidth: 1080,
+          backgroundColorHex: isTransparentSticker ? undefined : '#070B14',
+        });
+        if (captured) {
+          const shared = await sharePngUri(
+            captured.uri,
+            isZh ? '分享高清卡片 PNG' : 'Share Card PNG',
+          );
+          showNotice(
+            shared
+              ? isZh
+                ? `已生成 ${captured.width}×${captured.height} 高清 PNG`
+                : `Shared ${captured.width}×${captured.height} PNG`
+              : isZh
+                ? '当前设备不支持系统分享'
+                : 'Sharing unavailable on this device',
+          );
+          return;
+        }
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        showNotice(isZh ? `PNG 生成失败：${msg}` : `PNG export failed: ${msg}`);
+        return;
+      } finally {
+        setIsExportingPng(false);
+      }
+    }
+
     const svg = buildStandaloneSvg({
       activity,
       template,
@@ -362,16 +440,6 @@ export function ShareRunCardModal({
       matchedPr,
       shoe,
     });
-
-    if (Platform.OS === 'web') {
-      const pngName = `openrunner-${baseName}-${template}.png`;
-      const ok = await tryDownloadPngOnWeb(svg, dims.w, dims.h, pngName);
-      if (ok) {
-        showNotice(isZh ? `已保存 ${pngName}` : `Saved ${pngName}`);
-        return;
-      }
-    }
-
     const res = await exportOrShareTextFile({
       filename: `openrunner-${baseName}-${template}.svg`,
       content: svg,
@@ -389,6 +457,42 @@ export function ShareRunCardModal({
             : 'Opened share sheet'
           : t('common.copied'),
     );
+  };
+
+  const handleSaveCardToGallery = async () => {
+    if (isExportingPng || !canNativePngExport) return;
+    const pngName = `openrunner-${baseName}-${template}.png`;
+    setIsExportingPng(true);
+    try {
+      const isTransparentSticker = template !== 'card';
+      const captured = await capturePosterViewToPng(cardCaptureRef, {
+        filename: pngName,
+        targetWidth: 1080,
+        backgroundColorHex: isTransparentSticker ? undefined : '#070B14',
+      });
+      if (!captured) {
+        showNotice(isZh ? '当前环境不支持保存相册' : 'Gallery save unavailable');
+        return;
+      }
+      const res = await savePngUriToGallery(captured.uri, pngName);
+      if (res.saved) {
+        showNotice(
+          isZh
+            ? '已保存高清 PNG 至相册 Pictures/openRunner'
+            : 'Saved PNG to Pictures/openRunner',
+        );
+      } else {
+        showNotice(
+          res.message ||
+            (isZh ? '保存相册失败，请改用分享' : 'Could not save to gallery; try Share'),
+        );
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showNotice(isZh ? `保存相册失败：${msg}` : `Gallery save failed: ${msg}`);
+    } finally {
+      setIsExportingPng(false);
+    }
   };
 
   const handleExportGpx = async () => {
@@ -581,7 +685,7 @@ export function ShareRunCardModal({
 
             {/* Preview Canvas */}
             {template === 'card' ? (
-              <View style={styles.darkCard}>
+              <View ref={cardCaptureRef} collapsable={false} style={styles.darkCard}>
                 <View style={styles.cardAccentStrip} />
                 <View style={styles.cardTopMeta}>
                   <View style={{ flex: 1 }}>
@@ -658,7 +762,7 @@ export function ShareRunCardModal({
             ) : template === 'route' ? (
               <View style={styles.overlayPreviewFrame}>
                 <SubtleGridBackdrop width={340} height={268} />
-                <View style={styles.overlayContent}>
+                <View ref={cardCaptureRef} collapsable={false} style={styles.overlayContent}>
                   <RouteSvg
                     trackpoints={activity.trackpoints}
                     width={256}
@@ -683,7 +787,7 @@ export function ShareRunCardModal({
             ) : (
               <View style={styles.overlayPreviewFrame}>
                 <SubtleGridBackdrop width={340} height={236} />
-                <View style={styles.statsOverlayInner}>
+                <View ref={cardCaptureRef} collapsable={false} style={styles.statsOverlayInner}>
                   <Text numberOfLines={1} style={[styles.statsOverlayDate, { color: inkSubText }]}>
                     {formatShortDate(activity.startedAt, locale)} · {activity.title || 'openRunner'}
                   </Text>
@@ -807,22 +911,61 @@ export function ShareRunCardModal({
             {/* Export & Share Actions */}
             <View style={styles.exportStack}>
               <Pressable
+                disabled={isExportingPng}
                 onPress={() => void handleSaveCard()}
                 style={({ pressed }) => [
                   styles.primaryBtn,
                   {
                     backgroundColor: pressed ? colors.accentPressed : colors.accent,
                     borderRadius: controlRadius,
+                    opacity: isExportingPng ? 0.68 : 1,
                   },
                 ]}
               >
                 <Ionicons name="share-outline" size={18} color={colors.accentText} />
                 <Text style={[styles.primaryBtnText, { color: colors.accentText }]}>
-                  {isZh ? '保存卡片' : 'Save Card'}
+                  {isExportingPng
+                    ? isZh
+                      ? '正在生成高清 PNG…'
+                      : 'Rendering PNG…'
+                    : canNativePngExport
+                      ? template === 'card'
+                        ? isZh
+                          ? '分享高清卡片 PNG'
+                          : 'Share Card PNG'
+                        : isZh
+                          ? '分享透明贴纸 PNG'
+                          : 'Share Sticker PNG'
+                      : isZh
+                        ? '保存卡片'
+                        : 'Save Card'}
                 </Text>
               </Pressable>
 
               <View style={styles.secondaryRow}>
+                {canNativePngExport ? (
+                  <Pressable
+                    disabled={isExportingPng}
+                    onPress={() => void handleSaveCardToGallery()}
+                    style={({ pressed }) => [
+                      styles.secondaryBtn,
+                      {
+                        backgroundColor: colors.surfaceMuted,
+                        borderRadius: controlRadius,
+                        opacity: isExportingPng ? 0.56 : pressed ? 0.72 : 1,
+                      },
+                    ]}
+                  >
+                    <Ionicons name="download-outline" size={15} color={colors.textPrimary} />
+                    <Text
+                      numberOfLines={1}
+                      style={[styles.secondaryBtnText, { color: colors.textPrimary }]}
+                    >
+                      {isZh ? '存相册' : 'Gallery'}
+                    </Text>
+                  </Pressable>
+                ) : null}
+
                 <Pressable
                   onPress={() => void handleExportGpx()}
                   style={({ pressed }) => [
@@ -835,8 +978,11 @@ export function ShareRunCardModal({
                   ]}
                 >
                   <Ionicons name="map-outline" size={15} color={colors.textPrimary} />
-                  <Text style={[styles.secondaryBtnText, { color: colors.textPrimary }]}>
-                    {isZh ? '导出 GPX' : 'Export GPX'}
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.secondaryBtnText, { color: colors.textPrimary }]}
+                  >
+                    {isZh ? '导出 GPX' : canNativePngExport ? 'GPX' : 'Export GPX'}
                   </Text>
                 </Pressable>
 
@@ -852,8 +998,11 @@ export function ShareRunCardModal({
                   ]}
                 >
                   <Ionicons name="copy-outline" size={15} color={colors.textPrimary} />
-                  <Text style={[styles.secondaryBtnText, { color: colors.textPrimary }]}>
-                    {isZh ? '复制摘要' : 'Copy Summary'}
+                  <Text
+                    numberOfLines={1}
+                    style={[styles.secondaryBtnText, { color: colors.textPrimary }]}
+                  >
+                    {isZh ? '复制摘要' : canNativePngExport ? 'Copy' : 'Copy Summary'}
                   </Text>
                 </Pressable>
               </View>
@@ -1053,13 +1202,14 @@ const styles = StyleSheet.create({
     overflow: 'hidden',
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 16,
   },
   overlayContent: {
+    width: '100%',
     alignItems: 'center',
     justifyContent: 'center',
     gap: 4,
     paddingHorizontal: 16,
+    paddingVertical: 16,
   },
   overlayHeroDist: {
     fontSize: 32,
@@ -1084,6 +1234,7 @@ const styles = StyleSheet.create({
     width: '100%',
     alignItems: 'center',
     paddingHorizontal: 16,
+    paddingVertical: 16,
     gap: 16,
   },
   statsOverlayDate: {

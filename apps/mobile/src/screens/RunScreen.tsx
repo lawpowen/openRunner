@@ -33,6 +33,7 @@ import {
   METERS_PER_MILE,
   PaceAlertPolicy,
   resolvePlanPaceZones,
+  resolveShoeIdByName,
   WorkoutRunnerEngine,
   type BestEffortCandidate,
   type DistanceCategory,
@@ -307,17 +308,8 @@ function findAutoMatchedShoeId(
 ): string | undefined {
   const active = shoes.filter((s) => !s.isRetired);
   if (active.length === 0) return undefined;
-  const preferredTrimmed = preferredShoeName?.trim().toLowerCase();
-  if (preferredTrimmed) {
-    const namedExact = active.find((s) => s.name.trim().toLowerCase() === preferredTrimmed);
-    if (namedExact) return namedExact.id;
-    const namedPartial = active.find(
-      (s) =>
-        s.name.trim().toLowerCase().includes(preferredTrimmed) ||
-        preferredTrimmed.includes(s.name.trim().toLowerCase()),
-    );
-    if (namedPartial) return namedPartial.id;
-  }
+  const matchedByName = resolveShoeIdByName(active, preferredShoeName);
+  if (matchedByName) return matchedByName;
   if (workoutType) {
     const exact = active.find((s) => s.defaultForTypes.includes(workoutType));
     if (exact) return exact.id;
@@ -454,38 +446,49 @@ export function RunScreen({
   const isSimulatorMode = runMode === 'sim_hills' || runMode === 'sim_track';
   const isTreadmillMode = runMode === 'treadmill';
 
-  // Find Today's Scheduled Workout (or nearest upcoming planned non-rest workout)
+  // Find Today's Scheduled Runnable Workout (NEVER auto-select completed, skipped, rest, or cross-training)
   const { todayWorkout, todayIsExact } = useMemo<{
     todayWorkout: PlannedWorkout | null;
     todayIsExact: boolean;
   }>(() => {
     if (!activePlan) return { todayWorkout: null, todayIsExact: false };
     const todayIso = getLocalIsoDate();
+    const isRunnablePlanned = (w: PlannedWorkout) =>
+      w.type !== 'rest' &&
+      w.type !== 'cross_training' &&
+      w.status !== 'completed' &&
+      w.status !== 'skipped';
     const allWorkouts = activePlan.plan.weeks.flatMap((w) => w.workouts);
 
-    const exactToday = allWorkouts.find((w) => w.date === todayIso && w.type !== 'rest');
+    const exactToday = allWorkouts.find((w) => w.date === todayIso && isRunnablePlanned(w));
     if (exactToday) {
       return { todayWorkout: exactToday, todayIsExact: true };
     }
 
     const nextPlanned = allWorkouts.find(
-      (w) =>
-        w.type !== 'rest' &&
-        w.status !== 'completed' &&
-        w.status !== 'skipped' &&
-        (w.date ?? '') >= todayIso,
+      (w) => isRunnablePlanned(w) && (w.date ?? '') >= todayIso,
     );
     if (nextPlanned) {
       return { todayWorkout: nextPlanned, todayIsExact: false };
     }
 
-    const firstNonRest = allWorkouts.find((w) => w.type !== 'rest') ?? null;
-    return { todayWorkout: firstNonRest, todayIsExact: false };
+    return { todayWorkout: null, todayIsExact: false };
   }, [activePlan]);
 
-  // Sync prop-driven selectedWorkout from PlanScreen
+  // Sync prop-driven selectedWorkout from PlanScreen (ignore completed/skipped/rest/cross-training)
   useEffect(() => {
     if (selectedWorkout) {
+      if (
+        selectedWorkout.status === 'completed' ||
+        selectedWorkout.status === 'skipped' ||
+        selectedWorkout.type === 'rest' ||
+        selectedWorkout.type === 'cross_training'
+      ) {
+        onClearSelectedWorkout();
+        setLocalWorkout(null);
+        setUseFreeRun(true);
+        return;
+      }
       setUseFreeRun(false);
       setLocalWorkout(selectedWorkout);
       setPreviewVariant(selectedWorkout.activeVariant ?? 'A');
@@ -500,20 +503,32 @@ export function RunScreen({
         setSimTrackKind('simulated_track');
       }
     }
-  }, [selectedWorkout]);
+  }, [selectedWorkout, onClearSelectedWorkout]);
 
-  // Active workout: use explicitly selected workout, or auto-default to today's planned workout unless user picked Free Run
+  // Active workout: use explicitly selected workout, or auto-default to today's planned runnable workout unless user picked Free Run
   const activeWorkout = useMemo<PlannedWorkout | null>(() => {
     if (useFreeRun) return null;
     const base = localWorkout ?? todayWorkout;
     if (!base) return null;
+    let resolved: PlannedWorkout = base;
     if (activePlan) {
       for (const week of activePlan.plan.weeks) {
         const found = week.workouts.find((w) => w.id === base.id);
-        if (found) return found;
+        if (found) {
+          resolved = found;
+          break;
+        }
       }
     }
-    return base;
+    if (
+      resolved.status === 'completed' ||
+      resolved.status === 'skipped' ||
+      resolved.type === 'rest' ||
+      resolved.type === 'cross_training'
+    ) {
+      return null;
+    }
+    return resolved;
   }, [useFreeRun, localWorkout, todayWorkout, activePlan]);
 
   // Keep previewVariant synced when activeWorkout changes
@@ -1453,6 +1468,20 @@ export function RunScreen({
 
   // --- Start Run ---
   const handleStartRun = useCallback(async () => {
+    if (
+      activeWorkout &&
+      (activeWorkout.status === 'completed' ||
+        activeWorkout.status === 'skipped' ||
+        activeWorkout.type === 'rest' ||
+        activeWorkout.type === 'cross_training')
+    ) {
+      setGpsLaunchError(
+        localeRef.current === 'zh-CN'
+          ? '该课表已完成或无需开跑，请先恢复为待执行或切换自由跑。'
+          : 'This workout is already completed or non-running. Reset it or use Free Run.',
+      );
+      return;
+    }
     setGpsLaunchError(null);
     isFinishingRef.current = false;
     setCompletedDraft(null);
@@ -2494,6 +2523,7 @@ export function RunScreen({
       onClearSelectedWorkout();
     }
     setLocalWorkout(null);
+    setUseFreeRun(false);
   }, [selectedWorkout, onClearSelectedWorkout]);
 
   const handlePostRunViewStats = useCallback(
@@ -2506,6 +2536,7 @@ export function RunScreen({
         onClearSelectedWorkout();
       }
       setLocalWorkout(null);
+      setUseFreeRun(false);
       onNavigateToStats(activityId);
     },
     [selectedWorkout, onClearSelectedWorkout, onNavigateToStats],

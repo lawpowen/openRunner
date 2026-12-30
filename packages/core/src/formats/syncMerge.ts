@@ -12,6 +12,7 @@ import type {
   PlannedWorkout,
   ShoeRecord,
 } from '../types';
+import { reconcileShoesWithActivities } from '../stats/shoeMileage';
 import { isDuplicateActivity, mergeIntoExistingActivity } from './batchImport';
 
 export interface SyncableStoredPlan {
@@ -531,6 +532,33 @@ function mergePrs(
   return { prs, addedPrs };
 }
 
+function pickShoeWinner(winner: ShoeRecord, loser: ShoeRecord): ShoeRecord {
+  const earliestCreatedAt =
+    winner.createdAt && loser.createdAt
+      ? parseTimestampMs(winner.createdAt) <= parseTimestampMs(loser.createdAt)
+        ? winner.createdAt
+        : loser.createdAt
+      : winner.createdAt || loser.createdAt;
+
+  return {
+    ...winner,
+    name: winner.name || loser.name,
+    brand: winner.brand ?? loser.brand,
+    initialDistanceMeters: winner.initialDistanceMeters,
+    maxDistanceMeters:
+      winner.maxDistanceMeters > 0 ? winner.maxDistanceMeters : loser.maxDistanceMeters,
+    defaultForTypes: Array.isArray(winner.defaultForTypes)
+      ? [...winner.defaultForTypes]
+      : [...(loser.defaultForTypes ?? [])],
+    isRetired: winner.isRetired,
+    mileageBaselineDate: winner.mileageBaselineDate,
+    mileageBaselineRuns: winner.mileageBaselineRuns,
+    mileageLocked: winner.mileageLocked,
+    createdAt: earliestCreatedAt,
+    updatedAt: winner.updatedAt,
+  };
+}
+
 function mergeShoes(
   localShoes: ReadonlyArray<ShoeRecord>,
   remoteShoes: ReadonlyArray<ShoeRecord>,
@@ -548,6 +576,39 @@ function mergeShoes(
       addedShoes += 1;
       continue;
     }
+
+    const localMs = parseTimestampMs(ls.updatedAt);
+    const remoteMs = parseTimestampMs(rs.updatedAt);
+
+    // 1. Deterministic newest-wins when one side has a strictly newer updatedAt
+    if (localMs !== remoteMs) {
+      const winner = remoteMs > localMs ? rs : ls;
+      const loser = remoteMs > localMs ? ls : rs;
+      byId.set(rs.id, pickShoeWinner(winner, loser));
+      continue;
+    }
+
+    // 2. Tied or missing updatedAt: prefer locked shoe over legacy unlocked shoe
+    const localLocked = ls.mileageLocked === true;
+    const remoteLocked = rs.mileageLocked === true;
+    if (localLocked !== remoteLocked) {
+      const winner = remoteLocked ? rs : ls;
+      const loser = remoteLocked ? ls : rs;
+      byId.set(rs.id, pickShoeWinner(winner, loser));
+      continue;
+    }
+
+    // 3. Both locked with tied/missing updatedAt: never Math.max initialDistanceMeters
+    if (localLocked && remoteLocked) {
+      const localDate = ls.mileageBaselineDate ?? '';
+      const remoteDate = rs.mileageBaselineDate ?? '';
+      const winner = remoteDate > localDate ? rs : ls;
+      const loser = remoteDate > localDate ? ls : rs;
+      byId.set(rs.id, pickShoeWinner(winner, loser));
+      continue;
+    }
+
+    // 4. Both legacy unlocked with no/tied updatedAt
     const mergedDefaultTypes = Array.from(
       new Set([...(ls.defaultForTypes ?? []), ...(rs.defaultForTypes ?? [])]),
     );
@@ -638,7 +699,8 @@ export function mergeSyncSnapshots(
     remote.activities,
   );
   const { prs, addedPrs } = mergePrs(local.prs, remote.prs);
-  const { shoes, addedShoes } = mergeShoes(local.shoes, remote.shoes);
+  const { shoes: rawMergedShoes, addedShoes } = mergeShoes(local.shoes, remote.shoes);
+  const shoes = reconcileShoesWithActivities(rawMergedShoes, activities);
   const aiProviders = mergeAiProviders(local.aiProviders, remote.aiProviders);
   const proposals = mergeProposals(local.proposals, remote.proposals);
 

@@ -10,10 +10,13 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
+import { ToggleSwitch } from '../common/ToggleSwitch';
 import {
+  computeShoeMileageStats,
   distanceUnitLabel,
   formatDistance,
   kmToMeters,
+  lockShoeMileageCheckpoint,
   metersToKm,
   metersToMiles,
   milesToMeters,
@@ -33,9 +36,18 @@ const ASSIGNABLE_WORKOUT_TYPES: readonly WorkoutType[] = [
   'race',
 ];
 
+function getTodayIso(): string {
+  const now = new Date();
+  const y = now.getFullYear();
+  const m = String(now.getMonth() + 1).padStart(2, '0');
+  const d = String(now.getDate()).padStart(2, '0');
+  return `${y}-${m}-${d}`;
+}
+
 export function ShoeTrackerSection(): React.ReactElement {
-  const { shoes, unitSystem, locale, theme, t, saveShoe, retireShoe } = useApp();
+  const { shoes, activities, unitSystem, locale, theme, t, saveShoe, retireShoe } = useApp();
   const { colors, surface, typography } = theme;
+  const isZh = locale === 'zh-CN';
   const isZine = theme.skinId === 'zine';
   const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.16)' : colors.border;
 
@@ -47,6 +59,10 @@ export function ShoeTrackerSection(): React.ReactElement {
   const [brandInput, setBrandInput] = useState('');
   const [initialDistInput, setInitialDistInput] = useState('0');
   const [maxDistInput, setMaxDistInput] = useState(unitSystem === 'imperial' ? '375' : '600');
+  const [baselineRunsInput, setBaselineRunsInput] = useState('0');
+  const [baselineDateInput, setBaselineDateInput] = useState(getTodayIso());
+  const [lockOnSave, setLockOnSave] = useState(false);
+  const [isUnlockedForEdit, setIsUnlockedForEdit] = useState(false);
   const [selectedTypes, setSelectedTypes] = useState<WorkoutType[]>(['easy', 'long']);
   const [formError, setFormError] = useState<string | null>(null);
 
@@ -61,28 +77,52 @@ export function ShoeTrackerSection(): React.ReactElement {
     setBrandInput('');
     setInitialDistInput('0');
     setMaxDistInput(unitSystem === 'imperial' ? '375' : '600');
+    setBaselineRunsInput('0');
+    setBaselineDateInput(getTodayIso());
+    setLockOnSave(false);
+    setIsUnlockedForEdit(true);
     setSelectedTypes(['easy', 'long']);
     setFormError(null);
     setAddModalVisible(true);
   };
 
   const openEditModal = (shoe: ShoeRecord) => {
+    const stats = computeShoeMileageStats(shoe, activities);
     setEditingShoe(shoe);
     setNameInput(shoe.name);
     setBrandInput(shoe.brand ?? '');
     const initDisplay =
       unitSystem === 'imperial'
-        ? metersToMiles(shoe.initialDistanceMeters).toFixed(1).replace(/\.0$/, '')
-        : metersToKm(shoe.initialDistanceMeters).toFixed(1).replace(/\.0$/, '');
+        ? metersToMiles(shoe.initialDistanceMeters).toFixed(2)
+        : metersToKm(shoe.initialDistanceMeters).toFixed(2);
     const maxDisplay =
       unitSystem === 'imperial'
         ? metersToMiles(shoe.maxDistanceMeters).toFixed(0)
         : metersToKm(shoe.maxDistanceMeters).toFixed(0);
     setInitialDistInput(initDisplay);
     setMaxDistInput(maxDisplay);
+    setBaselineRunsInput(String(shoe.mileageBaselineRuns ?? stats.totalRuns));
+    setBaselineDateInput(shoe.mileageBaselineDate ?? getTodayIso());
+    setLockOnSave(Boolean(shoe.mileageLocked));
+    setIsUnlockedForEdit(!shoe.mileageLocked);
     setSelectedTypes(shoe.defaultForTypes);
     setFormError(null);
     setAddModalVisible(true);
+  };
+
+  const handleUnlockForRecalibration = () => {
+    if (!editingShoe) return;
+    const stats = computeShoeMileageStats(editingShoe, activities);
+    const totalDisplay =
+      unitSystem === 'imperial'
+        ? metersToMiles(stats.totalMeters).toFixed(2)
+        : metersToKm(stats.totalMeters).toFixed(2);
+    setInitialDistInput(totalDisplay);
+    setBaselineRunsInput(String(stats.totalRuns));
+    setBaselineDateInput(editingShoe.mileageBaselineDate ?? getTodayIso());
+    setLockOnSave(true);
+    setIsUnlockedForEdit(true);
+    setFormError(null);
   };
 
   const toggleWorkoutType = (type: WorkoutType) => {
@@ -94,37 +134,76 @@ export function ShoeTrackerSection(): React.ReactElement {
   const handleCreateShoe = async () => {
     const cleanName = nameInput.trim();
     if (!cleanName) {
-      setFormError(locale === 'zh-CN' ? '请填写跑鞋型号' : 'Enter a shoe model name.');
+      setFormError(isZh ? '请填写跑鞋型号' : 'Enter a shoe model name.');
       return;
     }
 
     const parsedInit = Number(initialDistInput || '0');
     const parsedMax = Number(maxDistInput || '0');
-    if (!Number.isFinite(parsedInit) || parsedInit < 0) {
-      setFormError(locale === 'zh-CN' ? '初始里程无效' : 'Initial mileage must be >= 0.');
+    const parsedRuns = Number(baselineRunsInput || '0');
+    const cleanDate = baselineDateInput.trim();
+
+    if (!Number.isFinite(parsedMax) || parsedMax <= 0) {
+      setFormError(isZh ? '退役提醒里程必须大于 0' : 'Alert limit must be > 0.');
       return;
     }
-    if (!Number.isFinite(parsedMax) || parsedMax <= 0) {
-      setFormError(locale === 'zh-CN' ? '退役提醒里程必须大于 0' : 'Alert limit must be > 0.');
-      return;
+
+    const keepLockedReadonly = Boolean(editingShoe?.mileageLocked && !isUnlockedForEdit);
+
+    if (!keepLockedReadonly) {
+      if (!Number.isFinite(parsedInit) || parsedInit < 0) {
+        setFormError(isZh ? '当前累计里程无效' : 'Mileage must be >= 0.');
+        return;
+      }
+      if (!Number.isFinite(parsedRuns) || parsedRuns < 0) {
+        setFormError(isZh ? '累计次数必须 >= 0' : 'Run count must be >= 0.');
+        return;
+      }
+      if (lockOnSave && !/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
+        setFormError(isZh ? '基准截止日期格式需为 YYYY-MM-DD' : 'Use YYYY-MM-DD for cutoff date.');
+        return;
+      }
     }
 
     const toMeters = (val: number) =>
       Math.round(unitSystem === 'imperial' ? milesToMeters(val) : kmToMeters(val));
+    const nowIso = new Date().toISOString();
 
-    const savedShoe: ShoeRecord = {
+    const baseShoe: ShoeRecord = {
       id: editingShoe ? editingShoe.id : `shoe-${Date.now()}`,
       name: cleanName,
       brand: brandInput.trim() || undefined,
-      initialDistanceMeters: toMeters(parsedInit),
+      initialDistanceMeters: keepLockedReadonly
+        ? editingShoe!.initialDistanceMeters
+        : toMeters(parsedInit),
       loggedDistanceMeters: editingShoe ? editingShoe.loggedDistanceMeters : 0,
       maxDistanceMeters: toMeters(parsedMax),
       defaultForTypes: selectedTypes,
       isRetired: editingShoe ? editingShoe.isRetired : false,
-      createdAt: editingShoe ? editingShoe.createdAt : new Date().toISOString(),
+      mileageBaselineDate: keepLockedReadonly
+        ? editingShoe!.mileageBaselineDate
+        : /^\d{4}-\d{2}-\d{2}$/.test(cleanDate)
+          ? cleanDate
+          : undefined,
+      mileageBaselineRuns: keepLockedReadonly
+        ? editingShoe!.mileageBaselineRuns
+        : Math.max(0, Math.round(parsedRuns)),
+      mileageLocked: keepLockedReadonly ? true : lockOnSave,
+      updatedAt: nowIso,
+      createdAt: editingShoe ? editingShoe.createdAt : nowIso,
     };
 
-    await saveShoe(savedShoe);
+    const finalShoe =
+      !keepLockedReadonly && lockOnSave
+        ? lockShoeMileageCheckpoint(baseShoe, {
+            totalDistanceMeters: toMeters(parsedInit),
+            baselineDate: cleanDate,
+            baselineRuns: Math.max(0, Math.round(parsedRuns)),
+            nowIso,
+          })
+        : baseShoe;
+
+    await saveShoe(finalShoe);
     setEditingShoe(null);
     setAddModalVisible(false);
   };
@@ -135,23 +214,25 @@ export function ShoeTrackerSection(): React.ReactElement {
   };
 
   const renderShoeRow = (shoe: ShoeRecord) => {
-    const totalMeters = shoe.initialDistanceMeters + shoe.loggedDistanceMeters;
+    const stats = computeShoeMileageStats(shoe, activities);
+    const totalMeters = stats.totalMeters;
     const maxMeters = Math.max(1000, shoe.maxDistanceMeters);
     const ratio = totalMeters / maxMeters;
     const barPct = Math.min(100, Math.max(3, Math.round(ratio * 100)));
     const isOverLimit = ratio >= 1.0;
     const isNearLimit = ratio >= 0.8;
-    const remainingMeters = maxMeters - totalMeters;
+    const remainingMeters = stats.remainingMeters;
     const isExpanded = expandedShoeId === shoe.id;
 
     const usedDisplay =
       unitSystem === 'imperial'
-        ? metersToMiles(totalMeters).toFixed(0)
-        : metersToKm(totalMeters).toFixed(0);
+        ? metersToMiles(totalMeters).toFixed(2)
+        : metersToKm(totalMeters).toFixed(2);
     const maxDisplay =
       unitSystem === 'imperial'
         ? metersToMiles(maxMeters).toFixed(0)
         : metersToKm(maxMeters).toFixed(0);
+    const runsLabel = isZh ? `${stats.totalRuns} 次` : `${stats.totalRuns} runs`;
 
     const barColor = shoe.isRetired
       ? colors.textMuted
@@ -179,12 +260,30 @@ export function ShoeTrackerSection(): React.ReactElement {
         ]}
       >
         <View style={styles.shoeTopLine}>
-          <Text
-            numberOfLines={1}
-            style={[styles.shoeName, { color: colors.textPrimary }]}
-          >
-            {shoe.name}
-          </Text>
+          <View style={styles.shoeTitleWrap}>
+            <Text
+              numberOfLines={1}
+              style={[styles.shoeName, { color: colors.textPrimary }]}
+            >
+              {shoe.name}
+            </Text>
+            {stats.isLocked ? (
+              <View
+                style={[
+                  styles.lockBadge,
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    borderColor: hairlineColor,
+                  },
+                ]}
+              >
+                <Ionicons name="lock-closed" size={10} color={colors.textSecondary} />
+                <Text style={[styles.lockBadgeText, { color: colors.textSecondary }]}>
+                  {isZh ? '已锁定' : 'Locked'}
+                </Text>
+              </View>
+            ) : null}
+          </View>
           <View style={{ flexDirection: 'row', alignItems: 'center', gap: 8 }}>
             <Text
               style={[
@@ -195,19 +294,19 @@ export function ShoeTrackerSection(): React.ReactElement {
                 },
               ]}
             >
-              {usedDisplay} / {maxDisplay} {unitLabel}
+              {usedDisplay} {unitLabel} / {maxDisplay} {unitLabel} · {runsLabel}
             </Text>
             <Pressable
               hitSlop={6}
               accessibilityRole="button"
-              accessibilityLabel={locale === 'zh-CN' ? '编辑跑鞋' : 'Edit shoe'}
+              accessibilityLabel={isZh ? '编辑跑鞋' : 'Edit shoe'}
               onPress={(e) => {
                 e.stopPropagation();
                 openEditModal(shoe);
               }}
               style={({ pressed }) => ({
-                width: 32,
-                height: 32,
+                width: 30,
+                height: 30,
                 borderRadius: 8,
                 backgroundColor: colors.surfaceMuted,
                 alignItems: 'center',
@@ -215,7 +314,7 @@ export function ShoeTrackerSection(): React.ReactElement {
                 opacity: pressed ? 0.72 : 1,
               })}
             >
-              <Ionicons name="create-outline" size={16} color={colors.textSecondary} />
+              <Ionicons name="create-outline" size={15} color={colors.textSecondary} />
             </Pressable>
           </View>
         </View>
@@ -232,6 +331,14 @@ export function ShoeTrackerSection(): React.ReactElement {
           />
         </View>
 
+        {stats.baselineDate ? (
+          <Text numberOfLines={1} style={[styles.baselineSubLabel, { color: colors.textMuted }]}>
+            {isZh
+              ? `基准截至 ${stats.baselineDate} · 后续跑步自动累加`
+              : `Baseline thru ${stats.baselineDate} · new runs auto-add`}
+          </Text>
+        ) : null}
+
         {isExpanded && (
           <View style={styles.expandedRow}>
             <Text
@@ -241,26 +348,20 @@ export function ShoeTrackerSection(): React.ReactElement {
               {shoe.defaultForTypes.length > 0
                 ? shoe.defaultForTypes.map(getWorkoutTypeLabel).join(' · ')
                 : remainingMeters >= 0
-                  ? locale === 'zh-CN'
+                  ? isZh
                     ? `剩余 ${formatDistance(remainingMeters, unitSystem, 0)}`
                     : `${formatDistance(remainingMeters, unitSystem, 0)} left`
-                  : locale === 'zh-CN'
+                  : isZh
                     ? `超出 ${formatDistance(Math.abs(remainingMeters), unitSystem, 0)}`
                     : `+${formatDistance(Math.abs(remainingMeters), unitSystem, 0)} over`}
             </Text>
             <View style={{ flexDirection: 'row', alignItems: 'center', gap: 12 }}>
-              <Pressable
-                hitSlop={6}
-                onPress={() => openEditModal(shoe)}
-              >
+              <Pressable hitSlop={6} onPress={() => openEditModal(shoe)}>
                 <Text style={[styles.retireActionText, { color: colors.textSecondary }]}>
-                  {locale === 'zh-CN' ? '编辑' : 'Edit'}
+                  {isZh ? '编辑' : 'Edit'}
                 </Text>
               </Pressable>
-              <Pressable
-                hitSlop={6}
-                onPress={() => void retireShoe(shoe.id, !shoe.isRetired)}
-              >
+              <Pressable hitSlop={6} onPress={() => void retireShoe(shoe.id, !shoe.isRetired)}>
                 <Text style={[styles.retireActionText, { color: colors.accent }]}>
                   {shoe.isRetired ? t('stats.unretireShoe') : t('stats.retireShoe')}
                 </Text>
@@ -272,13 +373,18 @@ export function ShoeTrackerSection(): React.ReactElement {
     );
   };
 
+  const editingLockedStats = useMemo(() => {
+    if (!editingShoe) return null;
+    return computeShoeMileageStats(editingShoe, activities);
+  }, [editingShoe, activities]);
+
   return (
     <>
       {/* Single Minimalist Shoe Rotation Card */}
       <View style={[surface.cardStyle, styles.card]}>
         <View style={styles.headerRow}>
           <Text style={[styles.headerTitle, { color: colors.textSecondary }]}>
-            {locale === 'zh-CN' ? '跑鞋里程' : 'SHOE ROTATION'}
+            {isZh ? '跑鞋里程' : 'SHOE ROTATION'}
           </Text>
           <Pressable
             onPress={openAddModal}
@@ -286,7 +392,7 @@ export function ShoeTrackerSection(): React.ReactElement {
             style={({ pressed }) => ({ opacity: pressed ? 0.65 : 1 })}
           >
             <Text style={[styles.addActionText, { color: colors.accent }]}>
-              {locale === 'zh-CN' ? '+ 添加' : '+ Add'}
+              {isZh ? '+ 添加' : '+ Add'}
             </Text>
           </Pressable>
         </View>
@@ -318,7 +424,7 @@ export function ShoeTrackerSection(): React.ReactElement {
         )}
       </View>
 
-      {/* Add Shoe Modal */}
+      {/* Add / Edit Shoe Modal */}
       <Modal
         visible={addModalVisible}
         transparent
@@ -338,7 +444,7 @@ export function ShoeTrackerSection(): React.ReactElement {
             >
               <Text style={[typography.h2, { color: colors.textPrimary }]}>
                 {editingShoe
-                  ? locale === 'zh-CN'
+                  ? isZh
                     ? '编辑跑鞋'
                     : 'Edit Shoe'
                   : t('stats.addShoe')}
@@ -362,29 +468,10 @@ export function ShoeTrackerSection(): React.ReactElement {
                   setFormError(null);
                 }}
                 placeholder={
-                  locale === 'zh-CN'
-                    ? '例如：飞影 PB / Endorphin Speed 4'
+                  isZh
+                    ? '例如：特步 2000km 6.0 Pro'
                     : 'e.g. Saucony Endorphin Speed 4'
                 }
-                placeholderTextColor={colors.textMuted}
-                style={[
-                  surface.subtleWellStyle,
-                  styles.input,
-                  {
-                    borderColor: colors.border,
-                    borderRadius: surface.buttonRadius,
-                    color: colors.textPrimary,
-                  },
-                ]}
-              />
-
-              <Text style={[typography.label, { color: colors.textMuted }]}>
-                {t('stats.shoeBrand')} ({t('common.optional')})
-              </Text>
-              <TextInput
-                value={brandInput}
-                onChangeText={setBrandInput}
-                placeholder={locale === 'zh-CN' ? '例如：特步 / Saucony' : 'e.g. Saucony'}
                 placeholderTextColor={colors.textMuted}
                 style={[
                   surface.subtleWellStyle,
@@ -400,18 +487,16 @@ export function ShoeTrackerSection(): React.ReactElement {
               <View style={styles.twoColRow}>
                 <View style={{ flex: 1, gap: 6 }}>
                   <Text style={[typography.label, { color: colors.textMuted }]}>
-                    {locale === 'zh-CN' ? `已有里程 (${unitLabel})` : `Initial (${unitLabel})`}
+                    {t('stats.shoeBrand')} ({t('common.optional')})
                   </Text>
                   <TextInput
-                    value={initialDistInput}
-                    onChangeText={setInitialDistInput}
-                    keyboardType="decimal-pad"
-                    placeholder="0"
+                    value={brandInput}
+                    onChangeText={setBrandInput}
+                    placeholder={isZh ? '例如：特步' : 'e.g. Saucony'}
                     placeholderTextColor={colors.textMuted}
                     style={[
                       surface.subtleWellStyle,
                       styles.input,
-                      typography.mono,
                       {
                         borderColor: colors.border,
                         borderRadius: surface.buttonRadius,
@@ -445,8 +530,181 @@ export function ShoeTrackerSection(): React.ReactElement {
                 </View>
               </View>
 
+              {/* Locked Mileage Baseline Calibration Section */}
+              <View style={[styles.lockSection, { borderTopColor: hairlineColor }]}>
+                <View style={styles.lockSectionHeader}>
+                  <Ionicons name="lock-closed-outline" size={14} color={colors.textSecondary} />
+                  <Text style={[styles.lockSectionTitle, { color: colors.textSecondary }]}>
+                    {isZh ? '里程基准锁定' : 'LOCKED MILEAGE BASELINE'}
+                  </Text>
+                </View>
+
+                {editingShoe?.mileageLocked && !isUnlockedForEdit && editingLockedStats ? (
+                  <View style={styles.lockedReadonlyBox}>
+                    <View style={styles.lockedStatsRow}>
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={[styles.lockedStatLabel, { color: colors.textMuted }]}>
+                          {isZh ? '锁定总里程' : 'LOCKED TOTAL'}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.lockedStatValue,
+                            { color: colors.textPrimary },
+                          ]}
+                        >
+                          {unitSystem === 'imperial'
+                            ? `${metersToMiles(editingLockedStats.totalMeters).toFixed(2)} mi`
+                            : `${metersToKm(editingLockedStats.totalMeters).toFixed(2)} km`}
+                        </Text>
+                      </View>
+                      <View style={[styles.lockedStatDivider, { backgroundColor: hairlineColor }]} />
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={[styles.lockedStatLabel, { color: colors.textMuted }]}>
+                          {isZh ? '累计次数' : 'TOTAL RUNS'}
+                        </Text>
+                        <Text style={[styles.lockedStatValue, { color: colors.textPrimary }]}>
+                          {editingLockedStats.totalRuns} {isZh ? '次' : ''}
+                        </Text>
+                      </View>
+                    </View>
+
+                    <Text style={[styles.lockedMetaLine, { color: colors.textSecondary }]}>
+                      {editingShoe.mileageBaselineDate
+                        ? isZh
+                          ? `基准截至 ${editingShoe.mileageBaselineDate} · 仅累加该日期之后的新跑步记录`
+                          : `Cutoff ${editingShoe.mileageBaselineDate} · only runs after this date auto-add`
+                        : isZh
+                          ? '已锁定历史里程，防止误改与同步回滚'
+                          : 'Historical mileage locked against accidental edits'}
+                    </Text>
+
+                    <Pressable
+                      onPress={handleUnlockForRecalibration}
+                      style={({ pressed }) => [
+                        styles.unlockBtn,
+                        {
+                          backgroundColor: colors.surfaceMuted,
+                          borderColor: hairlineColor,
+                          borderRadius: surface.buttonRadius,
+                          opacity: pressed ? 0.72 : 1,
+                        },
+                      ]}
+                      accessibilityRole="button"
+                      accessibilityLabel={isZh ? '解锁并重新校准' : 'Unlock and recalibrate'}
+                    >
+                      <Ionicons name="lock-open-outline" size={15} color={colors.textPrimary} />
+                      <Text style={[styles.unlockBtnText, { color: colors.textPrimary }]}>
+                        {isZh ? '解锁并重新校准' : 'Unlock & Recalibrate'}
+                      </Text>
+                    </Pressable>
+                  </View>
+                ) : (
+                  <View style={{ gap: 10 }}>
+                    <View style={styles.twoColRow}>
+                      <View style={{ flex: 1, gap: 6 }}>
+                        <Text style={[typography.label, { color: colors.textMuted }]}>
+                          {isZh
+                            ? `当前累计里程 (${unitLabel})`
+                            : `Current Total (${unitLabel})`}
+                        </Text>
+                        <TextInput
+                          value={initialDistInput}
+                          onChangeText={(v) => {
+                            setInitialDistInput(v);
+                            setFormError(null);
+                          }}
+                          keyboardType="decimal-pad"
+                          placeholder="0.00"
+                          placeholderTextColor={colors.textMuted}
+                          style={[
+                            surface.subtleWellStyle,
+                            styles.input,
+                            typography.mono,
+                            {
+                              borderColor: colors.border,
+                              borderRadius: surface.buttonRadius,
+                              color: colors.textPrimary,
+                            },
+                          ]}
+                        />
+                      </View>
+                      <View style={{ flex: 1, gap: 6 }}>
+                        <Text style={[typography.label, { color: colors.textMuted }]}>
+                          {isZh ? '累计次数' : 'Total Runs'}
+                        </Text>
+                        <TextInput
+                          value={baselineRunsInput}
+                          onChangeText={(v) => {
+                            setBaselineRunsInput(v.replace(/\D/g, ''));
+                            setFormError(null);
+                          }}
+                          keyboardType="number-pad"
+                          placeholder="0"
+                          placeholderTextColor={colors.textMuted}
+                          style={[
+                            surface.subtleWellStyle,
+                            styles.input,
+                            typography.mono,
+                            {
+                              borderColor: colors.border,
+                              borderRadius: surface.buttonRadius,
+                              color: colors.textPrimary,
+                            },
+                          ]}
+                        />
+                      </View>
+                    </View>
+
+                    <View style={{ gap: 6 }}>
+                      <Text style={[typography.label, { color: colors.textMuted }]}>
+                        {isZh
+                          ? '基准截止日期 (YYYY-MM-DD)'
+                          : 'Baseline Cutoff Date (YYYY-MM-DD)'}
+                      </Text>
+                      <TextInput
+                        value={baselineDateInput}
+                        onChangeText={(v) => {
+                          setBaselineDateInput(v);
+                          setFormError(null);
+                        }}
+                        placeholder="2026-12-29"
+                        placeholderTextColor={colors.textMuted}
+                        style={[
+                          surface.subtleWellStyle,
+                          styles.input,
+                          typography.mono,
+                          {
+                            borderColor: colors.border,
+                            borderRadius: surface.buttonRadius,
+                            color: colors.textPrimary,
+                          },
+                        ]}
+                      />
+                    </View>
+
+                    <View style={styles.lockToggleRow}>
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text style={[styles.lockToggleLabel, { color: colors.textPrimary }]}>
+                          {isZh ? '锁定此里程基准' : 'Lock this mileage baseline'}
+                        </Text>
+                        <Text style={[styles.lockToggleHint, { color: colors.textMuted }]}>
+                          {isZh
+                            ? '保存后冻结截止日前的里程，后续跑步自动累加且防 AI 误覆盖'
+                            : 'Freezes mileage thru cutoff date; future runs auto-add'}
+                        </Text>
+                      </View>
+                      <ToggleSwitch
+                        value={lockOnSave}
+                        onValueChange={setLockOnSave}
+                        accessibilityLabel={isZh ? '锁定此里程基准' : 'Lock mileage baseline'}
+                      />
+                    </View>
+                  </View>
+                )}
+              </View>
+
               <Text style={[typography.label, { color: colors.textMuted }]}>
-                {locale === 'zh-CN' ? '默认适用课表类型' : 'Default Workout Types'}
+                {isZh ? '默认适用课表类型' : 'Default Workout Types'}
               </Text>
               <View style={styles.typesChipGrid}>
                 {ASSIGNABLE_WORKOUT_TYPES.map((wt) => {
@@ -459,7 +717,7 @@ export function ShoeTrackerSection(): React.ReactElement {
                         styles.selectableChip,
                         {
                           backgroundColor: selected ? colors.accent : colors.surfaceMuted,
-                          borderRadius: surface.pillRadius,
+                          borderRadius: 8,
                         },
                       ]}
                     >
@@ -507,7 +765,13 @@ export function ShoeTrackerSection(): React.ReactElement {
                   ]}
                 >
                   <Text style={[typography.bodyStrong, { color: colors.accentText }]}>
-                    {t('common.save')}
+                    {!editingShoe?.mileageLocked || isUnlockedForEdit
+                      ? lockOnSave
+                        ? isZh
+                          ? '保存并锁定'
+                          : 'Save & Lock'
+                        : t('common.save')
+                      : t('common.save')}
                   </Text>
                 </Pressable>
               </View>
@@ -521,13 +785,13 @@ export function ShoeTrackerSection(): React.ReactElement {
 
 const styles = StyleSheet.create({
   card: {
-    padding: 14,
+    padding: 16,
   },
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    marginBottom: 10,
+    marginBottom: 12,
     gap: 8,
   },
   headerTitle: {
@@ -537,14 +801,14 @@ const styles = StyleSheet.create({
     textTransform: 'uppercase',
   },
   addActionText: {
-    fontSize: 11,
+    fontSize: 12,
     fontWeight: '700',
   },
   rowsList: {
-    gap: 10,
+    gap: 12,
   },
   shoeRow: {
-    gap: 5,
+    gap: 6,
   },
   shoeTopLine: {
     flexDirection: 'row',
@@ -552,25 +816,53 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     gap: 8,
   },
-  shoeName: {
+  shoeTitleWrap: {
     flex: 1,
-    fontSize: 12,
-    lineHeight: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+    minWidth: 0,
+  },
+  shoeName: {
+    flexShrink: 1,
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '600',
+  },
+  lockBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 3,
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    borderRadius: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+    flexShrink: 0,
+  },
+  lockBadgeText: {
+    fontSize: 10,
+    lineHeight: 12,
     fontWeight: '600',
   },
   shoeDist: {
-    fontSize: 12,
+    fontSize: 11.5,
     lineHeight: 16,
     fontVariant: ['tabular-nums'],
+    flexShrink: 0,
   },
   progressTrack: {
     height: 6,
-    borderRadius: 9999,
+    borderRadius: 4,
     overflow: 'hidden',
   },
   progressFill: {
     height: '100%',
-    borderRadius: 9999,
+    borderRadius: 4,
+  },
+  baselineSubLabel: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontVariant: ['tabular-nums'],
   },
   expandedRow: {
     flexDirection: 'row',
@@ -581,18 +873,18 @@ const styles = StyleSheet.create({
   },
   expandedMeta: {
     flex: 1,
-    fontSize: 10,
+    fontSize: 11,
   },
   retireActionText: {
-    fontSize: 10,
-    fontWeight: '700',
+    fontSize: 11,
+    fontWeight: '600',
   },
   emptyText: {
     fontSize: 12,
   },
   retiredSection: {
-    marginTop: 10,
-    paddingTop: 8,
+    marginTop: 12,
+    paddingTop: 10,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
   retiredToggleRow: {
@@ -606,10 +898,10 @@ const styles = StyleSheet.create({
   modalBackdrop: {
     flex: 1,
     justifyContent: 'center',
-    padding: 18,
+    padding: 16,
   },
   modalSheet: {
-    maxHeight: '86%',
+    maxHeight: '88%',
     overflow: 'hidden',
   },
   modalHeader: {
@@ -623,22 +915,95 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingTop: 14,
     paddingBottom: 20,
-    gap: 10,
+    gap: 12,
   },
   input: {
     borderWidth: StyleSheet.hairlineWidth,
     paddingHorizontal: 12,
     paddingVertical: 10,
-    fontSize: 15,
+    fontSize: 14,
+    fontVariant: ['tabular-nums'],
   },
   twoColRow: {
     flexDirection: 'row',
     gap: 10,
   },
+  lockSection: {
+    marginTop: 4,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 10,
+  },
+  lockSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  lockSectionTitle: {
+    fontSize: 11,
+    fontWeight: '700',
+    letterSpacing: 0.6,
+  },
+  lockedReadonlyBox: {
+    gap: 10,
+  },
+  lockedStatsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingVertical: 4,
+  },
+  lockedStatDivider: {
+    width: StyleSheet.hairlineWidth,
+    height: 30,
+  },
+  lockedStatLabel: {
+    fontSize: 10,
+    fontWeight: '600',
+    letterSpacing: 0.4,
+  },
+  lockedStatValue: {
+    fontSize: 18,
+    lineHeight: 22,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  lockedMetaLine: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontVariant: ['tabular-nums'],
+  },
+  unlockBtn: {
+    height: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  unlockBtnText: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  lockToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 12,
+    paddingTop: 4,
+  },
+  lockToggleLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+  },
+  lockToggleHint: {
+    fontSize: 11,
+    lineHeight: 15,
+  },
   typesChipGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 7,
+    gap: 8,
   },
   selectableChip: {
     paddingHorizontal: 10,
@@ -650,13 +1015,13 @@ const styles = StyleSheet.create({
     marginTop: 6,
   },
   primaryBtn: {
-    paddingVertical: 12,
+    height: 44,
     paddingHorizontal: 16,
     alignItems: 'center',
     justifyContent: 'center',
   },
   secondaryBtn: {
-    paddingVertical: 12,
+    height: 44,
     paddingHorizontal: 16,
     alignItems: 'center',
     justifyContent: 'center',

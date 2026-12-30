@@ -46,6 +46,7 @@ export interface WorkoutCardProps {
   onStartWorkout: () => void;
   onToggleVariant: (choice: VariantChoice) => void;
   onUpdateStatus: (status: WorkoutStatus) => void;
+  onViewActivity?: (activity: ActivityRecord) => void;
   onShareActivity?: (activity: ActivityRecord) => void;
 }
 
@@ -62,6 +63,7 @@ export function WorkoutCard({
   onStartWorkout,
   onToggleVariant,
   onUpdateStatus,
+  onViewActivity,
   onShareActivity,
 }: WorkoutCardProps): React.ReactElement {
   const { unitSystem, locale, t } = useApp();
@@ -73,6 +75,7 @@ export function WorkoutCard({
   const isCompleted = status === 'completed';
   const isSkipped = status === 'skipped';
   const isRest = workout.type === 'rest';
+  const isCrossTraining = workout.type === 'cross_training';
 
   const activeChoice: VariantChoice =
     workout.activeVariant === 'B' && workout.alternative ? 'B' : 'A';
@@ -769,8 +772,105 @@ export function WorkoutCard({
               </View>
             )}
 
-            {/* Direct Start Workout CTA (hidden for pure Rest days) */}
-            {!isRest && (
+            {/* Primary Action Area — Strictly state-aware (never show Start Run on completed/skipped/rest/cross-training) */}
+            {isCompleted ? (
+              linkedActivity ? (
+                <Pressable
+                  onPress={() => (onViewActivity ? onViewActivity(linkedActivity) : onOpenLogModal())}
+                  style={({ pressed }) => [
+                    styles.startCta,
+                    {
+                      backgroundColor: pressed ? colors.surfaceMuted : colors.emeraldSoft,
+                      borderRadius: ctaRadius,
+                      borderWidth: isZine ? 1.5 : 0,
+                      borderColor: '#0D0D0D',
+                      flexDirection: 'row',
+                      gap: 6,
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={pl(locale, 'View Activity', '查看本次记录')}
+                >
+                  <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
+                  <Text style={[styles.startCtaText, { color: colors.emerald }]}>
+                    {pl(locale, 'View Activity', '查看本次记录')}
+                  </Text>
+                </Pressable>
+              ) : (
+                <Pressable
+                  onPress={onOpenLogModal}
+                  style={({ pressed }) => [
+                    styles.startCta,
+                    {
+                      backgroundColor: pressed ? colors.surfaceMuted : colors.accentSoft,
+                      borderRadius: ctaRadius,
+                      borderWidth: isZine ? 1.5 : 0,
+                      borderColor: '#0D0D0D',
+                      flexDirection: 'row',
+                      gap: 6,
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityLabel={pl(locale, 'Log / Bind Result', '补录成绩 / 绑定导入文件')}
+                >
+                  <Ionicons name="create-outline" size={16} color={colors.accent} />
+                  <Text style={[styles.startCtaText, { color: colors.accent }]}>
+                    {pl(locale, 'Log / Bind Result', '补录成绩 / 绑定导入文件')}
+                  </Text>
+                </Pressable>
+              )
+            ) : isSkipped ? (
+              <Pressable
+                onPress={() => onUpdateStatus('planned')}
+                style={({ pressed }) => [
+                  styles.startCta,
+                  {
+                    backgroundColor: colors.surfaceMuted,
+                    borderRadius: ctaRadius,
+                    borderWidth: isZine ? 1.5 : 0,
+                    borderColor: '#0D0D0D',
+                    flexDirection: 'row',
+                    gap: 6,
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={pl(locale, 'Reset to Planned', '恢复为待执行')}
+              >
+                <Ionicons name="refresh-outline" size={16} color={colors.textPrimary} />
+                <Text style={[styles.startCtaText, { color: colors.textPrimary }]}>
+                  {pl(locale, 'Reset to Planned', '恢复为待执行')}
+                </Text>
+              </Pressable>
+            ) : isRest || isCrossTraining ? (
+              <Pressable
+                onPress={() => onUpdateStatus('completed')}
+                style={({ pressed }) => [
+                  styles.startCta,
+                  {
+                    backgroundColor: pressed ? colors.surfaceMuted : colors.emeraldSoft,
+                    borderRadius: ctaRadius,
+                    borderWidth: isZine ? 1.5 : 0,
+                    borderColor: '#0D0D0D',
+                    flexDirection: 'row',
+                    gap: 6,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={
+                  isRest
+                    ? pl(locale, 'Complete Rest Day', '打卡完成休息')
+                    : pl(locale, 'Complete Cross-Training', '打卡完成交叉训练')
+                }
+              >
+                <Ionicons name="checkmark-circle-outline" size={16} color={colors.emerald} />
+                <Text style={[styles.startCtaText, { color: colors.emerald }]}>
+                  {isRest
+                    ? pl(locale, 'Complete Rest Day', '打卡完成休息')
+                    : pl(locale, 'Complete Cross-Training', '打卡完成交叉训练')}
+                </Text>
+              </Pressable>
+            ) : (
               <Pressable
                 onPress={onStartWorkout}
                 style={({ pressed }) => [
@@ -793,10 +893,10 @@ export function WorkoutCard({
               </Pressable>
             )}
 
-            {/* Actual Completed Activity Summary Strip — 12px breathing gap below Start CTA + semantic icon per interface-craft-25 */}
+            {/* Actual Completed Activity Summary Strip */}
             {linkedActivity ? (
               <Pressable
-                onPress={onOpenLogModal}
+                onPress={() => (onViewActivity ? onViewActivity(linkedActivity) : onOpenLogModal())}
                 style={({ pressed }) => [
                   styles.linkedActivityStrip,
                   {
@@ -823,12 +923,12 @@ export function WorkoutCard({
                   {linkedActivity.avgHr ? ` · ♥ ${linkedActivity.avgHr}` : ''}
                 </Text>
                 <Text style={[styles.linkedActivityEdit, { color: colors.emerald }]}>
-                  {pl(locale, 'Edit', '修改')}
+                  {pl(locale, 'View', '详情')}
                 </Text>
               </Pressable>
             ) : null}
 
-            {/* Quiet Secondary Links: Full Details + Log/Bind Actual + Quick Complete Toggle */}
+            {/* Quiet Secondary Links */}
             <View style={styles.footerLinksRow}>
               <Pressable onPress={onOpenDetails} hitSlop={6} accessibilityRole="button">
                 <Text style={[styles.footerLinkText, { color: colors.textSecondary }]}>
@@ -836,7 +936,17 @@ export function WorkoutCard({
                 </Text>
               </Pressable>
 
-              {!isRest && (
+              {isCompleted && linkedActivity && onShareActivity ? (
+                <Pressable
+                  onPress={() => onShareActivity(linkedActivity)}
+                  hitSlop={6}
+                  accessibilityRole="button"
+                >
+                  <Text style={[styles.footerLinkText, { color: colors.accent }]}>
+                    {pl(locale, 'Share Card', '分享卡片')}
+                  </Text>
+                </Pressable>
+              ) : !isRest && !isSkipped ? (
                 <Pressable onPress={onOpenLogModal} hitSlop={6} accessibilityRole="button">
                   <Text style={[styles.footerLinkText, { color: colors.accent }]}>
                     {linkedActivity
@@ -844,21 +954,21 @@ export function WorkoutCard({
                       : pl(locale, 'Log / Bind', '补录成绩')}
                   </Text>
                 </Pressable>
-              )}
+              ) : null}
 
               <Pressable
-                onPress={() => onUpdateStatus(isCompleted ? 'planned' : 'completed')}
+                onPress={() => onUpdateStatus(isCompleted ? 'planned' : isSkipped ? 'planned' : 'completed')}
                 hitSlop={6}
                 accessibilityRole="button"
               >
                 <Text
                   style={[
                     styles.footerLinkText,
-                    { color: isCompleted ? colors.success : colors.textMuted },
+                    { color: isCompleted || isSkipped ? colors.textMuted : colors.textMuted },
                   ]}
                 >
-                  {isCompleted
-                    ? pl(locale, '✓ Completed', '✓ 已完成')
+                  {isCompleted || isSkipped
+                    ? pl(locale, 'Reset to Planned', '恢复为待执行')
                     : pl(locale, 'Mark Done', '标记完成')}
                 </Text>
               </Pressable>

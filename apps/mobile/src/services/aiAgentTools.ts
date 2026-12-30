@@ -2,10 +2,13 @@ import {
   buildFullAthleteDigest,
   calculateVdotFromRace,
   computeFitnessCurve,
+  computeShoeMileageStats,
   estimateThresholdPaceFromVdot,
+  lockShoeMileageCheckpoint,
   parseAndRepairPatchJson,
   parseAndRepairPlanJson,
   previewPlanPatch,
+  resolveShoeIdByName,
   type ActivityRecord,
   type AgentToolCall,
   type AiProposal,
@@ -86,8 +89,13 @@ export interface AgentRuntimeBridge {
 
 export interface PendingAgentAction {
   id: string;
-  action: 'delete_activity' | 'reset_all_data' | 'restore_sync_rollback';
+  action: 'delete_activity' | 'reset_all_data' | 'restore_sync_rollback' | 'shoe_mileage_change';
   activityId?: string;
+  shoePayload?: {
+    shoeId: string;
+    operation: 'update' | 'lock_mileage' | 'unlock_mileage';
+    nextShoe: ShoeRecord;
+  };
   label: string;
   summary: string;
   reason: string;
@@ -226,6 +234,31 @@ export async function executeConfirmedDestructiveAction(
         : isZh
           ? '暂无可用的同步前回滚备份。'
           : 'No pre-sync rollback backup found.',
+    };
+  }
+  if (pending.action === 'shoe_mileage_change') {
+    if (!pending.shoePayload) {
+      return { ok: false, summary: isZh ? '缺少跑鞋变更信息' : 'Missing shoe change payload' };
+    }
+    const saved = await bridge.saveShoe({
+      ...pending.shoePayload.nextShoe,
+      updatedAt: new Date().toISOString(),
+    });
+    const opLabel =
+      pending.shoePayload.operation === 'unlock_mileage'
+        ? isZh
+          ? '已解锁里程基准'
+          : 'Unlocked mileage baseline'
+        : pending.shoePayload.operation === 'lock_mileage'
+          ? isZh
+            ? '已更新并锁定里程基准'
+            : 'Updated & locked mileage baseline'
+          : isZh
+            ? '已更新跑鞋里程'
+            : 'Updated shoe mileage';
+    return {
+      ok: true,
+      summary: `${opLabel} · ${saved.name}`,
     };
   }
   if (pending.action === 'reset_all_data') {
@@ -433,6 +466,23 @@ export async function executeAgentTool(
       }
 
       case 'get_shoes_and_settings': {
+        const enrichedShoes = state.shoes.map((shoe) => {
+          const stats = computeShoeMileageStats(shoe, state.activities);
+          return {
+            ...shoe,
+            totalKm: Number((stats.totalMeters / 1000).toFixed(2)),
+            totalRuns: stats.totalRuns,
+            baselineKm: Number((stats.baselineMeters / 1000).toFixed(2)),
+            baselineDate: stats.baselineDate,
+            baselineRuns: stats.baselineRuns,
+            postBaselineKm: Number((stats.postBaselineMeters / 1000).toFixed(2)),
+            postBaselineRuns: stats.postBaselineRuns,
+            remainingKm: Number((stats.remainingMeters / 1000).toFixed(2)),
+            wearPct: Number(stats.wearPct.toFixed(1)),
+            mileageLocked: stats.isLocked,
+            isRetired: shoe.isRetired,
+          };
+        });
         return {
           ok: true,
           status: 'ok',
@@ -441,7 +491,7 @@ export async function executeAgentTool(
             : `${state.shoes.length} shoes · skin ${state.skinId} · ${state.syncState.status}`,
           payload: {
             ok: true,
-            shoes: state.shoes,
+            shoes: enrichedShoes,
             settings: {
               locale: state.locale,
               unitSystem: state.unitSystem,
@@ -744,10 +794,14 @@ export async function executeAgentTool(
 
       case 'manage_shoe': {
         const action = asStr(args.action);
-        const shoeId = asStr(args.shoeId);
+        const name = asStr(args.name);
+        const resolvedId = asStr(args.shoeId) ?? (name ? resolveShoeIdByName(state.shoes, name) : undefined);
+        const findShoe = () => (resolvedId ? state.shoes.find((s) => s.id === resolvedId) : undefined);
+
         if (action === 'retire' || action === 'unretire') {
-          if (!shoeId) return { ok: false, status: 'error', summary: 'Missing shoeId', payload: { ok: false } };
-          const updated = await bridge.retireShoe(shoeId, action === 'retire');
+          const target = findShoe();
+          if (!target) return { ok: false, status: 'error', summary: isZh ? '未找到对应跑鞋' : 'Shoe not found', payload: { ok: false } };
+          const updated = await bridge.retireShoe(target.id, action === 'retire');
           return {
             ok: Boolean(updated),
             status: updated ? 'ok' : 'error',
@@ -759,18 +813,130 @@ export async function executeAgentTool(
             payload: { ok: Boolean(updated) },
           };
         }
-        const name = asStr(args.name);
-        if (action === 'update' && shoeId) {
-          const existing = state.shoes.find((s) => s.id === shoeId);
-          if (!existing) return { ok: false, status: 'error', summary: 'Shoe not found', payload: { ok: false } };
-          const saved = await bridge.saveShoe({
+
+        if (action === 'lock_mileage' || action === 'unlock_mileage') {
+          const existing = findShoe();
+          if (!existing) {
+            return { ok: false, status: 'error', summary: isZh ? '未找到对应跑鞋' : 'Shoe not found', payload: { ok: false } };
+          }
+          const currentStats = computeShoeMileageStats(existing, state.activities);
+          const beforeKm = (currentStats.totalMeters / 1000).toFixed(2);
+          const beforeDate = existing.mileageBaselineDate ?? (isZh ? '未设基准' : 'none');
+
+          if (action === 'unlock_mileage') {
+            const nextShoe: ShoeRecord = {
+              ...existing,
+              mileageLocked: false,
+              updatedAt: new Date().toISOString(),
+            };
+            if (existing.mileageLocked) {
+              const summary = isZh
+                ? `${existing.name}\n当前：${beforeKm} km · ${currentStats.totalRuns} 次（已锁定至 ${beforeDate}）\n变更后：解除里程锁定（保留当前基准值，可重新编辑）`
+                : `${existing.name}\nBefore: ${beforeKm} km · ${currentStats.totalRuns} runs (LOCKED thru ${beforeDate})\nAfter: Unlock mileage baseline`;
+              const pendingAction: PendingAgentAction = {
+                id: `confirm-shoe-${Date.now()}`,
+                action: 'shoe_mileage_change',
+                shoePayload: { shoeId: existing.id, operation: 'unlock_mileage', nextShoe },
+                label: isZh ? '确认解锁跑鞋里程基准' : 'Confirm Unlock Shoe Mileage',
+                summary,
+                reason: isZh
+                  ? '该跑鞋里程基准已锁定，需你手动确认后才会解锁。'
+                  : 'This shoe mileage baseline is locked. Explicit confirmation is required to unlock.',
+              };
+              return {
+                ok: true,
+                status: 'pending_confirm',
+                summary: pendingAction.label,
+                payload: { ok: true, requiresConfirmation: true, awaitingUserConfirmation: true, summary },
+                pendingAction,
+              };
+            }
+            const saved = await bridge.saveShoe(nextShoe);
+            return {
+              ok: true,
+              status: 'ok',
+              summary: isZh ? `已解锁 ${saved.name}` : `Unlocked ${saved.name}`,
+              payload: { ok: true, shoe: saved },
+            };
+          }
+
+          // action === 'lock_mileage'
+          const totalKmArg = asNum(args.totalDistanceKm) ?? asNum(args.initialDistanceKm);
+          const nextTotalMeters =
+            totalKmArg !== undefined
+              ? Math.max(0, Math.round(totalKmArg * 1000))
+              : currentStats.totalMeters;
+          const nextBaselineDate = (asStr(args.mileageBaselineDate) ?? formatIsoDate(new Date())).slice(0, 10);
+          const nextBaselineRuns =
+            asNum(args.mileageBaselineRuns) !== undefined
+              ? Math.max(0, Math.round(asNum(args.mileageBaselineRuns)!))
+              : currentStats.totalRuns;
+          const lockedShoe = lockShoeMileageCheckpoint(existing, {
+            totalDistanceMeters: nextTotalMeters,
+            baselineDate: nextBaselineDate,
+            baselineRuns: nextBaselineRuns,
+          });
+          const afterKm = (lockedShoe.initialDistanceMeters / 1000).toFixed(2);
+
+          if (existing.mileageLocked) {
+            const summary = isZh
+              ? `${existing.name}\n变更前：${beforeKm} km · ${currentStats.totalRuns} 次（锁定至 ${beforeDate}）\n变更后：${afterKm} km · ${lockedShoe.mileageBaselineRuns ?? 0} 次（重新锁定至 ${nextBaselineDate}）`
+              : `${existing.name}\nBefore: ${beforeKm} km · ${currentStats.totalRuns} runs (locked thru ${beforeDate})\nAfter: ${afterKm} km · ${lockedShoe.mileageBaselineRuns ?? 0} runs (re-locked thru ${nextBaselineDate})`;
+            const pendingAction: PendingAgentAction = {
+              id: `confirm-shoe-${Date.now()}`,
+              action: 'shoe_mileage_change',
+              shoePayload: { shoeId: existing.id, operation: 'lock_mileage', nextShoe: lockedShoe },
+              label: isZh ? '确认修改已锁定的跑鞋基准' : 'Confirm Locked Shoe Recalibration',
+              summary,
+              reason: isZh
+                ? '该跑鞋已锁定历史里程基准，请核对新旧里程后再确认覆盖。'
+                : 'This shoe already has a locked mileage baseline. Please confirm the change.',
+            };
+            return {
+              ok: true,
+              status: 'pending_confirm',
+              summary: pendingAction.label,
+              payload: { ok: true, requiresConfirmation: true, awaitingUserConfirmation: true, summary },
+              pendingAction,
+            };
+          }
+
+          const saved = await bridge.saveShoe(lockedShoe);
+          return {
+            ok: true,
+            status: 'ok',
+            summary: isZh
+              ? `已锁定 ${saved.name} 里程基准：${afterKm} km（截至 ${nextBaselineDate}）`
+              : `Locked ${saved.name} at ${afterKm} km thru ${nextBaselineDate}`,
+            payload: { ok: true, shoe: saved },
+          };
+        }
+
+        if (action === 'update' && resolvedId) {
+          const existing = findShoe();
+          if (!existing) return { ok: false, status: 'error', summary: isZh ? '未找到对应跑鞋' : 'Shoe not found', payload: { ok: false } };
+
+          const reqInitKm = asNum(args.initialDistanceKm);
+          const reqBaselineDate = asStr(args.mileageBaselineDate)?.slice(0, 10);
+          const reqBaselineRuns = asNum(args.mileageBaselineRuns);
+          const nextInitMeters =
+            reqInitKm !== undefined ? Math.max(0, Math.round(reqInitKm * 1000)) : existing.initialDistanceMeters;
+          const nextBaselineDate = reqBaselineDate ?? existing.mileageBaselineDate;
+          const nextBaselineRuns =
+            reqBaselineRuns !== undefined ? Math.max(0, Math.round(reqBaselineRuns)) : existing.mileageBaselineRuns;
+
+          const mileageFieldsChanged =
+            (reqInitKm !== undefined && nextInitMeters !== existing.initialDistanceMeters) ||
+            (reqBaselineDate !== undefined && nextBaselineDate !== existing.mileageBaselineDate) ||
+            (reqBaselineRuns !== undefined && nextBaselineRuns !== existing.mileageBaselineRuns);
+
+          const candidate: ShoeRecord = {
             ...existing,
             name: name ?? existing.name,
             brand: asStr(args.brand) ?? existing.brand,
-            initialDistanceMeters:
-              asNum(args.initialDistanceKm) !== undefined
-                ? Math.round(asNum(args.initialDistanceKm)! * 1000)
-                : existing.initialDistanceMeters,
+            initialDistanceMeters: nextInitMeters,
+            mileageBaselineDate: nextBaselineDate,
+            mileageBaselineRuns: nextBaselineRuns,
             maxDistanceMeters:
               asNum(args.maxDistanceKm) !== undefined
                 ? Math.round(asNum(args.maxDistanceKm)! * 1000)
@@ -778,12 +944,42 @@ export async function executeAgentTool(
             defaultForTypes: Array.isArray(args.defaultForTypes)
               ? (args.defaultForTypes as WorkoutType[])
               : existing.defaultForTypes,
-          });
+            updatedAt: new Date().toISOString(),
+          };
+
+          if (existing.mileageLocked && mileageFieldsChanged) {
+            const beforeStats = computeShoeMileageStats(existing, state.activities);
+            const afterStats = computeShoeMileageStats(candidate, state.activities);
+            const summary = isZh
+              ? `${existing.name}\n变更前：基准 ${(existing.initialDistanceMeters / 1000).toFixed(2)} km / ${existing.mileageBaselineRuns ?? 0} 次（截至 ${existing.mileageBaselineDate ?? '未设'}）→ 总计 ${(beforeStats.totalMeters / 1000).toFixed(2)} km\n变更后：基准 ${(candidate.initialDistanceMeters / 1000).toFixed(2)} km / ${candidate.mileageBaselineRuns ?? 0} 次（截至 ${candidate.mileageBaselineDate ?? '未设'}）→ 总计 ${(afterStats.totalMeters / 1000).toFixed(2)} km`
+              : `${existing.name}\nBefore: ${(existing.initialDistanceMeters / 1000).toFixed(2)} km / ${existing.mileageBaselineRuns ?? 0} runs (thru ${existing.mileageBaselineDate ?? 'none'}) -> total ${(beforeStats.totalMeters / 1000).toFixed(2)} km\nAfter: ${(candidate.initialDistanceMeters / 1000).toFixed(2)} km / ${candidate.mileageBaselineRuns ?? 0} runs (thru ${candidate.mileageBaselineDate ?? 'none'}) -> total ${(afterStats.totalMeters / 1000).toFixed(2)} km`;
+            const pendingAction: PendingAgentAction = {
+              id: `confirm-shoe-${Date.now()}`,
+              action: 'shoe_mileage_change',
+              shoePayload: { shoeId: existing.id, operation: 'update', nextShoe: candidate },
+              label: isZh ? '确认修改已锁定的跑鞋里程' : 'Confirm Locked Shoe Mileage Change',
+              summary,
+              reason: isZh
+                ? '该跑鞋里程基准已锁定，AI 无权静默覆盖。请确认以上前后对比。'
+                : 'This shoe mileage is locked. AI cannot silently overwrite it — please confirm.',
+            };
+            return {
+              ok: true,
+              status: 'pending_confirm',
+              summary: pendingAction.label,
+              payload: { ok: true, requiresConfirmation: true, awaitingUserConfirmation: true, summary },
+              pendingAction,
+            };
+          }
+
+          const saved = await bridge.saveShoe(candidate);
           return { ok: true, status: 'ok', summary: isZh ? `已更新跑鞋 ${saved.name}` : `Updated ${saved.name}`, payload: { ok: true, shoe: saved } };
         }
+
         if (!name) return { ok: false, status: 'error', summary: 'Missing shoe name', payload: { ok: false } };
+        const nowIso = new Date().toISOString();
         const created = await bridge.saveShoe({
-          id: shoeId ?? `shoe-ai-${Date.now()}`,
+          id: asStr(args.shoeId) ?? `shoe-ai-${Date.now()}`,
           name,
           brand: asStr(args.brand),
           initialDistanceMeters: Math.round((asNum(args.initialDistanceKm) ?? 0) * 1000),
@@ -791,7 +987,13 @@ export async function executeAgentTool(
           maxDistanceMeters: Math.round((asNum(args.maxDistanceKm) ?? 600) * 1000),
           defaultForTypes: Array.isArray(args.defaultForTypes) ? (args.defaultForTypes as WorkoutType[]) : [],
           isRetired: false,
-          createdAt: new Date().toISOString(),
+          mileageBaselineDate: asStr(args.mileageBaselineDate)?.slice(0, 10),
+          mileageBaselineRuns:
+            asNum(args.mileageBaselineRuns) !== undefined
+              ? Math.max(0, Math.round(asNum(args.mileageBaselineRuns)!))
+              : undefined,
+          updatedAt: nowIso,
+          createdAt: nowIso,
         });
         return { ok: true, status: 'ok', summary: isZh ? `已新增跑鞋 ${created.name}` : `Added ${created.name}`, payload: { ok: true, shoe: created } };
       }
