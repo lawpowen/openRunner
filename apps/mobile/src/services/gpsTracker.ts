@@ -302,7 +302,7 @@ export class GpsTracker {
 
     const requestedMode: GpsMode = options.mode ?? 'live';
     const timeIntervalMs = options.timeIntervalMs ?? 1000;
-    const distanceIntervalM = options.distanceIntervalM ?? 2;
+    const distanceIntervalM = options.distanceIntervalM ?? 0;
 
     this.mode = requestedMode;
     this.paused = false;
@@ -373,6 +373,39 @@ export class GpsTracker {
         });
 
         this.backgroundGpsActive = true;
+
+        // Also attach a foreground watchPositionAsync on Android so devices like Xiaomi HyperOS/MIUI
+        // that batch background task delivery (~5s) still deliver crisp 1 Hz fixes while the screen is on.
+        if (Platform.OS === 'android') {
+          try {
+            this.liveSub = await Location.watchPositionAsync(
+              {
+                accuracy: Location.Accuracy.BestForNavigation,
+                timeInterval: timeIntervalMs,
+                distanceInterval: 0,
+              },
+              (loc) => {
+                if (!this.running || this.paused) return;
+                options.onSample({
+                  timestampMs: loc.timestamp || Date.now(),
+                  lat: loc.coords.latitude,
+                  lon: loc.coords.longitude,
+                  elevationM: loc.coords.altitude ?? 0,
+                  accuracyM: loc.coords.accuracy ?? 8,
+                  speedMps: loc.coords.speed ?? null,
+                  headingDeg: loc.coords.heading ?? null,
+                  simulated: false,
+                });
+              },
+              () => {
+                // Background task remains active even if foreground watch emits a transient warning
+              },
+            );
+          } catch {
+            // Keep background-only GPS running cleanly
+          }
+        }
+
         return { activeMode: 'live', permissionState, backgroundGpsActive: true };
       } catch {
         // Gracefully fall back to foreground watchPositionAsync below if OS rejects background task
