@@ -10,6 +10,16 @@ import type {
   VariantChoice,
 } from '../types';
 import type { MacroOutline } from '../schema/plan.schema';
+import { sanitizeCoachMemoryForPrompt } from './harness/memoryFirewall';
+import type { RoutedKnowledgeResult } from './harness/knowledgeRouter';
+import {
+  formatPmcDiagnosticsForPrompt,
+  type PmcDiagnosticsSnapshot,
+} from './harness/pmcDiagnostics';
+import {
+  formatWeekLoadSimulationForPrompt,
+  type WeekLoadSimulationResult,
+} from './harness/planLoadSimulator';
 
 export interface PlanGoalInput {
   goalRaceName?: string;
@@ -613,6 +623,9 @@ export interface CoachChatSystemPromptExtras {
   coachMemory?: CoachMemory;
   sessionSummary?: string;
   enableAgentTools?: boolean;
+  pmcDiagnostics?: PmcDiagnosticsSnapshot;
+  routedKnowledge?: RoutedKnowledgeResult;
+  weekLoadSimulation?: WeekLoadSimulationResult;
 }
 
 /**
@@ -649,13 +662,32 @@ export function buildCoachChatSystemPrompt(
     formatAthleteProfileSection(context),
   ];
 
+  if (extras?.pmcDiagnostics) {
+    lines.push('');
+    lines.push(formatPmcDiagnosticsForPrompt(extras.pmcDiagnostics, locale));
+  }
+
+  if (extras?.weekLoadSimulation) {
+    lines.push('');
+    lines.push(
+      formatWeekLoadSimulationForPrompt(extras.weekLoadSimulation, locale, unit),
+    );
+  }
+
+  if (extras?.routedKnowledge?.promptBlock) {
+    lines.push('');
+    lines.push(extras.routedKnowledge.promptBlock);
+  }
+
   if (extras?.fullDigestText?.trim()) {
     lines.push('');
     lines.push('## Full Training History Digest');
     lines.push(extras.fullDigestText.trim());
   }
 
-  const memory = extras?.coachMemory ?? context.profile.coachMemory;
+  const memory = sanitizeCoachMemoryForPrompt(
+    extras?.coachMemory ?? context.profile.coachMemory,
+  );
   if (memory && (memory.runnerSummary?.trim() || memory.entries.length > 0)) {
     lines.push('');
     lines.push('## Coach Memory (Long-Term Runner Dossier)');
@@ -666,7 +698,7 @@ export function buildCoachChatSystemPrompt(
       lines.push(`- Last Organized: ${memory.lastOrganizedAt.slice(0, 10)}`);
     }
     for (const entry of memory.entries.slice(0, 24)) {
-      lines.push(`- [${entry.category}] (${entry.id}) ${entry.content}`);
+      lines.push(`- [${entry.category}] ${entry.content}`);
     }
   }
 

@@ -3,12 +3,15 @@ import {
   calculateVdotFromRace,
   computeFitnessCurve,
   computeShoeMileageStats,
+  diagnosePmcState,
   estimateThresholdPaceFromVdot,
+  filterMemoryUpsertBatch,
   lockShoeMileageCheckpoint,
   parseAndRepairPatchJson,
   parseAndRepairPlanJson,
   previewPlanPatch,
   resolveShoeIdByName,
+  simulateWeekLoadOutcome,
   type ActivityRecord,
   type AgentToolCall,
   type AiProposal,
@@ -141,6 +144,7 @@ const TOOL_LABELS_ZH: Record<string, string> = {
   get_training_plans: '读取训练计划',
   get_shoes_and_settings: '读取跑鞋与设置',
   get_coach_memory: '读取跑者记忆',
+  simulate_week_load: '试算周课表负荷',
   update_coach_memory: '更新跑者记忆',
   recalculate_metrics: '重新计算负荷与体能',
   update_athlete_profile: '更新跑者档案',
@@ -165,6 +169,7 @@ const TOOL_LABELS_EN: Record<string, string> = {
   get_training_plans: 'Training Plans',
   get_shoes_and_settings: 'Shoes & Settings',
   get_coach_memory: 'Read Coach Memory',
+  simulate_week_load: 'Simulate Week Load',
   update_coach_memory: 'Update Coach Memory',
   recalculate_metrics: 'Recalculate Metrics',
   update_athlete_profile: 'Update Profile',
@@ -406,13 +411,19 @@ export async function executeAgentTool(
           tsb: Math.round(pt.tsb * 10) / 10,
         }));
         const latest = curve[curve.length - 1];
+        const diagnostics = diagnosePmcState({
+          activities: state.activities,
+          dailyFitness: state.dailyFitness,
+          referenceDateIso: todayIso,
+          profile: state.profile,
+        });
         return {
           ok: true,
           status: 'ok',
           summary: latest
             ? `CTL ${latest.ctl} · ATL ${latest.atl} · TSB ${latest.tsb >= 0 ? '+' : ''}${latest.tsb} · ${state.prs.length} PRs`
             : `${state.prs.length} PRs`,
-          payload: { ok: true, days, latest, curve, prs: state.prs },
+          payload: { ok: true, days, latest, diagnostics, curve, prs: state.prs },
         };
       }
 
@@ -504,6 +515,42 @@ export async function executeAgentTool(
         };
       }
 
+      case 'simulate_week_load': {
+        const planId = asStr(args.planId);
+        const target =
+          (planId ? state.plans.find((p) => p.id === planId) : state.activePlan) ?? null;
+        if (!target) {
+          return {
+            ok: false,
+            status: 'error',
+            summary: isZh ? '当前没有可试算的训练计划' : 'No training plan available to simulate',
+            payload: { ok: false, error: 'Plan not found' },
+          };
+        }
+        const weekNumber = asNum(args.weekNumber);
+        const scaleFactor = asNum(args.scaleFactor);
+        const skipWorkoutIds = Array.isArray(args.skipWorkoutIds)
+          ? args.skipWorkoutIds.filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+          : undefined;
+        const sim = simulateWeekLoadOutcome({
+          plan: target.plan,
+          weekNumber: weekNumber !== undefined ? Math.round(weekNumber) : undefined,
+          activities: state.activities,
+          profile: state.profile,
+          referenceDateIso: formatIsoDate(new Date()),
+          scaleFactor,
+          skipWorkoutIds,
+        });
+        return {
+          ok: true,
+          status: 'ok',
+          summary: isZh
+            ? `第 ${sim.weekNumber} 周预计 ${sim.totalProjectedDistanceKm.toFixed(1)} km · 期末 ATL ${sim.endOfWeekAtl.toFixed(1)} · TSB ${sim.endOfWeekTsb >= 0 ? '+' : ''}${sim.endOfWeekTsb.toFixed(1)}`
+            : `Wk ${sim.weekNumber}: ${sim.totalProjectedDistanceKm.toFixed(1)} km · post-wk ATL ${sim.endOfWeekAtl.toFixed(1)} · TSB ${sim.endOfWeekTsb >= 0 ? '+' : ''}${sim.endOfWeekTsb.toFixed(1)}`,
+          payload: { ok: true, simulation: sim },
+        };
+      }
+
       case 'get_coach_memory': {
         const mem = state.profile.coachMemory ?? { entries: [], updatedAt: '' };
         return {
@@ -523,33 +570,45 @@ export async function executeAgentTool(
         const markOrganized = Boolean(args.markOrganized);
         const nowIso = new Date().toISOString();
 
-        const updatedMem = await bridge.updateCoachMemory((prev) => {
-          let entries = prev.entries.filter((e) => !removeIds.includes(e.id));
-          for (let i = 0; i < upsertRaw.length; i += 1) {
-            const item = upsertRaw[i] as Record<string, unknown>;
+        const candidates = upsertRaw
+          .map((rawItem) => {
+            const item = rawItem as Record<string, unknown>;
             const content = asStr(item?.content);
             const rawCat = asStr(item?.category) as CoachMemoryCategory | undefined;
-            if (!content || !rawCat || !VALID_MEMORY_CATEGORIES.has(rawCat)) continue;
-            const explicitId = asStr(item?.id);
-            const existingIdx = explicitId
-              ? entries.findIndex((e) => e.id === explicitId)
+            if (!content || !rawCat || !VALID_MEMORY_CATEGORIES.has(rawCat)) return null;
+            return {
+              id: asStr(item?.id),
+              category: rawCat,
+              content,
+            };
+          })
+          .filter((c): c is NonNullable<typeof c> => c !== null);
+
+        const filtered = filterMemoryUpsertBatch(candidates);
+
+        const updatedMem = await bridge.updateCoachMemory((prev) => {
+          const entries = prev.entries.filter((e) => !removeIds.includes(e.id));
+          for (let i = 0; i < filtered.accepted.length; i += 1) {
+            const item = filtered.accepted[i]!;
+            const existingIdx = item.id
+              ? entries.findIndex((e) => e.id === item.id)
               : entries.findIndex(
                   (e) =>
-                    e.category === rawCat &&
-                    e.content.trim().toLowerCase() === content.toLowerCase(),
+                    e.category === item.category &&
+                    e.content.trim().toLowerCase() === item.content.toLowerCase(),
                 );
             if (existingIdx >= 0) {
               entries[existingIdx] = {
                 ...entries[existingIdx]!,
-                content,
+                content: item.content,
                 source: 'ai',
                 updatedAt: nowIso,
               };
             } else {
               entries.unshift({
-                id: explicitId ?? `mem-${Date.now()}-${i}`,
-                category: rawCat,
-                content,
+                id: item.id ?? `mem-${Date.now()}-${i}`,
+                category: item.category,
+                content: item.content,
                 source: 'ai',
                 updatedAt: nowIso,
               });
@@ -563,13 +622,29 @@ export async function executeAgentTool(
           };
         });
 
+        const rejectedInfo = filtered.rejected.map((r) => ({
+          category: r.entry.category,
+          content: r.entry.content,
+          code: r.code,
+          reason: r.reason,
+        }));
+
+        const summary = isZh
+          ? `已保存 ${filtered.accepted.length} 条个人记忆（当前共 ${updatedMem.entries.length} 条）${rejectedInfo.length > 0 ? `，已拦截 ${rejectedInfo.length} 条通用公式/定义` : ''}`
+          : `Saved ${filtered.accepted.length} personal memor${filtered.accepted.length === 1 ? 'y' : 'ies'} (${updatedMem.entries.length} total)${rejectedInfo.length > 0 ? `, blocked ${rejectedInfo.length} generic formula(s)` : ''}`;
+
+        // Deliberately omit raw `mem-...` IDs from write receipt so models never echo them in chat prose
         return {
           ok: true,
           status: 'ok',
-          summary: isZh
-            ? `已保存记忆（共 ${updatedMem.entries.length} 条）`
-            : `Saved memory (${updatedMem.entries.length} entries)`,
-          payload: { ok: true, coachMemory: updatedMem },
+          summary,
+          payload: {
+            ok: true,
+            savedCount: filtered.accepted.length,
+            totalEntries: updatedMem.entries.length,
+            rejectedEntries: rejectedInfo,
+            summary,
+          },
         };
       }
 
@@ -1066,13 +1141,58 @@ export async function executeAgentTool(
             { setActive: true },
           );
         }
+
+        const affectedWeeks = new Set<number>();
+        for (const op of parsed.data.operations) {
+          if (op.op === 'scale_week_volume') {
+            affectedWeeks.add(op.weekNumber);
+          } else if ('workoutId' in op) {
+            const w = targetPlan.plan.weeks.find((wk) =>
+              wk.workouts.some((wo) => wo.id === op.workoutId),
+            );
+            if (w) affectedWeeks.add(w.weekNumber);
+          }
+        }
+        const refIso = formatIsoDate(new Date());
+        const weekList = affectedWeeks.size > 0 ? Array.from(affectedWeeks) : [undefined];
+        const loadSimulationComparison = weekList.map((wkNum) => {
+          const before = simulateWeekLoadOutcome({
+            plan: targetPlan.plan,
+            weekNumber: wkNum,
+            activities: state.activities,
+            profile: state.profile,
+            referenceDateIso: refIso,
+          });
+          const after = simulateWeekLoadOutcome({
+            plan: preview.updatedPlan,
+            weekNumber: before.weekNumber,
+            activities: state.activities,
+            profile: state.profile,
+            referenceDateIso: refIso,
+          });
+          return {
+            weekNumber: before.weekNumber,
+            before,
+            after,
+            deltaDistanceKm: Number((after.totalProjectedDistanceKm - before.totalProjectedDistanceKm).toFixed(2)),
+            deltaLoad: Number((after.totalProjectedLoad - before.totalProjectedLoad).toFixed(1)),
+            deltaEndOfWeekAtl: Number((after.endOfWeekAtl - before.endOfWeekAtl).toFixed(1)),
+            deltaEndOfWeekTsb: Number((after.endOfWeekTsb - before.endOfWeekTsb).toFixed(1)),
+          };
+        });
+
         return {
           ok: preview.errors.length === 0,
           status: preview.errors.length === 0 ? 'ok' : 'error',
           summary: isZh
             ? `${applyImmediately ? '已应用' : '已生成'} ${preview.diffs.length} 项课表调整`
             : `${applyImmediately ? 'Applied' : 'Staged'} ${preview.diffs.length} changes`,
-          payload: { ok: preview.errors.length === 0, diffs: preview.diffs, errors: preview.errors },
+          payload: {
+            ok: preview.errors.length === 0,
+            diffs: preview.diffs,
+            errors: preview.errors,
+            loadSimulationComparison,
+          },
           attachedPatchData: {
             patch: parsed.data,
             updatedPlan: preview.updatedPlan,

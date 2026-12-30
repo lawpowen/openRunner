@@ -4,6 +4,10 @@ import {
 } from '../pace/racePredictor';
 import { calculatePaceZonesFromVdot } from '../pace/vdot';
 import { computeShoeMileageStats } from '../stats/shoeMileage';
+import {
+  diagnosePmcState,
+  type PmcDiagnosticsSnapshot,
+} from './harness/pmcDiagnostics';
 import type {
   ActivityRecord,
   AthleteProfile,
@@ -103,6 +107,7 @@ export interface FullAthleteDigest {
     }>
   >;
   shoeSummary?: ShoeDigestItem[];
+  pmcDiagnostics: PmcDiagnosticsSnapshot;
   dataQualityAlerts: DataQualityAlert[];
 }
 
@@ -417,6 +422,13 @@ export function buildFullAthleteDigest(params: {
     }
   }
 
+  const pmcDiagnostics = diagnosePmcState({
+    activities: sortedActs,
+    dailyFitness,
+    referenceDateIso: refIso,
+    profile,
+  });
+
   return {
     referenceDate: refIso,
     totalActivities: sortedActs.length,
@@ -436,6 +448,7 @@ export function buildFullAthleteDigest(params: {
     realisticForecast,
     prProgression,
     shoeSummary,
+    pmcDiagnostics,
     dataQualityAlerts,
   };
 }
@@ -506,6 +519,11 @@ export function formatFullDigestForPrompt(
     });
     lines.push(`- Shoe Rotation Ledger: ${shoeItems.join(' | ')}`);
   }
+
+  const pmc = digest.pmcDiagnostics;
+  lines.push(
+    `- PMC Diagnostics: maturity=${pmc.pmcMaturity}, span=${pmc.historySpanDays}d, CTL=${pmc.ctl.toFixed(1)}, ATL=${pmc.atl.toFixed(1)}, TSB=${pmc.tsb >= 0 ? '+' : ''}${pmc.tsb.toFixed(1)}${pmc.tsbZone ? ` (${pmc.tsbZone})` : ''}, ACWR=${pmc.effectiveAcwrStatus}, EF=${pmc.efTrend}(n=${pmc.efSampleCount})`,
+  );
 
   if (digest.dataQualityAlerts.length > 0) {
     lines.push(

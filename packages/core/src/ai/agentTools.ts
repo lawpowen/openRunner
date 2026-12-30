@@ -103,6 +103,25 @@ export const OPENRUNNER_AGENT_TOOLS: readonly AgentToolDefinition[] = [
     parameters: { type: 'object', properties: {} },
   },
   {
+    name: 'simulate_week_load',
+    category: 'read',
+    description:
+      'Forward-simulates a target training week by combining completed actual runs with remaining planned workouts (expanding VDOT zones & RepeatBlocks) to project total km, load, and Monday-morning post-week CTL/ATL/TSB. Supports optional scaleFactor and skipWorkoutIds for what-if volume cuts.',
+    parameters: {
+      type: 'object',
+      properties: {
+        planId: { type: 'string', description: 'Optional training plan ID (defaults to active plan).' },
+        weekNumber: { type: 'integer', description: 'Optional week number to simulate (defaults to current week).' },
+        scaleFactor: { type: 'number', description: 'Optional scaling multiplier (0.3..1.25) applied to remaining uncompleted workouts.' },
+        skipWorkoutIds: {
+          type: 'array',
+          description: 'Optional workout IDs to simulate skipping.',
+          items: { type: 'string' },
+        },
+      },
+    },
+  },
+  {
     name: 'get_coach_memory',
     category: 'read',
     description:
@@ -115,7 +134,7 @@ export const OPENRUNNER_AGENT_TOOLS: readonly AgentToolDefinition[] = [
     name: 'update_coach_memory',
     category: 'write',
     description:
-      'Persists durable knowledge about the runner (goals, preferences, injuries, lifestyle, insights, or organized data summary) into long-term Coach Memory across chats and synced devices.',
+      'Persists durable personal knowledge about the runner (goals, preferences, injuries, lifestyle, shoe notes, or organized personal data summary) into long-term Coach Memory. NEVER store universal sports-science formulas, CTL/ATL/TSB/ACWR definitions, or textbook zone tables here.',
     parameters: {
       type: 'object',
       properties: {

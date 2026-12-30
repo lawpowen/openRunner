@@ -199,11 +199,11 @@ describe('Context Manager (token estimation & rolling compaction)', () => {
 });
 
 describe('Agent Tools & Prompt Fallback Parsing', () => {
-  it('exposes all 21 tools and formats cleanly for OpenAI, Anthropic, and Gemini', () => {
-    expect(OPENRUNNER_AGENT_TOOLS).toHaveLength(21);
-    expect(formatToolsForOpenAi()).toHaveLength(21);
-    expect(formatToolsForAnthropic()).toHaveLength(21);
-    expect(formatToolsForGemini()[0]?.functionDeclarations).toHaveLength(21);
+  it('exposes all 22 tools and formats cleanly for OpenAI, Anthropic, and Gemini', () => {
+    expect(OPENRUNNER_AGENT_TOOLS).toHaveLength(22);
+    expect(formatToolsForOpenAi()).toHaveLength(22);
+    expect(formatToolsForAnthropic()).toHaveLength(22);
+    expect(formatToolsForGemini()[0]?.functionDeclarations).toHaveLength(22);
   });
 
   it('extracts XML and fenced tool_call blocks and strips markup from visible prose', () => {

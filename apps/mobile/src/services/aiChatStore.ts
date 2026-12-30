@@ -11,13 +11,17 @@ import {
   buildStage2WeeksPrompt,
   classifyCoachChatIntent,
   compactChatHistoryDeterministically,
+  diagnosePmcState,
   formatFullDigestForPrompt,
   OPENRUNNER_AGENT_TOOLS,
   parseAndRepairMacroOutlineJson,
   parseAndRepairPatchJson,
   parseAndRepairPlanJson,
   previewPlanPatch,
+  routeKnowledgeCards,
+  runCoachOutputGuardWithSilentRewrite,
   selectContextWindow,
+  simulateWeekLoadOutcome,
   stripLlmThinkingTags,
   type ActivePlanSummary,
   type AiProposal,
@@ -736,6 +740,7 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
       }
 
       const liveView = agentBridge.getState();
+      const todayIso = formatIsoDate(new Date());
       const digest = buildFullAthleteDigest({
         profile: liveView.profile,
         prs: liveView.prs,
@@ -743,7 +748,24 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
         dailyFitness: liveView.dailyFitness,
         shoes: liveView.shoes,
         activePlanTitle: liveView.activePlan?.plan.meta.title,
+        referenceDateIso: todayIso,
       });
+      const pmcDiagnostics = digest.pmcDiagnostics;
+      const routedKnowledge = routeKnowledgeCards({
+        userMessage: raw,
+        recentMessages: contextWindow.recentMessages.map((m) => m.text),
+        diagnostics: pmcDiagnostics,
+        locale,
+      });
+      const weekLoadSimulation = liveView.activePlan
+        ? simulateWeekLoadOutcome({
+            plan: liveView.activePlan.plan,
+            weekNumber: activePlanSummary?.currentWeekNumber,
+            activities: liveView.activities,
+            profile: liveView.profile,
+            referenceDateIso: todayIso,
+          })
+        : undefined;
       const fullDigestText = formatFullDigestForPrompt(digest, liveView.unitSystem);
 
       const sysPrompt = buildCoachChatSystemPrompt(
@@ -755,6 +777,9 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
           coachMemory: liveView.profile.coachMemory,
           sessionSummary: activeSummary,
           enableAgentTools: true,
+          pmcDiagnostics,
+          routedKnowledge,
+          weekLoadSimulation,
         },
       );
 
@@ -864,6 +889,37 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
         }
       }
 
+      if (finalText.trim()) {
+        const latestView = agentBridge.getState();
+        const latestWeekSim = latestView.activePlan
+          ? simulateWeekLoadOutcome({
+              plan: latestView.activePlan.plan,
+              weekNumber: activePlanSummary?.currentWeekNumber,
+              activities: latestView.activities,
+              profile: latestView.profile,
+              referenceDateIso: todayIso,
+            })
+          : weekLoadSimulation;
+        const guardResult = await runCoachOutputGuardWithSilentRewrite({
+          draftText: finalText,
+          userMessage: raw,
+          diagnostics: pmcDiagnostics,
+          weekSimulation: latestWeekSim,
+          locale,
+          signal: controller.signal,
+          callRewriteLlm: async (rewriteMsgs, sig) => {
+            const rewriteRes = await sendChatCompletion(activeAiProvider, rewriteMsgs, {
+              jsonMode: false,
+              signal: sig,
+              locale,
+            });
+            totalLatencyMs += rewriteRes.latencyMs;
+            return rewriteRes.content;
+          },
+        });
+        finalText = guardResult.finalText;
+      }
+
       const nowIso = new Date().toISOString();
       let attachedProposalId: string | undefined;
       if (attachedPlan) {
@@ -915,6 +971,8 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
 
     let llmMessages: AiChatMessage[];
     let jsonMode = false;
+    let fallbackDiagnostics: ReturnType<typeof diagnosePmcState> | undefined;
+    let fallbackWeekSim: ReturnType<typeof simulateWeekLoadOutcome> | undefined;
 
     if (mode === 'stage1') {
       const startDate = getNextMondayIso();
@@ -1025,10 +1083,55 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
       ];
       jsonMode = true;
     } else {
+      const todayIso = formatIsoDate(new Date());
+      const fallbackActivities = athleteContext.recentActivitiesSummary.map((r, idx) => ({
+        id: `ctx-act-${idx}`,
+        source: 'manual' as const,
+        title: r.title,
+        startedAt: `${r.date.slice(0, 10)}T07:00:00.000Z`,
+        endedAt: `${r.date.slice(0, 10)}T08:00:00.000Z`,
+        elapsedSec: Math.round((r.distanceMeters / 1000) * r.avgPaceSecPerKm),
+        movingSec: Math.round((r.distanceMeters / 1000) * r.avgPaceSecPerKm),
+        distanceMeters: r.distanceMeters,
+        avgPaceSecPerKm: r.avgPaceSecPerKm,
+        avgGapSecPerKm: r.avgGapSecPerKm,
+        elevationGainMeters: 0,
+        elevationLossMeters: 0,
+        avgHr: r.avgHr,
+        rpe: r.rpe,
+        computedRtss: r.load,
+        laps: [],
+      }));
+      fallbackDiagnostics = diagnosePmcState({
+        activities: fallbackActivities,
+        dailyFitness: athleteContext.latestFitness ? [athleteContext.latestFitness] : [],
+        referenceDateIso: todayIso,
+        profile: athleteContext.profile,
+      });
+      const routedKnowledge = routeKnowledgeCards({
+        userMessage: raw,
+        recentMessages: priorMessages.slice(-4).map((m) => m.text),
+        diagnostics: fallbackDiagnostics,
+        locale,
+      });
+      fallbackWeekSim = activePlan
+        ? simulateWeekLoadOutcome({
+            plan: activePlan.plan,
+            weekNumber: activePlanSummary?.currentWeekNumber,
+            activities: [],
+            profile: athleteContext.profile,
+            referenceDateIso: todayIso,
+          })
+        : undefined;
       const sysPrompt = buildCoachChatSystemPrompt(
         athleteContext,
         activePlanSummary,
         locale,
+        {
+          pmcDiagnostics: fallbackDiagnostics,
+          routedKnowledge,
+          weekLoadSimulation: fallbackWeekSim,
+        },
       );
       llmMessages = buildAlternatingLlmMessages(
         sysPrompt,
@@ -1130,6 +1233,35 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
           assistantItem.text = stripJsonFencesForDisplay(cleanedContent);
         }
       }
+    }
+
+    // Apply L4 output guard ONLY to plain general coaching prose (strictly skip stage1/patch/JSON cards)
+    if (
+      mode === 'general' &&
+      fallbackDiagnostics &&
+      !assistantItem.macroOutline &&
+      !assistantItem.generatedPlan &&
+      !assistantItem.patchData &&
+      assistantItem.text.trim().length > 0
+    ) {
+      const guardResult = await runCoachOutputGuardWithSilentRewrite({
+        draftText: assistantItem.text,
+        userMessage: raw,
+        diagnostics: fallbackDiagnostics,
+        weekSimulation: fallbackWeekSim,
+        locale,
+        signal: controller.signal,
+        callRewriteLlm: async (rewriteMsgs, sig) => {
+          const rewriteRes = await sendChatCompletion(activeAiProvider, rewriteMsgs, {
+            jsonMode: false,
+            signal: sig,
+            locale,
+          });
+          assistantItem.latencyMs = (assistantItem.latencyMs ?? 0) + rewriteRes.latencyMs;
+          return rewriteRes.content;
+        },
+      });
+      assistantItem.text = guardResult.finalText;
     }
 
     // Never allow an invisible empty assistant bubble.
