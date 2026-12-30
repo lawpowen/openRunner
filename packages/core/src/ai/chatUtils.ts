@@ -113,6 +113,12 @@ export function buildAlternatingLlmMessages(
 const STAGE1_INTENT_RE =
   /(generate|build|create|design|make)\b.*\b(plan|schedule|blueprint)|2-stage|two-stage|(生成|制定|做一份|帮我排|重新排).*(计划|课表)|两阶段/i;
 
+const CONFIRM_FIRST_RE =
+  /先.*(确认|问|聊|沟通|了解)|ask me|confirm.*first|discuss.*first/i;
+
+const CONCRETE_PLAN_GOAL_RE =
+  /(?:5\s*k|10\s*k|5\s*公里|10\s*公里|半马|半程马拉松|全马|马拉松|half\s*marathon|full\s*marathon|\bmarathon\b|\bhalf\b|\bhm\b|\bfm\b|减脂|有氧|基础|提速|\d{1,2}\s*-?\s*(?:周|weeks?))/i;
+
 const PATCH_VOLUME_RE =
   /(本周|这周|下周|第\d+周|this week|next week|week\s*\d+).*(减量|降量|缩减|加量|reduce|cut|scale)|(-\s*\d{1,2}%|减量\s*\d{1,2}%|降量\s*\d{1,2}%|reduce.*\d{1,2}%)/i;
 
@@ -145,7 +151,15 @@ export function classifyCoachChatIntent(
     return 'general';
   }
 
-  if (STAGE1_INTENT_RE.test(trimmed)) {
+  // If the user explicitly asks to discuss/confirm details first, keep the turn
+  // conversational so the AI Coach interviews them instead of jumping to Stage 1.
+  if (CONFIRM_FIRST_RE.test(trimmed)) {
+    return 'general';
+  }
+
+  // Only auto-route to Stage 1 when concrete goal parameters (distance/race,
+  // focus goal, or explicit week count) are supplied in the message.
+  if (STAGE1_INTENT_RE.test(trimmed) && CONCRETE_PLAN_GOAL_RE.test(trimmed)) {
     return 'stage1';
   }
 

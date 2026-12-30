@@ -1057,6 +1057,8 @@ describe('English-First Prompt Builders', () => {
     expect(stage1).toContain('MacroOutline');
     expect(stage1).toContain('weekOutlines');
     expect(stage1).toContain('Do NOT generate individual daily workout step trees');
+    expect(stage1).toContain('NEVER invent fictional event or city race names');
+    expect(stage1).toContain('City Waterfront Half Marathon');
 
     const macroOutline: MacroOutline = {
       schemaVersion: '1.0.0',
@@ -1108,6 +1110,15 @@ describe('English-First Prompt Builders', () => {
     expect(stage2).not.toContain('Cutback week, 14K easy long run');
     expect(stage2).toContain('Week 4 Sunday: 14K easy long run (RPE 5).');
     expect(stage2).toContain('{ "weeks": [ ... ] }');
+    expect(stage2).toContain('NEVER invent fictional event or city race names');
+    expect(stage2).toContain('Match the user\'s language');
+
+    // When goalRaceName is omitted, prompt must not inject a placeholder race name
+    const neutralStage1 = buildStage1MacroPrompt(context, {
+      totalWeeks: 4,
+      daysPerWeek: 4,
+    });
+    expect(neutralStage1).toContain('No specific race named');
   });
 
   it('buildConversationalPatchPrompt and buildAutoRepairPrompt produce structured actionable prompts', () => {
@@ -1420,6 +1431,30 @@ describe('AI Coach Chat Grounding, Thinking Strip & Intent Routing', () => {
     expect(classifyCoachChatIntent('本周减量 30%', true)).toBe('patch');
     expect(classifyCoachChatIntent('本周减量 30%', false)).toBe('general');
     expect(classifyCoachChatIntent('为我生成 12 周半马计划', true)).toBe('stage1');
+    expect(classifyCoachChatIntent('Build a 12-week Half Marathon periodized plan (2-stage)', false)).toBe('stage1');
+    expect(classifyCoachChatIntent('Generate a 4-week base plan', false)).toBe('stage1');
+    expect(classifyCoachChatIntent('帮我制定一份 8 周有氧减脂计划', false)).toBe('stage1');
+
+    // Confirm-first prompts stay conversational so the coach interviews the user
+    expect(
+      classifyCoachChatIntent(
+        '帮我定制一份新的跑步训练计划：请结合我的跑力与近期数据，先和我确认目标赛事、日期和每周可跑天数，再生成结构化训练计划。',
+        false,
+      ),
+    ).toBe('general');
+    expect(
+      classifyCoachChatIntent(
+        'Help me build a 12-week Half Marathon plan, confirm my target race and weekly days first.',
+        true,
+      ),
+    ).toBe('general');
+    expect(classifyCoachChatIntent('Ask me about my goals before creating a plan', false)).toBe(
+      'general',
+    );
+
+    // Vague plan requests without concrete goal parameters stay conversational
+    expect(classifyCoachChatIntent('帮我生成一份训练计划', false)).toBe('general');
+    expect(classifyCoachChatIntent('Create a running plan', false)).toBe('general');
     expect(classifyCoachChatIntent('anything', true, 'stage1')).toBe('stage1');
     expect(classifyCoachChatIntent('anything', true, 'patch')).toBe('patch');
   });

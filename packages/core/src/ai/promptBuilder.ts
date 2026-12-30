@@ -194,7 +194,7 @@ function formatAthleteProfileSection(
       goalInput.currentWeeklyKm ?? context.recentWeeklyKm;
 
     lines.push(
-      `- Goal Race: ${goalInput.goalRaceName ?? 'Target Race'} (${goalDist}) on ${goalInput.goalDate ?? 'TBD'}, Target Time: ${goalTime}`,
+      `- Goal Race: ${goalInput.goalRaceName?.trim() || 'No specific race named'} (${goalDist}) on ${goalInput.goalDate ?? 'TBD'}, Target Time: ${goalTime}`,
     );
     if (goalInput.startDate || goalInput.totalWeeks) {
       lines.push(
@@ -441,7 +441,9 @@ export function buildStage1MacroPrompt(
     '2. Structure realistic periodization `phases` (`base`, `build`, `peak`, `taper`, and `recovery` cutback blocks where appropriate) with non-overlapping week ranges (`startWeek <= endWeek`).',
     '3. In `weekOutlines`, define every week from Week 1 through race week with progressive `targetDistanceMeters`, safe `maxDistanceMeters` caps, `targetTss`, and a concise `keySessionsSummary`.',
     '4. Respect the athlete\'s current weekly volume, VDOT, and CTL/ATL/TSB fatigue state (avoid >10% week-over-week mileage spikes; include cutback weeks every 3-4 weeks; reduce volume 35-50% during taper).',
-    '5. Output pure JSON only with no extra keys or explanatory prose.',
+    '5. NEVER invent fictional event or city race names (e.g. "City Waterfront Half Marathon"). If the user did not name a specific race, omit `meta.goalRace` or use a clean descriptive goal title matching the user\'s actual request.',
+    '6. Match the user\'s language (`zh-CN` Simplified Chinese when the user writes Chinese, `en` English otherwise) for `meta.title`, `meta.description`, `phases[].name`, `phases[].focus`, and `keySessionsSummary`.',
+    '7. Output pure JSON only with no extra keys or explanatory prose.',
     '',
     '## Target MacroOutline Schema (Compact Reference)',
     '```json',
@@ -496,6 +498,7 @@ export function buildStage2WeeksPrompt(
     '3. Avoid back-to-back hard quality days (including across the boundary from the previous week\'s Sunday long run into Monday/Tuesday).',
     '4. Use canonical units (meters, seconds, integer sec/km `[fastSecPerKm, slowSecPerKm]` with `fast <= slow`). Prefer relative `paceZone` (`"RECOVERY" | "E" | "M" | "T" | "I" | "R"`); use `paceRangeSecPerKm` only for explicit race-pace overrides.',
     '5. Include a Plan B `alternative` (e.g., treadmill or lower-impact substitute) on every key quality workout (`interval`, `threshold`, `tempo`, `long`), use `repeat` blocks for intervals/strides, and include warmup/cooldown steps.',
+    '6. NEVER invent fictional event or city race names (e.g. "City Waterfront Half Marathon"). Match the user\'s language (`zh-CN` Simplified Chinese when the user/plan title is Chinese, `en` English otherwise) for workout titles, summaries, notes, and audio cues.',
     '',
     '## Target Weeks Schema (Compact Reference)',
     '```json',

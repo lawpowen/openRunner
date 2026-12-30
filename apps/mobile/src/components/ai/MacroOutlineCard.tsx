@@ -14,6 +14,7 @@ export interface MacroOutlineCardProps {
   onReject?: () => void;
   isExpanding?: boolean;
   isExpanded?: boolean;
+  hasActivePlan?: boolean;
 }
 
 export function MacroOutlineCard({
@@ -22,6 +23,7 @@ export function MacroOutlineCard({
   onReject,
   isExpanding = false,
   isExpanded = false,
+  hasActivePlan = false,
 }: MacroOutlineCardProps): React.ReactElement {
   const { theme, unitSystem, locale, t } = useApp();
   const { colors, surface, skinId } = theme;
@@ -57,7 +59,9 @@ export function MacroOutlineCard({
       {/* Top Row */}
       <View style={styles.topRow}>
         <Text style={[styles.eyebrow, { color: colors.accent }]}>
-          {isZh ? '阶段 1 · 宏观周期蓝图' : 'STAGE 1 · MACRO BLUEPRINT'}
+          {isZh
+            ? '阶段 1/2 · 周期蓝图（未写入计划页）'
+            : 'Stage 1/2 · Blueprint Draft (not saved yet)'}
         </Text>
         <Text
           style={[
@@ -210,7 +214,13 @@ export function MacroOutlineCard({
               <ActivityIndicator size="small" color={colors.accentText} />
             ) : (
               <Text style={[styles.primaryBtnText, { color: colors.accentText }]}>
-                {t('coach.approveAndExpand')}
+                {hasActivePlan
+                  ? isZh
+                    ? '展开每日课表预览'
+                    : 'Expand Daily Workouts'
+                  : isZh
+                    ? '展开每日课表并写入计划页'
+                    : 'Expand & Save to Plan'}
               </Text>
             )}
           </Pressable>
@@ -251,8 +261,8 @@ const styles = StyleSheet.create({
     fontSize: 10,
     lineHeight: 13,
     fontWeight: '700',
-    letterSpacing: 0.7,
-    textTransform: 'uppercase',
+    letterSpacing: 0.4,
+    flexShrink: 1,
   },
   metaRight: {
     fontSize: 11,

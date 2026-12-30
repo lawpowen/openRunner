@@ -286,7 +286,7 @@ export function CoachChatPane({
         prompt: isZh
           ? '帮我定制一份新的跑步训练计划：请结合我的跑力与近期数据，先和我确认目标赛事、日期和每周可跑天数，再生成结构化训练计划。'
           : 'Help me build a new personalized running training plan based on my fitness and recent runs. Confirm my target race, date, and weekly days first, then generate a structured plan.',
-        mode: 'stage1' as const,
+        mode: 'auto' as const,
         primary: true,
       },
       {
@@ -436,6 +436,20 @@ export function CoachChatPane({
       athleteContext,
       activePlan,
       locale,
+      autoApplyPlan: !activePlan
+        ? async (plan) => {
+            const nowIso = new Date().toISOString();
+            const storedPlan: StoredTrainingPlan = {
+              id: `plan-ai-${Date.now()}`,
+              status: 'active',
+              plan,
+              rawSourceJson: JSON.stringify(plan, null, 2),
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+            await savePlan(storedPlan, { setActive: true });
+          }
+        : undefined,
     }).finally(() => {
       scrollToEnd();
     });
@@ -940,6 +954,7 @@ export function CoachChatPane({
                 <View style={styles.cardWrap}>
                   <MacroOutlineCard
                     outline={item.macroOutline}
+                    hasActivePlan={Boolean(activePlan)}
                     isExpanding={item.macroStatus === 'expanding'}
                     isExpanded={item.macroStatus === 'expanded'}
                     onApproveAndExpand={
@@ -1028,18 +1043,42 @@ export function CoachChatPane({
                   </View>
 
                   {item.planStatus === 'applied' ? (
-                    <View
-                      style={[
-                        styles.appliedBar,
-                        {
-                          backgroundColor: colors.surfaceMuted,
-                          borderRadius: blockRadius,
-                        },
-                      ]}
-                    >
-                      <Text style={[styles.appliedText, { color: colors.success }]}>
-                        {isZh ? '✓ 已激活至训练日历' : '✓ Activated on Calendar'}
-                      </Text>
+                    <View style={styles.appliedActionRow}>
+                      <View
+                        style={[
+                          styles.appliedPill,
+                          {
+                            backgroundColor: colors.surfaceMuted,
+                            borderRadius: blockRadius,
+                          },
+                        ]}
+                      >
+                        <Text style={[styles.appliedText, { color: colors.success }]}>
+                          {isZh ? '✓ 已写入训练计划' : '✓ Saved to Training Plan'}
+                        </Text>
+                      </View>
+                      {onPlanApplied ? (
+                        <Pressable
+                          onPress={() => {
+                            onPlanApplied();
+                          }}
+                          accessibilityRole="button"
+                          accessibilityLabel={isZh ? '前往计划页查看' : 'View in Plan'}
+                          style={({ pressed }) => [
+                            styles.viewPlanBtn,
+                            {
+                              backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                              borderRadius: blockRadius,
+                              borderWidth: isZine ? 1.5 : 0,
+                              borderColor: '#0D0D0D',
+                            },
+                          ]}
+                        >
+                          <Text style={[styles.viewPlanBtnText, { color: colors.accentText }]}>
+                            {isZh ? '前往计划页查看 →' : 'View in Plan →'}
+                          </Text>
+                        </Pressable>
+                      ) : null}
                     </View>
                   ) : (
                     <Pressable
@@ -1535,12 +1574,31 @@ const styles = StyleSheet.create({
     lineHeight: 16,
     fontWeight: '700',
   },
-  appliedBar: {
-    width: '100%',
-    paddingVertical: 9,
+  appliedActionRow: {
+    flexDirection: 'row',
     alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    flexWrap: 'wrap',
+  },
+  appliedPill: {
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    alignItems: 'center',
+    justifyContent: 'center',
   },
   appliedText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '700',
+  },
+  viewPlanBtn: {
+    paddingVertical: 8,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  viewPlanBtnText: {
     fontSize: 12,
     lineHeight: 16,
     fontWeight: '700',

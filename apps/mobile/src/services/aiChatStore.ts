@@ -775,31 +775,99 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
 
     if (mode === 'stage1') {
       const startDate = getNextMondayIso();
-      const is5k = /5k|5公里/i.test(raw);
-      const is10k = /10k|10公里/i.test(raw);
-      const isFm = /full marathon|marathon(?!.*half)|全马/i.test(raw);
-      const weeksCount = /12/.test(raw) ? 12 : 4;
+      const recentTurns = priorMessages
+        .filter((m) => !m.errorText && !m.id.startsWith('err-') && m.text.trim().length > 0)
+        .slice(-6);
+      const historySummary = recentTurns
+        .map((m) => {
+          const speaker = m.role === 'user' ? (isZh ? '跑者' : 'Runner') : isZh ? '教练' : 'Coach';
+          const snippet = m.text.replace(/\s+/g, ' ').trim().slice(0, 240);
+          return `- ${speaker}: ${snippet}`;
+        })
+        .join('\n');
+      const combinedSource = [raw, ...recentTurns.map((m) => m.text)].join('\n');
+
+      const parseClampedInt = (
+        text: string,
+        re: RegExp,
+        min: number,
+        max: number,
+      ): number | undefined => {
+        const match = text.match(re);
+        if (!match) return undefined;
+        const numToken = match.slice(1).find((g) => g !== undefined && /^\d+$/.test(g));
+        if (!numToken) return undefined;
+        const parsed = Number.parseInt(numToken, 10);
+        if (!Number.isFinite(parsed)) return undefined;
+        return Math.max(min, Math.min(max, parsed));
+      };
+
+      const weeksRe = /(\d{1,2})\s*-?\s*(?:周|weeks?)/i;
+      const daysRe = /每周\s*(\d)|(\d)\s*-?\s*天|(\d)\s*-?\s*days?/i;
+
+      const weeksCount =
+        parseClampedInt(raw, weeksRe, 2, 24) ??
+        parseClampedInt(combinedSource, weeksRe, 2, 24) ??
+        4;
+      const daysPerWeek =
+        parseClampedInt(raw, daysRe, 2, 7) ??
+        parseClampedInt(combinedSource, daysRe, 2, 7) ??
+        4;
+
+      const is5k = /(?:^|[^0-9])5\s*(?:k|公里)/i.test(combinedSource);
+      const is10k = /(?:^|[^0-9])10\s*(?:k|公里)/i.test(combinedSource);
+      const isHm = /half\s*marathon|半马|半程马拉松|\bhm\b/i.test(combinedSource);
+      const isFm = /full\s*marathon|全马|全程马拉松|\bfm\b|(?<!half\s)\bmarathon\b/i.test(
+        combinedSource,
+      );
+
+      let goalRaceName: string;
+      let goalDistanceMeters: number;
+      let goalDistanceLabel: string;
+
+      if (is5k && !is10k && !isHm && !isFm) {
+        goalRaceName = isZh ? '5公里目标训练计划' : '5K Training Plan';
+        goalDistanceMeters = 5000;
+        goalDistanceLabel = '5K';
+      } else if (is10k && !isHm && !isFm) {
+        goalRaceName = isZh ? '10公里目标训练计划' : '10K Training Plan';
+        goalDistanceMeters = 10000;
+        goalDistanceLabel = '10K';
+      } else if (isHm) {
+        goalRaceName = isZh ? '半程马拉松训练计划' : 'Half Marathon Training Plan';
+        goalDistanceMeters = 21097.5;
+        goalDistanceLabel = isZh ? '半马' : 'Half Marathon';
+      } else if (isFm) {
+        goalRaceName = isZh ? '全程马拉松训练计划' : 'Marathon Training Plan';
+        goalDistanceMeters = 42195;
+        goalDistanceLabel = isZh ? '全马' : 'Marathon';
+      } else {
+        goalRaceName = isZh ? '个性化跑步训练计划' : 'Personalized Running Plan';
+        goalDistanceMeters = 10000;
+        goalDistanceLabel = isZh ? '综合有氧提升' : 'General Fitness Build';
+      }
+
+      const stage1UserMessage = historySummary
+        ? isZh
+          ? `近期对话上下文：\n${historySummary}\n\n当前请求：\n${raw}`
+          : `Recent conversation context:\n${historySummary}\n\nCurrent request:\n${raw}`
+        : raw;
+
       const goalInput = {
-        goalRaceName: is5k
-          ? 'Target 5K Race'
-          : is10k
-            ? 'Target 10K Race'
-            : isFm
-              ? 'Target Marathon'
-              : 'City Waterfront Half Marathon',
-        goalDistanceMeters: is5k ? 5000 : is10k ? 10000 : isFm ? 42195 : 21097.5,
-        goalDistanceLabel: is5k ? '5K' : is10k ? '10K' : isFm ? 'Marathon' : 'Half Marathon',
+        goalRaceName,
+        goalDistanceMeters,
+        goalDistanceLabel,
         startDate,
         goalDate: addDaysIso(startDate, weeksCount * 7 - 1),
         totalWeeks: weeksCount,
-        daysPerWeek: 4,
+        daysPerWeek,
         longRunDay: 'Saturday',
-        notes: raw,
+        notes: stage1UserMessage,
       };
       const stage1Prompt = buildStage1MacroPrompt(athleteContext, goalInput);
       llmMessages = [
         { role: 'system', content: stage1Prompt },
-        { role: 'user', content: raw },
+        { role: 'user', content: stage1UserMessage },
       ];
       jsonMode = true;
     } else if (mode === 'patch' && activePlanSummary) {
@@ -964,6 +1032,7 @@ export async function expandMacroOutlineInBackground(ctx: {
   athleteContext: AthleteContextSnapshot;
   activePlan: StoredTrainingPlan | null;
   locale: Locale;
+  autoApplyPlan?: (plan: OpenRunnerPlanV1) => Promise<void>;
 }): Promise<void> {
   const {
     sessionId,
@@ -973,8 +1042,44 @@ export async function expandMacroOutlineInBackground(ctx: {
     athleteContext,
     activePlan,
     locale,
+    autoApplyPlan,
   } = ctx;
   const isZh = locale === 'zh-CN';
+
+  const commitValidatedPlan = async (
+    planData: OpenRunnerPlanV1,
+    warnings: string[],
+    meta: { providerLabel?: string; latencyMs: number; isMock: boolean },
+  ): Promise<void> => {
+    let applied = false;
+    let applyError: string | undefined;
+    if (autoApplyPlan) {
+      try {
+        await autoApplyPlan(planData);
+        applied = true;
+      } catch (applyErr) {
+        applyError = applyErr instanceof Error ? applyErr.message : String(applyErr);
+      }
+    }
+    updateChatMessage(sessionId, messageId, { macroStatus: 'expanded' });
+    appendChatMessage(sessionId, {
+      id: `stage2-${Date.now()}`,
+      role: 'assistant',
+      createdAt: new Date().toISOString(),
+      providerLabel: meta.providerLabel,
+      latencyMs: meta.latencyMs,
+      isMock: meta.isMock,
+      text: applyError
+        ? isZh
+          ? '课表已生成，但自动写入计划页失败，请点击下方按钮手动应用：'
+          : 'Plan generated, but auto-save failed. Tap below to apply manually:'
+        : '',
+      ...(applyError ? { errorText: applyError } : {}),
+      generatedPlan: planData,
+      generatedPlanWarnings: warnings,
+      planStatus: applied ? 'applied' : 'pending',
+    });
+  };
 
   updateChatMessage(sessionId, messageId, { macroStatus: 'expanding' });
   setState(
@@ -1026,18 +1131,10 @@ export async function expandMacroOutlineInBackground(ctx: {
       const validated = parseAndRepairPlanJson(combinedRaw);
 
       if (validated.ok) {
-        updateChatMessage(sessionId, messageId, { macroStatus: 'expanded' });
-        appendChatMessage(sessionId, {
-          id: `stage2-${Date.now()}`,
-          role: 'assistant',
-          createdAt: new Date().toISOString(),
+        await commitValidatedPlan(validated.data, validated.warnings, {
           providerLabel: res.providerName,
           latencyMs: res.latencyMs,
           isMock: res.isMock,
-          text: '',
-          generatedPlan: validated.data,
-          generatedPlanWarnings: validated.warnings,
-          planStatus: 'pending',
         });
       } else {
         updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
@@ -1175,18 +1272,10 @@ export async function expandMacroOutlineInBackground(ctx: {
     const finalValidated = parseAndRepairPlanJson(JSON.stringify(assembled));
 
     if (finalValidated.ok) {
-      updateChatMessage(sessionId, messageId, { macroStatus: 'expanded' });
-      appendChatMessage(sessionId, {
-        id: `stage2-${Date.now()}`,
-        role: 'assistant',
-        createdAt: new Date().toISOString(),
+      await commitValidatedPlan(finalValidated.data, finalValidated.warnings, {
         providerLabel: lastProviderName,
         latencyMs: totalLatencyMs,
         isMock: lastIsMock,
-        text: '',
-        generatedPlan: finalValidated.data,
-        generatedPlanWarnings: finalValidated.warnings,
-        planStatus: 'pending',
       });
     } else {
       updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
