@@ -35,6 +35,7 @@ import {
 } from '../../services/aiChatStore';
 import { isProviderMockFallback } from '../../services/aiClient';
 import { addDaysIso, formatIsoDate } from '../../db/seedData';
+import { formatDigitsAsIsoDate, parseIsoDateInput } from '../../utils/digitTimeInput';
 import {
   buildAthleteContextSnapshot,
   estimatePlanStats,
@@ -308,10 +309,11 @@ export function PromptExportImportPane({
   };
 
   const handleRaceDateChange = (val: string): void => {
-    setRaceDate(val);
-    const trimmed = val.trim();
-    if (isValidIsoDate(trimmed)) {
-      const delta = diffDaysIso(effectiveStartDate, trimmed);
+    const formatted = formatDigitsAsIsoDate(val);
+    setRaceDate(formatted);
+    const parsed = parseIsoDateInput(formatted);
+    if (parsed.isoDate) {
+      const delta = diffDaysIso(effectiveStartDate, parsed.isoDate);
       if (delta !== null && delta >= 7) {
         const computedWeeks = Math.max(2, Math.min(24, Math.ceil((delta + 1) / 7)));
         setTotalWeeks(computedWeeks);
@@ -749,8 +751,10 @@ export function PromptExportImportPane({
                 <TextInput
                   testID="builder-start-date-input"
                   value={startDate}
-                  onChangeText={setStartDate}
-                  placeholder="YYYY-MM-DD"
+                  onChangeText={(v) => setStartDate(formatDigitsAsIsoDate(v))}
+                  keyboardType="number-pad"
+                  maxLength={10}
+                  placeholder="20261230"
                   placeholderTextColor={colors.textMuted}
                   autoCapitalize="none"
                   autoCorrect={false}
@@ -776,6 +780,8 @@ export function PromptExportImportPane({
                     testID="builder-race-date-input"
                     value={raceDate}
                     onChangeText={handleRaceDateChange}
+                    keyboardType="number-pad"
+                    maxLength={10}
                     placeholder={computedEndDate}
                     placeholderTextColor={colors.textMuted}
                     autoCapitalize="none"

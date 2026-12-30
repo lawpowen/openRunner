@@ -417,7 +417,36 @@ async function runProfileAudit(browser, baseUrl, profile) {
     await raceNameInput.waitFor({ state: 'visible', timeout: 5000 });
     assert((await raceNameInput.inputValue()) === '', 'Race name input must default to empty string');
 
-    // Fill structured parameters
+    // Fill structured parameters (including pure-digit auto-formatted Start Date & Race Date)
+    const { startDigits, startExpected, raceDigits, raceExpected } = await page.evaluate(() => {
+      const now = new Date();
+      const jsDay = now.getDay();
+      const offsetToMonday = jsDay === 0 ? -6 : 1 - jsDay;
+      const mon = new Date(now.getFullYear(), now.getMonth(), now.getDate() + offsetToMonday, 12, 0, 0);
+      const race = new Date(mon.getFullYear(), mon.getMonth(), mon.getDate() + 27, 12, 0, 0);
+      const pad = (n) => String(n).padStart(2, '0');
+      const fmtIso = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+      const fmtDigits = (d) => `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}`;
+      return {
+        startDigits: fmtDigits(mon),
+        startExpected: fmtIso(mon),
+        raceDigits: fmtDigits(race),
+        raceExpected: fmtIso(race),
+      };
+    });
+    const startDateInput = page.getByTestId('builder-start-date-input');
+    await startDateInput.fill(startDigits);
+    assert(
+      (await startDateInput.inputValue()) === startExpected,
+      `Expected startDate pure digits ${startDigits} to auto-format to ${startExpected}`,
+    );
+    const raceDateInput = page.getByTestId('builder-race-date-input');
+    await raceDateInput.fill(raceDigits);
+    assert(
+      (await raceDateInput.inputValue()) === raceExpected,
+      `Expected raceDate pure digits ${raceDigits} to auto-format to ${raceExpected}`,
+    );
+
     await raceNameInput.fill('杭州春季半马');
     await clickTestId(page, 'builder-weeks-4');
     await clickTestId(page, 'builder-days-5');
@@ -735,6 +764,22 @@ async function runProfileAudit(browser, baseUrl, profile) {
     await page.getByText('完成', { exact: true }).waitFor({ state: 'visible', timeout: 8000 });
     await clickVisibleText(page, '完成', { exact: true });
     await wait(450);
+
+    // Switch to Plan tab and select 'E2E Rest & Repair Plan' (whose Week 1 includes todayIso)
+    // to verify multi-card rendering: planned Rest Day + unplanned Free Run card with 自由跑 tag
+    await clickBottomTab(page, '计划');
+    await wait(350);
+    await page.getByText('4周个性化训练计划', { exact: false }).first().click();
+    await wait(250);
+    await page.getByText('E2E Rest & Repair Plan', { exact: false }).first().click();
+    await wait(450);
+    const planTextAfterFreeRun = await page.evaluate(() => document.body.innerText);
+    assert(
+      planTextAfterFreeRun.includes('完全休息日') && planTextAfterFreeRun.includes('自由跑'),
+      'Same-day planned Rest Day and unplanned Free Run (自由跑 tag) must both appear on PlanScreen',
+    );
+    await checkNoHorizontalOverflow(page, `${name}:J5-plan-free-run`);
+    await recordShot('J5_plan_free_run_card', 'Multi-card PlanScreen showing Rest Day + Free Run with tag');
 
     // Switch to Stats and confirm the saved run appears
     await clickBottomTab(page, '成绩与数据');

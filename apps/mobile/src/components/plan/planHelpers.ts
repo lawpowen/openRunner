@@ -159,6 +159,75 @@ export function getWeekActivities(
   return matched;
 }
 
+export interface UnplannedWeekActivityItem {
+  activity: ActivityRecord;
+  dayOfWeek: number; // 1 (Mon) .. 7 (Sun)
+  dateIso: string;
+}
+
+/**
+ * Selects activities belonging to `week` that are NOT linked to any planned workout
+ * (unplanned free runs or extra double-session runs), mapped to their local day inside `weekDays`.
+ */
+export function getWeekUnplannedActivities(
+  plan: OpenRunnerPlanV1,
+  week: PlanWeek,
+  weekDays: readonly WeekCalendarDay[],
+  activities: readonly ActivityRecord[],
+): UnplannedWeekActivityItem[] {
+  const weekActivities = getWeekActivities(plan, week, activities);
+  const weekWorkoutIds = new Set(week.workouts.map((w) => w.id));
+  const linkedIds = new Set<string>();
+  for (const wo of week.workouts) {
+    if (wo.linkedActivityId) {
+      linkedIds.add(wo.linkedActivityId);
+    }
+  }
+  for (const act of weekActivities) {
+    if (act.plannedWorkoutId && weekWorkoutIds.has(act.plannedWorkoutId)) {
+      linkedIds.add(act.id);
+    }
+  }
+
+  const dayByIso = new Map<string, WeekCalendarDay>();
+  for (const day of weekDays) {
+    dayByIso.set(day.dateIso, day);
+  }
+
+  const items: UnplannedWeekActivityItem[] = [];
+  for (const act of weekActivities) {
+    if (linkedIds.has(act.id)) continue;
+
+    const isoPrefix = act.startedAt.slice(0, 10);
+    let matchedDay = dayByIso.get(isoPrefix);
+    let dateIso = isoPrefix;
+
+    if (!matchedDay) {
+      const parsed = new Date(act.startedAt);
+      if (!Number.isNaN(parsed.getTime())) {
+        const localIso = `${parsed.getFullYear()}-${pad2(parsed.getMonth() + 1)}-${pad2(parsed.getDate())}`;
+        matchedDay = dayByIso.get(localIso);
+        if (matchedDay) dateIso = localIso;
+      }
+    }
+
+    if (!matchedDay) {
+      const d = parseIsoDateLocal(isoPrefix);
+      const jsDay = d ? d.getDay() : 1;
+      const fallbackDow = jsDay === 0 ? 7 : jsDay;
+      items.push({ activity: act, dayOfWeek: fallbackDow, dateIso });
+    } else {
+      items.push({ activity: act, dayOfWeek: matchedDay.dayOfWeek, dateIso: matchedDay.dateIso });
+    }
+  }
+
+  items.sort((a, b) => {
+    if (a.dayOfWeek !== b.dayOfWeek) return a.dayOfWeek - b.dayOfWeek;
+    return a.activity.startedAt.localeCompare(b.activity.startedAt);
+  });
+  return items;
+}
+
 /** Resolve semantic PaceZone color key for any expanded workout step. */
 export function getStepPaceZone(step: ExpandedStep): PaceZone {
   if (step.target?.paceZone) {

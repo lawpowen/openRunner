@@ -113,3 +113,61 @@ export function formatSecToPaceInput(secPerUnit: number): string {
   const s = rounded % 60;
   return `${m}:${String(s).padStart(2, '0')}`;
 }
+
+/**
+ * Pure-digit ISO date auto-formatter so runners NEVER need to type hyphens `-`.
+ * Examples:
+ *   "2026"     -> "2026"
+ *   "20261"    -> "2026-1"
+ *   "202612"   -> "2026-12"
+ *   "20261230" -> "2026-12-30"
+ *   "2026/12/30" -> "2026-12-30"
+ */
+export function formatDigitsAsIsoDate(raw: string): string {
+  const digits = raw.replace(/\D/g, '').slice(0, 8);
+  if (digits.length <= 4) {
+    return digits;
+  }
+  if (digits.length <= 6) {
+    return `${digits.slice(0, 4)}-${digits.slice(4)}`;
+  }
+  return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6)}`;
+}
+
+export interface ParsedDateInput {
+  isoDate: string | null;
+  error?: 'incomplete' | 'invalid_year' | 'invalid_month' | 'invalid_calendar';
+}
+
+export function parseIsoDateInput(formatted: string): ParsedDateInput {
+  const digits = formatted.replace(/\D/g, '').slice(0, 8);
+  if (digits.length === 0) {
+    return { isoDate: null };
+  }
+  if (digits.length < 8) {
+    return { isoDate: null, error: 'incomplete' };
+  }
+  const year = Number(digits.slice(0, 4));
+  const month = Number(digits.slice(4, 6));
+  const day = Number(digits.slice(6, 8));
+  if (year < 1900 || year > 2100) {
+    return { isoDate: null, error: 'invalid_year' };
+  }
+  if (month < 1 || month > 12) {
+    return { isoDate: null, error: 'invalid_month' };
+  }
+  if (day < 1 || day > 31) {
+    return { isoDate: null, error: 'invalid_calendar' };
+  }
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  if (
+    dt.getUTCFullYear() !== year ||
+    dt.getUTCMonth() !== month - 1 ||
+    dt.getUTCDate() !== day
+  ) {
+    return { isoDate: null, error: 'invalid_calendar' };
+  }
+  return {
+    isoDate: `${String(year).padStart(4, '0')}-${String(month).padStart(2, '0')}-${String(day).padStart(2, '0')}`,
+  };
+}

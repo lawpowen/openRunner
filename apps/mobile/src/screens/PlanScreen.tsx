@@ -18,6 +18,7 @@ import { useApp, useTheme } from '../store/AppContext';
 import { PaceZonesBanner } from '../components/plan/PaceZonesBanner';
 import { PhaseTimelineBar } from '../components/plan/PhaseTimelineBar';
 import { QuickJsonImportModal } from '../components/plan/QuickJsonImportModal';
+import { FreeRunCard } from '../components/plan/FreeRunCard';
 import { WorkoutCard } from '../components/plan/WorkoutCard';
 import { WorkoutDetailModal } from '../components/plan/WorkoutDetailModal';
 import { WorkoutLogModal } from '../components/plan/WorkoutLogModal';
@@ -29,8 +30,10 @@ import {
   getTodayIso,
   getWeekActivities,
   getWeekCalendarDays,
+  getWeekUnplannedActivities,
   isKeyQualityWorkout,
   pl,
+  type UnplannedWeekActivityItem,
 } from '../components/plan/planHelpers';
 
 export function PlanScreen({
@@ -77,6 +80,7 @@ export function PlanScreen({
   const scrollViewRef = useRef<React.ComponentRef<typeof ScrollView>>(null);
   const workoutsListYRef = useRef<number>(0);
   const workoutCardYRef = useRef<Record<string, number>>({});
+  const freeRunCardYRef = useRef<Record<string, number>>({});
   const calendarSwipeX = useRef(new Animated.Value(0)).current;
   const swipeStateRef = useRef<{
     weeks: number[];
@@ -276,6 +280,44 @@ export function PlanScreen({
     return computeWeeklySummary(selectedWeek, weekActivities);
   }, [activePlan, selectedWeek, activities]);
 
+  // Unplanned / free runs in this week (shown as separate multi-card entries with 自由跑 tag)
+  const unplannedWeekActivities = useMemo<UnplannedWeekActivityItem[]>(() => {
+    if (!activePlan || !selectedWeek) return [];
+    return getWeekUnplannedActivities(activePlan.plan, selectedWeek, weekDays, activities);
+  }, [activePlan, selectedWeek, weekDays, activities]);
+
+  const unplannedByDay = useMemo(() => {
+    const map = new Map<number, UnplannedWeekActivityItem[]>();
+    for (const item of unplannedWeekActivities) {
+      const list = map.get(item.dayOfWeek) ?? [];
+      list.push(item);
+      map.set(item.dayOfWeek, list);
+    }
+    return map;
+  }, [unplannedWeekActivities]);
+
+  type DailyTimelineItem =
+    | { kind: 'workout'; workout: PlannedWorkout; expanded: ExpandedWorkout }
+    | { kind: 'free_run'; item: UnplannedWeekActivityItem };
+
+  const dailyTimelineItems = useMemo<DailyTimelineItem[]>(() => {
+    const items: DailyTimelineItem[] = [];
+    for (let dow = 1; dow <= 7; dow++) {
+      for (const wo of expandedWorkouts) {
+        if (wo.workout.dayOfWeek === dow) {
+          items.push({ kind: 'workout', workout: wo.workout, expanded: wo.expanded });
+        }
+      }
+      const extras = unplannedByDay.get(dow);
+      if (extras) {
+        for (const extra of extras) {
+          items.push({ kind: 'free_run', item: extra });
+        }
+      }
+    }
+    return items;
+  }, [expandedWorkouts, unplannedByDay]);
+
   // Live selected workout for WorkoutDetailModal
   const detailWorkout = useMemo<PlannedWorkout | null>(() => {
     if (!activePlan || !detailWorkoutId) return null;
@@ -341,6 +383,18 @@ export function PlanScreen({
       }, 60);
     } else {
       setExpandedWorkoutId(null);
+      const firstFree = unplannedByDay.get(dayOfWeek)?.[0];
+      if (firstFree) {
+        setTimeout(() => {
+          const cardY = freeRunCardYRef.current[firstFree.activity.id];
+          if (cardY !== undefined) {
+            scrollViewRef.current?.scrollTo({
+              y: Math.max(0, workoutsListYRef.current + cardY - 12),
+              animated: true,
+            });
+          }
+        }, 60);
+      }
     }
   };
 
@@ -351,7 +405,8 @@ export function PlanScreen({
 
   const selectedDayHasNoWorkout =
     Boolean(selectedWeek) &&
-    !expandedWorkouts.some((item) => item.workout.dayOfWeek === selectedDayOfWeek);
+    !expandedWorkouts.some((item) => item.workout.dayOfWeek === selectedDayOfWeek) &&
+    (unplannedByDay.get(selectedDayOfWeek)?.length ?? 0) === 0;
 
   return (
     <View style={[styles.root, { backgroundColor: colors.bg }]}>
@@ -576,10 +631,12 @@ export function PlanScreen({
               {weekDays.map((day) => {
                 const active = selectedDayOfWeek === day.dayOfWeek;
                 const w = day.workout;
+                const hasFreeRun = (unplannedByDay.get(day.dayOfWeek)?.length ?? 0) > 0;
                 const isDone =
-                  Boolean(w) &&
-                  w!.type !== 'rest' &&
-                  (w!.status === 'completed' || Boolean(w!.linkedActivityId));
+                  (Boolean(w) &&
+                    w!.type !== 'rest' &&
+                    (w!.status === 'completed' || Boolean(w!.linkedActivityId))) ||
+                  hasFreeRun;
                 const isKey = Boolean(w) && isKeyQualityWorkout(w!.type);
 
                 const dotColor = active
@@ -652,35 +709,52 @@ export function PlanScreen({
                 workoutsListYRef.current = e.nativeEvent.layout.y;
               }}
             >
-              {expandedWorkouts.map(({ workout, expanded }) => (
-                <View
-                  key={workout.id}
-                  onLayout={(e) => {
-                    workoutCardYRef.current[workout.id] = e.nativeEvent.layout.y;
-                  }}
-                >
-                  <WorkoutCard
-                    workout={workout}
-                    expanded={expanded}
-                    paceZones={paceZones}
-                    linkedActivity={findLinkedActivity(workout)}
-                    isToday={workout.date === todayIso}
-                    isExpanded={expandedWorkoutId === workout.id}
-                    onToggleExpand={() =>
-                      setExpandedWorkoutId((prev) =>
-                        prev === workout.id ? null : workout.id,
-                      )
-                    }
-                    onOpenDetails={() => setDetailWorkoutId(workout.id)}
-                    onOpenLogModal={() => setLogWorkoutId(workout.id)}
-                    onStartWorkout={() => onStartWorkout(workout)}
-                    onToggleVariant={(choice) => handleToggleVariant(workout.id, choice)}
-                    onUpdateStatus={(status) => handleUpdateStatus(workout.id, status)}
-                    onViewActivity={(act) => setDetailActivityId(act.id)}
-                    onShareActivity={(act) => setShareActivity(act)}
-                  />
-                </View>
-              ))}
+              {dailyTimelineItems.map((entry) =>
+                entry.kind === 'workout' ? (
+                  <View
+                    key={entry.workout.id}
+                    onLayout={(e) => {
+                      workoutCardYRef.current[entry.workout.id] = e.nativeEvent.layout.y;
+                    }}
+                  >
+                    <WorkoutCard
+                      workout={entry.workout}
+                      expanded={entry.expanded}
+                      paceZones={paceZones}
+                      linkedActivity={findLinkedActivity(entry.workout)}
+                      isToday={entry.workout.date === todayIso}
+                      isExpanded={expandedWorkoutId === entry.workout.id}
+                      onToggleExpand={() =>
+                        setExpandedWorkoutId((prev) =>
+                          prev === entry.workout.id ? null : entry.workout.id,
+                        )
+                      }
+                      onOpenDetails={() => setDetailWorkoutId(entry.workout.id)}
+                      onOpenLogModal={() => setLogWorkoutId(entry.workout.id)}
+                      onStartWorkout={() => onStartWorkout(entry.workout)}
+                      onToggleVariant={(choice) => handleToggleVariant(entry.workout.id, choice)}
+                      onUpdateStatus={(status) => handleUpdateStatus(entry.workout.id, status)}
+                      onViewActivity={(act) => setDetailActivityId(act.id)}
+                      onShareActivity={(act) => setShareActivity(act)}
+                    />
+                  </View>
+                ) : (
+                  <View
+                    key={`free-${entry.item.activity.id}`}
+                    onLayout={(e) => {
+                      freeRunCardYRef.current[entry.item.activity.id] = e.nativeEvent.layout.y;
+                    }}
+                  >
+                    <FreeRunCard
+                      activity={entry.item.activity}
+                      dayOfWeek={entry.item.dayOfWeek}
+                      isToday={entry.item.dateIso === todayIso}
+                      onPressDetails={() => setDetailActivityId(entry.item.activity.id)}
+                      onShareActivity={(act) => setShareActivity(act)}
+                    />
+                  </View>
+                ),
+              )}
             </View>
           </>
         )}

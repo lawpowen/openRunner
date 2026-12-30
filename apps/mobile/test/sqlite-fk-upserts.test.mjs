@@ -222,3 +222,45 @@ test('v0.1.29 WorkoutCard regression check: collapsed cards omit prose summary a
     'Rest day expanded body must render expandedDescription once without dummy steps',
   );
 });
+
+test('v0.1.30 pure-digit date auto-formatting & multi-card FreeRunCard wiring', async () => {
+  const { formatDigitsAsIsoDate, parseIsoDateInput } = await import('../src/utils/digitTimeInput.ts');
+
+  assert.equal(formatDigitsAsIsoDate('2026'), '2026');
+  assert.equal(formatDigitsAsIsoDate('20261'), '2026-1');
+  assert.equal(formatDigitsAsIsoDate('202612'), '2026-12');
+  assert.equal(formatDigitsAsIsoDate('20261230'), '2026-12-30');
+  assert.equal(formatDigitsAsIsoDate('2026-12-'), '2026-12');
+  assert.equal(formatDigitsAsIsoDate('2026/12/30'), '2026-12-30');
+  assert.equal(formatDigitsAsIsoDate('2026123099'), '2026-12-30');
+
+  assert.deepEqual(parseIsoDateInput(''), { isoDate: null });
+  assert.deepEqual(parseIsoDateInput('2026-10'), { isoDate: null, error: 'incomplete' });
+  assert.deepEqual(parseIsoDateInput('2026-12-30'), { isoDate: '2026-12-30' });
+  assert.deepEqual(parseIsoDateInput('2026-02-30'), { isoDate: null, error: 'invalid_calendar' });
+  assert.deepEqual(parseIsoDateInput('2026-13-01'), { isoDate: null, error: 'invalid_month' });
+  assert.deepEqual(parseIsoDateInput('1899-05-01'), { isoDate: null, error: 'invalid_year' });
+
+  const promptSrc = readFileSync(resolve(import.meta.dirname, '../src/components/ai/PromptExportImportPane.tsx'), 'utf8');
+  assert.equal(
+    (promptSrc.match(/formatDigitsAsIsoDate/g) ?? []).length >= 3,
+    true,
+    'PromptExportImportPane must wire formatDigitsAsIsoDate for both startDate and raceDate',
+  );
+  assert.ok(promptSrc.includes('keyboardType="number-pad"'), 'PromptExportImportPane date inputs must use number-pad');
+
+  const prSrc = readFileSync(resolve(import.meta.dirname, '../src/components/stats/PrWallSection.tsx'), 'utf8');
+  assert.ok(prSrc.includes('formatDigitsAsIsoDate'), 'PrWallSection must auto-format dateInput');
+  assert.ok(prSrc.includes('parseIsoDateInput'), 'PrWallSection must validate dateInput with parseIsoDateInput');
+
+  const shoeSrc = readFileSync(resolve(import.meta.dirname, '../src/components/stats/ShoeTrackerSection.tsx'), 'utf8');
+  assert.ok(shoeSrc.includes('formatDigitsAsIsoDate'), 'ShoeTrackerSection must auto-format baselineDateInput');
+  assert.ok(shoeSrc.includes('parseIsoDateInput'), 'ShoeTrackerSection must validate baselineDateInput with parseIsoDateInput');
+
+  const planSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/PlanScreen.tsx'), 'utf8');
+  assert.ok(planSrc.includes('<FreeRunCard'), 'PlanScreen must render FreeRunCard for unplanned runs');
+  assert.ok(planSrc.includes('getWeekUnplannedActivities'), 'PlanScreen must use getWeekUnplannedActivities');
+
+  const freeCardSrc = readFileSync(resolve(import.meta.dirname, '../src/components/plan/FreeRunCard.tsx'), 'utf8');
+  assert.ok(freeCardSrc.includes('自由跑') && freeCardSrc.includes('FREE RUN'), 'FreeRunCard must show 自由跑 / FREE RUN tag');
+});

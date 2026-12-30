@@ -26,7 +26,7 @@ import {
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
 import { formatIsoDateLocal, parseRaceTimeString } from './statsHelpers';
-import { formatDigitsAsDuration } from '../../utils/digitTimeInput';
+import { formatDigitsAsDuration, formatDigitsAsIsoDate, parseIsoDateInput } from '../../utils/digitTimeInput';
 import { PrHistoryModal } from './PrHistoryModal';
 
 const PR_CATEGORIES: readonly DistanceCategory[] = ['5K', '10K', 'HM', 'FM'];
@@ -181,9 +181,19 @@ export function PrWallSection({
       );
       return;
     }
-    const cleanDate = /^\d{4}-\d{2}-\d{2}$/.test(dateInput.trim())
-      ? dateInput.trim()
-      : formatIsoDateLocal(new Date());
+    let cleanDate = formatIsoDateLocal(new Date());
+    if (dateInput.trim().length > 0) {
+      const parsedDate = parseIsoDateInput(dateInput);
+      if (!parsedDate.isoDate) {
+        setPrFormError(
+          locale === 'zh-CN'
+            ? '请输入有效日期数字（如 20261018 自动变为 2026-10-18）'
+            : 'Enter valid date digits (e.g. 20261018 -> 2026-10-18).',
+        );
+        return;
+      }
+      cleanDate = parsedDate.isoDate;
+    }
 
     setIsSavingPr(true);
     try {
@@ -776,12 +786,17 @@ export function PrWallSection({
               />
 
               <Text style={[typography.label, { color: colors.textMuted }]}>
-                {locale === 'zh-CN' ? '达成日期（选填，YYYY-MM-DD）' : 'Date Achieved (Optional, YYYY-MM-DD)'}
+                {locale === 'zh-CN' ? '达成日期（选填，纯数字自动分隔）' : 'Date Achieved (Optional, digits only)'}
               </Text>
               <TextInput
                 value={dateInput}
-                onChangeText={setDateInput}
-                placeholder="2026-10-18"
+                onChangeText={(v) => {
+                  setDateInput(formatDigitsAsIsoDate(v));
+                  setPrFormError(null);
+                }}
+                keyboardType="number-pad"
+                maxLength={10}
+                placeholder="20261018"
                 placeholderTextColor={colors.textMuted}
                 style={[
                   surface.subtleWellStyle,

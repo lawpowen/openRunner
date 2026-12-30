@@ -24,6 +24,7 @@ import {
   type WorkoutType,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
+import { formatDigitsAsIsoDate, parseIsoDateInput } from '../../utils/digitTimeInput';
 import type { TranslationKey } from '../../i18n';
 
 const ASSIGNABLE_WORKOUT_TYPES: readonly WorkoutType[] = [
@@ -159,9 +160,16 @@ export function ShoeTrackerSection(): React.ReactElement {
         setFormError(isZh ? '累计次数必须 >= 0' : 'Run count must be >= 0.');
         return;
       }
-      if (lockOnSave && !/^\d{4}-\d{2}-\d{2}$/.test(cleanDate)) {
-        setFormError(isZh ? '基准截止日期格式需为 YYYY-MM-DD' : 'Use YYYY-MM-DD for cutoff date.');
-        return;
+      if (lockOnSave) {
+        const parsedDate = parseIsoDateInput(cleanDate);
+        if (!parsedDate.isoDate) {
+          setFormError(
+            isZh
+              ? '请输入有效截止日期数字（如 20261229 自动变为 2026-12-29）'
+              : 'Enter valid cutoff date digits (e.g. 20261229 -> 2026-12-29).',
+          );
+          return;
+        }
       }
     }
 
@@ -658,16 +666,18 @@ export function ShoeTrackerSection(): React.ReactElement {
                     <View style={{ gap: 6 }}>
                       <Text style={[typography.label, { color: colors.textMuted }]}>
                         {isZh
-                          ? '基准截止日期 (YYYY-MM-DD)'
-                          : 'Baseline Cutoff Date (YYYY-MM-DD)'}
+                          ? '基准截止日期（纯数字自动分隔）'
+                          : 'Baseline Cutoff Date (Digits only)'}
                       </Text>
                       <TextInput
                         value={baselineDateInput}
                         onChangeText={(v) => {
-                          setBaselineDateInput(v);
+                          setBaselineDateInput(formatDigitsAsIsoDate(v));
                           setFormError(null);
                         }}
-                        placeholder="2026-12-29"
+                        keyboardType="number-pad"
+                        maxLength={10}
+                        placeholder="20261229"
                         placeholderTextColor={colors.textMuted}
                         style={[
                           surface.subtleWellStyle,
