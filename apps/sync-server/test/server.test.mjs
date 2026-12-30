@@ -172,6 +172,7 @@ test('GET /health reports hub metadata, SQLite WAL mode, web status, and APK lis
       revision: 0,
       hasSyncToken: true,
       llmUpstreamConfigured: true,
+      geminiProxyConfigured: false,
       hasWeb: true,
       apkFiles: ['openrunner-v0.1.0.apk'],
     });
@@ -809,6 +810,154 @@ test('Sync data safety: OCC 409 conflict, Force bypass, 422 EmptyWipeBlocked, an
     assert.equal(jAllowEmpty.revision, 3);
   } finally {
     await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Gemini proxy reports health flag, enforces syncToken auth, injects x-goog-api-key, strips /gemini + key param + Authorization, and returns 503 when unset', async () => {
+  const dirs = makeTempDirs();
+  const receivedRequests = [];
+  const geminiUpstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      receivedRequests.push({
+        method: req.method,
+        url: req.url,
+        headers: { ...req.headers },
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+      const reply = JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: 'Easy recovery run looks great today.' }],
+            },
+          },
+        ],
+      });
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(reply),
+      });
+      res.end(reply);
+    });
+  });
+
+  await new Promise((resolve) => geminiUpstream.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = geminiUpstream.address().port;
+  const upstreamUrl = `http://127.0.0.1:${upstreamPort}`;
+
+  // 1. Hub without OPENRUNNER_GEMINI_API_KEY -> health reports false, route returns 503
+  const unconfiguredHub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'hub-sync-secret',
+    geminiUpstream: upstreamUrl,
+    geminiApiKey: '',
+  });
+
+  try {
+    const { url } = await unconfiguredHub.listen();
+    const health = await (await fetch(`${url}/health`)).json();
+    assert.equal(health.geminiProxyConfigured, false);
+
+    const rootInfo = await (await fetch(`${url}/`)).json();
+    assert.equal(rootInfo.endpoints.geminiProxy, '/gemini/*');
+
+    const preflight = await fetch(`${url}/gemini/v1beta/models`, { method: 'OPTIONS' });
+    assert.equal(preflight.status, 204);
+    assert.ok(preflight.headers.get('access-control-allow-headers')?.includes('x-goog-api-key'));
+
+    const unauth = await fetch(`${url}/gemini/v1beta/models`);
+    assert.equal(unauth.status, 401);
+
+    const unavailable = await fetch(`${url}/gemini/v1beta/models`, {
+      headers: { Authorization: 'Bearer hub-sync-secret' },
+    });
+    assert.equal(unavailable.status, 503);
+    assert.deepEqual(await unavailable.json(), {
+      ok: false,
+      error: 'Service Unavailable',
+      message: 'OPENRUNNER_GEMINI_API_KEY is not configured on hub',
+    });
+  } finally {
+    await unconfiguredHub.close();
+  }
+
+  // 2. Hub with OPENRUNNER_GEMINI_API_KEY -> health reports true, enforces auth, proxies & injects key
+  const configuredHub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'hub-sync-secret',
+    geminiUpstream: `${upstreamUrl}/`,
+    geminiApiKey: 'test-gemini-server-key',
+  });
+
+  try {
+    const { url } = await configuredHub.listen();
+    const health = await (await fetch(`${url}/health`)).json();
+    assert.equal(health.geminiProxyConfigured, true);
+
+    // Missing token -> 401
+    const missingAuth = await fetch(
+      `${url}/gemini/v1beta/models/gemini-2.5-flash:generateContent`,
+      { method: 'POST', body: '{}' },
+    );
+    assert.equal(missingAuth.status, 401);
+
+    // Wrong token -> 401
+    const wrongAuth = await fetch(
+      `${url}/gemini/v1beta/models/gemini-2.5-flash:generateContent`,
+      {
+        method: 'POST',
+        headers: { Authorization: 'Bearer wrong-token' },
+        body: '{}',
+      },
+    );
+    assert.equal(wrongAuth.status, 401);
+
+    // Valid token -> 200, strips /gemini, strips client Authorization + x-goog-api-key + key query param
+    const requestBody = JSON.stringify({
+      contents: [{ parts: [{ text: 'Give me a short recovery tip.' }] }],
+    });
+    const proxyRes = await fetch(
+      `${url}/gemini/v1beta/models/gemini-2.5-flash:generateContent?alt=json&key=client-supplied-key`,
+      {
+        method: 'POST',
+        headers: {
+          Authorization: 'Bearer hub-sync-secret',
+          'x-goog-api-key': 'client-header-key',
+          'Content-Type': 'application/json',
+        },
+        body: requestBody,
+      },
+    );
+    assert.equal(proxyRes.status, 200);
+    assert.equal(proxyRes.headers.get('access-control-allow-origin'), '*');
+    const proxyJson = await proxyRes.json();
+    assert.equal(
+      proxyJson.candidates[0].content.parts[0].text,
+      'Easy recovery run looks great today.',
+    );
+
+    assert.equal(receivedRequests.length, 1);
+    const forwarded = receivedRequests[0];
+    assert.equal(forwarded.method, 'POST');
+    assert.equal(forwarded.url, '/v1beta/models/gemini-2.5-flash:generateContent?alt=json');
+    assert.equal(forwarded.headers.authorization, undefined);
+    assert.equal(forwarded.headers['x-goog-api-key'], 'test-gemini-server-key');
+    assert.equal(forwarded.headers.host, `127.0.0.1:${upstreamPort}`);
+    assert.equal(forwarded.body, requestBody);
+  } finally {
+    await configuredHub.close();
+    await new Promise((resolve) => geminiUpstream.close(resolve));
     cleanupTempDir(dirs.root);
   }
 });

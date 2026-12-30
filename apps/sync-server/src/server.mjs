@@ -15,13 +15,14 @@ const DEFAULT_DATA_DIR = '/data';
 const DEFAULT_WEB_DIR = '/app/public';
 const DEFAULT_DOWNLOADS_DIR = '/downloads';
 const DEFAULT_LLM_UPSTREAM = 'http://host.docker.internal:11434';
+const DEFAULT_GEMINI_UPSTREAM = 'https://generativelanguage.googleapis.com';
 const DEFAULT_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const DEFAULT_LLM_TIMEOUT_MS = 300_000;
 
 const CORS_HEADERS = Object.freeze({
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Headers':
-    'Authorization, Content-Type, X-OpenRunner-Device, X-Device-Id, X-OpenRunner-Expected-Revision, X-OpenRunner-Allow-Empty, X-OpenRunner-Force',
+    'Authorization, Content-Type, x-goog-api-key, X-OpenRunner-Device, X-Device-Id, X-OpenRunner-Expected-Revision, X-OpenRunner-Allow-Empty, X-OpenRunner-Force',
   'Access-Control-Allow-Methods': 'GET, POST, PUT, OPTIONS',
   'Access-Control-Expose-Headers':
     'X-OpenRunner-Revision, X-OpenRunner-Updated-At, X-OpenRunner-Sha256, X-OpenRunner-Unchanged',
@@ -102,6 +103,14 @@ function resolveConfig(overrides = {}) {
   const llmApiKey = String(
     overrides.llmApiKey ?? process.env.OPENRUNNER_LLM_API_KEY ?? '',
   ).trim();
+  const geminiUpstreamRaw =
+    overrides.geminiUpstream !== undefined
+      ? overrides.geminiUpstream
+      : (process.env.OPENRUNNER_GEMINI_UPSTREAM ?? DEFAULT_GEMINI_UPSTREAM);
+  const geminiUpstream = String(geminiUpstreamRaw ?? '').trim().replace(/\/+$/, '');
+  const geminiApiKey = String(
+    overrides.geminiApiKey ?? process.env.OPENRUNNER_GEMINI_API_KEY ?? '',
+  ).trim();
   const maxSnapshotBytes = parseInteger(
     overrides.maxSnapshotBytes ?? process.env.MAX_SNAPSHOT_BYTES,
     DEFAULT_MAX_SNAPSHOT_BYTES,
@@ -127,6 +136,8 @@ function resolveConfig(overrides = {}) {
     syncToken,
     llmUpstream,
     llmApiKey,
+    geminiUpstream,
+    geminiApiKey,
     maxSnapshotBytes,
     llmTimeoutMs,
     historyLimit,
@@ -828,6 +839,7 @@ export function createOpenRunnerHubServer(overrides = {}) {
       revision: latest ? Number(latest.revision) : 0,
       hasSyncToken: Boolean(config.syncToken),
       llmUpstreamConfigured: Boolean(config.llmUpstream),
+      geminiProxyConfigured: Boolean(config.geminiApiKey),
       hasWeb: hasWebIndex(),
       apkFiles: listApkFilenames(),
     });
@@ -1261,6 +1273,176 @@ export function createOpenRunnerHubServer(overrides = {}) {
     }
   }
 
+  function handleGeminiProxy(req, res, decodedPath, rawSearch) {
+    if (req.method !== 'GET' && req.method !== 'POST' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, ['GET', 'POST', 'HEAD', 'OPTIONS']);
+      return;
+    }
+
+    if (!isAuthorized(req, config.syncToken)) {
+      sendUnauthorized(res, 'openRunner Gemini Proxy');
+      return;
+    }
+
+    if (!config.geminiApiKey) {
+      sendJson(res, 503, {
+        ok: false,
+        error: 'Service Unavailable',
+        message: 'OPENRUNNER_GEMINI_API_KEY is not configured on hub',
+      });
+      return;
+    }
+
+    if (!config.geminiUpstream) {
+      sendJson(res, 502, {
+        ok: false,
+        error: 'Bad Gateway',
+        message: 'Gemini upstream is not configured',
+      });
+      return;
+    }
+
+    const strippedPath =
+      decodedPath === '/gemini' ? '/' : decodedPath.slice('/gemini'.length) || '/';
+
+    let sanitizedSearch = '';
+    if (rawSearch && rawSearch.length > 1) {
+      const params = new URLSearchParams(
+        rawSearch.startsWith('?') ? rawSearch.slice(1) : rawSearch,
+      );
+      params.delete('key');
+      const serialized = params.toString();
+      if (serialized) {
+        sanitizedSearch = `?${serialized}`;
+      }
+    }
+
+    let targetUrl;
+    try {
+      targetUrl = buildUpstreamUrl(config.geminiUpstream, strippedPath, sanitizedSearch);
+    } catch {
+      sendJson(res, 502, {
+        ok: false,
+        error: 'Bad Gateway',
+        message: 'Invalid OPENRUNNER_GEMINI_UPSTREAM URL',
+      });
+      return;
+    }
+
+    if (targetUrl.protocol !== 'http:' && targetUrl.protocol !== 'https:') {
+      sendJson(res, 502, {
+        ok: false,
+        error: 'Bad Gateway',
+        message: `Unsupported Gemini upstream protocol: ${targetUrl.protocol}`,
+      });
+      return;
+    }
+
+    const forwardHeaders = {};
+    for (const [key, value] of Object.entries(req.headers)) {
+      if (value === undefined) continue;
+      const lowerKey = key.toLowerCase();
+      if (
+        HOP_BY_HOP_HEADERS.has(lowerKey) ||
+        lowerKey === 'host' ||
+        lowerKey === 'origin' ||
+        lowerKey === 'referer' ||
+        lowerKey === 'authorization' ||
+        lowerKey === 'x-goog-api-key'
+      ) {
+        continue;
+      }
+      forwardHeaders[key] = value;
+    }
+    forwardHeaders['x-goog-api-key'] = config.geminiApiKey;
+    forwardHeaders.host = targetUrl.host;
+
+    const transport = targetUrl.protocol === 'https:' ? https : http;
+    const upstreamReq = transport.request(
+      targetUrl,
+      {
+        method: req.method,
+        headers: forwardHeaders,
+        timeout: config.llmTimeoutMs,
+      },
+      (upstreamRes) => {
+        const responseHeaders = { ...CORS_HEADERS };
+        for (const [key, value] of Object.entries(upstreamRes.headers)) {
+          if (value === undefined) continue;
+          const lowerKey = key.toLowerCase();
+          if (
+            HOP_BY_HOP_HEADERS.has(lowerKey) ||
+            lowerKey.startsWith('access-control-')
+          ) {
+            continue;
+          }
+          responseHeaders[key] = value;
+        }
+
+        const contentType = String(upstreamRes.headers['content-type'] ?? '').toLowerCase();
+        const isStreaming =
+          contentType.includes('text/event-stream') ||
+          contentType.includes('application/x-ndjson') ||
+          upstreamRes.headers['transfer-encoding'] === 'chunked';
+
+        if (contentType.includes('text/event-stream')) {
+          responseHeaders['Cache-Control'] = 'no-cache, no-transform';
+          responseHeaders['X-Accel-Buffering'] = 'no';
+        }
+
+        res.writeHead(upstreamRes.statusCode || 502, responseHeaders);
+        if (isStreaming) {
+          res.flushHeaders();
+        }
+
+        upstreamRes.on('error', () => {
+          if (!res.writableEnded) {
+            res.destroy();
+          }
+        });
+
+        upstreamRes.pipe(res);
+      },
+    );
+
+    const handleUpstreamFailure = (message, detail) => {
+      if (!res.headersSent) {
+        sendJson(res, 502, {
+          ok: false,
+          error: 'Bad Gateway',
+          message,
+          detail,
+        });
+      } else if (!res.writableEnded) {
+        res.destroy();
+      }
+    };
+
+    upstreamReq.on('timeout', () => {
+      upstreamReq.destroy(new Error('Gemini upstream request timed out'));
+    });
+
+    upstreamReq.on('error', (err) => {
+      handleUpstreamFailure('Gemini upstream unreachable', err?.message || 'Connection failed');
+    });
+
+    res.on('close', () => {
+      if (!res.writableEnded) {
+        upstreamReq.destroy();
+      }
+    });
+
+    req.on('error', () => {
+      upstreamReq.destroy();
+    });
+
+    if (req.method === 'GET' || req.method === 'HEAD') {
+      upstreamReq.end();
+    } else {
+      req.pipe(upstreamReq);
+    }
+  }
+
   async function handleDownloads(req, res, decodedPath) {
     if (req.method !== 'GET' && req.method !== 'HEAD') {
       sendMethodNotAllowed(res, ['GET', 'HEAD', 'OPTIONS']);
@@ -1413,6 +1595,7 @@ export function createOpenRunnerHubServer(overrides = {}) {
         syncSnapshot: '/api/sync/snapshot',
         syncHistory: '/api/sync/history',
         llmProxy: '/v1/*',
+        geminiProxy: '/gemini/*',
         downloads: '/downloads/',
       },
     });
@@ -1473,6 +1656,11 @@ export function createOpenRunnerHubServer(overrides = {}) {
 
       if (decodedPath === '/v1' || decodedPath.startsWith('/v1/')) {
         handleLlmProxy(req, res, decodedPath, rawSearch);
+        return;
+      }
+
+      if (decodedPath === '/gemini' || decodedPath.startsWith('/gemini/')) {
+        handleGeminiProxy(req, res, decodedPath, rawSearch);
         return;
       }
 

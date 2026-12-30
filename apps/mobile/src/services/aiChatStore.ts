@@ -29,7 +29,12 @@ import {
   type PlanDiffItem,
   type PlanWeek,
 } from '@openrunner/core';
-import { sendChatCompletion, type AiChatMessage } from './aiClient';
+import {
+  isLocalNetworkUrl,
+  isProviderMockFallback,
+  sendChatCompletion,
+  type AiChatMessage,
+} from './aiClient';
 import {
   executeAgentTool,
   executeConfirmedDestructiveAction,
@@ -833,8 +838,10 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
       );
     }
 
+    const isLocal = activeAiProvider !== null && isLocalNetworkUrl(activeAiProvider.baseUrl);
     const completion = await sendChatCompletion(activeAiProvider, llmMessages, {
       jsonMode,
+      ...(mode === 'stage1' ? { maxTokens: isLocal ? 16384 : 8192 } : {}),
       signal: controller.signal,
       activePlanId: activePlan?.id,
       activePlan: activePlan?.plan,
@@ -981,57 +988,204 @@ export async function expandMacroOutlineInBackground(ctx: {
   const controller = new AbortController();
   activeControllers.set(sessionId, controller);
 
+  const sortedOutlines = [...outline.weekOutlines].sort((a, b) => a.weekNumber - b.weekNumber);
+  const total = sortedOutlines.length;
+  const collectedWeeks: PlanWeek[] = [];
+
   try {
-    const weekNums = outline.weekOutlines.map((w) => w.weekNumber);
-    const startWk = Math.min(...weekNums);
-    const endWk = Math.max(...weekNums);
-    const stage2Prompt = buildStage2WeeksPrompt(athleteContext, outline, startWk, endWk);
+    const isMockProvider = await isProviderMockFallback(activeAiProvider);
+    const isLocal = activeAiProvider !== null && isLocalNetworkUrl(activeAiProvider.baseUrl);
+    const stage2MaxTokens = isLocal ? 16384 : 8192;
 
-    const res = await sendChatCompletion(
-      activeAiProvider,
-      [
-        { role: 'system', content: stage2Prompt },
-        {
-          role: 'user',
-          content: `Stage 2: Expand approved Weeks ${startWk}-${endWk} for "${outline.meta.title}" into valid OpenRunnerPlanV1 JSON.`,
-        },
-      ],
-      {
-        jsonMode: true,
-        maxTokens: 3800,
-        signal: controller.signal,
-        activePlanId: activePlan?.id,
-        activePlan: activePlan?.plan,
-        locale,
-      },
-    );
+    if (isMockProvider) {
+      const weekNums = sortedOutlines.map((w) => w.weekNumber);
+      const startWk = Math.min(...weekNums);
+      const endWk = Math.max(...weekNums);
+      const stage2Prompt = buildStage2WeeksPrompt(athleteContext, outline, startWk, endWk);
 
-    let combinedRaw = tryCombineStage2Output(res.content, outline);
-    let validated = parseAndRepairPlanJson(combinedRaw);
-
-    if (!validated.ok && !res.isMock) {
-      const repairPrompt = buildAutoRepairPrompt(combinedRaw, validated.errors);
-      const repairRes = await sendChatCompletion(
+      const res = await sendChatCompletion(
         activeAiProvider,
-        [{ role: 'user', content: repairPrompt }],
-        { jsonMode: true, maxTokens: 6144, signal: controller.signal, locale },
+        [
+          { role: 'system', content: stage2Prompt },
+          {
+            role: 'user',
+            content: `Stage 2: Expand approved Weeks ${startWk}-${endWk} for "${outline.meta.title}" into valid OpenRunnerPlanV1 JSON.`,
+          },
+        ],
+        {
+          jsonMode: true,
+          maxTokens: stage2MaxTokens,
+          signal: controller.signal,
+          activePlanId: activePlan?.id,
+          activePlan: activePlan?.plan,
+          locale,
+        },
       );
-      combinedRaw = tryCombineStage2Output(repairRes.content, outline);
-      validated = parseAndRepairPlanJson(combinedRaw);
+
+      const combinedRaw = tryCombineStage2Output(res.content, outline);
+      const validated = parseAndRepairPlanJson(combinedRaw);
+
+      if (validated.ok) {
+        updateChatMessage(sessionId, messageId, { macroStatus: 'expanded' });
+        appendChatMessage(sessionId, {
+          id: `stage2-${Date.now()}`,
+          role: 'assistant',
+          createdAt: new Date().toISOString(),
+          providerLabel: res.providerName,
+          latencyMs: res.latencyMs,
+          isMock: res.isMock,
+          text: '',
+          generatedPlan: validated.data,
+          generatedPlanWarnings: validated.warnings,
+          planStatus: 'pending',
+        });
+      } else {
+        updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
+        appendChatMessage(sessionId, {
+          id: `stage2-err-${Date.now()}`,
+          role: 'assistant',
+          createdAt: new Date().toISOString(),
+          text: isZh
+            ? '阶段 2 展开结果未能通过 Schema 校验：'
+            : 'Stage 2 output failed schema validation:',
+          errorText: validated.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
+        });
+      }
+      return;
     }
 
-    if (validated.ok) {
+    // Real model path: generate 1 week per batch for high reliability and large JSON budget headroom.
+    let totalLatencyMs = 0;
+    let lastProviderName: string | undefined;
+    let lastIsMock = false;
+
+    for (let i = 0; i < sortedOutlines.length; i += 1) {
+      if (controller.signal.aborted) {
+        throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+      }
+
+      const wkOutline = sortedOutlines[i]!;
+      const wk = wkOutline.weekNumber;
+
+      setSessionAgentStatus(
+        sessionId,
+        isZh
+          ? `正在逐周生成课表：第 ${i + 1}/${total} 周（第 ${wk} 周）…`
+          : `Generating schedule week ${i + 1}/${total} (Week ${wk})…`,
+      );
+
+      let prevWeekSummary: string | undefined;
+      if (collectedWeeks.length > 0) {
+        const prev = collectedWeeks[collectedWeeks.length - 1]!;
+        const tail = [...prev.workouts]
+          .sort((a, b) => a.dayOfWeek - b.dayOfWeek)
+          .slice(-2)
+          .map((wo) => `Day ${wo.dayOfWeek} (${wo.type}): ${wo.primary.title}`)
+          .join('; ');
+        prevWeekSummary = `Week ${prev.weekNumber} completed (${prev.workouts.length} workouts). Ending sessions: ${tail || 'rest'}.`;
+      }
+
+      const singleWeekOutline: MacroOutline = {
+        ...outline,
+        weekOutlines: [wkOutline],
+      };
+      const weekPrompt = buildStage2WeeksPrompt(athleteContext, outline, wk, wk, prevWeekSummary);
+
+      const res = await sendChatCompletion(
+        activeAiProvider,
+        [
+          { role: 'system', content: weekPrompt },
+          {
+            role: 'user',
+            content: `Stage 2: Expand approved Week ${wk} (${i + 1}/${total}) for "${outline.meta.title}" into valid OpenRunnerPlanV1 JSON ({ "weeks": [ ... ] }).`,
+          },
+        ],
+        {
+          jsonMode: true,
+          maxTokens: stage2MaxTokens,
+          signal: controller.signal,
+          activePlanId: activePlan?.id,
+          activePlan: activePlan?.plan,
+          locale,
+        },
+      );
+
+      totalLatencyMs += res.latencyMs;
+      lastProviderName = res.providerName;
+      lastIsMock = res.isMock;
+
+      let combinedRaw = tryCombineStage2Output(res.content, singleWeekOutline);
+      let validatedWeek = parseAndRepairPlanJson(combinedRaw);
+
+      if (!validatedWeek.ok && !res.isMock) {
+        const repairPrompt = buildAutoRepairPrompt(combinedRaw, validatedWeek.errors);
+        const repairRes = await sendChatCompletion(
+          activeAiProvider,
+          [{ role: 'user', content: repairPrompt }],
+          {
+            jsonMode: true,
+            maxTokens: stage2MaxTokens,
+            signal: controller.signal,
+            locale,
+          },
+        );
+        totalLatencyMs += repairRes.latencyMs;
+        combinedRaw = tryCombineStage2Output(repairRes.content, singleWeekOutline);
+        validatedWeek = parseAndRepairPlanJson(combinedRaw);
+      }
+
+      if (!validatedWeek.ok) {
+        updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
+        appendChatMessage(sessionId, {
+          id: `stage2-err-${Date.now()}`,
+          role: 'assistant',
+          createdAt: new Date().toISOString(),
+          text: isZh
+            ? `阶段 2 展开第 ${wk} 周（${i + 1}/${total}）未能通过 Schema 校验：`
+            : `Stage 2 output failed schema validation on Week ${wk} (${i + 1}/${total}):`,
+          errorText: validatedWeek.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
+        });
+        return;
+      }
+
+      const matchedWeek =
+        validatedWeek.data.weeks.find((w) => w.weekNumber === wk) ?? validatedWeek.data.weeks[0];
+      if (!matchedWeek) {
+        updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
+        appendChatMessage(sessionId, {
+          id: `stage2-err-${Date.now()}`,
+          role: 'assistant',
+          createdAt: new Date().toISOString(),
+          text: isZh
+            ? `阶段 2 展开第 ${wk} 周（${i + 1}/${total}）未返回有效周课表。`
+            : `Stage 2 output returned no valid week entry for Week ${wk} (${i + 1}/${total}).`,
+        });
+        return;
+      }
+
+      collectedWeeks.push(matchedWeek);
+    }
+
+    const assembled: OpenRunnerPlanV1 = {
+      schemaVersion: '1.0.0',
+      meta: outline.meta,
+      phases: outline.phases,
+      weeks: collectedWeeks,
+    };
+    const finalValidated = parseAndRepairPlanJson(JSON.stringify(assembled));
+
+    if (finalValidated.ok) {
       updateChatMessage(sessionId, messageId, { macroStatus: 'expanded' });
       appendChatMessage(sessionId, {
         id: `stage2-${Date.now()}`,
         role: 'assistant',
         createdAt: new Date().toISOString(),
-        providerLabel: res.providerName,
-        latencyMs: res.latencyMs,
-        isMock: res.isMock,
+        providerLabel: lastProviderName,
+        latencyMs: totalLatencyMs,
+        isMock: lastIsMock,
         text: '',
-        generatedPlan: validated.data,
-        generatedPlanWarnings: validated.warnings,
+        generatedPlan: finalValidated.data,
+        generatedPlanWarnings: finalValidated.warnings,
         planStatus: 'pending',
       });
     } else {
@@ -1041,9 +1195,9 @@ export async function expandMacroOutlineInBackground(ctx: {
         role: 'assistant',
         createdAt: new Date().toISOString(),
         text: isZh
-          ? '阶段 2 展开结果未能通过 Schema 校验：'
-          : 'Stage 2 output failed schema validation:',
-        errorText: validated.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
+          ? '阶段 2 汇总结果未能通过 Schema 校验：'
+          : 'Stage 2 assembled output failed schema validation:',
+        errorText: finalValidated.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
       });
     }
   } catch (err) {
@@ -1056,7 +1210,14 @@ export async function expandMacroOutlineInBackground(ctx: {
         id: `stage2-stop-${Date.now()}`,
         role: 'assistant',
         createdAt: new Date().toISOString(),
-        text: isZh ? '已停止展开课表。' : 'Plan expansion stopped.',
+        text:
+          collectedWeeks.length > 0
+            ? isZh
+              ? `已停止展开课表（已完成 ${collectedWeeks.length}/${total} 周）。`
+              : `Plan expansion stopped (${collectedWeeks.length}/${total} weeks completed).`
+            : isZh
+              ? '已停止展开课表。'
+              : 'Plan expansion stopped.',
       });
     } else {
       const msg = err instanceof Error ? err.message : String(err);
@@ -1075,8 +1236,10 @@ export async function expandMacroOutlineInBackground(ctx: {
     setState(
       (prev) => {
         const nextSending = { ...prev.sendingSessionIds };
+        const nextStatus = { ...prev.agentStatusBySession };
         delete nextSending[sessionId];
-        return { ...prev, sendingSessionIds: nextSending };
+        delete nextStatus[sessionId];
+        return { ...prev, sendingSessionIds: nextSending, agentStatusBySession: nextStatus };
       },
       false,
     );

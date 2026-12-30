@@ -12,6 +12,9 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      OPENRUNNER_GEMINI_UPSTREAM: ${OPENRUNNER_GEMINI_UPSTREAM:-https://generativelanguage.googleapis.com}
+      OPENRUNNER_GEMINI_API_KEY: ${OPENRUNNER_GEMINI_API_KEY:-}
     volumes:
       - ./data:/data
       - ./downloads:/downloads:ro

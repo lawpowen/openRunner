@@ -16,6 +16,7 @@ import {
   type OpenRunnerPlanV1,
 } from '@openrunner/core';
 import { addDaysIso, formatIsoDate } from '../db/seedData';
+import { getSyncConfig } from './syncClient';
 
 export interface AiChatMessage {
   role: 'system' | 'user' | 'assistant' | 'tool';
@@ -35,6 +36,8 @@ export interface AiCompletionOptions {
   preferPromptTools?: boolean;
   forceMock?: boolean;
   allowReasoningFallback?: boolean;
+  /** Internal flag used to retry once without `response_format` after structured output errors. */
+  disableResponseFormat?: boolean;
   activePlanId?: string;
   activePlan?: OpenRunnerPlanV1;
   locale?: Locale;
@@ -254,6 +257,21 @@ export function isLocalNetworkUrl(rawUrl: string): boolean {
     return false;
   } catch {
     return false;
+  }
+}
+
+async function getHomelabSyncBearerToken(targetUrl: string): Promise<string | null> {
+  if (!isLocalNetworkUrl(targetUrl)) return null;
+  try {
+    const syncCfg = await getSyncConfig();
+    const token = syncCfg.token?.trim();
+    if (!token || !syncCfg.serverUrl?.trim()) return null;
+    if (new URL(targetUrl).origin !== new URL(syncCfg.serverUrl).origin) {
+      return null;
+    }
+    return token;
+  } catch {
+    return null;
   }
 }
 
@@ -998,13 +1016,19 @@ async function callOpenAiCompat(
         return { role: m.role, content: m.content };
       });
 
+  const maxTokens = isLocal
+    ? options.jsonMode
+      ? Math.max(options.maxTokens ?? 16384, 16384)
+      : (options.maxTokens ?? 8192)
+    : (options.maxTokens ?? 4096);
+
   const body: Record<string, unknown> = {
     model: provider.modelId,
     messages: wireMessages,
     temperature: options.temperature ?? 0.4,
-    max_tokens: options.maxTokens ?? (isLocal ? 8192 : 4096),
+    max_tokens: maxTokens,
   };
-  if (options.jsonMode) {
+  if (options.jsonMode && !options.disableResponseFormat) {
     body.response_format = { type: 'json_object' };
   }
   if (hasTools && !usePromptFallback) {
@@ -1035,6 +1059,18 @@ async function callOpenAiCompat(
 
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
+    if (
+      options.jsonMode &&
+      !options.disableResponseFormat &&
+      (res.status === 502 || res.status === 400 || res.status === 422) &&
+      /structured_output_failed|finish_reason=length|response_format|json_object/i.test(errText)
+    ) {
+      return callOpenAiCompat(provider, apiKey, messages, {
+        ...options,
+        disableResponseFormat: true,
+        maxTokens: isLocal ? 16384 : Math.max(options.maxTokens ?? 8192, 8192),
+      });
+    }
     throw new Error(`OpenAI-compat HTTP ${res.status}: ${errText.slice(0, 280)}`);
   }
 
@@ -1212,20 +1248,19 @@ async function callAnthropic(
 
 async function callGemini(
   provider: AiProviderConfig,
-  apiKey: string,
+  apiKey: string | null,
   messages: AiChatMessage[],
   options: AiCompletionOptions,
+  bearerToken: string | null = null,
 ): Promise<{
   content: string;
   toolCalls?: AgentToolCall[];
   usage?: AiCompletionResult['usage'];
 }> {
   const base = normalizeBaseUrl(provider.baseUrl);
-  const endpoint = base.includes(':generateContent')
+  const url = base.includes(':generateContent')
     ? base
     : `${base}/models/${encodeURIComponent(provider.modelId)}:generateContent`;
-  const sep = endpoint.includes('?') ? '&' : '?';
-  const url = `${endpoint}${sep}key=${encodeURIComponent(apiKey)}`;
 
   const systemText = messages
     .filter((m) => m.role === 'system')
@@ -1267,7 +1302,7 @@ async function callGemini(
 
   const generationConfig: Record<string, unknown> = {
     temperature: options.temperature ?? 0.4,
-    maxOutputTokens: options.maxTokens ?? 2400,
+    maxOutputTokens: options.maxTokens ?? (options.jsonMode ? 8192 : 4096),
   };
   if (options.jsonMode) {
     generationConfig.responseMimeType = 'application/json';
@@ -1285,10 +1320,20 @@ async function callGemini(
     body.tools = formatToolsForGemini(options.tools);
   }
 
+  const headers: Record<string, string> = {
+    'Content-Type': 'application/json',
+    ...(provider.customHeaders ?? {}),
+  };
+  if (apiKey) {
+    headers['x-goog-api-key'] = apiKey;
+  } else if (bearerToken) {
+    headers.Authorization = `Bearer ${bearerToken}`;
+  }
+
   const defaultTimeoutMs = isLocalNetworkUrl(provider.baseUrl) ? 180000 : 45000;
   const res = await fetchWithTimeout(
     url,
-    { method: 'POST', headers: { 'Content-Type': 'application/json', ...(provider.customHeaders ?? {}) }, body: JSON.stringify(body) },
+    { method: 'POST', headers, body: JSON.stringify(body) },
     options.timeoutMs ?? defaultTimeoutMs,
     options.signal,
   );
@@ -1355,7 +1400,10 @@ export async function isProviderMockFallback(provider: AiProviderConfig | null):
   if (!provider) return true;
   const key = provider.apiKey?.trim() || (await getProviderApiKey(provider.id));
   if (key && key.length > 0) return false;
-  if (provider.providerType === 'openai_compat' && isLocalNetworkUrl(provider.baseUrl)) {
+  if (
+    (provider.providerType === 'openai_compat' || provider.providerType === 'gemini') &&
+    isLocalNetworkUrl(provider.baseUrl)
+  ) {
     return false;
   }
   return true;
@@ -1372,11 +1420,15 @@ export async function sendChatCompletion(
     ? provider.apiKey?.trim() || (await getProviderApiKey(provider.id))
     : null;
 
+  const isLocalProxyEligible =
+    Boolean(provider) &&
+    (provider!.providerType === 'openai_compat' || provider!.providerType === 'gemini') &&
+    isLocalNetworkUrl(provider!.baseUrl);
+
   const useMock =
     options.forceMock ||
     !provider ||
-    (!resolvedKey &&
-      !(provider.providerType === 'openai_compat' && isLocalNetworkUrl(provider.baseUrl)));
+    (!resolvedKey && !isLocalProxyEligible);
 
   if (useMock) {
     // Brief realistic thinking delay so UI loading transitions feel crisp
@@ -1408,9 +1460,18 @@ export async function sendChatCompletion(
   if (provider.providerType === 'anthropic') {
     result = await callAnthropic(provider, resolvedKey ?? '', messages, options);
   } else if (provider.providerType === 'gemini') {
-    result = await callGemini(provider, resolvedKey ?? '', messages, options);
+    const homelabBearer =
+      !resolvedKey && isLocalNetworkUrl(provider.baseUrl)
+        ? await getHomelabSyncBearerToken(provider.baseUrl)
+        : null;
+    result = await callGemini(provider, resolvedKey, messages, options, homelabBearer);
   } else {
-    result = await callOpenAiCompat(provider, resolvedKey, messages, options);
+    const effectiveKey =
+      resolvedKey ||
+      (isLocalNetworkUrl(provider.baseUrl)
+        ? await getHomelabSyncBearerToken(provider.baseUrl)
+        : null);
+    result = await callOpenAiCompat(provider, effectiveKey, messages, options);
   }
 
   return {
@@ -1432,7 +1493,10 @@ export async function testProviderConnection(
   const isZh = locale === 'zh-CN';
   const startedMs = Date.now();
   const resolvedKey = provider.apiKey?.trim() || (await getProviderApiKey(provider.id));
-  const isLocal = provider.providerType === 'openai_compat' && isLocalNetworkUrl(provider.baseUrl);
+  const isLocal =
+    (provider.providerType === 'openai_compat' || provider.providerType === 'gemini') &&
+    isLocalNetworkUrl(provider.baseUrl);
+  const useExpandedProbeTokens = isLocal || provider.providerType === 'gemini';
 
   if (!resolvedKey && !isLocal) {
     return {
@@ -1450,7 +1514,7 @@ export async function testProviderConnection(
       { ...provider, apiKey: resolvedKey ?? undefined },
       [{ role: 'user', content: 'Reply with OK' }],
       {
-        maxTokens: isLocal ? 512 : 128,
+        maxTokens: useExpandedProbeTokens ? 512 : 128,
         temperature: 0,
         timeoutMs: isLocal ? 90000 : 15000,
         allowReasoningFallback: true,
