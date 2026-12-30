@@ -13,4 +13,4 @@ Always follow `.agents/rules/bug-regression-test-gate.md` (loaded automatically 
    - `node --test apps/sync-server/test/server.test.mjs`
    - `npm.cmd run typecheck`
    - `node scripts/e2e-app-audit.mjs` (for UI / export / flow changes)
-6. **Codex CLI delegation preference**: Prefer delegating code implementation & test writing to `codex.cmd exec` while Codex CLI quota is above 10%; once Codex quota drops to `<= 10%`, stop invoking Codex CLI and perform edits directly while keeping full review/test/E2E gates.
+6. **Codex CLI delegation preference**: Prefer delegating code implementation & test writing to `codex.cmd exec -m gpt-6-luna -c model_reasoning_effort="high" --sandbox workspace-write --skip-git-repo-check -` while Codex CLI quota is above 10%; once Codex quota drops to `<= 10%`, stop invoking Codex CLI and perform edits directly while keeping full review/test/E2E gates.

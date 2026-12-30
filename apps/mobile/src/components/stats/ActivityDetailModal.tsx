@@ -45,6 +45,7 @@ export interface ActivityDetailModalProps {
   onClose: () => void;
   onOpenWatchHrMerge: (activity: ActivityRecord) => void;
   onOpenShareCard: (activity: ActivityRecord) => void;
+  onDeleted?: (activityId: string) => void;
 }
 
 export function ActivityDetailModal({
@@ -53,8 +54,9 @@ export function ActivityDetailModal({
   onClose,
   onOpenWatchHrMerge,
   onOpenShareCard,
+  onDeleted,
 }: ActivityDetailModalProps): React.ReactElement | null {
-  const { profile, shoes, prs, unitSystem, locale, theme, t, saveActivity } = useApp();
+  const { profile, shoes, prs, unitSystem, locale, theme, t, saveActivity, deleteActivity } = useApp();
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
@@ -71,13 +73,29 @@ export function ActivityDetailModal({
   const [calShoeId, setCalShoeId] = useState<string | undefined>(undefined);
   const [calError, setCalError] = useState<string | null>(null);
   const [savingCal, setSavingCal] = useState(false);
+  const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
 
   useEffect(() => {
+    setDeleteConfirmOpen(false);
+    setDeleting(false);
     if (!visible) {
       setEditingCalibration(false);
       setCalError(null);
     }
   }, [visible, activity?.id]);
+
+  const handleDeleteActivity = async (): Promise<void> => {
+    if (!activity || deleting) return;
+    setDeleting(true);
+    try {
+      await deleteActivity(activity.id);
+      onDeleted?.(activity.id);
+      onClose();
+    } finally {
+      setDeleting(false);
+    }
+  };
 
   const openCalibrationEditor = () => {
     if (!activity) return;
@@ -1095,6 +1113,55 @@ export function ActivityDetailModal({
               </Text>
             </Pressable>
           </View>
+
+          <View style={styles.deleteActionGroup}>
+            <Pressable
+              testID="activity-delete-btn"
+              accessibilityRole="button"
+              onPress={() => setDeleteConfirmOpen((open) => !open)}
+              style={({ pressed }) => [
+                styles.deleteActionBtn,
+                { borderRadius: surface.buttonRadius, opacity: pressed ? 0.72 : 1 },
+              ]}
+            >
+              <Ionicons name="trash-outline" size={17} color={colors.danger} />
+              <Text style={[typography.bodyStrong, { color: colors.danger }]}>
+                {isZh ? '删除本次记录' : 'Delete Run'}
+              </Text>
+            </Pressable>
+            {deleteConfirmOpen && (
+              <View style={[styles.deleteConfirmWell, { borderRadius: surface.buttonRadius }]}>
+                <Text style={[typography.caption, styles.deleteConfirmText, { color: colors.textSecondary }]}>
+                  {isZh
+                    ? '确认删除这条跑步记录？关联课表将自动解除绑定并重算体能曲线。'
+                    : 'Delete this run? Any linked workout will be unlinked and fitness metrics recalculated.'}
+                </Text>
+                <View style={styles.deleteConfirmActions}>
+                  <Pressable
+                    testID="activity-delete-cancel-btn"
+                    accessibilityRole="button"
+                    onPress={() => setDeleteConfirmOpen(false)}
+                    style={({ pressed }) => [styles.deleteConfirmBtn, { opacity: pressed ? 0.65 : 1 }]}
+                  >
+                    <Text style={[typography.captionStrong, { color: colors.textSecondary }]}>
+                      {isZh ? '取消' : 'Cancel'}
+                    </Text>
+                  </Pressable>
+                  <Pressable
+                    testID="activity-delete-confirm-btn"
+                    accessibilityRole="button"
+                    disabled={deleting}
+                    onPress={() => void handleDeleteActivity()}
+                    style={({ pressed }) => [styles.deleteConfirmBtn, { opacity: pressed || deleting ? 0.65 : 1 }]}
+                  >
+                    <Text style={[typography.captionStrong, { color: colors.danger }]}>
+                      {isZh ? '确认删除' : 'Delete Run'}
+                    </Text>
+                  </Pressable>
+                </View>
+              </View>
+            )}
+          </View>
         </ScrollView>
       </KeyboardSafeView>
     </Modal>
@@ -1341,5 +1408,37 @@ const styles = StyleSheet.create({
     justifyContent: 'center',
     gap: 6,
     paddingVertical: 13,
+  },
+  deleteActionGroup: {
+    gap: 8,
+    marginTop: 2,
+  },
+  deleteActionBtn: {
+    minHeight: 42,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 7,
+    paddingHorizontal: 12,
+  },
+  deleteConfirmWell: {
+    padding: 12,
+    gap: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(220, 70, 70, 0.35)',
+  },
+  deleteConfirmText: {
+    lineHeight: 17,
+    fontVariant: ['tabular-nums'],
+  },
+  deleteConfirmActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+  },
+  deleteConfirmBtn: {
+    minHeight: 34,
+    justifyContent: 'center',
+    paddingHorizontal: 10,
   },
 });

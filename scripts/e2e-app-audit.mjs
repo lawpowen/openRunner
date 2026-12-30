@@ -707,6 +707,7 @@ async function runProfileAudit(browser, baseUrl, profile) {
       'Saved run ("Easy Aerobic 8km") must appear on StatsScreen',
     );
     await checkNoHorizontalOverflow(page, `${name}:J5-stats-saved`);
+
     journeyResults.push({
       id: 'J5',
       name: 'Run Screen & Live HUD (No Completed Auto-Load, Simulator Ticks, Pause/Resume, Save)',
@@ -719,6 +720,17 @@ async function runProfileAudit(browser, baseUrl, profile) {
     const statsBody = await page.evaluate(() => document.body.innerText);
     assert(statsBody.includes('Superblast 2'), 'Onboarding shoe must appear in Shoe Garage');
     assert(statsBody.includes('VDOT') && statsBody.includes('45:00'), 'VDOT & 10K PR Wall must appear on StatsScreen');
+
+    // Guarded deletion is inline and cancellable; deleting the saved Journey 5 run removes it.
+    await clickVisibleText(page, 'Easy Aerobic 8km', { exact: true });
+    await clickTestId(page, 'activity-delete-btn');
+    await page.getByText('删除本次记录', { exact: true }).waitFor({ state: 'visible', timeout: 5000 });
+    await page.getByText('确认删除这条跑步记录？关联课表将自动解除绑定并重算体能曲线。', { exact: true }).waitFor({ state: 'visible', timeout: 5000 });
+    await clickTestId(page, 'activity-delete-cancel-btn');
+    await page.getByText('Easy Aerobic 8km', { exact: true }).first().waitFor({ state: 'visible', timeout: 5000 });
+    await clickTestId(page, 'activity-delete-btn');
+    await clickTestId(page, 'activity-delete-confirm-btn');
+    await page.getByText('Easy Aerobic 8km', { exact: true }).first().waitFor({ state: 'hidden', timeout: 8000 });
 
     // Open Shoe Garage edit/lock modal via 编辑跑鞋 accessibilityLabel
     const editShoeByLabel = page.getByLabel('编辑跑鞋').first();

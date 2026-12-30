@@ -152,17 +152,37 @@ export interface MergeExistingActivityResult {
   changed: boolean;
 }
 
+export interface DuplicateActivityPair {
+  primary: ActivityRecord;
+  duplicate: ActivityRecord;
+  reason: 'manual_vs_sensor' | 'same_timestamp' | 'same_external_id';
+}
+
+function isGenericImportedTitle(title?: string): boolean {
+  return !title?.trim() || /^(TCX|GPX|FIT)\s+Run\b/i.test(title.trim());
+}
+
 function isSamePhysicalRun(a: ActivityRecord, b: ActivityRecord): boolean {
   if (a.externalId && b.externalId && a.externalId === b.externalId) {
     return true;
   }
   const aMs = parseStartMs(a);
   const bMs = parseStartMs(b);
-  if (aMs === null || bMs === null) return false;
-  if (Math.abs(aMs - bMs) > 180_000) return false;
   const maxDist = Math.max(a.distanceMeters, b.distanceMeters, 1);
   const diffDist = Math.abs(a.distanceMeters - b.distanceMeters);
-  return diffDist <= 400 || diffDist / maxDist <= 0.15;
+  if (aMs !== null && bMs !== null && Math.abs(aMs - bMs) <= 180_000) {
+    if (diffDist <= 400 || diffDist / maxDist <= 0.15) return true;
+  }
+
+  const isManualSensorPair = (a.source === 'manual') !== (b.source === 'manual');
+  if (!isManualSensorPair || a.startedAt.slice(0, 10) !== b.startedAt.slice(0, 10)) return false;
+  if (!(diffDist <= 250 || diffDist / maxDist <= 0.06)) return false;
+  if (a.movingSec > 0 && b.movingSec > 0) {
+    const maxDur = Math.max(a.movingSec, b.movingSec, 1);
+    const diffDur = Math.abs(a.movingSec - b.movingSec);
+    if (!(diffDur <= 45 || diffDur / maxDur <= 0.06)) return false;
+  }
+  return true;
 }
 
 /**
@@ -179,6 +199,69 @@ export function findMatchingExistingActivity(
     }
   }
   return null;
+}
+
+function richerActivity(a: ActivityRecord, b: ActivityRecord): ActivityRecord {
+  const score = (activity: ActivityRecord) => [
+    activity.source === 'manual' ? 0 : 1,
+    countGeoPoints(activity) > 0 ? 1 : 0,
+    activity.avgHr && activity.avgHr > 0 ? 1 : 0,
+    activity.trackpoints?.length ?? 0,
+  ];
+  const left = score(a);
+  const right = score(b);
+  for (let i = 0; i < left.length; i++) {
+    if (left[i] !== right[i]) return left[i]! > right[i]! ? a : b;
+  }
+  return a;
+}
+
+export function detectLikelyDuplicateActivities(
+  activities: ReadonlyArray<ActivityRecord>,
+): DuplicateActivityPair[] {
+  const paired = new Set<string>();
+  const pairs: DuplicateActivityPair[] = [];
+  for (let i = 0; i < activities.length; i++) {
+    const a = activities[i]!;
+    if (paired.has(a.id)) continue;
+    for (let j = i + 1; j < activities.length; j++) {
+      const b = activities[j]!;
+      if (paired.has(b.id) || !isSamePhysicalRun(a, b)) continue;
+      const primary = richerActivity(a, b);
+      const duplicate = primary.id === a.id ? b : a;
+      const reason: DuplicateActivityPair['reason'] =
+        (a.source === 'manual') !== (b.source === 'manual')
+          ? 'manual_vs_sensor'
+          : a.externalId && b.externalId && a.externalId === b.externalId
+            ? 'same_external_id'
+            : 'same_timestamp';
+      pairs.push({ primary, duplicate, reason });
+      paired.add(a.id);
+      paired.add(b.id);
+      break;
+    }
+  }
+  return pairs;
+}
+
+export function mergeDuplicatePair(
+  primary: ActivityRecord,
+  duplicate: ActivityRecord,
+): ActivityRecord {
+  const manual = primary.source === 'manual' ? primary : duplicate.source === 'manual' ? duplicate : null;
+  return {
+    ...primary,
+    id: primary.id,
+    plannedWorkoutId: primary.plannedWorkoutId ?? duplicate.plannedWorkoutId,
+    shoeId: primary.shoeId ?? duplicate.shoeId,
+    rpe: primary.rpe ?? duplicate.rpe,
+    notes: primary.notes ?? duplicate.notes,
+    title: !isGenericImportedTitle(primary.title)
+      ? primary.title
+      : manual?.title && !isGenericImportedTitle(manual.title)
+        ? manual.title
+        : duplicate.title ?? primary.title,
+  };
 }
 
 export interface ImportShoeAssignmentOptions {
@@ -230,10 +313,11 @@ export function mergeIntoExistingActivity(
   incoming: ActivityRecord,
   options?: Pick<ImportShoeAssignmentOptions, 'shoes' | 'matchedWorkout'>,
 ): MergeExistingActivityResult {
+  const upgradingManualToSensor = existing.source === 'manual' && incoming.source !== 'manual';
   const existingGeo = countGeoPoints(existing);
   const incomingGeo = countGeoPoints(incoming);
-  const base = incomingGeo > existingGeo ? incoming : existing;
-  const other = incomingGeo > existingGeo ? existing : incoming;
+  const base = upgradingManualToSensor ? incoming : incomingGeo > existingGeo ? incoming : existing;
+  const other = base === incoming ? existing : incoming;
 
   const fused = fuseCompanionIntoPrimary(base, other);
 
@@ -241,8 +325,11 @@ export function mergeIntoExistingActivity(
   const isGenericTitle = /^(gpx|tcx|fit)\s+run\b|^run\b|^outdoor run\b/i.test(
     (existing.title ?? '').trim(),
   );
-  const mergedTitle =
-    hasExistingTitle && !isGenericTitle
+  const mergedTitle = upgradingManualToSensor
+    ? hasExistingTitle && !isGenericTitle
+      ? existing.title
+      : incoming.title ?? existing.title
+    : hasExistingTitle && !isGenericTitle
       ? existing.title
       : existing.title || incoming.title;
 
@@ -257,13 +344,37 @@ export function mergeIntoExistingActivity(
   const merged: ActivityRecord = {
     ...fused,
     id: existing.id,
+    ...(upgradingManualToSensor
+      ? {
+          startedAt: incoming.startedAt,
+          endedAt: incoming.endedAt,
+          source: incoming.source,
+          externalId: incoming.externalId,
+          trackpoints: incoming.trackpoints,
+          laps: incoming.laps,
+          elevationGainMeters: incoming.elevationGainMeters,
+          elevationLossMeters: incoming.elevationLossMeters,
+          avgHr: incoming.avgHr,
+          maxHr: incoming.maxHr,
+          avgCadenceSpm: incoming.avgCadenceSpm,
+          hrSource: incoming.hrSource,
+          elapsedSec: incoming.elapsedSec > 0 ? incoming.elapsedSec : existing.elapsedSec,
+          movingSec: incoming.movingSec > 0 ? incoming.movingSec : existing.movingSec,
+          distanceMeters: incoming.distanceMeters > 0 ? incoming.distanceMeters : existing.distanceMeters,
+          avgPaceSecPerKm: incoming.avgPaceSecPerKm > 0 ? incoming.avgPaceSecPerKm : existing.avgPaceSecPerKm,
+        }
+      : {}),
     plannedWorkoutId: existing.plannedWorkoutId ?? incoming.plannedWorkoutId,
     shoeId: resolvedShoeId,
     rpe: existing.rpe ?? incoming.rpe,
     notes: existing.notes ?? incoming.notes,
     title: mergedTitle,
-    externalId: existing.externalId ?? incoming.externalId,
-    hrSource: fused.hrSource ?? existing.hrSource ?? incoming.hrSource,
+    externalId: upgradingManualToSensor
+      ? incoming.externalId
+      : existing.externalId ?? incoming.externalId,
+    hrSource: upgradingManualToSensor
+      ? incoming.hrSource
+      : fused.hrSource ?? existing.hrSource ?? incoming.hrSource,
   };
 
   const gainedGeo = countGeoPoints(merged) > existingGeo;
@@ -281,6 +392,7 @@ export function mergeIntoExistingActivity(
     merged.distanceMeters > existing.distanceMeters &&
     merged.distanceMeters - existing.distanceMeters >= 10;
   const gainedShoe = !existing.shoeId && Boolean(merged.shoeId);
+  const gainedManualSensorUpgrade = upgradingManualToSensor && existing.source !== merged.source;
 
   const changed =
     gainedGeo ||
@@ -291,7 +403,8 @@ export function mergeIntoExistingActivity(
     gainedElevation ||
     gainedLaps ||
     gainedDistance ||
-    gainedShoe;
+    gainedShoe ||
+    gainedManualSensorUpgrade;
 
   return { merged, changed };
 }

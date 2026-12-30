@@ -11,8 +11,10 @@ import * as SecureStore from 'expo-secure-store';
 import { Ionicons } from '@expo/vector-icons';
 import {
   detectReadyRecaps,
+  detectLikelyDuplicateActivities,
   formatDistance,
   formatPace,
+  mergeDuplicatePair,
   type ActivityRecord,
   type RecapPeriodType,
 } from '@openrunner/core';
@@ -74,7 +76,7 @@ export function StatsScreen({
   initialActivityId?: string | null;
   onClearInitialActivity?: () => void;
 }): React.ReactElement {
-  const { activities, prs, shoes, activePlan, profile, unitSystem, locale, theme, t } = useApp();
+  const { activities, prs, shoes, activePlan, profile, unitSystem, locale, theme, t, saveActivity, deleteActivity } = useApp();
   const { colors, surface, typography } = theme;
   const isZine = theme.skinId === 'zine';
   const isChrono = theme.skinId === 'chrono';
@@ -95,6 +97,7 @@ export function StatsScreen({
   const [recapInitialPeriod, setRecapInitialPeriod] = useState<RecapPeriodType>('year');
   const [dismissedRecapIds, setDismissedRecapIds] = useState<string[]>([]);
   const [mergeToast, setMergeToast] = useState<string | null>(null);
+  const [mergingDuplicates, setMergingDuplicates] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -119,6 +122,32 @@ export function StatsScreen({
     [activities, prs, shoes, profile, activePlan, dismissedRecapIds],
   );
   const topRecap = readyRecaps[0] ?? null;
+  const likelyDuplicates = useMemo(
+    () => detectLikelyDuplicateActivities(activities),
+    [activities],
+  );
+
+  const handleMergeDuplicates = useCallback(async (): Promise<void> => {
+    if (mergingDuplicates || likelyDuplicates.length === 0) return;
+    setMergingDuplicates(true);
+    try {
+      let mergedCount = 0;
+      for (const { primary, duplicate } of likelyDuplicates) {
+        const merged = mergeDuplicatePair(primary, duplicate);
+        await saveActivity(merged);
+        await deleteActivity(duplicate.id);
+        mergedCount++;
+      }
+      setMergeToast(
+        locale === 'zh-CN'
+          ? `已合并 ${mergedCount} 组重复记录并重算体能曲线`
+          : `Merged ${mergedCount} duplicate pair(s) and recalculated fitness metrics`,
+      );
+      setTimeout(() => setMergeToast(null), 4000);
+    } finally {
+      setMergingDuplicates(false);
+    }
+  }, [deleteActivity, likelyDuplicates, locale, mergingDuplicates, saveActivity]);
 
   const handleOpenRecap = useCallback((period: RecapPeriodType) => {
     setRecapInitialPeriod(period);
@@ -401,6 +430,29 @@ export function StatsScreen({
 
         {/* 4. Sleek Recent Runs Rows */}
         <View style={styles.recentSection}>
+          {likelyDuplicates.length > 0 && (
+            <View
+              testID="duplicate-runs-banner"
+              style={[styles.duplicateBanner, { borderColor: colors.border, borderRadius: surface.buttonRadius }]}
+            >
+              <Text style={[typography.caption, styles.duplicateBannerText, { color: colors.textSecondary }]}>
+                {locale === 'zh-CN'
+                  ? `发现 ${likelyDuplicates.length} 组疑似重复记录（如手动打卡与手表记录重合）`
+                  : `Found ${likelyDuplicates.length} likely duplicate run pair(s)`}
+              </Text>
+              <Pressable
+                testID="merge-duplicates-btn"
+                accessibilityRole="button"
+                disabled={mergingDuplicates}
+                onPress={() => void handleMergeDuplicates()}
+                style={({ pressed }) => [styles.duplicateMergeBtn, { opacity: pressed || mergingDuplicates ? 0.65 : 1 }]}
+              >
+                <Text style={[typography.captionStrong, { color: colors.accent }]}>
+                  {locale === 'zh-CN' ? '合并去重' : 'Merge'}
+                </Text>
+              </Pressable>
+            </View>
+          )}
           {activities.length > 0 && (
             <View style={styles.recentHeaderRow}>
               <Text style={[styles.recentSectionLabel, { color: colors.textSecondary }]}>
@@ -721,6 +773,24 @@ const styles = StyleSheet.create({
   },
   recentSection: {
     gap: 8,
+  },
+  duplicateBanner: {
+    minHeight: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+    borderWidth: StyleSheet.hairlineWidth,
+  },
+  duplicateBannerText: {
+    flex: 1,
+    fontVariant: ['tabular-nums'],
+  },
+  duplicateMergeBtn: {
+    minHeight: 32,
+    justifyContent: 'center',
+    paddingHorizontal: 7,
   },
   recentHeaderRow: {
     flexDirection: 'row',
