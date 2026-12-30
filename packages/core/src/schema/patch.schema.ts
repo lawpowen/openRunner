@@ -41,7 +41,7 @@ export const SetStatusOperationSchema = z
   .object({
     op: z.literal('set_status'),
     workoutId: z.string().min(1),
-    status: z.enum(['planned', 'skipped']),
+    status: z.enum(['planned', 'skipped', 'completed', 'modified']),
   })
   .strict();
 

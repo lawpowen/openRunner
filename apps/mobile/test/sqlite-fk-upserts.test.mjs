@@ -264,3 +264,26 @@ test('v0.1.30 pure-digit date auto-formatting & multi-card FreeRunCard wiring', 
   const freeCardSrc = readFileSync(resolve(import.meta.dirname, '../src/components/plan/FreeRunCard.tsx'), 'utf8');
   assert.ok(freeCardSrc.includes('自由跑') && freeCardSrc.includes('FREE RUN'), 'FreeRunCard must show 自由跑 / FREE RUN tag');
 });
+
+test('v0.1.31 AI plan patch proposal flow defaults to pending & provides self-correction hints', () => {
+  const agentSrc = readFileSync(resolve(import.meta.dirname, '../src/services/aiAgentTools.ts'), 'utf8');
+  assert.ok(
+    agentSrc.includes('const applyImmediately = asBool(args.applyImmediately) ?? false;'),
+    'apply_plan_patch must default applyImmediately to false so adjustments surface as pending proposals',
+  );
+  assert.ok(agentSrc.includes('basePlan: targetPlan.plan'), 'apply_plan_patch must hydrate patches against targetPlan.plan');
+  assert.ok(agentSrc.includes('availableWorkouts') && agentSrc.includes('schemaHint'), 'apply_plan_patch must return availableWorkouts and schemaHint on error');
+
+  const chatStoreSrc = readFileSync(resolve(import.meta.dirname, '../src/services/aiChatStore.ts'), 'utf8');
+  assert.ok(
+    chatStoreSrc.includes('const fallbackPatch = parseAndRepairPatchJson(candidateJson,'),
+    'Agent loop must fall back to extracting fenced patch JSON into pending proposals',
+  );
+  assert.ok(
+    chatStoreSrc.includes('basePlan: activePlan.plan'),
+    'aiChatStore must pass basePlan when repairing patch JSON',
+  );
+
+  const inboxSrc = readFileSync(resolve(import.meta.dirname, '../src/components/ai/ProposalsInboxPane.tsx'), 'utf8');
+  assert.ok(inboxSrc.includes('basePlan: targetPlan.plan'), 'ProposalsInboxPane must hydrate stored patch proposals against targetPlan.plan');
+});

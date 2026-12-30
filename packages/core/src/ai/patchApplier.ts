@@ -332,6 +332,7 @@ export function previewPlanPatch(
         }
 
         loc.week.workouts[loc.workoutIndex] = replacementClone;
+        loc.week.workouts.sort((a, b) => a.dayOfWeek - b.dayOfWeek);
 
         diffs.push({
           op: 'replace_workout',

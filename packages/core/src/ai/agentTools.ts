@@ -295,14 +295,28 @@ export const OPENRUNNER_AGENT_TOOLS: readonly AgentToolDefinition[] = [
     name: 'apply_plan_patch',
     category: 'write',
     description:
-      'Previews and optionally applies an OpenRunnerPatchV1 adjustment (reschedule, swap_variant, scale_week_volume, replace_workout, set_status) and attaches an interactive Diff card.',
+      'Stages an OpenRunnerPatchV1 adjustment to the training plan (reschedule, swap_variant, scale_week_volume, replace_workout, set_status) as a pending Proposal in the Proposals inbox with an interactive Diff card. Call get_training_plans first to get real workoutIds. For replace_workout, omitted fields inherit from the existing workout.',
     parameters: {
       type: 'object',
       properties: {
-        planId: { type: 'string' },
-        rationale: { type: 'string' },
-        operations: { type: 'array', items: { type: 'object' }, description: 'Array of OpenRunnerPatchV1 operations.' },
-        applyImmediately: { type: 'boolean', description: 'Apply right away (default true) or leave pending for tap confirmation.' },
+        planId: { type: 'string', description: 'Optional target planId; defaults to active plan.' },
+        rationale: { type: 'string', description: 'Short explanation of the adjustment (<= 500 chars).' },
+        operations: {
+          type: 'array',
+          items: { type: 'object' },
+          description:
+            'Array of patch operations. Exact schemas:\n' +
+            '- reschedule: {"op":"reschedule","workoutId":"w01_d2","newDate":"YYYY-MM-DD"}\n' +
+            '- swap_variant: {"op":"swap_variant","workoutId":"w01_d2","variant":"A"|"B"}\n' +
+            '- scale_week_volume: {"op":"scale_week_volume","weekNumber":1,"scaleFactor":0.8} (0.3..1.25)\n' +
+            '- replace_workout: {"op":"replace_workout","workoutId":"w01_d2","replacement":{"type":"easy","primary":{"title":"...","summary":"...","steps":[...]}}}\n' +
+            '- set_status: {"op":"set_status","workoutId":"w01_d2","status":"planned"|"skipped"|"completed"|"modified"}',
+        },
+        applyImmediately: {
+          type: 'boolean',
+          description:
+            'Stage as a pending Proposal in the Proposals inbox for user approval (default false), or set true ONLY when the user explicitly asked to apply immediately without review.',
+        },
       },
       required: ['rationale', 'operations'],
     },
@@ -417,7 +431,12 @@ function cleanSchemaForProvider(
       ...(prop.description ? { description: prop.description } : {}),
     };
     if (prop.enum) out.enum = [...prop.enum];
-    if (prop.items) out.items = prop.items;
+    if (prop.items) {
+      out.items =
+        typeof prop.items === 'object' && prop.items !== null && 'type' in prop.items
+          ? mapProp(prop.items as unknown as AgentToolParameterProperty)
+          : prop.items;
+    }
     if (prop.properties) {
       out.properties = Object.fromEntries(
         Object.entries(prop.properties).map(([k, v]) => [k, mapProp(v)]),

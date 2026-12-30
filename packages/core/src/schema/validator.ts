@@ -1,5 +1,11 @@
 import { z } from 'zod';
-import type { OpenRunnerPatchV1, OpenRunnerPlanV1, PlanShoeSpec, WorkoutType } from '../types';
+import type {
+  OpenRunnerPatchV1,
+  OpenRunnerPlanV1,
+  PlannedWorkout,
+  PlanShoeSpec,
+  WorkoutType,
+} from '../types';
 import {
   MacroOutlineSchema,
   OpenRunnerPlanV1Schema,
@@ -1051,39 +1057,444 @@ function normalizeMacroOutlineStructure(
   return outline;
 }
 
+export interface ParsePatchOptions {
+  basePlan?: OpenRunnerPlanV1;
+  defaultPlanId?: string;
+}
+
+function normalizePatchDateString(raw: unknown): string | undefined {
+  if (typeof raw !== 'string') return undefined;
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+  const digits = trimmed.replace(/\D/g, '');
+  if (digits.length === 8) {
+    return `${digits.slice(0, 4)}-${digits.slice(4, 6)}-${digits.slice(6, 8)}`;
+  }
+  const slashMatch = /^(\d{4})[/.](\d{1,2})[/.](\d{1,2})$/.exec(trimmed);
+  if (slashMatch) {
+    return `${slashMatch[1]}-${slashMatch[2]!.padStart(2, '0')}-${slashMatch[3]!.padStart(2, '0')}`;
+  }
+  return trimmed || undefined;
+}
+
+function canonicalWorkoutIdKey(id: string): string {
+  return id
+    .trim()
+    .toLowerCase()
+    .replace(/[-_\s]+/g, '_')
+    .replace(/\b([wd])0+(\d+)/g, '$1$2');
+}
+
+function resolveWorkoutFromBasePlan(
+  basePlan: OpenRunnerPlanV1 | undefined,
+  rawId: unknown,
+  hintDate?: string,
+  hintWeek?: number,
+  hintDay?: number,
+): PlannedWorkout | undefined {
+  if (!basePlan) return undefined;
+  const idStr = typeof rawId === 'string' ? rawId.trim() : '';
+
+  if (idStr) {
+    for (const wk of basePlan.weeks) {
+      const exact = wk.workouts.find((w) => w.id === idStr);
+      if (exact) return exact;
+    }
+    const normKey = canonicalWorkoutIdKey(idStr);
+    for (const wk of basePlan.weeks) {
+      const fuzzy = wk.workouts.find((w) => canonicalWorkoutIdKey(w.id) === normKey);
+      if (fuzzy) return fuzzy;
+    }
+  }
+
+  if (hintDate && /^\d{4}-\d{2}-\d{2}$/.test(hintDate)) {
+    for (const wk of basePlan.weeks) {
+      const byDate = wk.workouts.find((w) => w.date === hintDate);
+      if (byDate) return byDate;
+    }
+  }
+
+  if (hintWeek !== undefined && hintDay !== undefined) {
+    const wk = basePlan.weeks.find((w) => w.weekNumber === hintWeek);
+    if (wk) {
+      return wk.workouts.find((w) => w.dayOfWeek === hintDay);
+    }
+  }
+
+  return undefined;
+}
+
+function toFiniteNumber(val: unknown): number | undefined {
+  if (typeof val === 'number' && Number.isFinite(val)) return val;
+  if (typeof val === 'string') {
+    const cleaned = val.trim().replace(/%$/, '').trim();
+    if (!cleaned) return undefined;
+    const parsed = Number(cleaned);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return undefined;
+}
+
+function normalizePatchOpAlias(rawOp: unknown): {
+  op: string | undefined;
+  defaultStatus?: 'skipped';
+} {
+  if (typeof rawOp !== 'string') return { op: undefined };
+  const lower = rawOp.trim().toLowerCase().replace(/[\s-]+/g, '_');
+  if (['reschedule', 'move', 'move_workout', 'change_date', 'shift_workout'].includes(lower)) {
+    return { op: 'reschedule' };
+  }
+  if (['swap_variant', 'switch_variant', 'toggle_variant', 'use_variant', 'change_variant'].includes(lower)) {
+    return { op: 'swap_variant' };
+  }
+  if (['scale_week_volume', 'scale_week', 'scale_volume', 'adjust_week_volume', 'reduce_week_volume'].includes(lower)) {
+    return { op: 'scale_week_volume' };
+  }
+  if (['replace_workout', 'update_workout', 'modify_workout', 'edit_workout', 'change_workout'].includes(lower)) {
+    return { op: 'replace_workout' };
+  }
+  if (['skip_workout', 'skip'].includes(lower)) {
+    return { op: 'set_status', defaultStatus: 'skipped' };
+  }
+  if (['set_status', 'update_status', 'mark_status'].includes(lower)) {
+    return { op: 'set_status' };
+  }
+  return { op: rawOp.trim() };
+}
+
+function normalizePatchOperation(
+  rawOp: unknown,
+  idx: number,
+  warnings: string[],
+  options?: ParsePatchOptions,
+): unknown {
+  if (rawOp === null || typeof rawOp !== 'object' || Array.isArray(rawOp)) {
+    return rawOp;
+  }
+
+  const obj = rawOp as Record<string, unknown>;
+  const { op: resolvedOp, defaultStatus } = normalizePatchOpAlias(
+    obj.op ?? obj.type ?? obj.action ?? obj.operation,
+  );
+  if (resolvedOp && obj.op !== resolvedOp) {
+    warnings.push(`Normalized patch operation alias "${String(obj.op ?? obj.type ?? obj.action)}" to "${resolvedOp}" at operations[${idx}].`);
+  }
+
+  const rawWorkoutId = obj.workoutId ?? obj.workout_id ?? obj.targetWorkoutId ?? obj.target_workout_id ?? obj.id;
+  const hintDate = normalizePatchDateString(obj.date ?? obj.oldDate ?? obj.old_date ?? obj.workoutDate);
+  const hintWeek = toFiniteNumber(obj.weekNumber ?? obj.week_number ?? obj.week ?? obj.weekIndex);
+  const hintDay = toFiniteNumber(obj.dayOfWeek ?? obj.day_of_week ?? obj.day);
+
+  const resolvedExisting = resolveWorkoutFromBasePlan(
+    options?.basePlan,
+    rawWorkoutId,
+    hintDate,
+    hintWeek !== undefined ? Math.round(hintWeek) : undefined,
+    hintDay !== undefined ? Math.round(hintDay) : undefined,
+  );
+  const finalWorkoutId =
+    resolvedExisting?.id ??
+    (typeof rawWorkoutId === 'string' && rawWorkoutId.trim() ? rawWorkoutId.trim() : '');
+
+  if (resolvedOp === 'reschedule') {
+    const newDate = normalizePatchDateString(
+      obj.newDate ?? obj.new_date ?? obj.date ?? obj.targetDate ?? obj.target_date ?? obj.toDate ?? obj.to_date,
+    );
+    return {
+      op: 'reschedule',
+      workoutId: finalWorkoutId,
+      newDate: newDate ?? '',
+    };
+  }
+
+  if (resolvedOp === 'swap_variant') {
+    const rawVar = String(
+      obj.variant ?? obj.activeVariant ?? obj.targetVariant ?? obj.toVariant ?? obj.choice ?? '',
+    )
+      .trim()
+      .toLowerCase();
+    const variant =
+      rawVar === 'a' || rawVar === 'plan a' || rawVar === 'primary'
+        ? 'A'
+        : rawVar === 'b' || rawVar === 'plan b' || rawVar === 'alternative'
+          ? 'B'
+          : obj.variant;
+    return {
+      op: 'swap_variant',
+      workoutId: finalWorkoutId,
+      variant,
+    };
+  }
+
+  if (resolvedOp === 'scale_week_volume') {
+    const wkRaw = toFiniteNumber(obj.weekNumber ?? obj.week_number ?? obj.week ?? obj.weekIndex);
+    const scaleCandidate = obj.scaleFactor ?? obj.scale_factor ?? obj.factor ?? obj.scale ?? obj.ratio ?? obj.multiplier ?? obj.percent;
+    let scaleNum = toFiniteNumber(scaleCandidate);
+    if (scaleNum !== undefined && scaleNum >= 30 && scaleNum <= 125) {
+      scaleNum = Math.round(scaleNum) / 100;
+      warnings.push(`Converted percentage scale value ${String(scaleCandidate)} to ${scaleNum} at operations[${idx}].`);
+    }
+    return {
+      op: 'scale_week_volume',
+      weekNumber: wkRaw !== undefined ? Math.round(wkRaw) : wkRaw,
+      scaleFactor: scaleNum,
+    };
+  }
+
+  if (resolvedOp === 'set_status') {
+    const rawStatus = String(obj.status ?? obj.newStatus ?? obj.state ?? defaultStatus ?? '')
+      .trim()
+      .toLowerCase();
+    const statusMap: Record<string, string> = {
+      planned: 'planned',
+      pending: 'planned',
+      active: 'planned',
+      todo: 'planned',
+      skipped: 'skipped',
+      skip: 'skipped',
+      completed: 'completed',
+      done: 'completed',
+      complete: 'completed',
+      modified: 'modified',
+    };
+    return {
+      op: 'set_status',
+      workoutId: finalWorkoutId,
+      status: statusMap[rawStatus] ?? (defaultStatus ?? obj.status),
+    };
+  }
+
+  if (resolvedOp === 'replace_workout') {
+    const rawRepCandidate =
+      obj.replacement ??
+      obj.workout ??
+      obj.newWorkout ??
+      obj.new_workout ??
+      obj.updatedWorkout ??
+      obj.updated_workout ??
+      obj.changes ??
+      obj.patch;
+
+    let repObj: Record<string, unknown>;
+    if (rawRepCandidate && typeof rawRepCandidate === 'object' && !Array.isArray(rawRepCandidate)) {
+      repObj = { ...(rawRepCandidate as Record<string, unknown>) };
+    } else if (
+      'title' in obj ||
+      'primary' in obj ||
+      'steps' in obj ||
+      'type' in obj ||
+      'summary' in obj
+    ) {
+      repObj = {};
+      for (const k of [
+        'id',
+        'dayOfWeek',
+        'date',
+        'type',
+        'status',
+        'recommendedShoe',
+        'estimatedTss',
+        'primary',
+        'alternative',
+        'title',
+        'summary',
+        'surface',
+        'steps',
+        'estimatedDistanceMeters',
+        'estimatedDurationSec',
+      ]) {
+        if (k in obj) repObj[k] = obj[k];
+      }
+    } else {
+      return {
+        op: 'replace_workout',
+        workoutId: finalWorkoutId,
+        replacement: rawRepCandidate,
+      };
+    }
+
+    const repDate = normalizePatchDateString(repObj.date);
+    const repMatchedExisting =
+      resolvedExisting ??
+      resolveWorkoutFromBasePlan(
+        options?.basePlan,
+        repObj.id,
+        repDate,
+        hintWeek !== undefined ? Math.round(hintWeek) : undefined,
+        toFiniteNumber(repObj.dayOfWeek) !== undefined
+          ? Math.round(toFiniteNumber(repObj.dayOfWeek)!)
+          : undefined,
+      );
+    const effectiveWorkoutId =
+      finalWorkoutId ||
+      repMatchedExisting?.id ||
+      (typeof repObj.id === 'string' ? repObj.id.trim() : '');
+
+    // Gather flat primary variant fields if model omitted nested `primary` wrapper
+    const FLAT_PRIMARY_KEYS = [
+      'title',
+      'summary',
+      'surface',
+      'steps',
+      'estimatedDistanceMeters',
+      'estimatedDurationSec',
+      'recommendedShoe',
+    ] as const;
+
+    const hasExplicitPrimary =
+      repObj.primary !== null &&
+      typeof repObj.primary === 'object' &&
+      !Array.isArray(repObj.primary);
+
+    const flatPrimary: Record<string, unknown> = {};
+    for (const key of FLAT_PRIMARY_KEYS) {
+      if (key in repObj && key !== 'recommendedShoe') {
+        flatPrimary[key] = repObj[key];
+      }
+    }
+
+    if (!hasExplicitPrimary && Object.keys(flatPrimary).length > 0) {
+      repObj.primary = flatPrimary;
+      for (const key of Object.keys(flatPrimary)) {
+        delete repObj[key];
+      }
+      warnings.push(`Wrapped flat variant fields into primary at operations[${idx}].replacement.`);
+    }
+
+    let hydrated: Record<string, unknown>;
+    if (repMatchedExisting) {
+      const existingPrimary = repMatchedExisting.primary;
+      const incomingPrimary =
+        repObj.primary && typeof repObj.primary === 'object' && !Array.isArray(repObj.primary)
+          ? (repObj.primary as Record<string, unknown>)
+          : {};
+
+      const mergedPrimary: Record<string, unknown> = {
+        ...existingPrimary,
+        ...incomingPrimary,
+      };
+
+      // If estimatedDistanceMeters changed without new steps and existing has a single distance step, keep step aligned
+      const newDist = toFiniteNumber(incomingPrimary.estimatedDistanceMeters);
+      if (
+        newDist !== undefined &&
+        !('steps' in incomingPrimary) &&
+        Array.isArray(existingPrimary.steps) &&
+        existingPrimary.steps.length === 1 &&
+        existingPrimary.steps[0]?.kind === 'step' &&
+        existingPrimary.steps[0].duration.kind === 'distance'
+      ) {
+        mergedPrimary.steps = [
+          {
+            ...existingPrimary.steps[0],
+            duration: { kind: 'distance', meters: Math.max(10, Math.round(newDist)) },
+          },
+        ];
+      }
+
+      hydrated = {
+        ...repMatchedExisting,
+        ...repObj,
+        id: repObj.id ?? repMatchedExisting.id,
+        dayOfWeek: repObj.dayOfWeek ?? repMatchedExisting.dayOfWeek,
+        date: repDate ?? repMatchedExisting.date,
+        type: repObj.type ?? repMatchedExisting.type,
+        primary: mergedPrimary,
+      };
+      if (repObj.alternative === undefined && repMatchedExisting.alternative) {
+        hydrated.alternative = repMatchedExisting.alternative;
+      }
+    } else {
+      hydrated = {
+        ...repObj,
+        ...(effectiveWorkoutId && !repObj.id ? { id: effectiveWorkoutId } : {}),
+        ...(repDate ? { date: repDate } : {}),
+      };
+    }
+
+    // Strip any stray flat primary keys outside `primary`
+    for (const key of ['title', 'summary', 'surface', 'steps', 'estimatedDistanceMeters', 'estimatedDurationSec']) {
+      delete hydrated[key];
+    }
+
+    const normalizedReplacement = normalizeWorkoutObject(
+      hydrated,
+      `operations[${idx}].replacement`,
+      warnings,
+    );
+
+    return {
+      op: 'replace_workout',
+      workoutId: effectiveWorkoutId,
+      replacement: normalizedReplacement,
+    };
+  }
+
+  return obj;
+}
+
 function normalizePatchStructure(
   value: unknown,
   warnings: string[],
+  options?: ParsePatchOptions,
 ): unknown {
   if (value === null || typeof value !== 'object' || Array.isArray(value)) {
     return value;
   }
 
-  const patch = { ...(value as Record<string, unknown>) };
-  if (Array.isArray(patch.operations)) {
-    patch.operations = patch.operations.map((op, idx) => {
-      if (op === null || typeof op !== 'object' || Array.isArray(op)) {
-        return op;
-      }
-      const copy = { ...(op as Record<string, unknown>) };
-      if (copy.op === 'replace_workout' && 'replacement' in copy) {
-        copy.replacement = normalizeWorkoutObject(
-          copy.replacement,
-          `operations[${idx}].replacement`,
-          warnings,
-        );
-      }
-      return copy;
-    });
+  let root = { ...(value as Record<string, unknown>) };
+  if (root.patch && typeof root.patch === 'object' && !Array.isArray(root.patch)) {
+    root = { ...(root.patch as Record<string, unknown>) };
+    warnings.push('Unwrapped outer "patch" container.');
+  } else if (root.planPatch && typeof root.planPatch === 'object' && !Array.isArray(root.planPatch)) {
+    root = { ...(root.planPatch as Record<string, unknown>) };
+    warnings.push('Unwrapped outer "planPatch" container.');
   }
 
-  return patch;
+  const schemaVersion = '1.0.0';
+  const rawPlanId = root.planId ?? root.plan_id ?? options?.defaultPlanId ?? 'active-plan';
+  const planId = typeof rawPlanId === 'string' && rawPlanId.trim() ? rawPlanId.trim() : (options?.defaultPlanId ?? 'active-plan');
+
+  const rawRationale =
+    root.rationale ?? root.reason ?? root.summary ?? root.description ?? 'Coach schedule adjustment';
+  let rationale = typeof rawRationale === 'string' ? rawRationale.trim() : String(rawRationale ?? '').trim();
+  if (!rationale) rationale = 'Coach schedule adjustment';
+  if (rationale.length > 500) {
+    rationale = rationale.slice(0, 497) + '...';
+    warnings.push('Truncated rationale to 500 characters.');
+  }
+
+  let rawOps: unknown = root.operations ?? root.ops ?? root.changes ?? root.adjustments;
+  if (typeof rawOps === 'string') {
+    try {
+      rawOps = JSON.parse(repairJsonSyntax(rawOps, warnings));
+      warnings.push('Parsed stringified operations JSON array.');
+    } catch {
+      // Leave as string so Zod reports the error cleanly
+    }
+  }
+  if (rawOps && typeof rawOps === 'object' && !Array.isArray(rawOps)) {
+    rawOps = [rawOps];
+    warnings.push('Wrapped single operation object into operations array.');
+  }
+
+  const normalizedOps = Array.isArray(rawOps)
+    ? rawOps.map((op, idx) => normalizePatchOperation(op, idx, warnings, options))
+    : rawOps;
+
+  return {
+    schemaVersion,
+    planId,
+    rationale,
+    operations: normalizedOps,
+  };
 }
 
 function parseJsonWithRepair(
   rawText: string,
   warnings: string[],
   mode: 'plan' | 'macro' | 'patch' = 'plan',
+  patchOptions?: ParsePatchOptions,
 ): { ok: true; value: unknown } | { ok: false; error: ValidationErrorItem } {
   if (!rawText || rawText.trim().length === 0) {
     return {
@@ -1103,7 +1514,7 @@ function parseJsonWithRepair(
         ? normalizePlanStructure(treeNormalized, warnings)
         : mode === 'macro'
           ? normalizeMacroOutlineStructure(treeNormalized, warnings)
-          : normalizePatchStructure(treeNormalized, warnings);
+          : normalizePatchStructure(treeNormalized, warnings, patchOptions);
     return { ok: true, value: normalized };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -1160,9 +1571,10 @@ export function parseAndRepairPlanJson(
  */
 export function parseAndRepairPatchJson(
   rawText: string,
+  options?: ParsePatchOptions,
 ): ParseRepairResult<OpenRunnerPatchV1> {
   const warnings: string[] = [];
-  const parsedJson = parseJsonWithRepair(rawText, warnings, 'patch');
+  const parsedJson = parseJsonWithRepair(rawText, warnings, 'patch', options);
 
   if (!parsedJson.ok) {
     const errors = [parsedJson.error];

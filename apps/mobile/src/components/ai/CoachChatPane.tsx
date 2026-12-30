@@ -268,11 +268,14 @@ export function CoachChatPane({
   const featuredProposalPreview = useMemo(() => {
     const firstPatch = pendingProposals.find((p) => p.proposalType === 'plan_patch');
     if (!firstPatch) return null;
-    const parsedPatch = parseAndRepairPatchJson(firstPatch.payloadJson);
     const targetPlan =
       (firstPatch.targetPlanId
         ? plans.find((p) => p.id === firstPatch.targetPlanId)
         : undefined) ?? activePlan;
+    const parsedPatch = parseAndRepairPatchJson(
+      firstPatch.payloadJson,
+      targetPlan ? { basePlan: targetPlan.plan, defaultPlanId: targetPlan.id } : undefined,
+    );
     if (!parsedPatch.ok || !targetPlan) return null;
     const preview = previewPlanPatch(targetPlan.plan, parsedPatch.data);
     return {

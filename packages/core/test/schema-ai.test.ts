@@ -38,6 +38,10 @@ import {
   classifyCoachChatIntent,
   stripLlmThinkingTags,
 } from '../src/ai/chatUtils';
+import {
+  OPENRUNNER_AGENT_TOOLS,
+  formatToolsForGemini,
+} from '../src/ai/agentTools';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -1802,5 +1806,200 @@ describe('AI Coach Chat Grounding, Thinking Strip & Intent Routing', () => {
     expect(classifyCoachChatIntent('Create a running plan', false)).toBe('general');
     expect(classifyCoachChatIntent('anything', true, 'stage1')).toBe('stage1');
     expect(classifyCoachChatIntent('anything', true, 'patch')).toBe('patch');
+  });
+
+  it('repairs partial replace_workout, op/field aliases, fuzzy IDs, long rationale, stringified ops, and Gemini uppercase items.type (v0.1.31)', () => {
+    const basePlan: OpenRunnerPlanV1 = {
+      schemaVersion: '1.0.0',
+      meta: { title: 'Test Base Plan', startDate: '2026-12-28' },
+      phases: [{ id: 'base', name: 'Base', type: 'base', startWeek: 1, endWeek: 2 }],
+      weeks: [
+        {
+          weekNumber: 1,
+          phaseId: 'base',
+          targetDistanceMeters: 30000,
+          workouts: [
+            {
+              id: 'w01_d2',
+              dayOfWeek: 2,
+              date: '2026-12-29',
+              type: 'threshold',
+              status: 'planned',
+              primary: {
+                title: 'Threshold 6K',
+                summary: 'Original threshold session',
+                estimatedDistanceMeters: 6000,
+                steps: [
+                  {
+                    kind: 'step',
+                    role: 'work',
+                    duration: { kind: 'distance', meters: 6000 },
+                    target: { paceZone: 'T' },
+                  },
+                ],
+              },
+              alternative: {
+                title: 'Treadmill Threshold 6K',
+                surface: 'treadmill',
+                steps: [
+                  {
+                    kind: 'step',
+                    role: 'work',
+                    duration: { kind: 'distance', meters: 6000 },
+                    target: { paceZone: 'T' },
+                  },
+                ],
+              },
+            },
+            {
+              id: 'w01_d4',
+              dayOfWeek: 4,
+              date: '2026-12-31',
+              type: 'easy',
+              status: 'planned',
+              primary: {
+                title: 'Easy 5K',
+                steps: [
+                  {
+                    kind: 'step',
+                    role: 'work',
+                    duration: { kind: 'distance', meters: 5000 },
+                    target: { paceZone: 'E' },
+                  },
+                ],
+              },
+            },
+          ],
+        },
+      ],
+    };
+
+    const messyRaw = JSON.stringify({
+      patch: {
+        reason: 'A'.repeat(620),
+        extraRootKey: 'ignore-me',
+        ops: JSON.stringify([
+          {
+            type: 'update_workout',
+            workout_id: 'w1_d2',
+            extraNote: 'strip me',
+            workout: {
+              title: 'Easy Recovery 4K',
+              summary: 'Dialed back due to fatigue',
+              estimatedDistanceMeters: 4000,
+            },
+          },
+          {
+            action: 'move_workout',
+            workoutId: 'W1-D4',
+            date: '20270102',
+            oldDate: '2026-12-31',
+          },
+          {
+            op: 'switch_variant',
+            workoutId: 'w01_d2',
+            targetVariant: 'b',
+          },
+          {
+            op: 'scale_week',
+            week: '1',
+            factor: '85%',
+          },
+          {
+            op: 'skip_workout',
+            workoutId: 'w01_d4',
+          },
+        ]),
+      },
+    });
+
+    const res = parseAndRepairPatchJson(messyRaw, {
+      basePlan,
+      defaultPlanId: 'plan-active-1',
+    });
+    expect(res.ok).toBe(true);
+    if (res.ok) {
+      expect(res.data.schemaVersion).toBe('1.0.0');
+      expect(res.data.planId).toBe('plan-active-1');
+      expect(res.data.rationale.length).toBe(500);
+      expect(res.data.operations).toHaveLength(5);
+
+      const op0 = res.data.operations[0]!;
+      expect(op0.op).toBe('replace_workout');
+      if (op0.op === 'replace_workout') {
+        expect(op0.workoutId).toBe('w01_d2');
+        expect(op0.replacement.id).toBe('w01_d2');
+        expect(op0.replacement.dayOfWeek).toBe(2);
+        expect(op0.replacement.primary.title).toBe('Easy Recovery 4K');
+        expect(op0.replacement.primary.estimatedDistanceMeters).toBe(4000);
+        // Single distance step auto-aligned with updated estimatedDistanceMeters
+        expect(op0.replacement.primary.steps[0]).toMatchObject({
+          kind: 'step',
+          duration: { kind: 'distance', meters: 4000 },
+        });
+      }
+
+      expect(res.data.operations[1]).toEqual({
+        op: 'reschedule',
+        workoutId: 'w01_d4',
+        newDate: '2027-01-02',
+      });
+      expect(res.data.operations[2]).toEqual({
+        op: 'swap_variant',
+        workoutId: 'w01_d2',
+        variant: 'B',
+      });
+      expect(res.data.operations[3]).toEqual({
+        op: 'scale_week_volume',
+        weekNumber: 1,
+        scaleFactor: 0.85,
+      });
+      expect(res.data.operations[4]).toEqual({
+        op: 'set_status',
+        workoutId: 'w01_d4',
+        status: 'skipped',
+      });
+
+      const preview = previewPlanPatch(basePlan, res.data);
+      expect(preview.errors).toHaveLength(0);
+      expect(preview.diffs).toHaveLength(5);
+    }
+
+    // Single op object wrapped cleanly into array
+    const singleOp = parseAndRepairPatchJson(
+      JSON.stringify({
+        rationale: 'Move Tuesday run',
+        operations: { op: 'move', date: '2026-12-29', newDate: '2026-12-30' },
+      }),
+      { basePlan, defaultPlanId: 'p1' },
+    );
+    expect(singleOp.ok).toBe(true);
+    if (singleOp.ok) {
+      expect(singleOp.data.operations).toEqual([
+        { op: 'reschedule', workoutId: 'w01_d2', newDate: '2026-12-30' },
+      ]);
+    }
+
+    // Unsafe scaleFactor 1.9 MUST still fail validation
+    const unsafe = parseAndRepairPatchJson(
+      JSON.stringify({
+        schemaVersion: '1.0.0',
+        planId: 'p1',
+        rationale: 'Unsafe jump',
+        operations: [{ op: 'scale_week_volume', weekNumber: 1, scaleFactor: 1.9 }],
+      }),
+      { basePlan, defaultPlanId: 'p1' },
+    );
+    expect(unsafe.ok).toBe(false);
+
+    // Gemini tool schema must uppercase nested array item type -> OBJECT
+    const geminiTools = formatToolsForGemini(OPENRUNNER_AGENT_TOOLS);
+    const decls = (geminiTools[0] as { functionDeclarations: Array<Record<string, unknown>> })
+      .functionDeclarations;
+    const patchDecl = decls.find((d) => d.name === 'apply_plan_patch')!;
+    const opsProp = ((patchDecl.parameters as Record<string, unknown>).properties as Record<string, Record<string, unknown>>).operations!;
+    expect((opsProp.items as Record<string, unknown>).type).toBe('OBJECT');
+    expect(String(opsProp.description)).toContain('reschedule');
+    expect(String(opsProp.description)).toContain('replace_workout');
   });
 });

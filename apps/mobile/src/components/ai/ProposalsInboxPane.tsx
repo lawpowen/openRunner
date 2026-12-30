@@ -142,11 +142,14 @@ export function ProposalsInboxPane({
     const isPending = proposal.status === 'pending';
 
     if (proposal.proposalType === 'plan_patch') {
-      const parsedPatch = parseAndRepairPatchJson(proposal.payloadJson);
       const targetPlan =
         (proposal.targetPlanId
           ? plans.find((p) => p.id === proposal.targetPlanId)
           : undefined) ?? activePlan;
+      const parsedPatch = parseAndRepairPatchJson(
+        proposal.payloadJson,
+        targetPlan ? { basePlan: targetPlan.plan, defaultPlanId: targetPlan.id } : undefined,
+      );
 
       if (parsedPatch.ok && targetPlan) {
         const preview = previewPlanPatch(targetPlan.plan, parsedPatch.data);

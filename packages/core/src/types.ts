@@ -158,7 +158,7 @@ export type PatchOperation =
   | { op: 'swap_variant'; workoutId: string; variant: VariantChoice }
   | { op: 'scale_week_volume'; weekNumber: number; scaleFactor: number }
   | { op: 'replace_workout'; workoutId: string; replacement: PlannedWorkout }
-  | { op: 'set_status'; workoutId: string; status: 'planned' | 'skipped' };
+  | { op: 'set_status'; workoutId: string; status: 'planned' | 'skipped' | 'completed' | 'modified' };
 
 export interface OpenRunnerPatchV1 {
   schemaVersion: '1.0.0';

@@ -889,6 +889,32 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
         }
       }
 
+      // Fallback: if model emitted a valid patch JSON block in prose instead of calling apply_plan_patch,
+      // stage it as a pending Proposal so the user never loses the adjustment!
+      if (!attachedPatch && !attachedPlan && activePlan && finalText.trim()) {
+        const candidateJson = extractJsonCandidate(finalText);
+        if (candidateJson) {
+          const fallbackPatch = parseAndRepairPatchJson(candidateJson, {
+            basePlan: activePlan.plan,
+            defaultPlanId: activePlan.id,
+          });
+          if (fallbackPatch.ok) {
+            const preview = previewPlanPatch(activePlan.plan, fallbackPatch.data);
+            if (preview.diffs.length > 0) {
+              attachedPatch = {
+                patch: fallbackPatch.data,
+                updatedPlan: preview.updatedPlan,
+                diffs: preview.diffs,
+                errors: preview.errors,
+                targetPlanId: activePlan.id,
+              };
+              attachedPatchStatus = 'pending';
+              finalText = stripJsonFencesForDisplay(finalText);
+            }
+          }
+        }
+      }
+
       if (finalText.trim()) {
         const latestView = agentBridge.getState();
         const latestWeekSim = latestView.activePlan
@@ -1198,7 +1224,10 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
         }
       }
     } else if (candidateJson) {
-      const patchRes = parseAndRepairPatchJson(candidateJson);
+      const patchRes = parseAndRepairPatchJson(
+        candidateJson,
+        activePlan ? { basePlan: activePlan.plan, defaultPlanId: activePlan.id } : undefined,
+      );
       if (patchRes.ok && activePlan) {
         const preview = previewPlanPatch(activePlan.plan, patchRes.data);
         const patchData = {

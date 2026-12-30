@@ -1113,24 +1113,83 @@ export async function executeAgentTool(
         if (!targetPlan) {
           return { ok: false, status: 'error', summary: isZh ? '未找到目标计划' : 'Target plan not found', payload: { ok: false } };
         }
-        const rawPatch = JSON.stringify({
-          schemaVersion: '1.0.0',
-          planId: targetPlan.id,
-          rationale: asStr(args.rationale) ?? (isZh ? 'AI 教练调整建议' : 'AI Coach adjustment'),
-          operations: Array.isArray(args.operations) ? args.operations : [],
+
+        const todayIsoForPatch = formatIsoDate(new Date());
+        const availableWorkouts = targetPlan.plan.weeks
+          .flatMap((wk) =>
+            wk.workouts.map((wo) => ({
+              id: wo.id,
+              weekNumber: wk.weekNumber,
+              dayOfWeek: wo.dayOfWeek,
+              date: wo.date,
+              type: wo.type,
+              title: wo.primary.title,
+            })),
+          )
+          .filter((w) => !w.date || w.date >= addDaysIso(todayIsoForPatch, -3))
+          .slice(0, 14);
+
+        const schemaHint =
+          'Use op in [reschedule{workoutId,newDate:"YYYY-MM-DD"}, swap_variant{workoutId,variant:"A"|"B"}, scale_week_volume{weekNumber,scaleFactor:0.3..1.25}, replace_workout{workoutId,replacement:{type,primary:{title,summary,steps}}}, set_status{workoutId,status:"planned"|"skipped"|"completed"|"modified"}]';
+
+        let rawOpsInput: unknown = args.operations;
+        if (typeof rawOpsInput === 'string') {
+          try {
+            rawOpsInput = JSON.parse(rawOpsInput);
+          } catch {
+            // Let validator report malformed JSON
+          }
+        }
+        if (rawOpsInput && typeof rawOpsInput === 'object' && !Array.isArray(rawOpsInput)) {
+          rawOpsInput = [rawOpsInput];
+        }
+
+        const rawPatch =
+          args.patch && typeof args.patch === 'object' && !Array.isArray(args.patch) && !Array.isArray(rawOpsInput)
+            ? JSON.stringify(args.patch)
+            : JSON.stringify({
+                schemaVersion: '1.0.0',
+                planId: targetPlan.id,
+                rationale: asStr(args.rationale) ?? (isZh ? 'AI 教练调整建议' : 'AI Coach adjustment'),
+                operations: Array.isArray(rawOpsInput) ? rawOpsInput : [],
+              });
+
+        const parsed = parseAndRepairPatchJson(rawPatch, {
+          basePlan: targetPlan.plan,
+          defaultPlanId: targetPlan.id,
         });
-        const parsed = parseAndRepairPatchJson(rawPatch);
         if (!parsed.ok) {
           return {
             ok: false,
             status: 'error',
             summary: isZh ? '微调补丁未通过校验' : 'Invalid patch operations',
-            payload: { ok: false, errors: parsed.errors },
+            payload: {
+              ok: false,
+              errors: parsed.errors,
+              availableWorkouts,
+              schemaHint,
+            },
           };
         }
+
         const preview = previewPlanPatch(targetPlan.plan, parsed.data);
-        const applyImmediately = asBool(args.applyImmediately) ?? true;
-        if (applyImmediately && preview.errors.length === 0) {
+        if (preview.diffs.length === 0 && preview.errors.length > 0) {
+          return {
+            ok: false,
+            status: 'error',
+            summary: isZh ? '微调补丁未匹配到有效课表' : 'Patch did not match any workouts',
+            payload: {
+              ok: false,
+              errors: preview.errors,
+              availableWorkouts,
+              schemaHint,
+            },
+          };
+        }
+
+        const applyImmediately = asBool(args.applyImmediately) ?? false;
+        const applied = applyImmediately && preview.errors.length === 0;
+        if (applied) {
           await bridge.savePlan(
             {
               ...targetPlan,
@@ -1184,11 +1243,17 @@ export async function executeAgentTool(
         return {
           ok: preview.errors.length === 0,
           status: preview.errors.length === 0 ? 'ok' : 'error',
-          summary: isZh
-            ? `${applyImmediately ? '已应用' : '已生成'} ${preview.diffs.length} 项课表调整`
-            : `${applyImmediately ? 'Applied' : 'Staged'} ${preview.diffs.length} changes`,
+          summary: applied
+            ? isZh
+              ? `已应用 ${preview.diffs.length} 项课表调整`
+              : `Applied ${preview.diffs.length} changes`
+            : isZh
+              ? `已生成课表微调提案（${preview.diffs.length} 项调整，待确认）`
+              : `Staged plan adjustment proposal (${preview.diffs.length} changes, pending review)`,
           payload: {
             ok: preview.errors.length === 0,
+            stagedAsProposal: !applied,
+            applied,
             diffs: preview.diffs,
             errors: preview.errors,
             loadSimulationComparison,
@@ -1199,7 +1264,7 @@ export async function executeAgentTool(
             diffs: preview.diffs,
             errors: preview.errors,
             targetPlanId: targetPlan.id,
-            applied: applyImmediately && preview.errors.length === 0,
+            applied,
           },
         };
       }
