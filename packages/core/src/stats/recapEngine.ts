@@ -8,8 +8,17 @@ import type {
   PersonalRecord,
   ShoeRecord,
 } from '../types';
+import { resolveLocationForLatLon } from './worldGeoData';
 
 export type RecapPeriodType = 'week' | 'month' | 'year' | 'milestone' | 'block';
+
+export type RecapRouteOverlayMode = 'geo_actual' | 'shape_stack';
+
+export type RecapPosterTemplate =
+  | 'heatmap_editorial'
+  | 'world_footprint'
+  | 'milestone_magazine'
+  | 'minimal_postcard';
 
 export interface ProjectedPoint {
   x: number;
@@ -20,6 +29,33 @@ export interface ProjectedRoutePolyline {
   activityId: string;
   points: ProjectedPoint[];
   weight: number;
+}
+
+export interface RecapHeatmapData {
+  routes: ProjectedRoutePolyline[];
+  includedRunCount: number;
+  excludedOutlierCount: number;
+}
+
+export interface RecapLocationCluster {
+  id: string;
+  lat: number;
+  lon: number;
+  cityZh: string;
+  cityEn: string;
+  countryZh: string;
+  countryEn: string;
+  countryCode: string;
+  runCount: number;
+  totalDistanceMeters: number;
+  labelZh: string;
+  labelEn: string;
+}
+
+export interface RecapRhythmBar {
+  label: string;
+  distanceKm: number;
+  runCount: number;
 }
 
 export interface RecapPrHighlight {
@@ -47,6 +83,8 @@ export interface RecapSummary {
   totalElevationGainMeters: number;
   avgPaceSecPerKm: number;
   longestRunMeters: number;
+  longestRunKm: number;
+  fastestPaceSecPerKm: number;
   activeDays: number;
   streakWeeks: number;
   topShoeName?: string;
@@ -57,6 +95,15 @@ export interface RecapSummary {
   ctlDelta?: number;
   gpsActivityCount: number;
   heatmapRoutes: ProjectedRoutePolyline[];
+  heatmap: RecapHeatmapData;
+  stackedHeatmap: RecapHeatmapData;
+  locations: RecapLocationCluster[];
+  distinctCityCount: number;
+  distinctCountryCount: number;
+  countriesZh: string[];
+  countriesEn: string[];
+  recommendedTemplate: RecapPosterTemplate;
+  rhythmBars: RecapRhythmBar[];
   suggestedCaption: string;
 }
 
@@ -95,6 +142,7 @@ export interface BuildRecapSummaryParams {
   heatmapWidth?: number;
   heatmapHeight?: number;
   heatmapPadding?: number;
+  routeOverlayMode?: RecapRouteOverlayMode;
 }
 
 export interface DetectReadyRecapsParams {
@@ -305,22 +353,7 @@ function filterDominantGeoCluster(routes: ReadonlyArray<RawGeoRoute>): RawGeoRou
   return bestCluster;
 }
 
-/**
- * Projects multiple GPS running routes into a single superimposed SVG viewport
- * (`[padding..width-padding, padding..height-padding]`), rejecting outlier cities via
- * spatial median + MAD/IQR clustering, preserving aspect ratio with `cos(lat)` scaling,
- * simplifying each polyline to `<= 90` points, and assigning a density-aware stroke weight.
- */
-export function projectSuperimposedRoutes(
-  activities: ReadonlyArray<ActivityRecord>,
-  width: number,
-  height: number,
-  padding = 16,
-): ProjectedRoutePolyline[] {
-  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
-    return [];
-  }
-
+function extractRawGeoRoutes(activities: ReadonlyArray<ActivityRecord>): RawGeoRoute[] {
   const rawRoutes: RawGeoRoute[] = [];
   for (const act of activities) {
     const pts: Array<{ lat: number; lon: number }> = [];
@@ -349,12 +382,25 @@ export function projectSuperimposedRoutes(
       points: pts,
       centroidLat: sumLat / pts.length,
       centroidLon: sumLon / pts.length,
-      distanceMeters: act.distanceMeters,
+      distanceMeters: Number.isFinite(act.distanceMeters) ? Math.max(0, act.distanceMeters) : 0,
     });
   }
+  return rawRoutes;
+}
 
+function projectSuperimposedRoutesWithStats(
+  activities: ReadonlyArray<ActivityRecord>,
+  width: number,
+  height: number,
+  padding = 16,
+): RecapHeatmapData {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return { routes: [], includedRunCount: 0, excludedOutlierCount: 0 };
+  }
+
+  const rawRoutes = extractRawGeoRoutes(activities);
   if (rawRoutes.length === 0) {
-    return [];
+    return { routes: [], includedRunCount: 0, excludedOutlierCount: 0 };
   }
 
   const clustered = filterDominantGeoCluster(rawRoutes);
@@ -374,7 +420,11 @@ export function projectSuperimposedRoutes(
     .filter((r) => r.points.length >= 2);
 
   if (sanitizedRoutes.length === 0) {
-    return [];
+    return {
+      routes: [],
+      includedRunCount: 0,
+      excludedOutlierCount: rawRoutes.length,
+    };
   }
 
   let minLat = Infinity;
@@ -401,7 +451,11 @@ export function projectSuperimposedRoutes(
   const spanY = maxLat - minLat;
 
   if (spanX <= 1e-8 && spanY <= 1e-8) {
-    return [];
+    return {
+      routes: [],
+      includedRunCount: 0,
+      excludedOutlierCount: rawRoutes.length,
+    };
   }
 
   const innerW = Math.max(1, width - padding * 2);
@@ -418,7 +472,7 @@ export function projectSuperimposedRoutes(
     Math.round(Math.max(0.35, Math.min(1, 1.4 / Math.pow(sanitizedRoutes.length, 0.3))) * 100) /
     100;
 
-  return sanitizedRoutes.map((route) => {
+  const routes = sanitizedRoutes.map((route) => {
     const projected: ProjectedPoint[] = route.points.map((p) => ({
       x: offsetX + (p.lon - minLon) * cosLat * scale,
       y: offsetY + (maxLat - p.lat) * scale,
@@ -433,6 +487,370 @@ export function projectSuperimposedRoutes(
       weight,
     };
   });
+
+  return {
+    routes,
+    includedRunCount: routes.length,
+    excludedOutlierCount: Math.max(0, rawRoutes.length - routes.length),
+  };
+}
+
+/**
+ * Projects multiple GPS running routes into a single superimposed SVG viewport
+ * (`[padding..width-padding, padding..height-padding]`), rejecting outlier cities via
+ * spatial median + MAD/IQR clustering, preserving aspect ratio with `cos(lat)` scaling,
+ * simplifying each polyline to `<= 90` points, and assigning a density-aware stroke weight.
+ */
+export function projectSuperimposedRoutes(
+  activities: ReadonlyArray<ActivityRecord>,
+  width: number,
+  height: number,
+  padding = 16,
+): ProjectedRoutePolyline[] {
+  return projectSuperimposedRoutesWithStats(activities, width, height, padding).routes;
+}
+
+/**
+ * Normalizes EVERY GPS route independently around its own center and bounding box
+ * (preserving aspect ratio) and stacks all routes centered inside the viewport.
+ * Unlike `projectSuperimposedRoutes`, zero remote cities are excluded as outliers.
+ */
+export function projectStackedRoutes(
+  activities: ReadonlyArray<ActivityRecord>,
+  width: number,
+  height: number,
+  padding = 16,
+): ProjectedRoutePolyline[] {
+  if (!Number.isFinite(width) || !Number.isFinite(height) || width <= 0 || height <= 0) {
+    return [];
+  }
+
+  const rawRoutes = extractRawGeoRoutes(activities);
+  if (rawRoutes.length === 0) {
+    return [];
+  }
+
+  const innerW = Math.max(1, width - padding * 2);
+  const innerH = Math.max(1, height - padding * 2);
+  const prepared: Array<{ activityId: string; points: ProjectedPoint[] }> = [];
+
+  for (const route of rawRoutes) {
+    const medLat = median(route.points.map((p) => p.lat));
+    const medLon = median(route.points.map((p) => p.lon));
+    const cosMed = Math.max(0.1, Math.cos(medLat * (Math.PI / 180)));
+    const cleanPts = route.points.filter(
+      (p) => localKmDistance(p.lat, p.lon, medLat, medLon, cosMed) <= 50,
+    );
+    if (cleanPts.length < 2) continue;
+
+    let minLat = Infinity;
+    let maxLat = -Infinity;
+    let minLon = Infinity;
+    let maxLon = -Infinity;
+    for (const p of cleanPts) {
+      if (p.lat < minLat) minLat = p.lat;
+      if (p.lat > maxLat) maxLat = p.lat;
+      if (p.lon < minLon) minLon = p.lon;
+      if (p.lon > maxLon) maxLon = p.lon;
+    }
+
+    const spanX = (maxLon - minLon) * cosMed;
+    const spanY = maxLat - minLat;
+    if (spanX <= 1e-8 && spanY <= 1e-8) continue;
+
+    const scale = Math.min(innerW / Math.max(spanX, 1e-6), innerH / Math.max(spanY, 1e-6));
+    const drawW = spanX * scale;
+    const drawH = spanY * scale;
+    const offsetX = padding + (innerW - drawW) / 2;
+    const offsetY = padding + (innerH - drawH) / 2;
+
+    const projected: ProjectedPoint[] = cleanPts.map((p) => ({
+      x: offsetX + (p.lon - minLon) * cosMed * scale,
+      y: offsetY + (maxLat - p.lat) * scale,
+    }));
+    const simplified = downsampleToMaxPoints(projected, MAX_SIMPLIFIED_POINTS).map((p) => ({
+      x: Math.round(p.x * 10) / 10,
+      y: Math.round(p.y * 10) / 10,
+    }));
+    prepared.push({
+      activityId: route.activityId,
+      points: simplified,
+    });
+  }
+
+  if (prepared.length === 0) {
+    return [];
+  }
+
+  const weight =
+    Math.round(Math.max(0.35, Math.min(1, 1.4 / Math.pow(prepared.length, 0.3))) * 100) / 100;
+
+  return prepared.map((route) => ({
+    activityId: route.activityId,
+    points: route.points,
+    weight,
+  }));
+}
+
+function slugifyId(raw: string): string {
+  return raw
+    .trim()
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '') || 'loc';
+}
+
+/**
+ * Clusters GPS activities within ~45 km radius and resolves each cluster offline
+ * to its city/country pin metadata, sorted by `runCount` desc.
+ */
+export function clusterActivityLocations(
+  activities: ReadonlyArray<ActivityRecord>,
+): RecapLocationCluster[] {
+  const rawRoutes = extractRawGeoRoutes(activities);
+  if (rawRoutes.length === 0) {
+    return [];
+  }
+
+  interface InternalCluster {
+    sumLat: number;
+    sumLon: number;
+    runCount: number;
+    totalDistanceMeters: number;
+  }
+
+  const geoClusters: InternalCluster[] = [];
+  for (const route of rawRoutes) {
+    let matched: InternalCluster | null = null;
+    for (const c of geoClusters) {
+      const cLat = c.sumLat / c.runCount;
+      const cLon = c.sumLon / c.runCount;
+      const cosLat = Math.max(0.1, Math.cos(((cLat + route.centroidLat) / 2) * (Math.PI / 180)));
+      if (localKmDistance(cLat, cLon, route.centroidLat, route.centroidLon, cosLat) <= 45) {
+        matched = c;
+        break;
+      }
+    }
+    if (matched) {
+      matched.sumLat += route.centroidLat;
+      matched.sumLon += route.centroidLon;
+      matched.runCount += 1;
+      matched.totalDistanceMeters += route.distanceMeters;
+    } else {
+      geoClusters.push({
+        sumLat: route.centroidLat,
+        sumLon: route.centroidLon,
+        runCount: 1,
+        totalDistanceMeters: route.distanceMeters,
+      });
+    }
+  }
+
+  // Merge clusters resolving to the same city + country for crisp non-duplicated pins
+  const merged = new Map<
+    string,
+    {
+      sumLat: number;
+      sumLon: number;
+      runCount: number;
+      totalDistanceMeters: number;
+      cityZh: string;
+      cityEn: string;
+      countryZh: string;
+      countryEn: string;
+      countryCode: string;
+    }
+  >();
+
+  for (const c of geoClusters) {
+    const lat = c.sumLat / c.runCount;
+    const lon = c.sumLon / c.runCount;
+    const resolved = resolveLocationForLatLon(lat, lon);
+    const key = resolved.matchedCity
+      ? `${resolved.countryCode}:${resolved.cityEn.toLowerCase()}`
+      : `${resolved.countryCode}:${resolved.cityEn.toLowerCase()}:${Math.round(lat)}:${Math.round(lon)}`;
+
+    const existing = merged.get(key);
+    if (existing) {
+      existing.sumLat += c.sumLat;
+      existing.sumLon += c.sumLon;
+      existing.runCount += c.runCount;
+      existing.totalDistanceMeters += c.totalDistanceMeters;
+    } else {
+      merged.set(key, {
+        sumLat: c.sumLat,
+        sumLon: c.sumLon,
+        runCount: c.runCount,
+        totalDistanceMeters: c.totalDistanceMeters,
+        cityZh: resolved.cityZh,
+        cityEn: resolved.cityEn,
+        countryZh: resolved.countryZh,
+        countryEn: resolved.countryEn,
+        countryCode: resolved.countryCode,
+      });
+    }
+  }
+
+  return Array.from(merged.entries())
+    .map(([key, item]) => {
+      const lat = Math.round((item.sumLat / item.runCount) * 10000) / 10000;
+      const lon = Math.round((item.sumLon / item.runCount) * 10000) / 10000;
+      const sameName = item.cityEn === item.countryEn || item.cityZh === item.countryZh;
+      return {
+        id: slugifyId(key),
+        lat,
+        lon,
+        cityZh: item.cityZh,
+        cityEn: item.cityEn,
+        countryZh: item.countryZh,
+        countryEn: item.countryEn,
+        countryCode: item.countryCode,
+        runCount: item.runCount,
+        totalDistanceMeters: Math.round(item.totalDistanceMeters),
+        labelZh: sameName ? item.countryZh : `${item.cityZh} · ${item.countryZh}`,
+        labelEn: sameName ? item.countryEn : `${item.cityEn}, ${item.countryEn}`,
+      };
+    })
+    .sort((a, b) => b.runCount - a.runCount || b.totalDistanceMeters - a.totalDistanceMeters);
+}
+
+function buildRhythmBars(
+  period: RecapPeriodType,
+  startDate: string,
+  endDate: string,
+  year: number,
+  month: number,
+  periodActivities: ReadonlyArray<ActivityRecord>,
+  isZh: boolean,
+): RecapRhythmBar[] {
+  const roundKm = (meters: number): number => Math.round((meters / 1000) * 100) / 100;
+
+  if (period === 'week') {
+    const labels = isZh
+      ? ['周一', '周二', '周三', '周四', '周五', '周六', '周日']
+      : ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const totals = Array.from({ length: 7 }, () => ({ meters: 0, count: 0 }));
+    const startMs = parseYmdUtcMs(startDate);
+    for (const act of periodActivities) {
+      const dayIdx = Math.round((parseYmdUtcMs(act.startedAt.slice(0, 10)) - startMs) / MS_PER_DAY);
+      if (dayIdx >= 0 && dayIdx < 7) {
+        totals[dayIdx]!.meters += Math.max(0, act.distanceMeters);
+        totals[dayIdx]!.count += 1;
+      }
+    }
+    return labels.map((label, i) => ({
+      label,
+      distanceKm: roundKm(totals[i]!.meters),
+      runCount: totals[i]!.count,
+    }));
+  }
+
+  if (period === 'month') {
+    const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+    const bucketCount = lastDay > 28 ? 5 : 4;
+    const totals = Array.from({ length: bucketCount }, () => ({ meters: 0, count: 0 }));
+    for (const act of periodActivities) {
+      const day = Number(act.startedAt.slice(8, 10));
+      const idx = Number.isFinite(day) && day >= 1
+        ? Math.min(bucketCount - 1, Math.floor((day - 1) / 7))
+        : 0;
+      totals[idx]!.meters += Math.max(0, act.distanceMeters);
+      totals[idx]!.count += 1;
+    }
+    return totals.map((b, i) => ({
+      label: isZh ? `第${i + 1}周` : `W${i + 1}`,
+      distanceKm: roundKm(b.meters),
+      runCount: b.count,
+    }));
+  }
+
+  if (period === 'year') {
+    const totals = Array.from({ length: 12 }, () => ({ meters: 0, count: 0 }));
+    for (const act of periodActivities) {
+      const m = Number(act.startedAt.slice(5, 7));
+      if (Number.isFinite(m) && m >= 1 && m <= 12) {
+        totals[m - 1]!.meters += Math.max(0, act.distanceMeters);
+        totals[m - 1]!.count += 1;
+      }
+    }
+    return totals.map((b, i) => ({
+      label: isZh ? `${i + 1}月` : MONTH_ABBR[i]!,
+      distanceKm: roundKm(b.meters),
+      runCount: b.count,
+    }));
+  }
+
+  // block / milestone
+  const startMs = parseYmdUtcMs(startDate);
+  const endMs = parseYmdUtcMs(endDate);
+  const spanDays = Math.max(1, Math.round((endMs - startMs) / MS_PER_DAY) + 1);
+
+  if (spanDays <= 84) {
+    const weekCount = Math.max(1, Math.ceil(spanDays / 7));
+    const totals = Array.from({ length: weekCount }, () => ({ meters: 0, count: 0 }));
+    for (const act of periodActivities) {
+      const dayOff = Math.max(0, Math.round((parseYmdUtcMs(act.startedAt.slice(0, 10)) - startMs) / MS_PER_DAY));
+      const idx = Math.min(weekCount - 1, Math.floor(dayOff / 7));
+      totals[idx]!.meters += Math.max(0, act.distanceMeters);
+      totals[idx]!.count += 1;
+    }
+    return totals.map((b, i) => ({
+      label: isZh ? `第${i + 1}周` : `W${i + 1}`,
+      distanceKm: roundKm(b.meters),
+      runCount: b.count,
+    }));
+  }
+
+  const startY = Number(startDate.slice(0, 4));
+  const startM = Number(startDate.slice(5, 7));
+  const endY = Number(endDate.slice(0, 4));
+  const endM = Number(endDate.slice(5, 7));
+  const totalMonths = Math.max(1, (endY - startY) * 12 + (endM - startM) + 1);
+
+  if (totalMonths <= 12) {
+    const bars: RecapRhythmBar[] = [];
+    const indexByYm = new Map<string, number>();
+    for (let i = 0; i < totalMonths; i++) {
+      const absM = startY * 12 + (startM - 1) + i;
+      const y = Math.floor(absM / 12);
+      const m = (absM % 12) + 1;
+      const ym = `${y}-${String(m).padStart(2, '0')}`;
+      indexByYm.set(ym, i);
+      bars.push({
+        label: isZh ? `${m}月` : MONTH_ABBR[m - 1]!,
+        distanceKm: 0,
+        runCount: 0,
+      });
+    }
+    const meterTotals = new Array<number>(bars.length).fill(0);
+    for (const act of periodActivities) {
+      const idx = indexByYm.get(act.startedAt.slice(0, 7));
+      if (idx !== undefined) {
+        meterTotals[idx] = meterTotals[idx]! + Math.max(0, act.distanceMeters);
+        bars[idx]!.runCount += 1;
+      }
+    }
+    return bars.map((bar, i) => ({ ...bar, distanceKm: roundKm(meterTotals[i]!) }));
+  }
+
+  // Multi-year span: group by year
+  const byYear = new Map<number, { meters: number; count: number }>();
+  for (let y = startY; y <= endY; y++) {
+    byYear.set(y, { meters: 0, count: 0 });
+  }
+  for (const act of periodActivities) {
+    const y = Number(act.startedAt.slice(0, 4));
+    const entry = byYear.get(y);
+    if (entry) {
+      entry.meters += Math.max(0, act.distanceMeters);
+      entry.count += 1;
+    }
+  }
+  return Array.from(byYear.entries()).map(([y, v]) => ({
+    label: String(y),
+    distanceKm: roundKm(v.meters),
+    runCount: v.count,
+  }));
 }
 
 function parseYmdUtcMs(ymd: string): number {
@@ -664,6 +1082,8 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
   let totalMovingSec = 0;
   let totalElevationGainMeters = 0;
   let longestRunMeters = 0;
+  let fastestPaceSecPerKm = 0;
+  let fastestAnyPaceSecPerKm = 0;
   const activeDaySet = new Set<string>();
   const shoeDistance = new Map<string, number>();
 
@@ -671,15 +1091,25 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
     const dist = Number.isFinite(act.distanceMeters) ? Math.max(0, act.distanceMeters) : 0;
     const mov = Number.isFinite(act.movingSec) ? Math.max(0, act.movingSec) : 0;
     const elev = Number.isFinite(act.elevationGainMeters) ? Math.max(0, act.elevationGainMeters) : 0;
+    const pace = Number.isFinite(act.avgPaceSecPerKm) ? act.avgPaceSecPerKm : 0;
     totalDistanceMeters += dist;
     totalMovingSec += mov;
     totalElevationGainMeters += elev;
     if (dist > longestRunMeters) longestRunMeters = dist;
+    if (pace > 0) {
+      if (fastestAnyPaceSecPerKm === 0 || pace < fastestAnyPaceSecPerKm) {
+        fastestAnyPaceSecPerKm = pace;
+      }
+      if (dist >= 500 && (fastestPaceSecPerKm === 0 || pace < fastestPaceSecPerKm)) {
+        fastestPaceSecPerKm = pace;
+      }
+    }
     activeDaySet.add(act.startedAt.slice(0, 10));
     if (act.shoeId) {
       shoeDistance.set(act.shoeId, (shoeDistance.get(act.shoeId) ?? 0) + dist);
     }
   }
+  const resolvedFastestPace = Math.round(fastestPaceSecPerKm || fastestAnyPaceSecPerKm);
 
   let topShoeName: string | undefined;
   let topShoeDist = 0;
@@ -729,11 +1159,63 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
       (a.trackpoints?.filter((tp) => tp.lat !== undefined && tp.lon !== undefined).length ?? 0) >= 2,
   ).length;
 
-  const heatmapRoutes = projectSuperimposedRoutes(
+  const heatmap = projectSuperimposedRoutesWithStats(
     periodActivities,
     heatmapWidth,
     heatmapHeight,
     heatmapPadding,
+  );
+  const stackedRoutes = projectStackedRoutes(
+    periodActivities,
+    heatmapWidth,
+    heatmapHeight,
+    heatmapPadding,
+  );
+  const stackedHeatmap: RecapHeatmapData = {
+    routes: stackedRoutes,
+    includedRunCount: stackedRoutes.length,
+    excludedOutlierCount: 0,
+  };
+  const heatmapRoutes =
+    params.routeOverlayMode === 'shape_stack' ? stackedHeatmap.routes : heatmap.routes;
+
+  const locations = clusterActivityLocations(periodActivities);
+  const distinctCityCount = locations.length;
+  const countryRunTotals = new Map<string, { zh: string; en: string; count: number }>();
+  for (const loc of locations) {
+    const prev = countryRunTotals.get(loc.countryCode);
+    if (prev) {
+      prev.count += loc.runCount;
+    } else {
+      countryRunTotals.set(loc.countryCode, {
+        zh: loc.countryZh,
+        en: loc.countryEn,
+        count: loc.runCount,
+      });
+    }
+  }
+  const sortedCountries = Array.from(countryRunTotals.values()).sort((a, b) => b.count - a.count);
+  const countriesZh = sortedCountries.map((c) => c.zh);
+  const countriesEn = sortedCountries.map((c) => c.en);
+  const distinctCountryCount = sortedCountries.length;
+
+  const recommendedTemplate: RecapPosterTemplate =
+    distinctCountryCount >= 2 || locations.length >= 2
+      ? 'world_footprint'
+      : gpsActivityCount === 0
+        ? 'milestone_magazine'
+        : period === 'week'
+          ? 'minimal_postcard'
+          : 'heatmap_editorial';
+
+  const rhythmBars = buildRhythmBars(
+    period,
+    startDate,
+    endDate,
+    year,
+    month,
+    periodActivities,
+    isZh,
   );
 
   const streakWeeks = computeLongestWeekStreak(periodActivities.map((a) => a.startedAt.slice(0, 10)));
@@ -787,6 +1269,8 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
     totalElevationGainMeters: Math.round(totalElevationGainMeters),
     avgPaceSecPerKm,
     longestRunMeters: Math.round(longestRunMeters),
+    longestRunKm: Math.round((longestRunMeters / 1000) * 100) / 100,
+    fastestPaceSecPerKm: resolvedFastestPace,
     activeDays: activeDaySet.size,
     streakWeeks,
     topShoeName,
@@ -797,6 +1281,15 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
     ctlDelta,
     gpsActivityCount,
     heatmapRoutes,
+    heatmap,
+    stackedHeatmap,
+    locations,
+    distinctCityCount,
+    distinctCountryCount,
+    countriesZh,
+    countriesEn,
+    recommendedTemplate,
+    rhythmBars,
     suggestedCaption,
   };
 }

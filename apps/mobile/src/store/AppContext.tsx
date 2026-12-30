@@ -11,6 +11,9 @@ import { AppState, Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import {
   countSnapshotEntities,
+  detectBestEfforts,
+  evaluateNewPrs,
+  matchActivityToPlannedWorkout,
   mergeSyncSnapshots,
   sha256Hex,
   type ActivityRecord,
@@ -19,9 +22,11 @@ import {
   type AthleteProfile,
   type CoachMemory,
   type DailyFitnessMetric,
+  type DistanceCategory,
   type Locale,
   type PaceSmoothingProfile,
   type PersonalRecord,
+  type PlannedWorkout,
   type ShoeRecord,
   type UnitSystem,
   type VariantChoice,
@@ -75,6 +80,12 @@ import {
   getHealthConnectSyncMeta,
   runHealthConnectSync,
 } from '../services/healthConnectSyncRunner';
+import {
+  hasStravaCredentials,
+  loadStravaConfig,
+  runStravaAutoPull,
+  type StravaPullResult,
+} from '../services/stravaClient';
 
 export type {
   AppStateSnapshot,
@@ -105,6 +116,16 @@ export interface CoachingSettings {
   voiceName?: string;
   voiceRate: number;
   voicePitch: number;
+  /** Announce average/live heart rate + zone in per-km splits & step cues */
+  announceHrInSplits: boolean;
+  /** Announce average/live cadence in per-km splits & step cues */
+  announceCadenceInSplits: boolean;
+  /** Enable real-time spoken alert when HR leaves target zone */
+  hrZoneAlertEnabled: boolean;
+  /** Enable real-time spoken alert when cadence drops below target */
+  cadenceAlertEnabled: boolean;
+  /** Minimum cadence threshold (spm) for low-cadence alerts */
+  targetMinCadenceSpm: number;
 }
 
 const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
@@ -123,6 +144,11 @@ const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
   voiceLanguage: undefined,
   voiceRate: 1.0,
   voicePitch: 1.0,
+  announceHrInSplits: true,
+  announceCadenceInSplits: true,
+  hrZoneAlertEnabled: true,
+  cadenceAlertEnabled: false,
+  targetMinCadenceSpm: 170,
 };
 
 const PREFS_STORAGE_KEY = 'openrunner_ui_prefs_v2';
@@ -299,6 +325,9 @@ export interface AppContextValue {
   setAutoSyncEnabled: (enabled: boolean) => Promise<void>;
   refreshSyncConfig: (opts?: { syncNow?: boolean }) => Promise<void>;
   restoreLocalRollbackBackup: () => Promise<boolean>;
+
+  // BYO Strava read-only pull helper
+  pullStravaNow: (options?: { daysBack?: number; silent?: boolean }) => Promise<StravaPullResult>;
 }
 
 const AppContext = createContext<AppContextValue | null>(null);
@@ -332,6 +361,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const debounceSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastForegroundSyncMsRef = useRef<number>(0);
   const lastForegroundHcSyncMsRef = useRef<number>(0);
+  const lastForegroundStravaSyncMsRef = useRef<number>(0);
   const localeRef = useRef<Locale>(snapshot.profile.locale);
   localeRef.current = snapshot.profile.locale;
 
@@ -724,6 +754,101 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     void runBidirectionalSync('boot');
   }, [isReady, runBidirectionalSync]);
 
+  const pullStravaNow = useCallback(
+    async (options?: { daysBack?: number; silent?: boolean }): Promise<StravaPullResult> => {
+      const current = await loadAppState();
+      const active =
+        current.plans.find((p) => p.status === 'active') ?? current.plans[0] ?? null;
+      const mutableWorkouts: PlannedWorkout[] = active
+        ? active.plan.weeks.flatMap((w) => w.workouts.map((wo) => ({ ...wo })))
+        : [];
+      const bestByCat: Partial<Record<DistanceCategory, PersonalRecord>> = {};
+      for (const pr of current.prs) {
+        const prev = bestByCat[pr.distanceCategory];
+        if (!prev || pr.durationSec < prev.durationSec) {
+          bestByCat[pr.distanceCategory] = pr;
+        }
+      }
+
+      let didMutate = false;
+      let newPrCount = 0;
+
+      const result = await runStravaAutoPull({
+        existingActivities: current.activities,
+        athleteProfile: current.profile,
+        daysBack: options?.daysBack ?? 14,
+        locale: localeRef.current,
+        silent: options?.silent ?? false,
+        onImportActivities: async (items) => {
+          for (const activity of items) {
+            const saved = await repoSaveActivity(activity);
+            didMutate = true;
+
+            if (active && mutableWorkouts.length > 0) {
+              const match = matchActivityToPlannedWorkout(saved, mutableWorkouts);
+              if (match) {
+                await repoUpdateWorkoutStatus(
+                  active.id,
+                  match.workoutId,
+                  'completed',
+                  saved.id,
+                );
+                const idx = mutableWorkouts.findIndex((w) => w.id === match.workoutId);
+                if (idx >= 0) {
+                  mutableWorkouts[idx] = {
+                    ...mutableWorkouts[idx]!,
+                    status: 'completed',
+                    linkedActivityId: saved.id,
+                  };
+                }
+              }
+            }
+
+            if (saved.trackpoints && saved.trackpoints.length >= 2) {
+              const candidates = detectBestEfforts(saved.trackpoints);
+              if (candidates.length > 0) {
+                const evalRes = evaluateNewPrs(
+                  candidates,
+                  bestByCat,
+                  current.profile.fitnessVdot,
+                );
+                for (const cand of evalRes.newPrs) {
+                  const created: PersonalRecord = {
+                    id: `pr-strava-${cand.distanceCategory}-${Date.now()}-${newPrCount}`,
+                    distanceCategory: cand.distanceCategory,
+                    distanceMeters: cand.distanceMeters,
+                    durationSec: Math.round(cand.durationSec),
+                    avgPaceSecPerKm: Math.round(cand.avgPaceSecPerKm),
+                    estimatedVdot: Math.round(cand.estimatedVdot * 10) / 10,
+                    achievedAt: saved.startedAt,
+                    source: 'gps_auto',
+                    activityId: saved.id,
+                    isAllTimeBest: true,
+                  };
+                  await repoUpsertPr(created);
+                  bestByCat[cand.distanceCategory] = created;
+                  newPrCount += 1;
+                }
+              }
+            }
+          }
+        },
+        onUpdateActivity: async (updated) => {
+          await repoSaveActivity(updated);
+          didMutate = true;
+        },
+      });
+
+      if (didMutate || result.importedCount > 0 || result.mergedCount > 0 || newPrCount > 0) {
+        const reloaded = await loadAppState();
+        setSnapshot(reloaded);
+        markLocalDirtyAndScheduleSync();
+      }
+      return result;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
+
   // Foreground / online / gentle 60s background poll triggers
   useEffect(() => {
     if (!isReady) return;
@@ -779,10 +904,22 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       })();
     };
 
+    const triggerForegroundStrava = () => {
+      const now = Date.now();
+      if (now - lastForegroundStravaSyncMsRef.current < 15 * 60 * 1000) return;
+      lastForegroundStravaSyncMsRef.current = now;
+      void (async () => {
+        const cfg = await loadStravaConfig();
+        if (!cfg.autoPullEnabled || !hasStravaCredentials(cfg)) return;
+        await pullStravaNow({ daysBack: 14, silent: true });
+      })();
+    };
+
     const appSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         triggerForeground(false);
         triggerForegroundHealthConnect();
+        triggerForegroundStrava();
       }
     });
 
@@ -1319,6 +1456,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       setAutoSyncEnabled,
       refreshSyncConfig,
       restoreLocalRollbackBackup,
+      pullStravaNow,
     }),
     [
       isReady,
@@ -1374,6 +1512,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       setAutoSyncEnabled,
       refreshSyncConfig,
       restoreLocalRollbackBackup,
+      pullStravaNow,
     ],
   );
 

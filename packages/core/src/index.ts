@@ -34,6 +34,8 @@ export * from './formats/stravaImport';
 export * from './formats/backup';
 export * from './formats/syncMerge';
 export * from './formats/healthConnectSync';
+export * from './formats/stravaApiSync';
 
 // Recap & Multi-Route Heatmap Posters
+export * from './stats/worldGeoData';
 export * from './stats/recapEngine';

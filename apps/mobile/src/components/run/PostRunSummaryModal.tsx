@@ -11,6 +11,7 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import {
   computeRtss,
+  computeTrimp,
   distanceUnitLabel,
   estimateThresholdPaceFromVdot,
   formatDistance,
@@ -22,6 +23,7 @@ import {
   milesToMeters,
   type ActivityRecord,
   type BestEffortCandidate,
+  type HrMergeSource,
   type LapSplit,
   type PersonalRecord,
   type PlannedWorkout,
@@ -46,6 +48,9 @@ export interface CompletedRunDraft {
   avgGapSecPerKm?: number;
   elevationGainMeters: number;
   elevationLossMeters: number;
+  avgHr?: number;
+  maxHr?: number;
+  hrSource?: HrMergeSource;
   laps: LapSplit[];
   trackpoints: TrackPoint[];
   linkedWorkout?: PlannedWorkout;
@@ -226,12 +231,47 @@ export function PostRunSummaryModal({
           ? Math.round(cadenceSamples.reduce((acc, c) => acc + c, 0) / cadenceSamples.length)
           : undefined;
 
+      const hrSamples = draft.trackpoints
+        .map((tp) => tp.hrBpm)
+        .filter((h): h is number => typeof h === 'number' && Number.isFinite(h) && h >= 35 && h <= 240);
+      const resolvedAvgHr =
+        draft.avgHr && draft.avgHr > 0
+          ? Math.round(draft.avgHr)
+          : hrSamples.length > 0
+            ? Math.round(hrSamples.reduce((acc, h) => acc + h, 0) / hrSamples.length)
+            : undefined;
+      const resolvedMaxHr =
+        draft.maxHr && draft.maxHr > 0
+          ? Math.round(draft.maxHr)
+          : hrSamples.length > 0
+            ? Math.round(Math.max(...hrSamples))
+            : resolvedAvgHr;
+      const resolvedHrSource: HrMergeSource | undefined =
+        draft.hrSource ?? (hrSamples.length > 0 ? 'ble_hr' : undefined);
+      const resolvedTrimp =
+        resolvedAvgHr !== undefined && draft.movingSec > 0
+          ? Math.round(
+              computeTrimp(
+                draft.movingSec,
+                resolvedAvgHr,
+                profile.restingHr ?? 55,
+                profile.maxHr ?? 190,
+                profile.gender === 'female'
+                  ? 'female'
+                  : profile.gender === 'male'
+                    ? 'male'
+                    : 'unspecified',
+              ) * 10,
+            ) / 10
+          : undefined;
+
       const activityId = `act-${Date.now()}`;
       const record: ActivityRecord = {
         id: activityId,
         plannedWorkoutId: isSimulated ? undefined : draft.linkedWorkout?.id,
         shoeId: isSimulated ? undefined : selectedShoeId,
         source: isTreadmill ? 'treadmill' : 'phone_gps',
+        hrSource: resolvedHrSource,
         title: title.trim() || draft.defaultTitle,
         startedAt: draft.startedAt,
         endedAt: draft.endedAt,
@@ -240,11 +280,14 @@ export function PostRunSummaryModal({
         distanceMeters: Math.round(effectiveDistanceMeters),
         avgPaceSecPerKm: effectiveAvgPaceSecPerKm,
         avgGapSecPerKm: !isTreadmill ? draft.avgGapSecPerKm : undefined,
+        avgHr: resolvedAvgHr,
+        maxHr: resolvedMaxHr,
         avgCadenceSpm: computedAvgCadenceSpm,
         elevationGainMeters: Math.round(draft.elevationGainMeters),
         elevationLossMeters: Math.round(draft.elevationLossMeters),
         rpe,
         computedRtss,
+        computedTrimp: resolvedTrimp && resolvedTrimp > 0 ? resolvedTrimp : undefined,
         laps: draft.laps,
         trackpoints: !isTreadmill && draft.trackpoints.length > 0 ? draft.trackpoints : undefined,
         notes: notes.trim() || undefined,
@@ -689,6 +732,18 @@ export function PostRunSummaryModal({
                   {computedRtss.toFixed(1)}
                 </Text>
               </View>
+
+              {draft.avgHr && draft.avgHr > 0 ? (
+                <View style={styles.secondarySummaryItem}>
+                  <Text style={[typography.label, { color: colors.textMuted, fontSize: 9 }]}>
+                    {locale === 'zh-CN' ? '心率' : 'HR'}
+                  </Text>
+                  <Text style={[typography.monoStrong, { color: colors.danger }]}>
+                    {Math.round(draft.avgHr)}
+                    {draft.maxHr && draft.maxHr > 0 ? ` / ${Math.round(draft.maxHr)}` : ''}
+                  </Text>
+                </View>
+              ) : null}
             </View>
           </View>
 

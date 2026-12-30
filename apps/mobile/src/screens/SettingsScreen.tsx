@@ -15,8 +15,10 @@ import { ToggleSwitch } from '../components/common/ToggleSwitch';
 import { AthleteProfileCard } from '../components/settings/AthleteProfileCard';
 import { ProviderManagerModal } from '../components/settings/ProviderManagerModal';
 import { AndroidGeminiSection } from '../components/settings/AndroidGeminiSection';
+import { BleSensorsSection } from '../components/settings/BleSensorsSection';
 import { HealthConnectSection } from '../components/settings/HealthConnectSection';
 import { SelfHostedSyncSection } from '../components/settings/SelfHostedSyncSection';
+import { StravaAutoPullSection } from '../components/settings/StravaAutoPullSection';
 import { DataMigrationSection } from '../components/settings/DataMigrationSection';
 import { AppIconPickerCard } from '../components/settings/AppIconPickerCard';
 import { VoiceSettingsModal } from '../components/settings/VoiceSettingsModal';
@@ -34,6 +36,7 @@ import type { Locale, PaceSmoothingProfile } from '@openrunner/core';
 
 const HYSTERESIS_OPTIONS = [8, 12, 15, 20] as const;
 const COOLDOWN_OPTIONS = [30, 45, 60, 90] as const;
+const CADENCE_TARGET_OPTIONS = [165, 170, 175, 180] as const;
 
 export function SettingsScreen(): React.ReactElement {
   const {
@@ -48,6 +51,7 @@ export function SettingsScreen(): React.ReactElement {
     setUnitSystem,
     setSkinId,
     updateCoachingSettings,
+    pullStravaNow,
   } = useApp();
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
@@ -449,6 +453,116 @@ export function SettingsScreen(): React.ReactElement {
                   <ToggleSwitch interactive={false} value={coachingSettings.hapticsEnabled} />
                 </Pressable>
 
+                <Pressable
+                  onPress={() =>
+                    updateCoachingSettings({
+                      announceHrInSplits: !coachingSettings.announceHrInSplits,
+                    })
+                  }
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: coachingSettings.announceHrInSplits }}
+                  style={styles.subInlineRow}
+                >
+                  <Text style={[styles.subLabel, { color: colors.textPrimary }]}>
+                    {isZh ? '整公里播报心率' : 'Announce HR in Splits'}
+                  </Text>
+                  <ToggleSwitch interactive={false} value={coachingSettings.announceHrInSplits} />
+                </Pressable>
+
+                <Pressable
+                  onPress={() =>
+                    updateCoachingSettings({
+                      announceCadenceInSplits: !coachingSettings.announceCadenceInSplits,
+                    })
+                  }
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: coachingSettings.announceCadenceInSplits }}
+                  style={styles.subInlineRow}
+                >
+                  <Text style={[styles.subLabel, { color: colors.textPrimary }]}>
+                    {isZh ? '整公里播报步频' : 'Announce Cadence in Splits'}
+                  </Text>
+                  <ToggleSwitch interactive={false} value={coachingSettings.announceCadenceInSplits} />
+                </Pressable>
+
+                <Pressable
+                  onPress={() =>
+                    updateCoachingSettings({
+                      hrZoneAlertEnabled: !coachingSettings.hrZoneAlertEnabled,
+                    })
+                  }
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: coachingSettings.hrZoneAlertEnabled }}
+                  style={styles.subInlineRow}
+                >
+                  <Text style={[styles.subLabel, { color: colors.textPrimary }]}>
+                    {isZh ? '心率区间超限提醒' : 'HR Zone Alerts'}
+                  </Text>
+                  <ToggleSwitch interactive={false} value={coachingSettings.hrZoneAlertEnabled} />
+                </Pressable>
+
+                <Pressable
+                  onPress={() =>
+                    updateCoachingSettings({
+                      cadenceAlertEnabled: !coachingSettings.cadenceAlertEnabled,
+                    })
+                  }
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: coachingSettings.cadenceAlertEnabled }}
+                  style={styles.subInlineRow}
+                >
+                  <Text style={[styles.subLabel, { color: colors.textPrimary }]}>
+                    {isZh ? '低步频提醒' : 'Low Cadence Alert'}
+                  </Text>
+                  <ToggleSwitch interactive={false} value={coachingSettings.cadenceAlertEnabled} />
+                </Pressable>
+
+                {coachingSettings.cadenceAlertEnabled ? (
+                  <View style={styles.tuningBlock}>
+                    <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
+                      {isZh
+                        ? `最低目标步频：${coachingSettings.targetMinCadenceSpm} spm`
+                        : `Min Target Cadence: ${coachingSettings.targetMinCadenceSpm} spm`}
+                    </Text>
+                    <View style={styles.optionRow}>
+                      {CADENCE_TARGET_OPTIONS.map((spm) => {
+                        const active = coachingSettings.targetMinCadenceSpm === spm;
+                        return (
+                          <Pressable
+                            key={spm}
+                            onPress={() =>
+                              updateCoachingSettings({ targetMinCadenceSpm: spm })
+                            }
+                            style={[
+                              styles.optionChip,
+                              {
+                                backgroundColor: active
+                                  ? colors.accent
+                                  : colors.surface,
+                                borderRadius: blockRadius,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                styles.optionChipText,
+                                {
+                                  color: active
+                                    ? colors.accentText
+                                    : colors.textSecondary,
+                                  fontFamily: typography.mono.fontFamily,
+                                },
+                              ]}
+                            >
+                              {spm}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+                  </View>
+                ) : null}
+
                 <View style={styles.tuningBlock}>
                   <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
                     {t('settings.outOfZoneDuration', {
@@ -793,8 +907,18 @@ export function SettingsScreen(): React.ReactElement {
               </Pressable>
             ) : null}
 
+            {/* Row 7a: Bluetooth LE HR & Cadence Sensors */}
+            <BleSensorsSection embedded hairlineColor={hairlineColor} />
+
             {/* Row 7b: Android Health Connect Watch HR & Run Sync */}
             <HealthConnectSection embedded hairlineColor={hairlineColor} />
+
+            {/* Row 7c: BYO Strava Read-Only Auto-Pull */}
+            <StravaAutoPullSection
+              embedded
+              hairlineColor={hairlineColor}
+              onPullNow={() => pullStravaNow({ daysBack: 14, silent: false })}
+            />
 
             {/* Row 8: Android Gemini AppFunctions (embedded hairline row + clean expandable drawer) */}
             <AndroidGeminiSection embedded hairlineColor={hairlineColor} />

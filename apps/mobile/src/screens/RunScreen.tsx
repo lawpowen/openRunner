@@ -1,7 +1,9 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  ActivityIndicator,
   AppState,
   BackHandler,
+  Modal,
   Platform,
   Pressable,
   ScrollView,
@@ -13,10 +15,13 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
 import {
+  BiometricAlertPolicy,
+  buildCoachCueFromRunnerEvent,
   calculateGapSecPerKm,
   calculatePaceZonesFromThreshold,
   calculatePaceZonesFromVdot,
   computeActivityAverageGap,
+  computeHrZoneForBpm,
   detectBestEfforts,
   evaluateNewPrs,
   expandWorkout,
@@ -33,6 +38,8 @@ import {
   type DistanceCategory,
   type ExpandedStep,
   type ExpandedWorkout,
+  type HrZone,
+  type HrZoneInfo,
   type PaceConfidence,
   type PaceVelocitySource,
   type PaceZone,
@@ -60,6 +67,27 @@ import {
   stopNativeTelemetrySensors,
   type NativeTelemetrySnapshot,
 } from '../services/nativeTelemetry';
+import {
+  connectBleSensor,
+  DISCONNECTED_BLE_STATE,
+  disconnectBleSensor,
+  EMPTY_BLE_SENSOR_SNAPSHOT,
+  getBleConnectionState,
+  getLatestBleSnapshot,
+  isBleSensorsNativeSupported,
+  loadSavedBleSensor,
+  requestBlePermissions,
+  saveSavedBleSensor,
+  startBleScan,
+  stopBleScan,
+  subscribeBleConnectionState,
+  subscribeBleDevices,
+  subscribeBleSensorData,
+  type BleConnectionState,
+  type BleDiscoveredDevice,
+  type BleSensorSnapshot,
+  type SavedBleSensor,
+} from '../services/bleSensors';
 import { audioCoach, type AudioCueLogEntry } from '../services/audioCoach';
 import { ToggleSwitch } from '../components/common/ToggleSwitch';
 import {
@@ -100,6 +128,9 @@ interface LiveTelemetryState {
   paceConfidence?: PaceConfidence;
   velocitySource?: PaceVelocitySource;
   liveCadenceSpm?: number;
+  liveHrBpm?: number;
+  liveHrIsSimulated?: boolean;
+  liveHrZone?: HrZoneInfo | null;
   calibratedStrideLengthM?: number;
   satellitesUsed?: number;
   hasDualBandL5?: boolean;
@@ -121,6 +152,105 @@ interface PreRunGpsLockState {
 }
 
 const DEFAULT_FREE_RUN_PACE_SEC_PER_KM = 300; // 5:00/km
+
+function getHrZoneBounds(
+  zone: HrZone,
+  maxHr = 190,
+  restingHr?: number,
+): [number, number] {
+  const safeMax = maxHr >= 130 && maxHr <= 230 ? maxHr : 190;
+  const useHrr = typeof restingHr === 'number' && restingHr >= 35 && restingHr <= 95 && restingHr < safeMax - 40;
+  const pct = (p: number) =>
+    useHrr ? Math.round((restingHr as number) + p * (safeMax - (restingHr as number))) : Math.round(p * safeMax);
+  if (useHrr) {
+    switch (zone) {
+      case 'Z1':
+        return [pct(0.5), pct(0.6)];
+      case 'Z2':
+        return [pct(0.6), pct(0.7)];
+      case 'Z3':
+        return [pct(0.7), pct(0.8)];
+      case 'Z4':
+        return [pct(0.8), pct(0.9)];
+      case 'Z5':
+        return [pct(0.9), safeMax];
+    }
+  }
+  switch (zone) {
+    case 'Z1':
+      return [pct(0.55), pct(0.65)];
+    case 'Z2':
+      return [pct(0.65), pct(0.75)];
+    case 'Z3':
+      return [pct(0.75), pct(0.84)];
+    case 'Z4':
+      return [pct(0.84), pct(0.92)];
+    case 'Z5':
+      return [pct(0.92), safeMax];
+  }
+}
+
+function resolveTargetHrRange(
+  step: ExpandedStep | undefined,
+  workoutType: WorkoutType | undefined,
+  maxHr?: number,
+  restingHr?: number,
+): { range: [number, number]; label: string } | undefined {
+  if (step?.target?.hrBpmRange && step.target.hrBpmRange[0] > 0 && step.target.hrBpmRange[1] > 0) {
+    return {
+      range: [
+        Math.min(step.target.hrBpmRange[0], step.target.hrBpmRange[1]),
+        Math.max(step.target.hrBpmRange[0], step.target.hrBpmRange[1]),
+      ],
+      label: step.target.hrZone ?? 'HR',
+    };
+  }
+  if (step?.target?.hrZone) {
+    return {
+      range: getHrZoneBounds(step.target.hrZone, maxHr, restingHr),
+      label: step.target.hrZone,
+    };
+  }
+  const zone: HrZone | undefined =
+    step?.role === 'recovery' || step?.role === 'warmup' || step?.role === 'cooldown'
+      ? 'Z2'
+      : workoutType === 'easy' || workoutType === 'recovery' || workoutType === 'long'
+        ? 'Z2'
+        : workoutType === 'tempo' || workoutType === 'marathon_pace' || workoutType === 'progression'
+          ? 'Z3'
+          : workoutType === 'threshold' ||
+              workoutType === 'interval' ||
+              workoutType === 'repetition' ||
+              workoutType === 'race'
+            ? 'Z4'
+            : undefined;
+  if (!zone) return undefined;
+  return {
+    range: getHrZoneBounds(zone, maxHr, restingHr),
+    label: zone,
+  };
+}
+
+function computeSimulatedBiometrics(
+  simPaceSecPerKm: number,
+  targetMidPaceSecPerKm: number,
+  isStopped: boolean,
+  movingSec: number,
+): { hrBpm: number; cadenceSpm: number } {
+  if (isStopped) {
+    return { hrBpm: 112, cadenceSpm: 0 };
+  }
+  const safeSimPace = simPaceSecPerKm > 0 ? simPaceSecPerKm : targetMidPaceSecPerKm;
+  const safeTarget = targetMidPaceSecPerKm > 0 ? targetMidPaceSecPerKm : DEFAULT_FREE_RUN_PACE_SEC_PER_KM;
+  const paceDeltaSec = safeTarget - safeSimPace; // positive => faster => higher HR & cadence
+  const warmupRamp = Math.min(1, Math.max(0.25, movingSec / 45));
+  const wave = Math.sin(movingSec * 0.22) * 2.5 + Math.cos(movingSec * 0.08) * 1.5;
+  const rawHr = 148 + paceDeltaSec * 0.28 + wave;
+  const hrBpm = Math.round(Math.max(122, Math.min(188, 134 + (rawHr - 134) * warmupRamp + 14)));
+  const rawCadence = 175 + paceDeltaSec * 0.14 + Math.sin(movingSec * 0.17) * 1.8;
+  const cadenceSpm = Math.round(Math.max(158, Math.min(194, rawCadence)));
+  return { hrBpm, cadenceSpm };
+}
 
 function getLocalIsoDate(date = new Date()): string {
   const y = date.getFullYear();
@@ -558,6 +688,16 @@ export function RunScreen({
     DEFAULT_FREE_RUN_PACE_SEC_PER_KM,
   );
 
+  // BLE HR & Cadence Sensor State
+  const [bleConnState, setBleConnState] = useState<BleConnectionState>(DISCONNECTED_BLE_STATE);
+  const [bleSnap, setBleSnap] = useState<BleSensorSnapshot>(EMPTY_BLE_SENSOR_SNAPSHOT);
+  const [savedBleSensor, setSavedBleSensor] = useState<SavedBleSensor | null>(null);
+  const [bleModalVisible, setBleModalVisible] = useState(false);
+  const [bleDevices, setBleDevices] = useState<BleDiscoveredDevice[]>([]);
+  const [bleScanBusy, setBleScanBusy] = useState(false);
+  const [bleConnectBusyId, setBleConnectBusyId] = useState<string | null>(null);
+  const [bleError, setBleError] = useState<string | null>(null);
+
   // Post-run summary draft
   const [completedDraft, setCompletedDraft] = useState<CompletedRunDraft | null>(null);
 
@@ -566,6 +706,14 @@ export function RunScreen({
   const smootherRef = useRef<GpsPaceSmoother | null>(null);
   const runnerEngineRef = useRef<WorkoutRunnerEngine | null>(null);
   const alertPolicyRef = useRef<PaceAlertPolicy | null>(null);
+  const biometricPolicyRef = useRef<BiometricAlertPolicy | null>(null);
+  const lastBioStepIndexRef = useRef<number>(-1);
+  const bleConnStateRef = useRef<BleConnectionState>(DISCONNECTED_BLE_STATE);
+  const bleSnapRef = useRef<BleSensorSnapshot>(EMPTY_BLE_SENSOR_SNAPSHOT);
+  const bleHrCapturedRef = useRef<boolean>(false);
+  const runHrSamplesRef = useRef<number[]>([]);
+  const splitHrSamplesRef = useRef<number[]>([]);
+  const splitCadenceSamplesRef = useRef<number[]>([]);
   const treadmillTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const telemetryPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const nativeTelemetryRef = useRef<NativeTelemetrySnapshot | null>(null);
@@ -696,6 +844,77 @@ export function RunScreen({
     return audioCoach.subscribe((entry) => {
       setLatestCue(entry);
     });
+  }, []);
+
+  // Subscribe to BLE sensor events & silently auto-reconnect saved sensor on Android
+  useEffect(() => {
+    let active = true;
+    const unsubState = subscribeBleConnectionState((next) => {
+      if (!active) return;
+      bleConnStateRef.current = next;
+      setBleConnState(next);
+      if (next.status === 'connected' || next.status === 'disconnected') {
+        setBleConnectBusyId(null);
+      }
+      if (next.status === 'connected' && next.deviceId && next.deviceName) {
+        void saveSavedBleSensor({
+          id: next.deviceId,
+          name: next.deviceName,
+          hasHeartRateService: next.hasHeartRateService,
+          hasRscService: next.hasRscService,
+        }).then((saved) => {
+          if (active) setSavedBleSensor(saved);
+        });
+      }
+    });
+    const unsubData = subscribeBleSensorData((next) => {
+      if (!active) return;
+      bleSnapRef.current = next;
+      setBleSnap(next);
+    });
+    const unsubDev = subscribeBleDevices((dev) => {
+      if (!active) return;
+      setBleDevices((prev) => {
+        const idx = prev.findIndex((d) => d.id === dev.id);
+        if (idx >= 0) {
+          const updated = prev.slice();
+          updated[idx] = dev;
+          return updated.sort((a, b) => b.rssi - a.rssi);
+        }
+        return [...prev, dev].sort((a, b) => b.rssi - a.rssi);
+      });
+    });
+
+    void (async () => {
+      const [state, snap, saved] = await Promise.all([
+        getBleConnectionState(),
+        getLatestBleSnapshot(),
+        loadSavedBleSensor(),
+      ]);
+      if (!active) return;
+      bleConnStateRef.current = state;
+      bleSnapRef.current = snap;
+      setBleConnState(state);
+      setBleSnap(snap);
+      setSavedBleSensor(saved);
+      if (
+        isBleSensorsNativeSupported() &&
+        saved &&
+        state.status === 'disconnected'
+      ) {
+        // Silent auto-reconnect attempt on entering RunScreen
+        void connectBleSensor(saved.id).catch(() => {
+          // Ignore if watch isn't broadcasting yet
+        });
+      }
+    })();
+
+    return () => {
+      active = false;
+      unsubState();
+      unsubData();
+      unsubDev();
+    };
   }, []);
 
   // Cleanup active trackers/timers/foreground service on unmount
@@ -1088,6 +1307,18 @@ export function RunScreen({
           : 'Treadmill Run'
         : customFreeRunTitleRef.current);
 
+    const hrValues = runHrSamplesRef.current.filter((h) => h >= 35 && h <= 240);
+    const tpHrValues = normalizedTrackpoints
+      .map((tp) => tp.hrBpm)
+      .filter((h): h is number => typeof h === 'number' && h >= 35 && h <= 240);
+    const finalHrSamples = hrValues.length > 0 ? hrValues : tpHrValues;
+    const computedAvgHr =
+      finalHrSamples.length > 0
+        ? Math.round(finalHrSamples.reduce((acc, h) => acc + h, 0) / finalHrSamples.length)
+        : undefined;
+    const computedMaxHr =
+      finalHrSamples.length > 0 ? Math.round(Math.max(...finalHrSamples)) : undefined;
+
     setCompletedDraft({
       mode: currentRunMode,
       defaultTitle: workoutTitle,
@@ -1100,6 +1331,9 @@ export function RunScreen({
       avgGapSecPerKm,
       elevationGainMeters: smootherState?.elevationGainM ?? 0,
       elevationLossMeters: smootherState?.elevationLossM ?? 0,
+      avgHr: computedAvgHr,
+      maxHr: computedMaxHr,
+      hrSource: bleHrCapturedRef.current ? 'ble_hr' : undefined,
       laps: snap.laps,
       trackpoints: normalizedTrackpoints,
       linkedWorkout: activeWorkoutRef.current ?? undefined,
@@ -1118,6 +1352,25 @@ export function RunScreen({
       const hasWorkoutComplete = events.some((e) => e.type === 'workout_completed');
       const hasStepStarted = events.some((e) => e.type === 'step_started');
 
+      const splitHrs = splitHrSamplesRef.current;
+      const splitCads = splitCadenceSamplesRef.current;
+      const splitAvgHr =
+        splitHrs.length > 0
+          ? Math.round(splitHrs.reduce((acc, h) => acc + h, 0) / splitHrs.length)
+          : bleSnapRef.current.hrBpm ?? undefined;
+      const splitAvgCad =
+        splitCads.length > 0
+          ? Math.round(splitCads.reduce((acc, c) => acc + c, 0) / splitCads.length)
+          : bleSnapRef.current.cadenceSpm ?? undefined;
+      const splitHrZone =
+        splitAvgHr && splitAvgHr > 0
+          ? computeHrZoneForBpm(
+              splitAvgHr,
+              profileRef.current.maxHr,
+              profileRef.current.restingHr,
+            ).zone
+          : undefined;
+
       // Handle countdown beeps (if multiple fired in one 5x tick, announce only the lowest remaining sec)
       const countdowns = events.filter(
         (e): e is Extract<RunnerEvent, { type: 'countdown_beep' }> => e.type === 'countdown_beep',
@@ -1131,6 +1384,8 @@ export function RunScreen({
 
       for (const evt of events) {
         if (evt.type === 'step_started') {
+          biometricPolicyRef.current?.reset();
+          lastBioStepIndexRef.current = evt.stepIndex;
           const targetRange = evt.step?.resolvedPaceRangeSecPerKm;
           const targetPaceText = targetRange
             ? formatPaceRange(targetRange, unitSystemRef.current)
@@ -1153,12 +1408,39 @@ export function RunScreen({
             treadmillBeltPaceRef.current = nextMidPace;
             setTreadmillBeltPace(nextMidPace);
           }
+        } else if (evt.type === 'step_completed' && !hasWorkoutComplete) {
+          const wantHr = coachingRef.current.announceHrInSplits && splitAvgHr !== undefined;
+          const wantCad = coachingRef.current.announceCadenceInSplits && splitAvgCad !== undefined;
+          if (wantHr || wantCad) {
+            const cue = buildCoachCueFromRunnerEvent(evt, unitSystemRef.current, {
+              avgHr: splitAvgHr,
+              hrZone: splitHrZone,
+              avgCadenceSpm: splitAvgCad,
+              announceHr: coachingRef.current.announceHrInSplits,
+              announceCadence: coachingRef.current.announceCadenceInSplits,
+            });
+            void audioCoach.speak(cue.text[audioCoach.getEffectiveLocale()], {
+              interrupt: false,
+              type: 'custom',
+            });
+          }
+          splitHrSamplesRef.current = [];
+          splitCadenceSamplesRef.current = [];
         } else if (evt.type === 'km_split' && !hasStepStarted && !hasWorkoutComplete) {
-          void audioCoach.announceSplit(
-            evt.splitNumber,
-            formatPace(evt.splitPaceSecPerKm, unitSystemRef.current, false),
-            unitSystemRef.current,
-          );
+          const cue = buildCoachCueFromRunnerEvent(evt, unitSystemRef.current, {
+            avgHr: splitAvgHr,
+            hrZone: splitHrZone,
+            avgCadenceSpm: splitAvgCad,
+            announceHr: coachingRef.current.announceHrInSplits,
+            announceCadence: coachingRef.current.announceCadenceInSplits,
+          });
+          void audioCoach.triggerHaptic('light');
+          void audioCoach.speak(cue.text[audioCoach.getEffectiveLocale()], {
+            interrupt: false,
+            type: unitSystemRef.current === 'imperial' ? 'mile_split' : 'km_split',
+          });
+          splitHrSamplesRef.current = [];
+          splitCadenceSamplesRef.current = [];
         }
       }
 
@@ -1209,6 +1491,12 @@ export function RunScreen({
     smootherRef.current = smoother;
     runnerEngineRef.current = engine;
     alertPolicyRef.current = policy;
+    biometricPolicyRef.current = new BiometricAlertPolicy();
+    lastBioStepIndexRef.current = -1;
+    bleHrCapturedRef.current = false;
+    runHrSamplesRef.current = [];
+    splitHrSamplesRef.current = [];
+    splitCadenceSamplesRef.current = [];
 
     const startWallMs = Date.now();
     runStartWallMsRef.current = startWallMs;
@@ -1274,14 +1562,53 @@ export function RunScreen({
         const nowMs = Date.now();
         virtualClockMsRef.current = nowMs;
         const currentBeltPace = treadmillBeltPaceRef.current;
+        const bleStateNow = bleConnStateRef.current;
+        const bleDataNow = bleSnapRef.current;
+        const bleHrTs = bleDataNow.lastHrTimestampMs ?? bleDataNow.timestampMs;
+        const bleRscTs = bleDataNow.lastRscTimestampMs ?? bleDataNow.timestampMs;
+        const bleHrFresh =
+          bleStateNow.status === 'connected' &&
+          bleDataNow.hrBpm !== null &&
+          bleDataNow.hrBpm > 0 &&
+          bleHrTs !== null &&
+          nowMs - bleHrTs <= 6000;
+        const bleCadFresh =
+          bleStateNow.status === 'connected' &&
+          bleDataNow.cadenceSpm !== null &&
+          bleDataNow.cadenceSpm > 0 &&
+          bleRscTs !== null &&
+          nowMs - bleRscTs <= 6000;
+        const liveHrBpm = bleHrFresh ? (bleDataNow.hrBpm as number) : undefined;
+        const liveCadenceSpm = bleCadFresh ? (bleDataNow.cadenceSpm as number) : undefined;
+        if (liveHrBpm) {
+          bleHrCapturedRef.current = true;
+          runHrSamplesRef.current.push(liveHrBpm);
+          splitHrSamplesRef.current.push(liveHrBpm);
+        }
+        if (liveCadenceSpm) {
+          splitCadenceSamplesRef.current.push(liveCadenceSpm);
+        }
+
         const events = currentEngine.tick({
           timestampMs: nowMs,
           currentPaceSecPerKm: currentBeltPace,
+          cadenceSpm: liveCadenceSpm,
         });
         const snap = currentEngine.getSnapshot();
+        const hrZone = liveHrBpm
+          ? computeHrZoneForBpm(
+              liveHrBpm,
+              profileRef.current.maxHr,
+              profileRef.current.restingHr,
+            )
+          : null;
         setLiveTelemetry({
           snapshot: snap,
           smoothedPaceSecPerKm: snap.status === 'paused' ? undefined : currentBeltPace,
+          liveHrBpm,
+          liveHrIsSimulated: false,
+          liveHrZone: hrZone,
+          liveCadenceSpm,
           gradePercent: 0,
           elevationGainM: 0,
           elevationLossM: 0,
@@ -1290,6 +1617,38 @@ export function RunScreen({
         processRunnerEvents(events, snap);
         syncLockScreenNotification(snap, currentBeltPace);
         persistCheckpointIfDue(snap, 0, 0);
+
+        if (!isFinishingRef.current && snap.status === 'running') {
+          if (snap.currentStepIndex !== lastBioStepIndexRef.current) {
+            lastBioStepIndexRef.current = snap.currentStepIndex;
+            biometricPolicyRef.current?.reset();
+          }
+          const targetHr = resolveTargetHrRange(
+            snap.currentStep,
+            activeWorkoutRef.current?.type,
+            profileRef.current.maxHr,
+            profileRef.current.restingHr,
+          );
+          const bioCue = biometricPolicyRef.current?.evaluate({
+            elapsedSec: snap.totalMovingSec,
+            locale: audioCoach.getEffectiveLocale(),
+            liveHrBpm,
+            targetHrRange: targetHr?.range,
+            hrZoneLabel: targetHr?.label,
+            hrAlertEnabled: coachingRef.current.hrZoneAlertEnabled,
+            liveCadenceSpm,
+            targetMinCadenceSpm: coachingRef.current.targetMinCadenceSpm,
+            cadenceAlertEnabled: coachingRef.current.cadenceAlertEnabled,
+            moving: true,
+          });
+          if (bioCue) {
+            void audioCoach.triggerHaptic('warning');
+            void audioCoach.speak(bioCue.text[audioCoach.getEffectiveLocale()], {
+              interrupt: true,
+              type: 'custom',
+            });
+          }
+        }
       }, 1000);
       return;
     }
@@ -1392,10 +1751,68 @@ export function RunScreen({
         );
       }
 
+      // Resolve live BLE biometrics (or realistic simulated biometrics in Simulator mode when no real BLE device is connected)
+      const nowWallForBle = Date.now();
+      const bleStateNow = bleConnStateRef.current;
+      const bleDataNow = bleSnapRef.current;
+      const isRealBleConnected = bleStateNow.status === 'connected';
+      const bleHrTs = bleDataNow.lastHrTimestampMs ?? bleDataNow.timestampMs;
+      const bleRscTs = bleDataNow.lastRscTimestampMs ?? bleDataNow.timestampMs;
+      const bleHrFresh =
+        isRealBleConnected &&
+        bleDataNow.hrBpm !== null &&
+        bleDataNow.hrBpm > 0 &&
+        bleHrTs !== null &&
+        nowWallForBle - bleHrTs <= 6000;
+      const bleCadFresh =
+        isRealBleConnected &&
+        bleDataNow.cadenceSpm !== null &&
+        bleDataNow.cadenceSpm > 0 &&
+        bleRscTs !== null &&
+        nowWallForBle - bleRscTs <= 6000;
+
+      const preStepTargetPace = getStepTargetMidpointPace(currentEngine.getSnapshot().currentStep);
+      const simBio =
+        sample.simulated && !bleHrFresh
+          ? computeSimulatedBiometrics(
+              exactSmoothedPace ?? preStepTargetPace,
+              preStepTargetPace,
+              update.isPaused,
+              update.movingSec,
+            )
+          : null;
+
+      const liveHrBpm = bleHrFresh ? (bleDataNow.hrBpm as number) : simBio?.hrBpm;
+      const liveHrIsSimulated = !bleHrFresh && simBio !== null;
+      const liveCadenceSpm = bleCadFresh
+        ? (bleDataNow.cadenceSpm as number)
+        : update.liveCadenceSpm ?? (sample.simulated ? simBio?.cadenceSpm : undefined);
+      const liveHrZone =
+        liveHrBpm && liveHrBpm > 0
+          ? computeHrZoneForBpm(
+              liveHrBpm,
+              profileRef.current.maxHr,
+              profileRef.current.restingHr,
+            )
+          : null;
+
+      if (bleHrFresh && liveHrBpm) {
+        bleHrCapturedRef.current = true;
+      }
+      if (!update.isPaused && liveHrBpm && liveHrBpm > 0) {
+        runHrSamplesRef.current.push(liveHrBpm);
+        splitHrSamplesRef.current.push(liveHrBpm);
+      }
+      if (!update.isPaused && liveCadenceSpm && liveCadenceSpm > 0) {
+        splitCadenceSamplesRef.current.push(liveCadenceSpm);
+      }
+
       if (update.accepted && update.trackPoint) {
         enrichedTrackPointsRef.current.push({
           ...update.trackPoint,
           gapSecPerKm: liveGapSecPerKm,
+          hrBpm: liveHrBpm,
+          cadenceSpm: liveCadenceSpm,
         });
       }
 
@@ -1404,7 +1821,7 @@ export function RunScreen({
         deltaDistanceM: update.accepted ? update.deltaDistanceM : 0,
         currentPaceSecPerKm: exactSmoothedPace,
         currentGapSecPerKm: liveGapSecPerKm,
-        cadenceSpm: update.liveCadenceSpm,
+        cadenceSpm: liveCadenceSpm,
         isAutoPaused: update.isPaused,
       });
 
@@ -1417,7 +1834,10 @@ export function RunScreen({
         currentGapSecPerKm: liveGapSecPerKm,
         paceConfidence: livePaceReady ? update.paceConfidence : 'warming',
         velocitySource: update.velocitySource,
-        liveCadenceSpm: update.liveCadenceSpm,
+        liveCadenceSpm,
+        liveHrBpm,
+        liveHrIsSimulated,
+        liveHrZone,
         calibratedStrideLengthM: update.calibratedStrideLengthM,
         satellitesUsed: hwSnap?.satellitesUsed,
         hasDualBandL5: hwSnap?.hasDualBandL5,
@@ -1434,6 +1854,10 @@ export function RunScreen({
 
       // Anti-spam Pace Alert Policy evaluation
       if (!isFinishingRef.current && snap.status === 'running') {
+        if (snap.currentStepIndex !== lastBioStepIndexRef.current) {
+          lastBioStepIndexRef.current = snap.currentStepIndex;
+          biometricPolicyRef.current?.reset();
+        }
         const cue = currentPolicy.evaluate({
           timestampMs: sampleTsMs,
           stepIndex: snap.currentStepIndex,
@@ -1452,6 +1876,32 @@ export function RunScreen({
             interrupt: true,
             type: cue.type === 'too_fast' ? 'too_fast' : 'too_slow',
           });
+        } else {
+          const targetHr = resolveTargetHrRange(
+            snap.currentStep,
+            activeWorkoutRef.current?.type,
+            profileRef.current.maxHr,
+            profileRef.current.restingHr,
+          );
+          const bioCue = biometricPolicyRef.current?.evaluate({
+            elapsedSec: snap.totalMovingSec,
+            locale: audioCoach.getEffectiveLocale(),
+            liveHrBpm,
+            targetHrRange: targetHr?.range,
+            hrZoneLabel: targetHr?.label,
+            hrAlertEnabled: coachingRef.current.hrZoneAlertEnabled,
+            liveCadenceSpm,
+            targetMinCadenceSpm: coachingRef.current.targetMinCadenceSpm,
+            cadenceAlertEnabled: coachingRef.current.cadenceAlertEnabled,
+            moving: !update.isPaused,
+          });
+          if (bioCue) {
+            void audioCoach.triggerHaptic('warning');
+            void audioCoach.speak(bioCue.text[audioCoach.getEffectiveLocale()], {
+              interrupt: true,
+              type: 'custom',
+            });
+          }
         }
       }
     };
@@ -1719,6 +2169,320 @@ export function RunScreen({
       return next;
     });
   }, []);
+
+  // --- BLE Quick-Connect Sheet Handlers ---
+  const handleBleToggleScan = useCallback(async () => {
+    setBleError(null);
+    if (!isBleSensorsNativeSupported()) {
+      setBleError(
+        localeRef.current === 'zh-CN'
+          ? '蓝牙心率直连仅支持 Android APK；在 Web/iOS 可直接用模拟器体验实时心率与语音播报。'
+          : 'Direct BLE sensor streaming requires the Android APK. Use Simulator mode on Web/iOS.',
+      );
+      return;
+    }
+    if (bleConnStateRef.current.isScanning) {
+      setBleScanBusy(true);
+      try {
+        await stopBleScan();
+      } finally {
+        setBleScanBusy(false);
+      }
+      return;
+    }
+    setBleScanBusy(true);
+    try {
+      const perms = await requestBlePermissions();
+      if (!perms.granted) {
+        setBleError(
+          localeRef.current === 'zh-CN'
+            ? '请先授予蓝牙 / 附近设备权限。'
+            : 'Please grant Bluetooth / Nearby Devices permission.',
+        );
+        return;
+      }
+      if (!perms.bluetoothEnabled) {
+        setBleError(
+          localeRef.current === 'zh-CN'
+            ? '请先开启手机蓝牙。'
+            : 'Please turn on Bluetooth.',
+        );
+        return;
+      }
+      setBleDevices([]);
+      await startBleScan(12_000);
+    } finally {
+      setBleScanBusy(false);
+    }
+  }, []);
+
+  const handleBleConnectDevice = useCallback(async (dev: { id: string; name: string; hasHeartRateService?: boolean; hasRscService?: boolean }) => {
+    setBleError(null);
+    setBleConnectBusyId(dev.id);
+    try {
+      const perms = await requestBlePermissions();
+      if (!perms.granted) {
+        setBleConnectBusyId(null);
+        setBleError(
+          localeRef.current === 'zh-CN'
+            ? '请先授予蓝牙连接权限。'
+            : 'Grant Bluetooth permission first.',
+        );
+        return;
+      }
+      if (bleConnStateRef.current.isScanning) {
+        await stopBleScan();
+      }
+      const ok = await connectBleSensor(dev.id);
+      if (ok) {
+        const saved = await saveSavedBleSensor({
+          id: dev.id,
+          name: dev.name,
+          hasHeartRateService: dev.hasHeartRateService,
+          hasRscService: dev.hasRscService,
+        });
+        setSavedBleSensor(saved);
+      } else {
+        setBleConnectBusyId(null);
+        setBleError(
+          localeRef.current === 'zh-CN'
+            ? '连接失败，请确认手表已开启心率广播。'
+            : 'Connection failed. Confirm HR Broadcast is active.',
+        );
+      }
+    } catch (err) {
+      setBleConnectBusyId(null);
+      setBleError(err instanceof Error ? err.message : String(err));
+    }
+  }, []);
+
+  const handleBleDisconnect = useCallback(async () => {
+    setBleError(null);
+    await disconnectBleSensor();
+  }, []);
+
+  const renderBleModal = () => {
+    const isZh = locale === 'zh-CN';
+    const isConnected = bleConnState.status === 'connected';
+    const isScanning = bleConnState.isScanning;
+    const nativeBle = isBleSensorsNativeSupported();
+    const blockR = isZine || isChrono ? 6 : 10;
+    return (
+      <Modal
+        visible={bleModalVisible}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setBleModalVisible(false)}
+      >
+        <Pressable
+          style={styles.bleModalBackdrop}
+          onPress={() => setBleModalVisible(false)}
+        >
+          <Pressable
+            onPress={() => {}}
+            style={[
+              styles.bleModalSheet,
+              {
+                backgroundColor: colors.surface,
+                borderTopLeftRadius: 20,
+                borderTopRightRadius: 20,
+              },
+            ]}
+          >
+            <View style={styles.bleModalHeader}>
+              <View style={styles.bleModalTitleRow}>
+                <Ionicons name="heart-outline" size={18} color={colors.accent} />
+                <Text style={[styles.bleModalTitle, { color: colors.textPrimary }]}>
+                  {isZh ? '蓝牙心率 / 步频传感器' : 'BLE HR / Cadence'}
+                </Text>
+              </View>
+              <Pressable
+                onPress={() => setBleModalVisible(false)}
+                hitSlop={10}
+                style={[
+                  styles.bleModalCloseBtn,
+                  { backgroundColor: colors.surfaceMuted, borderRadius: 10 },
+                ]}
+              >
+                <Ionicons name="close" size={18} color={colors.textSecondary} />
+              </Pressable>
+            </View>
+
+            <Text style={[styles.bleModalHint, { color: colors.textSecondary }]}>
+              {isZh
+                ? '小米手表/手环：运动设置中开启「心率广播」即可在开跑时直连播报'
+                : 'Xiaomi Watch / Band: enable "HR Broadcast" in workout settings to stream live BPM.'}
+            </Text>
+
+            {nativeBle ? (
+              <View style={styles.bleModalActions}>
+                <Pressable
+                  onPress={() => void handleBleToggleScan()}
+                  disabled={bleScanBusy}
+                  style={[
+                    styles.blePrimaryBtn,
+                    {
+                      backgroundColor: isScanning ? colors.surfaceMuted : colors.accent,
+                      borderRadius: blockR,
+                      opacity: bleScanBusy ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  {bleScanBusy ? (
+                    <ActivityIndicator
+                      size="small"
+                      color={isScanning ? colors.accent : colors.accentText}
+                    />
+                  ) : (
+                    <>
+                      <Ionicons
+                        name={isScanning ? 'stop-circle-outline' : 'search-outline'}
+                        size={16}
+                        color={isScanning ? colors.textPrimary : colors.accentText}
+                      />
+                      <Text
+                        style={[
+                          styles.blePrimaryBtnText,
+                          { color: isScanning ? colors.textPrimary : colors.accentText },
+                        ]}
+                      >
+                        {isScanning
+                          ? isZh
+                            ? '停止扫描'
+                            : 'Stop Scan'
+                          : isZh
+                            ? '扫描设备'
+                            : 'Scan Devices'}
+                      </Text>
+                    </>
+                  )}
+                </Pressable>
+
+                {isConnected ? (
+                  <Pressable
+                    onPress={() => void handleBleDisconnect()}
+                    style={[
+                      styles.bleSecondaryBtn,
+                      { backgroundColor: colors.surfaceMuted, borderRadius: blockR },
+                    ]}
+                  >
+                    <Text style={[styles.bleSecondaryBtnText, { color: colors.danger }]}>
+                      {isZh ? '断开' : 'Disconnect'}
+                    </Text>
+                  </Pressable>
+                ) : savedBleSensor ? (
+                  <Pressable
+                    onPress={() => void handleBleConnectDevice(savedBleSensor)}
+                    style={[
+                      styles.bleSecondaryBtn,
+                      { backgroundColor: colors.surfaceMuted, borderRadius: blockR },
+                    ]}
+                  >
+                    <Text style={[styles.bleSecondaryBtnText, { color: colors.accent }]}>
+                      {isZh ? '重连' : 'Reconnect'}
+                    </Text>
+                  </Pressable>
+                ) : null}
+              </View>
+            ) : (
+              <View
+                style={[
+                  styles.bleWebNotice,
+                  { backgroundColor: colors.surfaceMuted, borderRadius: blockR },
+                ]}
+              >
+                <Ionicons name="phone-portrait-outline" size={16} color={colors.textMuted} />
+                <Text style={[styles.bleWebNoticeText, { color: colors.textSecondary }]}>
+                  {isZh
+                    ? '当前平台不支持原生 BLE 直连；在「模拟器」模式下开跑将自动生成平滑心率与步频，便于测试 HUD 与语音播报。'
+                    : 'Native BLE requires the Android APK. Simulator mode generates realistic HR & cadence for testing HUD and voice cues.'}
+                </Text>
+              </View>
+            )}
+
+            {bleError ? (
+              <Text style={[styles.bleErrorText, { color: colors.danger }]}>{bleError}</Text>
+            ) : null}
+
+            {bleDevices.length > 0 ? (
+              <View
+                style={[
+                  styles.bleDeviceList,
+                  { backgroundColor: colors.surfaceMuted, borderRadius: blockR },
+                ]}
+              >
+                {bleDevices.map((dev, idx) => {
+                  const connected = isConnected && bleConnState.deviceId === dev.id;
+                  const busy = bleConnectBusyId === dev.id;
+                  return (
+                    <Pressable
+                      key={dev.id}
+                      onPress={() => {
+                        if (connected) {
+                          void handleBleDisconnect();
+                        } else {
+                          void handleBleConnectDevice(dev);
+                        }
+                      }}
+                      style={[
+                        styles.bleDeviceRow,
+                        idx > 0
+                          ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: subtleLineColor }
+                          : null,
+                      ]}
+                    >
+                      <View style={{ flex: 1, gap: 2 }}>
+                        <Text
+                          numberOfLines={1}
+                          style={[styles.bleDeviceName, { color: colors.textPrimary }]}
+                        >
+                          {dev.name}
+                        </Text>
+                        <Text style={[styles.bleDeviceMeta, { color: colors.textMuted }]}>
+                          {[
+                            dev.hasHeartRateService ? 'HR' : null,
+                            dev.hasRscService ? (isZh ? '步频' : 'RSC') : null,
+                            `${dev.rssi} dBm`,
+                          ]
+                            .filter(Boolean)
+                            .join(' · ')}
+                        </Text>
+                      </View>
+                      {busy ? (
+                        <ActivityIndicator size="small" color={colors.accent} />
+                      ) : (
+                        <Text
+                          style={[
+                            styles.bleDeviceAction,
+                            { color: connected ? colors.success : colors.accent },
+                          ]}
+                        >
+                          {connected
+                            ? isZh
+                              ? '已连接'
+                              : 'Connected'
+                            : isZh
+                              ? '连接'
+                              : 'Connect'}
+                        </Text>
+                      )}
+                    </Pressable>
+                  );
+                })}
+              </View>
+            ) : isScanning ? (
+              <View style={styles.bleScanStatus}>
+                <ActivityIndicator size="small" color={colors.accent} />
+                <Text style={[styles.bleModalHint, { color: colors.textSecondary }]}>
+                  {isZh ? '正在搜索附近心率广播…' : 'Scanning for HR broadcasts…'}
+                </Text>
+              </View>
+            ) : null}
+          </Pressable>
+        </Pressable>
+      </Modal>
+    );
+  };
 
   // --- Post-Run Modal Callbacks ---
   const handlePostRunDone = useCallback(() => {
@@ -2032,6 +2796,114 @@ export function RunScreen({
               >
                 {col3Value}
               </Text>
+            </View>
+          </Pressable>
+
+          {/* Compact Biometric Strip (Live HR + Z1-Z5 & Cadence — single hairline divider, zero nested borders) */}
+          <Pressable
+            onPress={() => setBleModalVisible(true)}
+            accessibilityRole="button"
+            accessibilityLabel={locale === 'zh-CN' ? '管理蓝牙心率传感器' : 'Manage BLE heart rate sensor'}
+            style={[
+              styles.bioStrip,
+              {
+                borderBottomWidth: hud.dividerWidth,
+                borderColor: colors.hudBorder,
+              },
+            ]}
+          >
+            <View style={styles.bioCol}>
+              <View style={styles.bioLabelRow}>
+                <Ionicons
+                  name={liveTelemetry.liveHrBpm ? 'heart' : 'heart-outline'}
+                  size={13}
+                  color={
+                    liveTelemetry.liveHrBpm
+                      ? liveTelemetry.liveHrZone && liveTelemetry.liveHrZone.zoneNumber >= 4
+                        ? hud.danger
+                        : hud.good
+                      : colors.hudTextSecondary
+                  }
+                />
+                <Text style={[styles.telemetryLabel, { color: colors.hudTextSecondary }]}>
+                  {locale === 'zh-CN' ? '心率' : 'HR'}
+                  {liveTelemetry.liveHrIsSimulated ? ' · SIM' : ''}
+                </Text>
+              </View>
+              <View style={styles.bioValueRow}>
+                <Text
+                  style={[
+                    styles.bioValue,
+                    { color: colors.hudTextPrimary, fontFamily: surface.numericFontFamily },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {liveTelemetry.liveHrBpm && liveTelemetry.liveHrBpm > 0
+                    ? `${liveTelemetry.liveHrBpm}`
+                    : '--'}
+                </Text>
+                <Text style={[styles.bioUnit, { color: colors.hudTextSecondary }]}>bpm</Text>
+                {liveTelemetry.liveHrZone ? (
+                  <View
+                    style={[
+                      styles.bioZoneTag,
+                      {
+                        backgroundColor:
+                          liveTelemetry.liveHrZone.zoneNumber >= 4
+                            ? hud.danger
+                            : liveTelemetry.liveHrZone.zoneNumber === 3
+                              ? hud.warn
+                              : hud.softAccentBg,
+                        borderRadius: 6,
+                      },
+                    ]}
+                  >
+                    <Text
+                      style={[
+                        styles.bioZoneTagText,
+                        {
+                          color:
+                            liveTelemetry.liveHrZone.zoneNumber >= 3
+                              ? colors.hudBg
+                              : hud.softAccentFg,
+                        },
+                      ]}
+                    >
+                      {liveTelemetry.liveHrZone.zone}
+                    </Text>
+                  </View>
+                ) : null}
+              </View>
+            </View>
+
+            <View
+              style={[
+                styles.telemetryDivider,
+                { width: hud.dividerWidth, backgroundColor: colors.hudBorder },
+              ]}
+            />
+
+            <View style={styles.bioCol}>
+              <View style={styles.bioLabelRow}>
+                <Ionicons name="footsteps-outline" size={13} color={colors.hudTextSecondary} />
+                <Text style={[styles.telemetryLabel, { color: colors.hudTextSecondary }]}>
+                  {locale === 'zh-CN' ? '步频' : 'CADENCE'}
+                </Text>
+              </View>
+              <View style={styles.bioValueRow}>
+                <Text
+                  style={[
+                    styles.bioValue,
+                    { color: colors.hudTextPrimary, fontFamily: surface.numericFontFamily },
+                  ]}
+                  numberOfLines={1}
+                >
+                  {liveTelemetry.liveCadenceSpm && liveTelemetry.liveCadenceSpm > 0
+                    ? `${liveTelemetry.liveCadenceSpm}`
+                    : '--'}
+                </Text>
+                <Text style={[styles.bioUnit, { color: colors.hudTextSecondary }]}>spm</Text>
+              </View>
             </View>
           </Pressable>
 
@@ -2355,6 +3227,7 @@ export function RunScreen({
           onSavedAndViewStats={handlePostRunViewStats}
           onDiscard={handlePostRunDiscard}
         />
+        {renderBleModal()}
       </View>
     );
   }
@@ -3201,6 +4074,85 @@ export function RunScreen({
           )}
         </View>
 
+        {/* Compact BLE Sensor Quick-Status Pill */}
+        {(() => {
+          const isBleConnected = bleConnState.status === 'connected';
+          const isBleConnecting =
+            bleConnState.status === 'connecting' || bleConnState.status === 'reconnecting';
+          const bleZone =
+            isBleConnected && bleSnap.hrBpm && bleSnap.hrBpm > 0
+              ? computeHrZoneForBpm(bleSnap.hrBpm, profile.maxHr, profile.restingHr)
+              : null;
+          const pillLabel = isBleConnected
+            ? bleSnap.hrBpm && bleSnap.hrBpm > 0
+              ? `${bleSnap.hrBpm} bpm${bleZone ? ` · ${bleZone.zone}` : ''}`
+              : locale === 'zh-CN'
+                ? `${bleConnState.deviceName || '已连接心率设备'}`
+                : bleConnState.deviceName || 'BLE Connected'
+            : isBleConnecting
+              ? locale === 'zh-CN'
+                ? '正在连接心率广播…'
+                : 'Connecting HR sensor…'
+              : isBleSensorsNativeSupported()
+                ? savedBleSensor
+                  ? locale === 'zh-CN'
+                    ? `连接心率广播 · ${savedBleSensor.name}`
+                    : `Connect HR · ${savedBleSensor.name}`
+                  : locale === 'zh-CN'
+                    ? '连接心率广播'
+                    : 'Connect HR Broadcast'
+                : isSimulatorMode
+                  ? locale === 'zh-CN'
+                    ? '模拟器将生成实时心率 / 步频'
+                    : 'Simulator includes live HR / cadence'
+                  : locale === 'zh-CN'
+                    ? '蓝牙心率直连 (仅 Android APK)'
+                    : 'BLE HR Broadcast (Android APK)';
+          return (
+            <Pressable
+              onPress={() => setBleModalVisible(true)}
+              accessibilityRole="button"
+              style={({ pressed }) => [
+                styles.bleQuickPill,
+                {
+                  backgroundColor: isBleConnected ? colors.accentSoft : colors.surfaceMuted,
+                  borderRadius: isZine || isChrono ? 6 : 10,
+                  borderWidth: isZine ? 1.5 : 0,
+                  borderColor: isZine ? colors.border : 'transparent',
+                  opacity: pressed ? 0.75 : 1,
+                },
+              ]}
+            >
+              <View style={styles.bleQuickPillLeft}>
+                <Ionicons
+                  name={isBleConnected ? 'heart' : isBleConnecting ? 'sync' : 'bluetooth-outline'}
+                  size={15}
+                  color={
+                    isBleConnected
+                      ? accentSoftFg
+                      : isBleConnecting
+                        ? colors.accent
+                        : colors.textSecondary
+                  }
+                />
+                <Text
+                  numberOfLines={1}
+                  style={[
+                    styles.bleQuickPillText,
+                    {
+                      color: isBleConnected ? accentSoftFg : colors.textPrimary,
+                      fontFamily: surface.numericFontFamily,
+                    },
+                  ]}
+                >
+                  {pillLabel}
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={14} color={colors.textMuted} />
+            </Pressable>
+          );
+        })()}
+
         {/* 4. Clean Minimal Hairline-Divided Toggles & Shoe Card */}
         <View style={[surface.cardStyle, styles.togglesCard]}>
           <Pressable
@@ -3440,6 +4392,7 @@ export function RunScreen({
         onSavedAndViewStats={handlePostRunViewStats}
         onDiscard={handlePostRunDiscard}
       />
+      {renderBleModal()}
     </View>
   );
 }
@@ -3484,6 +4437,185 @@ const styles = StyleSheet.create({
   telemetryDivider: {
     alignSelf: 'stretch',
     marginVertical: 4,
+  },
+  bioStrip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 12,
+  },
+  bioCol: {
+    flex: 1,
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 8,
+  },
+  bioLabelRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+  },
+  bioValueRow: {
+    flexDirection: 'row',
+    alignItems: 'baseline',
+    justifyContent: 'center',
+    gap: 4,
+  },
+  bioValue: {
+    fontSize: 20,
+    lineHeight: 24,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  bioUnit: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '500',
+  },
+  bioZoneTag: {
+    paddingHorizontal: 6,
+    paddingVertical: 2,
+    marginLeft: 2,
+  },
+  bioZoneTagText: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '700',
+  },
+  bleQuickPill: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  bleQuickPillLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  bleQuickPillText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    flex: 1,
+  },
+  bleModalBackdrop: {
+    flex: 1,
+    backgroundColor: 'rgba(0,0,0,0.45)',
+    justifyContent: 'flex-end',
+  },
+  bleModalSheet: {
+    paddingHorizontal: 16,
+    paddingTop: 16,
+    paddingBottom: 32,
+    gap: 12,
+  },
+  bleModalHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  bleModalTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  bleModalTitle: {
+    fontSize: 16,
+    lineHeight: 20,
+    fontWeight: '700',
+  },
+  bleModalCloseBtn: {
+    width: 34,
+    height: 34,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bleModalHint: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  bleModalActions: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  blePrimaryBtn: {
+    flex: 1,
+    height: 44,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 12,
+  },
+  blePrimaryBtnText: {
+    fontSize: 13,
+    lineHeight: 16,
+    fontWeight: '600',
+  },
+  bleSecondaryBtn: {
+    height: 44,
+    paddingHorizontal: 16,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  bleSecondaryBtnText: {
+    fontSize: 13,
+    lineHeight: 16,
+    fontWeight: '600',
+  },
+  bleWebNotice: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    gap: 8,
+    padding: 12,
+  },
+  bleWebNoticeText: {
+    flex: 1,
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  bleErrorText: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+  },
+  bleDeviceList: {
+    overflow: 'hidden',
+  },
+  bleDeviceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 12,
+    gap: 12,
+  },
+  bleDeviceName: {
+    fontSize: 13,
+    lineHeight: 17,
+    fontWeight: '600',
+  },
+  bleDeviceMeta: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontVariant: ['tabular-nums'],
+  },
+  bleDeviceAction: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '600',
+  },
+  bleScanStatus: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingVertical: 8,
   },
   zone4: {
     gap: 12,

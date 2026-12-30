@@ -1,0 +1,6 @@
+{
+  "name": "openrunner-ble-sensors",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Expo module for Android BLE Heart Rate (0x180D) and Running Speed/Cadence (0x1814) sensors in openRunner"
+}
