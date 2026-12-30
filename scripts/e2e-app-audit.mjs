@@ -622,6 +622,44 @@ async function runProfileAudit(browser, baseUrl, profile) {
     await clickTestId(page, 'builder-validate-btn');
     await clickTestId(page, 'builder-import-plan-btn');
     await page.getByText('完全休息日', { exact: false }).first().waitFor({ state: 'visible', timeout: 8000 });
+    await wait(250);
+
+    // Regression check: rest day card shows summary ONCE when expanded, and HIDES it when collapsed
+    const countOccurrences = async (needle) =>
+      page.evaluate((str) => {
+        const text = document.body.innerText;
+        let count = 0;
+        let pos = 0;
+        while ((pos = text.indexOf(str, pos)) !== -1) {
+          count += 1;
+          pos += str.length;
+        }
+        return count;
+      }, needle);
+
+    const restExpandedCount = await countOccurrences('充分睡眠与拉伸恢复');
+    assert(
+      restExpandedCount === 1,
+      `Expected expanded rest card description exactly once, saw ${restExpandedCount}`,
+    );
+    await recordShot('J4_rest_card_expanded', 'Expanded rest card showing single full description');
+
+    await clickVisibleText(page, '完全休息日', { exact: false });
+    await wait(250);
+    const restCollapsedCount = await countOccurrences('充分睡眠与拉伸恢复');
+    assert(
+      restCollapsedCount === 0,
+      `Expected collapsed rest card to hide description, saw ${restCollapsedCount}`,
+    );
+    await recordShot('J4_rest_card_collapsed', 'Collapsed rest card hiding description');
+
+    await clickVisibleText(page, '完全休息日', { exact: false });
+    await wait(250);
+    const restReexpandedCount = await countOccurrences('充分睡眠与拉伸恢复');
+    assert(
+      restReexpandedCount === 1,
+      `Expected re-expanded rest card description exactly once, saw ${restReexpandedCount}`,
+    );
 
     // Open Rest Day workout detail modal and verify 打卡完成休息
     const restDetailBtn = page.getByText('完整详情', { exact: true }).first();

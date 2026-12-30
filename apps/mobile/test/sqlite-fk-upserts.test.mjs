@@ -203,3 +203,22 @@ test('v0.1.28 audit regression checks: WatchHrMergeModal wiring, FIT CRC toleran
     'initDb must migrate activities.updated_at for existing SQLite databases',
   );
 });
+
+test('v0.1.29 WorkoutCard regression check: collapsed cards omit prose summary and never duplicate description on expand', () => {
+  const cardSrc = readFileSync(resolve(import.meta.dirname, '../src/components/plan/WorkoutCard.tsx'), 'utf8');
+  assert.ok(
+    cardSrc.includes('{!isExpanded && collapsedMetrics ? ('),
+    'WorkoutCard must hide collapsedMetrics when expanded to avoid duplicating truncated + full text',
+  );
+  const metricsMatch = cardSrc.match(/const collapsedMetrics = \(\(\) => \{([\s\S]*?)\}\)\(\);/);
+  assert.ok(metricsMatch, 'collapsedMetrics builder must exist in WorkoutCard.tsx');
+  assert.ok(
+    !metricsMatch[1].includes('activeVariantObj.summary') && !metricsMatch[1].includes("t('plan.restDayTip')"),
+    'collapsedMetrics must not include prose summary or rest day tip when collapsed',
+  );
+  assert.ok(
+    cardSrc.includes('{isRest ? (\n              <View style={[styles.restExpandedBox, { borderTopColor: colors.border }]}>') ||
+      cardSrc.includes('{isRest ? (\r\n              <View style={[styles.restExpandedBox, { borderTopColor: colors.border }]}>'),
+    'Rest day expanded body must render expandedDescription once without dummy steps',
+  );
+});

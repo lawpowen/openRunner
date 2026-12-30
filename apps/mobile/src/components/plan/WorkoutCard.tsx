@@ -113,9 +113,17 @@ export function WorkoutCard({
 
   const surfaceLabel = getSurfaceLabel(activeVariantObj.surface, locale);
 
-  const conciseSubtitle = (() => {
+  const shoeLabel = activeVariantObj.recommendedShoe ?? workout.recommendedShoe;
+  const rawSummary = (activeVariantObj.summary ?? '').trim();
+
+  const collapsedMetrics = (() => {
     if (isRest) {
-      return activeVariantObj.summary || t('plan.restDayTip');
+      return '';
+    }
+    if (isCrossTraining) {
+      return expanded.totalEstimatedDurationSec > 0
+        ? formatDuration(expanded.totalEstimatedDurationSec)
+        : '';
     }
     const parts: string[] = [];
     if (expanded.totalEstimatedDistanceMeters > 0) {
@@ -128,17 +136,20 @@ export function WorkoutCard({
     } else if (surfaceLabel) {
       parts.push(surfaceLabel);
     }
-    const shoeLabel = activeVariantObj.recommendedShoe ?? workout.recommendedShoe;
-    if (shoeLabel) {
-      parts.push(shoeLabel);
-    }
-    return parts.join(' · ') || activeVariantObj.summary || '';
+    return parts.join(' · ');
   })();
 
-  const hasExpandableBody = !isRest || Boolean(activeVariantObj.summary);
-  const showStepsChip = expanded.steps.length > 1 || isExpanded;
+  const expandedDescription = isRest
+    ? rawSummary || t('plan.restDayTip')
+    : rawSummary.length > 0 && rawSummary !== expanded.title.trim()
+      ? rawSummary
+      : '';
+  const hasExpandedMeta = Boolean(expandedDescription || (!isRest && shoeLabel));
+
+  const hasExpandableBody = true;
+  const showStepsChip = (!isRest && expanded.steps.length > 1) || isExpanded;
   const showStepBar =
-    expanded.steps.length > 1 || (isExpanded && expanded.steps.length > 0);
+    !isRest && (expanded.steps.length > 1 || (isExpanded && expanded.steps.length > 0));
 
   // Alpine left accent color: accent for today/intervals, warning for threshold/tempo, success for done
   const alpineBarColor = isToday
@@ -240,8 +251,18 @@ export function WorkoutCard({
   // =========================================================================
   // Inline Step Breakdown — Ekiden Transit-Rail vs Recessed Repeat Block
   // =========================================================================
-  const renderEkidenExpandedSteps = (nodes: readonly WorkoutStepNode[]) => (
-    <View style={[styles.ekidenStepsWrap, { borderTopColor: colors.border }]}>
+  const renderEkidenExpandedSteps = (
+    nodes: readonly WorkoutStepNode[],
+    showTopBorder: boolean,
+  ) => (
+    <View
+      style={[
+        styles.ekidenStepsWrap,
+        showTopBorder
+          ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border }
+          : { marginTop: 8, paddingTop: 4 },
+      ]}
+    >
       {nodes.map((node, idx) => {
         const isLast = idx === nodes.length - 1;
 
@@ -340,8 +361,18 @@ export function WorkoutCard({
     </View>
   );
 
-  const renderDefaultExpandedSteps = (nodes: readonly WorkoutStepNode[]) => (
-    <View style={[styles.defaultStepsWrap, { borderTopColor: colors.border }]}>
+  const renderDefaultExpandedSteps = (
+    nodes: readonly WorkoutStepNode[],
+    showTopBorder: boolean,
+  ) => (
+    <View
+      style={[
+        styles.defaultStepsWrap,
+        showTopBorder
+          ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: colors.border }
+          : { marginTop: 8, paddingTop: 4 },
+      ]}
+    >
       {nodes.map((node, idx) => {
         if (node.kind === 'repeat') {
           const workInfo = describeRepeatWork(node);
@@ -611,7 +642,7 @@ export function WorkoutCard({
                 {expanded.title}
               </Text>
 
-              {conciseSubtitle ? (
+              {!isExpanded && collapsedMetrics ? (
                 <Text
                   numberOfLines={1}
                   style={[
@@ -619,7 +650,7 @@ export function WorkoutCard({
                     { color: colors.textSecondary, fontVariant: ['tabular-nums'] },
                   ]}
                 >
-                  {conciseSubtitle}
+                  {collapsedMetrics}
                 </Text>
               ) : null}
             </Pressable>
@@ -758,18 +789,37 @@ export function WorkoutCard({
         {/* Inline Expandable Step Breakdown + Direct Start CTA + Full Details Link */}
         {isExpanded && (
           <View>
-            {activeVariantObj.steps.length > 0 ? (
-              isEkiden ? (
-                renderEkidenExpandedSteps(activeVariantObj.steps)
-              ) : (
-                renderDefaultExpandedSteps(activeVariantObj.steps)
-              )
-            ) : (
+            {isRest ? (
               <View style={[styles.restExpandedBox, { borderTopColor: colors.border }]}>
-                <Text style={[styles.stepMutedLabel, { color: colors.textSecondary }]}>
-                  {activeVariantObj.summary || t('plan.restDayTip')}
+                <Text style={[styles.expandedDescText, { color: colors.textSecondary }]}>
+                  {expandedDescription}
                 </Text>
               </View>
+            ) : (
+              <>
+                {hasExpandedMeta && (
+                  <View style={[styles.expandedMetaBox, { borderTopColor: colors.border }]}>
+                    {expandedDescription ? (
+                      <Text style={[styles.expandedDescText, { color: colors.textSecondary }]}>
+                        {expandedDescription}
+                      </Text>
+                    ) : null}
+                    {shoeLabel ? (
+                      <View style={styles.expandedMetaShoeRow}>
+                        <Ionicons name="footsteps-outline" size={12} color={colors.textMuted} />
+                        <Text style={[styles.expandedMetaShoe, { color: colors.textMuted }]}>
+                          {shoeLabel}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                )}
+                {activeVariantObj.steps.length > 0
+                  ? isEkiden
+                    ? renderEkidenExpandedSteps(activeVariantObj.steps, !hasExpandedMeta)
+                    : renderDefaultExpandedSteps(activeVariantObj.steps, !hasExpandedMeta)
+                  : null}
+              </>
             )}
 
             {/* Primary Action Area — Strictly state-aware (never show Start Run on completed/skipped/rest/cross-training) */}
@@ -995,7 +1045,7 @@ const styles = StyleSheet.create({
   },
   cardInner: {
     flex: 1,
-    padding: 14,
+    padding: 16,
   },
   headerRow: {
     flexDirection: 'row',
@@ -1173,7 +1223,6 @@ const styles = StyleSheet.create({
     marginTop: 12,
     paddingTop: 12,
     paddingLeft: 6,
-    borderTopWidth: StyleSheet.hairlineWidth,
     gap: 2,
   },
   railRow: {
@@ -1232,7 +1281,6 @@ const styles = StyleSheet.create({
   defaultStepsWrap: {
     marginTop: 12,
     paddingTop: 12,
-    borderTopWidth: StyleSheet.hairlineWidth,
     gap: 8,
   },
   recessedRepeatBox: {
@@ -1269,9 +1317,30 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 15,
   },
+  expandedMetaBox: {
+    marginTop: 12,
+    paddingTop: 12,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    gap: 8,
+  },
+  expandedDescText: {
+    fontSize: 13,
+    lineHeight: 19,
+    fontWeight: '400',
+  },
+  expandedMetaShoeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  expandedMetaShoe: {
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: '500',
+  },
   restExpandedBox: {
     marginTop: 12,
-    paddingTop: 10,
+    paddingTop: 12,
     borderTopWidth: StyleSheet.hairlineWidth,
   },
 
