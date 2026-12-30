@@ -350,6 +350,70 @@ function extractAttrNumber(attrs: string, attrName: string): number | undefined 
 }
 
 /**
+ * Proportionally reconciles `trackpoints[].cumDistanceM` (and per-point pace/GAP)
+ * to an authoritative calibrated `targetDistanceMeters` (e.g. watch `<Lap><DistanceMeters>`
+ * or user calibration) when unsmoothed 1Hz Haversine drift exceeds 0.5%.
+ * Strictly preserves GPS coordinates, elevation, timestamps, HR, cadence, and monotonicity.
+ */
+export function reconcileTrackpointsToDistance(
+  trackpoints: readonly TrackPoint[],
+  targetDistanceMeters: number,
+): TrackPoint[] {
+  if (
+    trackpoints.length < 2 ||
+    !Number.isFinite(targetDistanceMeters) ||
+    targetDistanceMeters <= 0
+  ) {
+    return [...trackpoints];
+  }
+
+  const rawMax = trackpoints[trackpoints.length - 1]!.cumDistanceM;
+  if (
+    !Number.isFinite(rawMax) ||
+    rawMax <= 0 ||
+    Math.abs(rawMax - targetDistanceMeters) / targetDistanceMeters <= 0.005
+  ) {
+    return [...trackpoints];
+  }
+
+  const scale = targetDistanceMeters / rawMax;
+  const roundedTarget = Math.round(targetDistanceMeters * 100) / 100;
+  let prevCum = 0;
+
+  return trackpoints.map((tp, idx) => {
+    const isLast = idx === trackpoints.length - 1;
+    const rawScaled = isLast
+      ? roundedTarget
+      : Math.round(tp.cumDistanceM * scale * 100) / 100;
+    const cumDistanceM = isLast
+      ? Math.max(prevCum, roundedTarget)
+      : Math.min(roundedTarget, Math.max(prevCum, rawScaled));
+    prevCum = cumDistanceM;
+
+    const smoothedPaceSecPerKm =
+      tp.smoothedPaceSecPerKm !== undefined &&
+      Number.isFinite(tp.smoothedPaceSecPerKm) &&
+      tp.smoothedPaceSecPerKm > 0
+        ? Math.round(tp.smoothedPaceSecPerKm / scale)
+        : tp.smoothedPaceSecPerKm;
+
+    const gapSecPerKm =
+      tp.gapSecPerKm !== undefined &&
+      Number.isFinite(tp.gapSecPerKm) &&
+      tp.gapSecPerKm > 0
+        ? Math.round(tp.gapSecPerKm / scale)
+        : tp.gapSecPerKm;
+
+    return {
+      ...tp,
+      cumDistanceM,
+      ...(smoothedPaceSecPerKm !== undefined ? { smoothedPaceSecPerKm } : {}),
+      ...(gapSecPerKm !== undefined ? { gapSecPerKm } : {}),
+    };
+  });
+}
+
+/**
  * Pure TypeScript GPX 1.1 parser with zero DOM / Node dependencies.
  * Works identically across React Native (Hermes), Web, and Node.
  */

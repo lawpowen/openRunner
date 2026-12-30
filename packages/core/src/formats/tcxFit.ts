@@ -5,6 +5,7 @@ import {
   buildKmSplitsFromTrackpoints,
   computeTrackpointMetrics,
   normalizeCadenceToSpm,
+  reconcileTrackpointsToDistance,
   unescapeXml,
 } from './gpx';
 
@@ -389,11 +390,13 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
       ? Math.round((movingSec / distanceMeters) * 1000)
       : stats.avgPaceSecPerKm;
 
+  const reconciledTrackpoints = reconcileTrackpointsToDistance(trackpoints, distanceMeters);
+
   // Use TCX <Lap> metadata when multiple laps are present; otherwise compute 1km splits
   let laps: LapSplit[];
   if (parsedLapMeta.length > 1) {
     laps = parsedLapMeta.map((meta, idx) => {
-      const lapPts = trackpoints.filter((tp) => tp.stepIndex === idx);
+      const lapPts = reconciledTrackpoints.filter((tp) => tp.stepIndex === idx);
       const lapStats = computeTrackpointMetrics(lapPts, elevationDeadbandM);
       const dist = meta.distanceMeters ?? lapStats.distanceMeters;
       const elapsed =
@@ -413,17 +416,17 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
       };
     });
   } else {
-    laps = buildKmSplitsFromTrackpoints(trackpoints);
+    laps = buildKmSplitsFromTrackpoints(reconciledTrackpoints);
   }
 
-  const startedAt = new Date(trackpoints[0]!.timestampMs).toISOString();
-  const endedAt = new Date(trackpoints[trackpoints.length - 1]!.timestampMs).toISOString();
-  const rawAvgGap = computeActivityAverageGap(trackpoints);
+  const startedAt = new Date(reconciledTrackpoints[0]!.timestampMs).toISOString();
+  const endedAt = new Date(reconciledTrackpoints[reconciledTrackpoints.length - 1]!.timestampMs).toISOString();
+  const rawAvgGap = computeActivityAverageGap(reconciledTrackpoints);
   const avgGapSecPerKm = rawAvgGap !== null ? Math.round(rawAvgGap) : undefined;
   const resolvedAvgHr = stats.avgHr ?? summaryAvgHr;
 
   return {
-    id: options.id ?? `tcx_${trackpoints[0]!.timestampMs}`,
+    id: options.id ?? `tcx_${reconciledTrackpoints[0]!.timestampMs}`,
     source: options.source ?? 'tcx_import',
     hrSource: resolvedAvgHr !== undefined && resolvedAvgHr > 0 ? 'tcx_merge' : undefined,
     externalId: options.externalId,
@@ -442,7 +445,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     maxHr: stats.maxHr ?? lapMaxHr,
     avgCadenceSpm: stats.avgCadenceSpm ?? summaryAvgCadence,
     laps,
-    trackpoints,
+    trackpoints: reconciledTrackpoints,
   };
 }
 
@@ -976,6 +979,7 @@ export function parseFitActivity(
 
   const elevationGainMeters = session?.totalAscentM ?? stats.elevationGainMeters;
   const elevationLossMeters = session?.totalDescentM ?? stats.elevationLossMeters;
+  const reconciledTrackpoints = reconcileTrackpointsToDistance(trackpoints, distanceMeters);
 
   const laps: LapSplit[] =
     fitLaps.length > 0
@@ -999,11 +1003,11 @@ export function parseFitActivity(
                 : undefined,
           };
         })
-      : buildKmSplitsFromTrackpoints(trackpoints);
+      : buildKmSplitsFromTrackpoints(reconciledTrackpoints);
 
   const startedAt = new Date(startMs).toISOString();
   const endedAt = new Date(endMs).toISOString();
-  const rawFitGap = computeActivityAverageGap(trackpoints);
+  const rawFitGap = computeActivityAverageGap(reconciledTrackpoints);
   const avgGapSecPerKm = rawFitGap !== null ? Math.round(rawFitGap) : undefined;
 
   return {
@@ -1025,6 +1029,6 @@ export function parseFitActivity(
     maxHr,
     avgCadenceSpm,
     laps,
-    trackpoints,
+    trackpoints: reconciledTrackpoints,
   };
 }

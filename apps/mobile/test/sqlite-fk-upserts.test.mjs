@@ -1,0 +1,179 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
+
+const repoPath = resolve(import.meta.dirname, '../src/db/repository.ts');
+const schemaPath = resolve(import.meta.dirname, '../src/db/schemaSql.ts');
+
+const repoSrc = readFileSync(repoPath, 'utf8');
+const schemaSrc = readFileSync(schemaPath, 'utf8');
+
+function extractSchemaSql(src) {
+  const match = src.match(/export const SCHEMA_SQL = `([\s\S]*?)`;/);
+  assert.ok(match, 'SCHEMA_SQL template literal not found in schemaSql.ts');
+  return match[1];
+}
+
+function extractInsertSql(src, fnName) {
+  const fnIdx = src.indexOf(`function ${fnName}(`);
+  assert.ok(fnIdx >= 0, `Function ${fnName} not found in repository.ts`);
+  const snippet = src.slice(fnIdx, fnIdx + 2600);
+  const match = snippet.match(/`(INSERT INTO[\s\S]*?)`/);
+  assert.ok(match, `INSERT INTO SQL not found inside ${fnName}`);
+  return match[1];
+}
+
+test('repository.ts contains zero INSERT OR REPLACE statements that trigger SQLite FK ON DELETE cascades', () => {
+  const hits = repoSrc.match(/INSERT\s+OR\s+REPLACE/gi) ?? [];
+  assert.equal(hits.length, 0, `Found forbidden INSERT OR REPLACE in repository.ts: ${hits.join(', ')}`);
+});
+
+test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackpoints with PRAGMA foreign_keys = ON', () => {
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(extractSchemaSql(schemaSrc));
+    const fkState = db.prepare('PRAGMA foreign_keys').get();
+    assert.equal(fkState.foreign_keys, 1, 'foreign_keys must be enabled');
+
+    const shoeUpsertSql = extractInsertSql(repoSrc, 'upsertShoeSqlite');
+    const activityUpsertSql = extractInsertSql(repoSrc, 'upsertActivitySqlite');
+
+    const shoeStmt = db.prepare(shoeUpsertSql);
+    const actStmt = db.prepare(activityUpsertSql);
+
+    // 1. Insert shoe
+    shoeStmt.run(
+      'shoe-flamemix-5',
+      '361° 飞燃 5 Mix',
+      '361°',
+      17640,
+      0,
+      600000,
+      '["tempo","long"]',
+      0,
+      '2026-12-29',
+      2,
+      1,
+      '2026-12-29T10:00:00.000Z',
+      '2026-12-15T00:00:00.000Z',
+    );
+
+    // 2. Insert activity referencing shoe_id
+    actStmt.run(
+      'tcx_1797786872000',
+      'w01_d7',
+      'shoe-flamemix-5',
+      'tcx_import',
+      null,
+      null,
+      '20261220Outdoor running_04',
+      '2026-12-20T17:14:32.000Z',
+      '2026-12-20T18:22:00.000Z',
+      4048,
+      4048,
+      10641,
+      380,
+      null,
+      40,
+      40,
+      155,
+      172,
+      176,
+      null,
+      68,
+      92,
+      '[]',
+      null,
+      '2026-12-20T17:14:32.000Z',
+    );
+
+    // 3. Insert child trackpoint, PR, and planned_workout referencing activity_id
+    db.prepare(`
+      INSERT INTO activity_trackpoints (
+        activity_id, seq, timestamp_ms, lat, lon, elevation_m, accuracy_m,
+        cum_distance_m, is_paused, smoothed_pace_sec_per_km, gap_sec_per_km,
+        hr_bpm, cadence_spm, step_index
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run('tcx_1797786872000', 0, 1797786872000, 3.1, 101.6, 10, 5, 0, 0, 380, 380, 150, 176, 0);
+
+    db.prepare(`
+      INSERT INTO personal_records (
+        id, distance_category, distance_meters, duration_sec, avg_pace_sec_per_km,
+        estimated_vdot, achieved_at, source, activity_id, race_name, is_all_time_best, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `).run('pr-10k-1', '10K', 10000, 3500, 350, 36.2, '2026-12-20T17:14:32.000Z', 'gps_auto', 'tcx_1797786872000', null, 1, '2026-12-20T17:14:32.000Z');
+
+    db.prepare(`INSERT INTO training_plans (id, title, start_date, raw_source_json, created_at, updated_at) VALUES ('plan-1', 'HM', '2026-12-14', '{}', '2026-12-14', '2026-12-14')`).run();
+    db.prepare(`INSERT INTO plan_weeks (id, plan_id, week_number, start_date) VALUES ('wk-1', 'plan-1', 1, '2026-12-14')`).run();
+    db.prepare(`
+      INSERT INTO planned_workouts (
+        id, plan_id, week_id, day_of_week, scheduled_date, title, workout_type,
+        variant_a_json, status, linked_activity_id, updated_at
+      ) VALUES ('w01_d7', 'plan-1', 'wk-1', 7, '2026-12-20', 'LSD', 'long', '{}', 'completed', 'tcx_1797786872000', '2026-12-20')
+    `).run();
+
+    // 4. Re-upsert shoe (exact path saveActivity executes after inserting activity!)
+    shoeStmt.run(
+      'shoe-flamemix-5',
+      '361° 飞燃 5 Mix',
+      '361°',
+      17640,
+      0,
+      600000,
+      '["tempo","long"]',
+      0,
+      '2026-12-29',
+      2,
+      1,
+      '2026-12-30T13:30:00.000Z',
+      '2026-12-15T00:00:00.000Z',
+    );
+
+    // 5. Re-upsert activity
+    actStmt.run(
+      'tcx_1797786872000',
+      'w01_d7',
+      'shoe-flamemix-5',
+      'tcx_import',
+      null,
+      null,
+      '20261220Outdoor running_04',
+      '2026-12-20T17:14:32.000Z',
+      '2026-12-20T18:22:00.000Z',
+      4048,
+      4048,
+      10641,
+      380,
+      null,
+      40,
+      40,
+      155,
+      172,
+      176,
+      null,
+      68,
+      92,
+      '[]',
+      'updated note',
+      '2026-12-20T17:14:32.000Z',
+    );
+
+    // Assert NO foreign key was wiped to NULL and NO trackpoint was cascaded away
+    const act = db.prepare('SELECT shoe_id, notes FROM activities WHERE id = ?').get('tcx_1797786872000');
+    assert.equal(act.shoe_id, 'shoe-flamemix-5', 'activities.shoe_id must survive shoe re-upsert');
+    assert.equal(act.notes, 'updated note');
+
+    const tpCount = db.prepare('SELECT COUNT(*) AS cnt FROM activity_trackpoints WHERE activity_id = ?').get('tcx_1797786872000');
+    assert.equal(tpCount.cnt, 1, 'activity_trackpoints must survive activity re-upsert');
+
+    const pr = db.prepare('SELECT activity_id FROM personal_records WHERE id = ?').get('pr-10k-1');
+    assert.equal(pr.activity_id, 'tcx_1797786872000', 'personal_records.activity_id must survive activity re-upsert');
+
+    const wo = db.prepare('SELECT linked_activity_id FROM planned_workouts WHERE id = ?').get('w01_d7');
+    assert.equal(wo.linked_activity_id, 'tcx_1797786872000', 'planned_workouts.linked_activity_id must survive activity re-upsert');
+  } finally {
+    db.close();
+  }
+});

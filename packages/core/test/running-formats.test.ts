@@ -2013,4 +2013,46 @@ describe('batchImport: consolidateCompanionActivities & isDuplicateActivity', ()
     const second = mergeIntoExistingActivity(merged, incomingFit);
     expect(second.changed).toBe(false);
   });
+
+  it('reconciles noisy 1Hz TCX Haversine zig-zag drift to watch-calibrated <Lap><DistanceMeters> (fixing 10.64km vs 13.6km / GAP 5:09)', () => {
+    // 4240s @ 1Hz with alternating lateral GPS jitter: raw Haversine sum ~13,600m vs calibrated 10,641m
+    const startMs = Date.UTC(2026, 11, 20, 17, 14, 32);
+    const totalSec = 4240;
+    const baseLat = 3.033;
+    const baseLon = 101.624;
+    // Step ~2.51m north per second + alternating ±0.000018 deg (~±2m) east-west jitter (~3.21m/s raw -> ~13.6km!)
+    const tpXml: string[] = [];
+    for (let s = 0; s <= totalSec; s += 1) {
+      const lat = baseLat + (s * 2.51) / 111_195;
+      const lon = baseLon + (s % 2 === 0 ? 0.000018 : -0.000018);
+      const ele = 30 + 3 * Math.sin(s / 180);
+      tpXml.push(
+        `<Trackpoint><Time>${new Date(startMs + s * 1000).toISOString()}</Time><Position><LatitudeDegrees>${lat.toFixed(7)}</LatitudeDegrees><LongitudeDegrees>${lon.toFixed(7)}</LongitudeDegrees></Position><AltitudeMeters>${ele.toFixed(1)}</AltitudeMeters></Trackpoint>`,
+      );
+    }
+
+    const tcxXml = `<?xml version="1.0" encoding="UTF-8"?>
+<TrainingCenterDatabase>
+  <Activities>
+    <Activity Sport="Running">
+      <Id>${new Date(startMs).toISOString()}</Id>
+      <Lap StartTime="${new Date(startMs).toISOString()}">
+        <TotalTimeSeconds>${totalSec}</TotalTimeSeconds>
+        <DistanceMeters>10641</DistanceMeters>
+        <AverageHeartRateBpm><Value>155</Value></AverageHeartRateBpm>
+        <Track>${tpXml.join('')}</Track>
+      </Lap>
+    </Activity>
+  </Activities>
+</TrainingCenterDatabase>`;
+
+    const parsed = parseTcxActivity(tcxXml);
+    expect(parsed.distanceMeters).toBe(10641);
+    expect(parsed.trackpoints?.at(-1)?.cumDistanceM).toBe(10641);
+    expect(parsed.laps).toHaveLength(11); // 10 full km + 0.64km final lap, NOT 14!
+    expect(parsed.avgPaceSecPerKm).toBe(398);
+    expect(parsed.avgGapSecPerKm).toBeDefined();
+    expect(Math.abs(parsed.avgGapSecPerKm! - parsed.avgPaceSecPerKm)).toBeLessThanOrEqual(15);
+    expect(parsed.avgHr).toBe(155);
+  });
 });

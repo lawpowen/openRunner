@@ -361,11 +361,28 @@ async function persistFullStateToSqlite(db: SQLite.SQLiteDatabase, state: AppSta
 
 async function upsertProfileSqlite(db: SQLite.SQLiteDatabase, profile: AthleteProfile): Promise<void> {
   await db.runAsync(
-    `INSERT OR REPLACE INTO athlete_profiles (
+    `INSERT INTO athlete_profiles (
       id, display_name, unit_system, locale, fitness_vdot, threshold_pace_sec_per_km,
       max_hr, resting_hr, gender, birth_year, height_cm, weight_kg, bio, coach_memory_json,
       custom_pace_zones_json, allow_os_ai_direct_write, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      display_name = excluded.display_name,
+      unit_system = excluded.unit_system,
+      locale = excluded.locale,
+      fitness_vdot = excluded.fitness_vdot,
+      threshold_pace_sec_per_km = excluded.threshold_pace_sec_per_km,
+      max_hr = excluded.max_hr,
+      resting_hr = excluded.resting_hr,
+      gender = excluded.gender,
+      birth_year = excluded.birth_year,
+      height_cm = excluded.height_cm,
+      weight_kg = excluded.weight_kg,
+      bio = excluded.bio,
+      coach_memory_json = excluded.coach_memory_json,
+      custom_pace_zones_json = excluded.custom_pace_zones_json,
+      allow_os_ai_direct_write = excluded.allow_os_ai_direct_write,
+      updated_at = excluded.updated_at`,
     profile.id,
     profile.displayName,
     profile.unitSystem,
@@ -388,12 +405,25 @@ async function upsertProfileSqlite(db: SQLite.SQLiteDatabase, profile: AthletePr
 
 async function upsertShoeSqlite(db: SQLite.SQLiteDatabase, shoe: ShoeRecord): Promise<void> {
   await db.runAsync(
-    `INSERT OR REPLACE INTO shoes (
+    `INSERT INTO shoes (
       id, name, brand, initial_distance_meters, logged_distance_meters,
       max_distance_meters, default_for_types_json, is_retired,
       mileage_baseline_date, mileage_baseline_runs, mileage_locked, updated_at,
       created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      brand = excluded.brand,
+      initial_distance_meters = excluded.initial_distance_meters,
+      logged_distance_meters = excluded.logged_distance_meters,
+      max_distance_meters = excluded.max_distance_meters,
+      default_for_types_json = excluded.default_for_types_json,
+      is_retired = excluded.is_retired,
+      mileage_baseline_date = excluded.mileage_baseline_date,
+      mileage_baseline_runs = excluded.mileage_baseline_runs,
+      mileage_locked = excluded.mileage_locked,
+      updated_at = excluded.updated_at,
+      created_at = excluded.created_at`,
     shoe.id,
     shoe.name,
     shoe.brand ?? null,
@@ -412,13 +442,38 @@ async function upsertShoeSqlite(db: SQLite.SQLiteDatabase, shoe: ShoeRecord): Pr
 
 async function upsertActivitySqlite(db: SQLite.SQLiteDatabase, activity: ActivityRecord): Promise<void> {
   await db.runAsync(
-    `INSERT OR REPLACE INTO activities (
+    `INSERT INTO activities (
       id, planned_workout_id, shoe_id, source, hr_source, external_id, title,
       started_at, ended_at, elapsed_sec, moving_sec, distance_meters,
       avg_pace_sec_per_km, avg_gap_sec_per_km, elevation_gain_meters, elevation_loss_meters,
       avg_hr, max_hr, avg_cadence_spm, rpe, computed_rtss, computed_trimp,
       laps_json, notes, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      planned_workout_id = excluded.planned_workout_id,
+      shoe_id = excluded.shoe_id,
+      source = excluded.source,
+      hr_source = excluded.hr_source,
+      external_id = excluded.external_id,
+      title = excluded.title,
+      started_at = excluded.started_at,
+      ended_at = excluded.ended_at,
+      elapsed_sec = excluded.elapsed_sec,
+      moving_sec = excluded.moving_sec,
+      distance_meters = excluded.distance_meters,
+      avg_pace_sec_per_km = excluded.avg_pace_sec_per_km,
+      avg_gap_sec_per_km = excluded.avg_gap_sec_per_km,
+      elevation_gain_meters = excluded.elevation_gain_meters,
+      elevation_loss_meters = excluded.elevation_loss_meters,
+      avg_hr = excluded.avg_hr,
+      max_hr = excluded.max_hr,
+      avg_cadence_spm = excluded.avg_cadence_spm,
+      rpe = excluded.rpe,
+      computed_rtss = excluded.computed_rtss,
+      computed_trimp = excluded.computed_trimp,
+      laps_json = excluded.laps_json,
+      notes = excluded.notes,
+      created_at = excluded.created_at`,
     activity.id,
     activity.plannedWorkoutId ?? null,
     activity.shoeId ?? null,
@@ -476,10 +531,22 @@ async function upsertActivitySqlite(db: SQLite.SQLiteDatabase, activity: Activit
 
 async function upsertPrSqlite(db: SQLite.SQLiteDatabase, pr: PersonalRecord): Promise<void> {
   await db.runAsync(
-    `INSERT OR REPLACE INTO personal_records (
+    `INSERT INTO personal_records (
       id, distance_category, distance_meters, duration_sec, avg_pace_sec_per_km,
       estimated_vdot, achieved_at, source, activity_id, race_name, is_all_time_best, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      distance_category = excluded.distance_category,
+      distance_meters = excluded.distance_meters,
+      duration_sec = excluded.duration_sec,
+      avg_pace_sec_per_km = excluded.avg_pace_sec_per_km,
+      estimated_vdot = excluded.estimated_vdot,
+      achieved_at = excluded.achieved_at,
+      source = excluded.source,
+      activity_id = excluded.activity_id,
+      race_name = excluded.race_name,
+      is_all_time_best = excluded.is_all_time_best,
+      created_at = excluded.created_at`,
     pr.id,
     pr.distanceCategory,
     pr.distanceMeters,
@@ -500,11 +567,25 @@ async function upsertPlanSqlite(db: SQLite.SQLiteDatabase, stored: StoredTrainin
   const rawJson = JSON.stringify(plan, null, 2);
 
   await db.runAsync(
-    `INSERT OR REPLACE INTO training_plans (
+    `INSERT INTO training_plans (
       id, schema_version, title, goal_race_name, goal_race_date, goal_distance_meters,
       goal_time_sec, start_date, pace_policy, locked_vdot, status, raw_source_json,
       created_at, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      schema_version = excluded.schema_version,
+      title = excluded.title,
+      goal_race_name = excluded.goal_race_name,
+      goal_race_date = excluded.goal_race_date,
+      goal_distance_meters = excluded.goal_distance_meters,
+      goal_time_sec = excluded.goal_time_sec,
+      start_date = excluded.start_date,
+      pace_policy = excluded.pace_policy,
+      locked_vdot = excluded.locked_vdot,
+      status = excluded.status,
+      raw_source_json = excluded.raw_source_json,
+      created_at = excluded.created_at,
+      updated_at = excluded.updated_at`,
     stored.id,
     plan.schemaVersion,
     plan.meta.title,
@@ -621,10 +702,19 @@ async function upsertAiProviderSqlite(db: SQLite.SQLiteDatabase, provider: AiPro
     await db.runAsync('UPDATE ai_providers SET is_default = 0');
   }
   await db.runAsync(
-    `INSERT OR REPLACE INTO ai_providers (
+    `INSERT INTO ai_providers (
       id, name, provider_type, base_url, model_id, api_key_ref,
       custom_headers_json, is_default, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      name = excluded.name,
+      provider_type = excluded.provider_type,
+      base_url = excluded.base_url,
+      model_id = excluded.model_id,
+      api_key_ref = excluded.api_key_ref,
+      custom_headers_json = excluded.custom_headers_json,
+      is_default = excluded.is_default,
+      created_at = excluded.created_at`,
     provider.id,
     provider.name,
     provider.providerType,
@@ -639,10 +729,19 @@ async function upsertAiProviderSqlite(db: SQLite.SQLiteDatabase, provider: AiPro
 
 async function upsertProposalSqlite(db: SQLite.SQLiteDatabase, proposal: AiProposal): Promise<void> {
   await db.runAsync(
-    `INSERT OR REPLACE INTO ai_proposals (
+    `INSERT INTO ai_proposals (
       id, origin, proposal_type, target_plan_id, summary,
       payload_json, status, created_at, resolved_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      origin = excluded.origin,
+      proposal_type = excluded.proposal_type,
+      target_plan_id = excluded.target_plan_id,
+      summary = excluded.summary,
+      payload_json = excluded.payload_json,
+      status = excluded.status,
+      created_at = excluded.created_at,
+      resolved_at = excluded.resolved_at`,
     proposal.id,
     proposal.origin,
     proposal.proposalType,

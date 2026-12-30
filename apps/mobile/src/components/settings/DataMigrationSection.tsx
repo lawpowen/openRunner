@@ -31,6 +31,7 @@ import {
   mergeIntoExistingActivity,
   parseOpenRunnerBackup,
   parseStravaArchiveZip,
+  resolveImportedActivityShoeId,
   sanitizeAndroidShareMimeType,
   serializeActivityToGpx,
   type ActivityRecord,
@@ -302,7 +303,13 @@ export function DataMigrationSection(): React.ReactElement {
       for (const act of consolidated) {
         const existingMatch = findMatchingExistingActivity(act, knownActivities);
         if (existingMatch) {
-          const { merged, changed } = mergeIntoExistingActivity(existingMatch, act);
+          const matchedWo = existingMatch.plannedWorkoutId
+            ? allWorkouts.find((w) => w.id === existingMatch.plannedWorkoutId)
+            : undefined;
+          const { merged, changed } = mergeIntoExistingActivity(existingMatch, act, {
+            shoes,
+            matchedWorkout: matchedWo,
+          });
           if (changed) {
             const savedMerged = await saveActivity(merged);
             const idx = knownActivities.findIndex((a) => a.id === savedMerged.id);
@@ -324,10 +331,12 @@ export function DataMigrationSection(): React.ReactElement {
         }
 
         let candidate = act;
+        let matchedWorkout: (typeof allWorkouts)[number] | undefined;
         if (activePlan && allWorkouts.length > 0) {
           const availableWorkouts = allWorkouts.filter((w) => !claimedWorkoutIds.has(w.id));
           const match = matchActivityToPlannedWorkout(candidate, availableWorkouts);
           if (match) {
+            matchedWorkout = match.workout;
             candidate = {
               ...candidate,
               plannedWorkoutId: match.workoutId,
@@ -336,6 +345,13 @@ export function DataMigrationSection(): React.ReactElement {
             matchedCount += 1;
             lastMatchedLabel = `${match.workout.primary.title} (${Math.round(match.score * 100)}%)`;
           }
+        }
+        const assignedShoeId = resolveImportedActivityShoeId(candidate, {
+          shoes,
+          matchedWorkout,
+        });
+        if (assignedShoeId && !candidate.shoeId) {
+          candidate = { ...candidate, shoeId: assignedShoeId };
         }
 
         const saved = await saveActivity(candidate);

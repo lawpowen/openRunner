@@ -13,6 +13,8 @@ import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import { InfoTipButton } from '../common/InfoTipButton';
 import {
+  buildKmSplitsFromTrackpoints,
+  computeActivityAverageGap,
   computeRtss,
   estimateThresholdPaceFromVdot,
   formatDistance,
@@ -20,6 +22,7 @@ import {
   formatPace,
   kmToMeters,
   milesToMeters,
+  reconcileTrackpointsToDistance,
   serializeActivityToGpx,
   type ActivityRecord,
 } from '@openrunner/core';
@@ -150,11 +153,28 @@ export function ActivityDetailModal({
           ? Math.round(cadNum)
           : activity.avgCadenceSpm;
 
+    const hasTracks = Boolean(activity.trackpoints && activity.trackpoints.length >= 2);
+    const nextTrackpoints = hasTracks
+      ? reconcileTrackpointsToDistance(activity.trackpoints!, nextMeters)
+      : activity.trackpoints;
+    const nextGapRaw =
+      hasTracks && nextTrackpoints ? computeActivityAverageGap(nextTrackpoints) : null;
+    const nextAvgGapSecPerKm =
+      nextGapRaw !== null ? Math.round(nextGapRaw) : activity.avgGapSecPerKm;
+    const canRebuildKmLaps =
+      hasTracks &&
+      nextTrackpoints &&
+      (activity.laps.length === 0 || activity.laps.every((l) => /^KM\s+\d+/i.test(l.label)));
+    const nextLaps = canRebuildKmLaps
+      ? buildKmSplitsFromTrackpoints(nextTrackpoints!)
+      : activity.laps;
+
     const thresholdPace =
       profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot);
+    const loadPaceSecPerKm = nextAvgGapSecPerKm ?? nextPaceSecPerKm;
     const nextRtss =
-      nextPaceSecPerKm > 0 && nextMovingSec > 0
-        ? Math.round(computeRtss(nextMovingSec, nextPaceSecPerKm, thresholdPace))
+      loadPaceSecPerKm > 0 && nextMovingSec > 0
+        ? Math.round(computeRtss(nextMovingSec, loadPaceSecPerKm, thresholdPace))
         : activity.computedRtss;
 
     setSavingCal(true);
@@ -167,10 +187,13 @@ export function ActivityDetailModal({
         movingSec: nextMovingSec,
         elapsedSec: nextElapsedSec,
         avgPaceSecPerKm: nextPaceSecPerKm,
+        avgGapSecPerKm: nextAvgGapSecPerKm,
         avgHr: nextAvgHr,
         avgCadenceSpm: nextCadence,
         shoeId: calShoeId,
         computedRtss: nextRtss,
+        laps: nextLaps,
+        trackpoints: nextTrackpoints,
       });
       setEditingCalibration(false);
       setExportNotice(isZh ? '已校准距离与配速' : 'Calibrated distance & pace');
