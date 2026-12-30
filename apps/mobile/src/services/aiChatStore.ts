@@ -28,6 +28,7 @@ import {
   type OpenRunnerPatchV1,
   type OpenRunnerPlanV1,
   type PlanDiffItem,
+  type PlanGoalInput,
   type PlanWeek,
 } from '@openrunner/core';
 import {
@@ -98,6 +99,20 @@ export interface ChatSession {
   messages: ChatItem[];
 }
 
+export interface PlanBuilderJobState {
+  status: 'idle' | 'running' | 'completed' | 'error' | 'stopped';
+  progressText?: string;
+  currentWeek?: number;
+  totalWeeks?: number;
+  generatedPlan?: OpenRunnerPlanV1;
+  proposalId?: string;
+  autoApplied?: boolean;
+  errorText?: string;
+  providerLabel?: string;
+  latencyMs?: number;
+  goalSummary?: string;
+}
+
 export interface AiChatStoreState {
   hydrated: boolean;
   sessions: ChatSession[];
@@ -105,6 +120,7 @@ export interface AiChatStoreState {
   sendingSessionIds: Record<string, boolean>;
   agentStatusBySession: Record<string, string>;
   draftBySession: Record<string, string>;
+  planBuilderJob: PlanBuilderJobState;
 }
 
 const WEB_CHAT_STORAGE_KEY = 'openrunner_ai_chat_sessions_v1';
@@ -166,10 +182,12 @@ let state: AiChatStoreState = {
   sendingSessionIds: {},
   agentStatusBySession: {},
   draftBySession: {},
+  planBuilderJob: { status: 'idle' },
 };
 
 const listeners = new Set<() => void>();
 const activeControllers = new Map<string, AbortController>();
+let planBuilderController: AbortController | null = null;
 let hydrationStarted = false;
 
 function setSessionAgentStatus(sessionId: string, label?: string): void {
@@ -1169,6 +1187,592 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
   }
 }
 
+export function stopPlanBuilderJob(): void {
+  if (planBuilderController) {
+    planBuilderController.abort();
+    planBuilderController = null;
+  }
+  if (state.planBuilderJob.status === 'running') {
+    setState(
+      (prev) => ({
+        ...prev,
+        planBuilderJob: {
+          ...prev.planBuilderJob,
+          status: 'stopped',
+        },
+      }),
+      false,
+    );
+  }
+}
+
+export function clearPlanBuilderJob(): void {
+  if (state.planBuilderJob.status === 'running') {
+    return;
+  }
+  setState((prev) => ({ ...prev, planBuilderJob: { status: 'idle' } }), false);
+}
+
+async function runStage2WeeksExpansion(params: {
+  outline: MacroOutline;
+  activeAiProvider: AiProviderConfig | null;
+  athleteContext: AthleteContextSnapshot;
+  activePlan: StoredTrainingPlan | null;
+  locale: Locale;
+  signal: AbortSignal;
+  onProgress: (info: {
+    currentWeek: number;
+    totalWeeks: number;
+    weekNumber: number;
+    text: string;
+  }) => void;
+}): Promise<
+  | {
+      ok: true;
+      plan: OpenRunnerPlanV1;
+      warnings: string[];
+      providerLabel?: string;
+      latencyMs: number;
+      isMock: boolean;
+      completedWeeks: number;
+      totalWeeks: number;
+    }
+  | {
+      ok: false;
+      aborted?: boolean;
+      errorText?: string;
+      message: string;
+      completedWeeks: number;
+      totalWeeks: number;
+    }
+> {
+  const { outline, activeAiProvider, athleteContext, activePlan, locale, signal, onProgress } =
+    params;
+  const isZh = locale === 'zh-CN';
+  const sortedOutlines = [...outline.weekOutlines].sort((a, b) => a.weekNumber - b.weekNumber);
+  const total = sortedOutlines.length;
+  const collectedWeeks: PlanWeek[] = [];
+
+  try {
+    const isMockProvider = await isProviderMockFallback(activeAiProvider);
+    const isLocal = activeAiProvider !== null && isLocalNetworkUrl(activeAiProvider.baseUrl);
+    const stage2MaxTokens = isLocal ? 16384 : 8192;
+
+    if (isMockProvider) {
+      const weekNums = sortedOutlines.map((w) => w.weekNumber);
+      const startWk = Math.min(...weekNums);
+      const endWk = Math.max(...weekNums);
+      onProgress({
+        currentWeek: 1,
+        totalWeeks: Math.max(1, total),
+        weekNumber: startWk,
+        text: isZh
+          ? `正在生成结构化课表（第 ${startWk}–${endWk} 周）…`
+          : `Generating structured workouts (Weeks ${startWk}–${endWk})…`,
+      });
+      const stage2Prompt = buildStage2WeeksPrompt(athleteContext, outline, startWk, endWk);
+      const res = await sendChatCompletion(
+        activeAiProvider,
+        [
+          { role: 'system', content: stage2Prompt },
+          {
+            role: 'user',
+            content: `Stage 2: Expand approved Weeks ${startWk}-${endWk} for "${outline.meta.title}" into valid OpenRunnerPlanV1 JSON.`,
+          },
+        ],
+        {
+          jsonMode: true,
+          maxTokens: stage2MaxTokens,
+          signal,
+          activePlanId: activePlan?.id,
+          activePlan: activePlan?.plan,
+          locale,
+        },
+      );
+
+      const combinedRaw = tryCombineStage2Output(res.content, outline);
+      const validated = parseAndRepairPlanJson(combinedRaw);
+      if (validated.ok) {
+        return {
+          ok: true,
+          plan: validated.data,
+          warnings: validated.warnings,
+          providerLabel: res.providerName,
+          latencyMs: res.latencyMs,
+          isMock: res.isMock,
+          completedWeeks: validated.data.weeks.length,
+          totalWeeks: validated.data.weeks.length,
+        };
+      }
+      return {
+        ok: false,
+        message: isZh
+          ? '阶段 2 展开结果未能通过 Schema 校验：'
+          : 'Stage 2 output failed schema validation:',
+        errorText: validated.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
+        completedWeeks: 0,
+        totalWeeks: total,
+      };
+    }
+
+    let totalLatencyMs = 0;
+    let lastProviderName: string | undefined;
+    let lastIsMock = false;
+
+    for (let i = 0; i < sortedOutlines.length; i += 1) {
+      if (signal.aborted) {
+        throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+      }
+
+      const wkOutline = sortedOutlines[i]!;
+      const wk = wkOutline.weekNumber;
+
+      onProgress({
+        currentWeek: i + 1,
+        totalWeeks: total,
+        weekNumber: wk,
+        text: isZh
+          ? `正在逐周生成课表：第 ${i + 1}/${total} 周（第 ${wk} 周）…`
+          : `Generating schedule week ${i + 1}/${total} (Week ${wk})…`,
+      });
+
+      let prevWeekSummary: string | undefined;
+      if (collectedWeeks.length > 0) {
+        const prev = collectedWeeks[collectedWeeks.length - 1]!;
+        const tail = [...prev.workouts]
+          .sort((a, b) => a.dayOfWeek - b.dayOfWeek)
+          .slice(-2)
+          .map((wo) => `Day ${wo.dayOfWeek} (${wo.type}): ${wo.primary.title}`)
+          .join('; ');
+        prevWeekSummary = `Week ${prev.weekNumber} completed (${prev.workouts.length} workouts). Ending sessions: ${tail || 'rest'}.`;
+      }
+
+      const singleWeekOutline: MacroOutline = {
+        ...outline,
+        weekOutlines: [wkOutline],
+      };
+      const weekPrompt = buildStage2WeeksPrompt(athleteContext, outline, wk, wk, prevWeekSummary);
+
+      const res = await sendChatCompletion(
+        activeAiProvider,
+        [
+          { role: 'system', content: weekPrompt },
+          {
+            role: 'user',
+            content: `Stage 2: Expand approved Week ${wk} (${i + 1}/${total}) for "${outline.meta.title}" into valid OpenRunnerPlanV1 JSON ({ "weeks": [ ... ] }).`,
+          },
+        ],
+        {
+          jsonMode: true,
+          maxTokens: stage2MaxTokens,
+          signal,
+          activePlanId: activePlan?.id,
+          activePlan: activePlan?.plan,
+          locale,
+        },
+      );
+
+      totalLatencyMs += res.latencyMs;
+      lastProviderName = res.providerName;
+      lastIsMock = res.isMock;
+
+      let combinedRaw = tryCombineStage2Output(res.content, singleWeekOutline);
+      let validatedWeek = parseAndRepairPlanJson(combinedRaw);
+
+      if (!validatedWeek.ok && !res.isMock) {
+        onProgress({
+          currentWeek: i + 1,
+          totalWeeks: total,
+          weekNumber: wk,
+          text: isZh
+            ? `正在自动修复第 ${i + 1}/${total} 周课表格式…`
+            : `Auto-repairing week ${i + 1}/${total} format…`,
+        });
+        const repairPrompt = buildAutoRepairPrompt(combinedRaw, validatedWeek.errors);
+        const repairRes = await sendChatCompletion(
+          activeAiProvider,
+          [{ role: 'user', content: repairPrompt }],
+          {
+            jsonMode: true,
+            maxTokens: stage2MaxTokens,
+            signal,
+            locale,
+          },
+        );
+        totalLatencyMs += repairRes.latencyMs;
+        combinedRaw = tryCombineStage2Output(repairRes.content, singleWeekOutline);
+        validatedWeek = parseAndRepairPlanJson(combinedRaw);
+      }
+
+      if (!validatedWeek.ok) {
+        return {
+          ok: false,
+          message: isZh
+            ? `阶段 2 展开第 ${wk} 周（${i + 1}/${total}）未能通过 Schema 校验：`
+            : `Stage 2 output failed schema validation on Week ${wk} (${i + 1}/${total}):`,
+          errorText: validatedWeek.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
+          completedWeeks: collectedWeeks.length,
+          totalWeeks: total,
+        };
+      }
+
+      const matchedWeek =
+        validatedWeek.data.weeks.find((w) => w.weekNumber === wk) ?? validatedWeek.data.weeks[0];
+      if (!matchedWeek) {
+        return {
+          ok: false,
+          message: isZh
+            ? `阶段 2 展开第 ${wk} 周（${i + 1}/${total}）未返回有效周课表。`
+            : `Stage 2 output returned no valid week entry for Week ${wk} (${i + 1}/${total}).`,
+          completedWeeks: collectedWeeks.length,
+          totalWeeks: total,
+        };
+      }
+
+      collectedWeeks.push(matchedWeek);
+    }
+
+    const assembled: OpenRunnerPlanV1 = {
+      schemaVersion: '1.0.0',
+      meta: outline.meta,
+      phases: outline.phases,
+      weeks: collectedWeeks,
+    };
+    const finalValidated = parseAndRepairPlanJson(JSON.stringify(assembled));
+
+    if (finalValidated.ok) {
+      return {
+        ok: true,
+        plan: finalValidated.data,
+        warnings: finalValidated.warnings,
+        providerLabel: lastProviderName,
+        latencyMs: totalLatencyMs,
+        isMock: lastIsMock,
+        completedWeeks: collectedWeeks.length,
+        totalWeeks: total,
+      };
+    }
+
+    return {
+      ok: false,
+      message: isZh
+        ? '阶段 2 汇总结果未能通过 Schema 校验：'
+        : 'Stage 2 assembled output failed schema validation:',
+      errorText: finalValidated.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
+      completedWeeks: collectedWeeks.length,
+      totalWeeks: total,
+    };
+  } catch (err) {
+    if (signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      return {
+        ok: false,
+        aborted: true,
+        message:
+          collectedWeeks.length > 0
+            ? isZh
+              ? `已停止生成（已完成 ${collectedWeeks.length}/${total} 周）。`
+              : `Generation stopped (${collectedWeeks.length}/${total} weeks completed).`
+            : isZh
+              ? '已停止生成。'
+              : 'Generation stopped.',
+        completedWeeks: collectedWeeks.length,
+        totalWeeks: total,
+      };
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    return {
+      ok: false,
+      message: isZh ? '展开课表失败。' : 'Failed to expand Stage 2 workouts.',
+      errorText: msg,
+      completedWeeks: collectedWeeks.length,
+      totalWeeks: total,
+    };
+  }
+}
+
+export interface GeneratePlanFromGoalContext {
+  goalInput: PlanGoalInput;
+  activeAiProvider: AiProviderConfig | null;
+  athleteContext: AthleteContextSnapshot;
+  activePlan: StoredTrainingPlan | null;
+  locale: Locale;
+  autoApplyPlan?: (plan: OpenRunnerPlanV1) => Promise<void>;
+  saveProposal?: (proposal: AiProposal) => Promise<AiProposal>;
+}
+
+/**
+ * Runs the structured 2-stage plan builder directly in module-level state so
+ * progress survives tab switches between Plan Builder, Chat, Proposals, and Plan.
+ */
+export async function generatePlanFromGoalInBackground(
+  ctx: GeneratePlanFromGoalContext,
+): Promise<void> {
+  const {
+    goalInput,
+    activeAiProvider,
+    athleteContext,
+    activePlan,
+    locale,
+    autoApplyPlan,
+    saveProposal,
+  } = ctx;
+  const isZh = locale === 'zh-CN';
+
+  if (state.planBuilderJob.status === 'running') {
+    return;
+  }
+
+  const controller = new AbortController();
+  planBuilderController = controller;
+
+  const targetWeeks = Math.max(2, Math.min(24, goalInput.totalWeeks ?? 4));
+  const goalSummary = [
+    goalInput.goalDistanceLabel || (isZh ? '无赛事·综合提升' : 'General Fitness'),
+    goalInput.goalRaceName?.trim() ? goalInput.goalRaceName.trim() : null,
+    isZh ? `${targetWeeks} 周` : `${targetWeeks}w`,
+  ]
+    .filter(Boolean)
+    .join(' · ');
+
+  setState(
+    (prev) => ({
+      ...prev,
+      planBuilderJob: {
+        status: 'running',
+        progressText: isZh ? '正在生成宏观周期蓝图…' : 'Generating macro blueprint…',
+        currentWeek: 0,
+        totalWeeks: targetWeeks,
+        goalSummary,
+      },
+    }),
+    false,
+  );
+
+  const commitPlan = async (
+    planData: OpenRunnerPlanV1,
+    meta: { providerLabel?: string; latencyMs: number },
+  ): Promise<void> => {
+    let applied = false;
+    if (!activePlan && autoApplyPlan) {
+      try {
+        await autoApplyPlan(planData);
+        applied = true;
+      } catch {
+        applied = false;
+      }
+    }
+    const nowIso = new Date().toISOString();
+    const proposalId = await persistChatPlanProposal(
+      planData,
+      applied,
+      saveProposal,
+      nowIso,
+    );
+    setState(
+      (prev) => ({
+        ...prev,
+        planBuilderJob: {
+          status: 'completed',
+          progressText: applied
+            ? isZh
+              ? '已生成并写入「计划」页与「提案」箱'
+              : 'Saved to Plan and Proposals Inbox'
+            : isZh
+              ? '新计划已生成并送入「提案」箱等待审核'
+              : 'New plan sent to Proposals Inbox for review',
+          currentWeek: planData.weeks.length,
+          totalWeeks: planData.weeks.length,
+          generatedPlan: planData,
+          proposalId,
+          autoApplied: applied,
+          providerLabel: meta.providerLabel,
+          latencyMs: meta.latencyMs,
+          goalSummary,
+        },
+      }),
+      false,
+    );
+  };
+
+  try {
+    const isLocal = activeAiProvider !== null && isLocalNetworkUrl(activeAiProvider.baseUrl);
+    const stage1MaxTokens = isLocal ? 16384 : 8192;
+    const stage1Prompt = buildStage1MacroPrompt(athleteContext, goalInput);
+    const userPrompt = isZh
+      ? `请根据以下参数生成 Stage 1 宏观周期蓝图：目标=${goalInput.goalDistanceLabel || '无赛事综合提升'}${goalInput.goalRaceName ? `（${goalInput.goalRaceName}）` : ''}，开始日期=${goalInput.startDate ?? getNextMondayIso()}，周期=${targetWeeks}周，每周${goalInput.daysPerWeek ?? 4}天，长距离日=${goalInput.longRunDay ?? 'Sunday'}${goalInput.goalDate ? `，赛事日期=${goalInput.goalDate}` : ''}${goalInput.notes?.trim() ? `，备注=${goalInput.notes.trim()}` : ''}。`
+      : `Generate a Stage 1 macro blueprint for: goal=${goalInput.goalDistanceLabel || 'General Fitness'}${goalInput.goalRaceName ? ` (${goalInput.goalRaceName})` : ''}, startDate=${goalInput.startDate ?? getNextMondayIso()}, weeks=${targetWeeks}, daysPerWeek=${goalInput.daysPerWeek ?? 4}, longRunDay=${goalInput.longRunDay ?? 'Sunday'}${goalInput.goalDate ? `, raceDate=${goalInput.goalDate}` : ''}${goalInput.notes?.trim() ? `, notes=${goalInput.notes.trim()}` : ''}.`;
+
+    const stage1Res = await sendChatCompletion(
+      activeAiProvider,
+      [
+        { role: 'system', content: stage1Prompt },
+        { role: 'user', content: userPrompt },
+      ],
+      {
+        jsonMode: true,
+        maxTokens: stage1MaxTokens,
+        signal: controller.signal,
+        activePlanId: activePlan?.id,
+        activePlan: activePlan?.plan,
+        locale,
+      },
+    );
+
+    let totalLatencyMs = stage1Res.latencyMs;
+    const cleanedStage1 = stripLlmThinkingTags(stage1Res.content) || stage1Res.content.trim();
+    const candidateJson = extractJsonCandidate(cleanedStage1) ?? cleanedStage1;
+
+    let macroRes = parseAndRepairMacroOutlineJson(candidateJson);
+
+    if (!macroRes.ok) {
+      const directPlanRes = parseAndRepairPlanJson(candidateJson);
+      if (directPlanRes.ok) {
+        await commitPlan(directPlanRes.data, {
+          providerLabel: stage1Res.providerName,
+          latencyMs: totalLatencyMs,
+        });
+        return;
+      }
+
+      if (!stage1Res.isMock) {
+        setState(
+          (prev) => ({
+            ...prev,
+            planBuilderJob: {
+              ...prev.planBuilderJob,
+              progressText: isZh ? '正在自动修复宏观蓝图格式…' : 'Auto-repairing macro blueprint…',
+            },
+          }),
+          false,
+        );
+        const repairRes = await sendChatCompletion(
+          activeAiProvider,
+          [{ role: 'user', content: buildAutoRepairPrompt(candidateJson, macroRes.errors) }],
+          {
+            jsonMode: true,
+            maxTokens: stage1MaxTokens,
+            signal: controller.signal,
+            locale,
+          },
+        );
+        totalLatencyMs += repairRes.latencyMs;
+        const repairedClean = stripLlmThinkingTags(repairRes.content) || repairRes.content.trim();
+        macroRes = parseAndRepairMacroOutlineJson(extractJsonCandidate(repairedClean) ?? repairedClean);
+      }
+    }
+
+    if (!macroRes.ok) {
+      setState(
+        (prev) => ({
+          ...prev,
+          planBuilderJob: {
+            status: 'error',
+            goalSummary,
+            errorText: `${isZh ? '宏观蓝图校验失败：' : 'Macro blueprint failed validation: '}${macroRes.errors
+              .slice(0, 4)
+              .map((e) => `${e.path}: ${e.message}`)
+              .join('; ')}`,
+          },
+        }),
+        false,
+      );
+      return;
+    }
+
+    const stage2Res = await runStage2WeeksExpansion({
+      outline: macroRes.data,
+      activeAiProvider,
+      athleteContext,
+      activePlan,
+      locale,
+      signal: controller.signal,
+      onProgress: ({ currentWeek, totalWeeks, text }) => {
+        setState(
+          (prev) => ({
+            ...prev,
+            planBuilderJob: {
+              ...prev.planBuilderJob,
+              status: 'running',
+              progressText: text,
+              currentWeek,
+              totalWeeks,
+            },
+          }),
+          false,
+        );
+      },
+    });
+
+    if (stage2Res.ok) {
+      await commitPlan(stage2Res.plan, {
+        providerLabel: stage2Res.providerLabel ?? stage1Res.providerName,
+        latencyMs: totalLatencyMs + stage2Res.latencyMs,
+      });
+    } else if (stage2Res.aborted) {
+      setState(
+        (prev) => ({
+          ...prev,
+          planBuilderJob: {
+            status: 'stopped',
+            progressText: stage2Res.message,
+            currentWeek: stage2Res.completedWeeks,
+            totalWeeks: stage2Res.totalWeeks,
+            goalSummary,
+          },
+        }),
+        false,
+      );
+    } else {
+      setState(
+        (prev) => ({
+          ...prev,
+          planBuilderJob: {
+            status: 'error',
+            goalSummary,
+            currentWeek: stage2Res.completedWeeks,
+            totalWeeks: stage2Res.totalWeeks,
+            errorText: stage2Res.errorText
+              ? `${stage2Res.message}\n${stage2Res.errorText}`
+              : stage2Res.message,
+          },
+        }),
+        false,
+      );
+    }
+  } catch (err) {
+    if (controller.signal.aborted || (err instanceof Error && err.name === 'AbortError')) {
+      setState(
+        (prev) => ({
+          ...prev,
+          planBuilderJob: {
+            status: 'stopped',
+            progressText: isZh ? '已停止本次生成。' : 'Generation stopped.',
+            goalSummary,
+          },
+        }),
+        false,
+      );
+    } else {
+      const msg = err instanceof Error ? err.message : String(err);
+      setState(
+        (prev) => ({
+          ...prev,
+          planBuilderJob: {
+            status: 'error',
+            goalSummary,
+            errorText: msg,
+          },
+        }),
+        false,
+      );
+    }
+  } finally {
+    if (planBuilderController === controller) {
+      planBuilderController = null;
+    }
+  }
+}
+
 export async function expandMacroOutlineInBackground(ctx: {
   sessionId: string;
   messageId: string;
@@ -1248,189 +1852,32 @@ export async function expandMacroOutlineInBackground(ctx: {
   const controller = new AbortController();
   activeControllers.set(sessionId, controller);
 
-  const sortedOutlines = [...outline.weekOutlines].sort((a, b) => a.weekNumber - b.weekNumber);
-  const total = sortedOutlines.length;
-  const collectedWeeks: PlanWeek[] = [];
-
   try {
-    const isMockProvider = await isProviderMockFallback(activeAiProvider);
-    const isLocal = activeAiProvider !== null && isLocalNetworkUrl(activeAiProvider.baseUrl);
-    const stage2MaxTokens = isLocal ? 16384 : 8192;
+    const stage2Res = await runStage2WeeksExpansion({
+      outline,
+      activeAiProvider,
+      athleteContext,
+      activePlan,
+      locale,
+      signal: controller.signal,
+      onProgress: ({ text }) => {
+        setSessionAgentStatus(sessionId, text);
+      },
+    });
 
-    if (isMockProvider) {
-      const weekNums = sortedOutlines.map((w) => w.weekNumber);
-      const startWk = Math.min(...weekNums);
-      const endWk = Math.max(...weekNums);
-      const stage2Prompt = buildStage2WeeksPrompt(athleteContext, outline, startWk, endWk);
-
-      const res = await sendChatCompletion(
-        activeAiProvider,
-        [
-          { role: 'system', content: stage2Prompt },
-          {
-            role: 'user',
-            content: `Stage 2: Expand approved Weeks ${startWk}-${endWk} for "${outline.meta.title}" into valid OpenRunnerPlanV1 JSON.`,
-          },
-        ],
-        {
-          jsonMode: true,
-          maxTokens: stage2MaxTokens,
-          signal: controller.signal,
-          activePlanId: activePlan?.id,
-          activePlan: activePlan?.plan,
-          locale,
-        },
-      );
-
-      const combinedRaw = tryCombineStage2Output(res.content, outline);
-      const validated = parseAndRepairPlanJson(combinedRaw);
-
-      if (validated.ok) {
-        await commitValidatedPlan(validated.data, validated.warnings, {
-          providerLabel: res.providerName,
-          latencyMs: res.latencyMs,
-          isMock: res.isMock,
-        });
-      } else {
-        updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
-        appendChatMessage(sessionId, {
-          id: `stage2-err-${Date.now()}`,
-          role: 'assistant',
-          createdAt: new Date().toISOString(),
-          text: isZh
-            ? '阶段 2 展开结果未能通过 Schema 校验：'
-            : 'Stage 2 output failed schema validation:',
-          errorText: validated.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
-        });
-      }
-      return;
-    }
-
-    // Real model path: generate 1 week per batch for high reliability and large JSON budget headroom.
-    let totalLatencyMs = 0;
-    let lastProviderName: string | undefined;
-    let lastIsMock = false;
-
-    for (let i = 0; i < sortedOutlines.length; i += 1) {
-      if (controller.signal.aborted) {
-        throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
-      }
-
-      const wkOutline = sortedOutlines[i]!;
-      const wk = wkOutline.weekNumber;
-
-      setSessionAgentStatus(
-        sessionId,
-        isZh
-          ? `正在逐周生成课表：第 ${i + 1}/${total} 周（第 ${wk} 周）…`
-          : `Generating schedule week ${i + 1}/${total} (Week ${wk})…`,
-      );
-
-      let prevWeekSummary: string | undefined;
-      if (collectedWeeks.length > 0) {
-        const prev = collectedWeeks[collectedWeeks.length - 1]!;
-        const tail = [...prev.workouts]
-          .sort((a, b) => a.dayOfWeek - b.dayOfWeek)
-          .slice(-2)
-          .map((wo) => `Day ${wo.dayOfWeek} (${wo.type}): ${wo.primary.title}`)
-          .join('; ');
-        prevWeekSummary = `Week ${prev.weekNumber} completed (${prev.workouts.length} workouts). Ending sessions: ${tail || 'rest'}.`;
-      }
-
-      const singleWeekOutline: MacroOutline = {
-        ...outline,
-        weekOutlines: [wkOutline],
-      };
-      const weekPrompt = buildStage2WeeksPrompt(athleteContext, outline, wk, wk, prevWeekSummary);
-
-      const res = await sendChatCompletion(
-        activeAiProvider,
-        [
-          { role: 'system', content: weekPrompt },
-          {
-            role: 'user',
-            content: `Stage 2: Expand approved Week ${wk} (${i + 1}/${total}) for "${outline.meta.title}" into valid OpenRunnerPlanV1 JSON ({ "weeks": [ ... ] }).`,
-          },
-        ],
-        {
-          jsonMode: true,
-          maxTokens: stage2MaxTokens,
-          signal: controller.signal,
-          activePlanId: activePlan?.id,
-          activePlan: activePlan?.plan,
-          locale,
-        },
-      );
-
-      totalLatencyMs += res.latencyMs;
-      lastProviderName = res.providerName;
-      lastIsMock = res.isMock;
-
-      let combinedRaw = tryCombineStage2Output(res.content, singleWeekOutline);
-      let validatedWeek = parseAndRepairPlanJson(combinedRaw);
-
-      if (!validatedWeek.ok && !res.isMock) {
-        const repairPrompt = buildAutoRepairPrompt(combinedRaw, validatedWeek.errors);
-        const repairRes = await sendChatCompletion(
-          activeAiProvider,
-          [{ role: 'user', content: repairPrompt }],
-          {
-            jsonMode: true,
-            maxTokens: stage2MaxTokens,
-            signal: controller.signal,
-            locale,
-          },
-        );
-        totalLatencyMs += repairRes.latencyMs;
-        combinedRaw = tryCombineStage2Output(repairRes.content, singleWeekOutline);
-        validatedWeek = parseAndRepairPlanJson(combinedRaw);
-      }
-
-      if (!validatedWeek.ok) {
-        updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
-        appendChatMessage(sessionId, {
-          id: `stage2-err-${Date.now()}`,
-          role: 'assistant',
-          createdAt: new Date().toISOString(),
-          text: isZh
-            ? `阶段 2 展开第 ${wk} 周（${i + 1}/${total}）未能通过 Schema 校验：`
-            : `Stage 2 output failed schema validation on Week ${wk} (${i + 1}/${total}):`,
-          errorText: validatedWeek.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
-        });
-        return;
-      }
-
-      const matchedWeek =
-        validatedWeek.data.weeks.find((w) => w.weekNumber === wk) ?? validatedWeek.data.weeks[0];
-      if (!matchedWeek) {
-        updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
-        appendChatMessage(sessionId, {
-          id: `stage2-err-${Date.now()}`,
-          role: 'assistant',
-          createdAt: new Date().toISOString(),
-          text: isZh
-            ? `阶段 2 展开第 ${wk} 周（${i + 1}/${total}）未返回有效周课表。`
-            : `Stage 2 output returned no valid week entry for Week ${wk} (${i + 1}/${total}).`,
-        });
-        return;
-      }
-
-      collectedWeeks.push(matchedWeek);
-    }
-
-    const assembled: OpenRunnerPlanV1 = {
-      schemaVersion: '1.0.0',
-      meta: outline.meta,
-      phases: outline.phases,
-      weeks: collectedWeeks,
-    };
-    const finalValidated = parseAndRepairPlanJson(JSON.stringify(assembled));
-
-    if (finalValidated.ok) {
-      await commitValidatedPlan(finalValidated.data, finalValidated.warnings, {
-        providerLabel: lastProviderName,
-        latencyMs: totalLatencyMs,
-        isMock: lastIsMock,
+    if (stage2Res.ok) {
+      await commitValidatedPlan(stage2Res.plan, stage2Res.warnings, {
+        providerLabel: stage2Res.providerLabel,
+        latencyMs: stage2Res.latencyMs,
+        isMock: stage2Res.isMock,
+      });
+    } else if (stage2Res.aborted) {
+      updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
+      appendChatMessage(sessionId, {
+        id: `stage2-stop-${Date.now()}`,
+        role: 'assistant',
+        createdAt: new Date().toISOString(),
+        text: stage2Res.message,
       });
     } else {
       updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
@@ -1438,39 +1885,8 @@ export async function expandMacroOutlineInBackground(ctx: {
         id: `stage2-err-${Date.now()}`,
         role: 'assistant',
         createdAt: new Date().toISOString(),
-        text: isZh
-          ? '阶段 2 汇总结果未能通过 Schema 校验：'
-          : 'Stage 2 assembled output failed schema validation:',
-        errorText: finalValidated.errors.map((e) => `${e.path}: ${e.message}`).join('\n'),
-      });
-    }
-  } catch (err) {
-    updateChatMessage(sessionId, messageId, { macroStatus: 'pending' });
-    if (
-      controller.signal.aborted ||
-      (err instanceof Error && err.name === 'AbortError')
-    ) {
-      appendChatMessage(sessionId, {
-        id: `stage2-stop-${Date.now()}`,
-        role: 'assistant',
-        createdAt: new Date().toISOString(),
-        text:
-          collectedWeeks.length > 0
-            ? isZh
-              ? `已停止展开课表（已完成 ${collectedWeeks.length}/${total} 周）。`
-              : `Plan expansion stopped (${collectedWeeks.length}/${total} weeks completed).`
-            : isZh
-              ? '已停止展开课表。'
-              : 'Plan expansion stopped.',
-      });
-    } else {
-      const msg = err instanceof Error ? err.message : String(err);
-      appendChatMessage(sessionId, {
-        id: `stage2-fail-${Date.now()}`,
-        role: 'assistant',
-        createdAt: new Date().toISOString(),
-        text: isZh ? '展开课表失败。' : 'Failed to expand Stage 2 workouts.',
-        errorText: msg,
+        text: stage2Res.message,
+        ...(stage2Res.errorText ? { errorText: stage2Res.errorText } : {}),
       });
     }
   } finally {

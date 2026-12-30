@@ -17,6 +17,7 @@ export interface PlanGoalInput {
   goalDistanceLabel?: string;
   goalDate?: string;
   goalTimeSec?: number;
+  isGeneralFitness?: boolean;
   startDate?: string;
   totalWeeks?: number;
   daysPerWeek?: number;
@@ -193,9 +194,19 @@ function formatAthleteProfileSection(
     const weeklyKm =
       goalInput.currentWeeklyKm ?? context.recentWeeklyKm;
 
-    lines.push(
-      `- Goal Race: ${goalInput.goalRaceName?.trim() || 'No specific race named'} (${goalDist}) on ${goalInput.goalDate ?? 'TBD'}, Target Time: ${goalTime}`,
-    );
+    const isNoRacePlan =
+      Boolean(goalInput.isGeneralFitness) ||
+      (!goalInput.goalRaceName?.trim() && !goalInput.goalDate);
+
+    if (isNoRacePlan) {
+      lines.push(
+        `- Goal: No specific race named (General fitness plan — omit \`meta.goalRace\` instead of inventing a fake race; Distance=${goalDist}, Target Time=${goalTime})`,
+      );
+    } else {
+      lines.push(
+        `- Goal Race: ${goalInput.goalRaceName?.trim() || 'No specific race named'} (${goalDist}) on ${goalInput.goalDate ?? 'TBD'}, Target Time: ${goalTime}`,
+      );
+    }
     if (goalInput.startDate || goalInput.totalWeeks) {
       lines.push(
         `- Plan Window: Start Date=${goalInput.startDate ?? 'Next Monday'}, Total Weeks=${goalInput.totalWeeks ?? 'Auto'}`,
@@ -371,6 +382,8 @@ export function buildExternalCopyPastePrompt(
     '4. Include periodization `phases` (`base`, `build`, `peak`, `taper`), weekly `maxDistanceMeters` caps, `targetTss`, and provide a Plan B `alternative` (e.g., treadmill or lower-impact fallback) on every key quality workout (`interval`, `threshold`, `tempo`, `long`).',
     '5. Shoe Rotation: If the athlete has shoes listed above, assign `recommendedShoe` on workouts (and optional variant overrides) matching exact shoe names; if recommending a new shoe rotation, declare them in top-level `shoes[]` with `maxDistanceMeters` and `defaultForTypes` so openRunner auto-creates any missing shoes on import.',
     '6. Use `repeat` blocks for intervals/strides and include warmup/cooldown steps on quality sessions. Do not add extra/unknown properties.',
+    '7. Rest & Cross-Training Safety (CRITICAL): For `rest` and `cross_training` days, ALWAYS use `"duration": { "kind": "lap_button" }` and `"target": { "paceZone": "FREE" }` (or omit optional fields completely). NEVER emit `"seconds": 0`, `"meters": 0`, `"target": null`, `"alternative": null`, or `null` for any optional field.',
+    '8. If no specific goal race is requested (general fitness plan), omit `meta.goalRace` instead of inventing a fictional race.',
     '',
     '## Target JSON Schema (Compact Reference)',
     '```json',
@@ -498,7 +511,8 @@ export function buildStage2WeeksPrompt(
     '3. Avoid back-to-back hard quality days (including across the boundary from the previous week\'s Sunday long run into Monday/Tuesday).',
     '4. Use canonical units (meters, seconds, integer sec/km `[fastSecPerKm, slowSecPerKm]` with `fast <= slow`). Prefer relative `paceZone` (`"RECOVERY" | "E" | "M" | "T" | "I" | "R"`); use `paceRangeSecPerKm` only for explicit race-pace overrides.',
     '5. Include a Plan B `alternative` (e.g., treadmill or lower-impact substitute) on every key quality workout (`interval`, `threshold`, `tempo`, `long`), use `repeat` blocks for intervals/strides, and include warmup/cooldown steps.',
-    '6. NEVER invent fictional event or city race names (e.g. "City Waterfront Half Marathon"). Match the user\'s language (`zh-CN` Simplified Chinese when the user/plan title is Chinese, `en` English otherwise) for workout titles, summaries, notes, and audio cues.',
+    '6. Rest & Cross-Training Safety (CRITICAL): For `rest` and `cross_training` days, ALWAYS use `"duration": { "kind": "lap_button" }` and `"target": { "paceZone": "FREE" }` (or omit optional fields completely). NEVER emit `"seconds": 0`, `"meters": 0`, `"target": null`, `"alternative": null`, or `null` for any optional field.',
+    '7. NEVER invent fictional event or city race names (e.g. "City Waterfront Half Marathon"). Match the user\'s language (`zh-CN` Simplified Chinese when the user/plan title is Chinese, `en` English otherwise) for workout titles, summaries, notes, and audio cues.',
     '',
     '## Target Weeks Schema (Compact Reference)',
     '```json',

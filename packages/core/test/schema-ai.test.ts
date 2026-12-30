@@ -794,6 +794,332 @@ Good luck on race day!
     const res = parseAndRepairMacroOutlineJson(raw);
     expect(res.ok).toBe(true);
   });
+
+  it('repairs Stage-2 real LLM failure payload (seconds: 0, target: null, alternative: null, empty/missing steps, nested repeat)', () => {
+    const raw = JSON.stringify({
+      schemaVersion: '1.0.0',
+      meta: {
+        title: 'General Fitness Build',
+        description: null,
+        author: null,
+        referenceVdot: null,
+        tags: null,
+        goalRace: {
+          name: null,
+          date: null,
+          distanceMeters: null,
+          targetTimeSec: null,
+        },
+        startDate: '2027-01-25',
+      },
+      phases: [
+        {
+          id: 'base',
+          name: 'Base',
+          type: 'base',
+          startWeek: 1,
+          endWeek: 4,
+          focus: null,
+        },
+      ],
+      weeks: [
+        {
+          weekNumber: 4,
+          phaseId: 'base',
+          targetDistanceMeters: -100,
+          maxDistanceMeters: null,
+          targetTss: null,
+          notes: null,
+          workouts: [
+            // workouts[0]: rest day with seconds: 0 and target: null (exact user bug)
+            {
+              id: 'w04_d1',
+              dayOfWeek: 1,
+              date: null,
+              type: 'rest',
+              estimatedTss: -5,
+              recommendedShoe: null,
+              alternative: null,
+              notes: null,
+              primary: {
+                title: 'Rest Day',
+                summary: null,
+                surface: null,
+                estimatedDistanceMeters: -10,
+                estimatedDurationSec: -20,
+                recommendedShoe: null,
+                steps: [
+                  {
+                    kind: 'step',
+                    role: 'rest',
+                    label: null,
+                    duration: { kind: 'time', seconds: 0 },
+                    target: null,
+                    audioCue: null,
+                  },
+                ],
+              },
+            },
+            // workouts[1]: easy run with nested repeat containing target: null & duration alias
+            {
+              id: 'w04_d2',
+              dayOfWeek: 2,
+              type: 'easy',
+              primary: {
+                title: 'Easy + Strides',
+                steps: [
+                  {
+                    kind: 'step',
+                    role: 'work',
+                    duration: { kind: 'distance', meters: 6000 },
+                    target: {
+                      paceZone: 'E',
+                      hrZone: null,
+                      paceRangeSecPerKm: null,
+                      cadenceRangeSpm: null,
+                      notes: null,
+                    },
+                  },
+                  {
+                    kind: 'repeat',
+                    label: null,
+                    repeats: 4,
+                    steps: [
+                      {
+                        kind: 'step',
+                        role: 'strides',
+                        duration: { kind: 'distance', meters: 0 },
+                        target: null,
+                      },
+                      {
+                        kind: 'step',
+                        role: 'recovery',
+                        duration: { kind: 'open' },
+                        target: { paceZone: null, hrZone: null, rpeRange: null },
+                      },
+                    ],
+                  },
+                  // invalid repeat with repeats: 0 -> dropped
+                  {
+                    kind: 'repeat',
+                    repeats: 0,
+                    steps: [
+                      {
+                        kind: 'step',
+                        role: 'work',
+                        duration: { kind: 'time', seconds: 60 },
+                      },
+                    ],
+                  },
+                  // empty repeat -> dropped
+                  {
+                    kind: 'repeat',
+                    repeats: 3,
+                    steps: [],
+                  },
+                  // single repeat -> unwrapped
+                  {
+                    kind: 'repeat',
+                    repeats: 1,
+                    steps: [
+                      {
+                        kind: 'step',
+                        role: 'cooldown',
+                        duration: { kind: 'until_lap' },
+                        target: { paceZone: 'FREE' },
+                      },
+                    ],
+                  },
+                ],
+              },
+            },
+            // workouts[2]: cross_training with seconds: 0 and target: null (exact user bug)
+            {
+              id: 'w04_d3',
+              dayOfWeek: 3,
+              type: 'cross_training',
+              recommendedShoe: null,
+              alternative: null,
+              primary: {
+                title: 'Core & Mobility',
+                estimatedDistanceMeters: 0,
+                estimatedDurationSec: 0,
+                steps: [
+                  {
+                    kind: 'step',
+                    role: 'work',
+                    duration: { kind: 'time', seconds: 0 },
+                    target: null,
+                  },
+                ],
+              },
+            },
+            // workouts[3]: missing steps array on rest day -> synthesized fallback step
+            {
+              id: 'w04_d4',
+              dayOfWeek: 4,
+              type: 'rest',
+              primary: {
+                title: 'Active Recovery Rest',
+              },
+            },
+            // workouts[4]: cross_training with empty steps: [] -> synthesized fallback step
+            {
+              id: 'w04_d5',
+              dayOfWeek: 5,
+              type: 'cross_training',
+              recommendedShoe: null,
+              alternative: null,
+              primary: {
+                title: 'Easy Cycling',
+                steps: [],
+              },
+            },
+          ],
+        },
+      ],
+    });
+
+    const res = parseAndRepairPlanJson(raw);
+    expect(res.ok).toBe(true);
+    if (!res.ok) {
+      throw new Error(JSON.stringify(res.errors, null, 2));
+    }
+
+    // meta null optional fields and all-null goalRace stripped cleanly
+    expect(res.data.meta.description).toBeUndefined();
+    expect(res.data.meta.goalRace).toBeUndefined();
+
+    const week = res.data.weeks[0]!;
+    expect(week.targetDistanceMeters).toBe(0);
+    expect(week.maxDistanceMeters).toBeUndefined();
+    expect(week.workouts[0]!.estimatedTss).toBe(0);
+    expect(week.workouts[0]!.alternative).toBeUndefined();
+    expect(week.workouts[0]!.recommendedShoe).toBeUndefined();
+    expect(week.workouts[0]!.primary.estimatedDistanceMeters).toBe(0);
+    expect(week.workouts[0]!.primary.estimatedDurationSec).toBe(0);
+
+    // workouts[0]: seconds: 0 -> lap_button, target: null -> FREE
+    const w0Step0 = week.workouts[0]!.primary.steps[0]!;
+    expect(w0Step0.kind).toBe('step');
+    if (w0Step0.kind === 'step') {
+      expect(w0Step0.duration).toEqual({ kind: 'lap_button' });
+      expect(w0Step0.target).toEqual({ paceZone: 'FREE' });
+    }
+
+    // workouts[1]: nested repeat repaired, invalid/empty repeats dropped, single repeat unwrapped
+    const w1Steps = week.workouts[1]!.primary.steps;
+    expect(w1Steps).toHaveLength(3); // easy + 4x repeat + unwrapped cooldown
+    const repeatBlock = w1Steps[1]!;
+    expect(repeatBlock.kind).toBe('repeat');
+    if (repeatBlock.kind === 'repeat') {
+      const inner0 = repeatBlock.steps[0]!;
+      const inner1 = repeatBlock.steps[1]!;
+      expect(inner0.kind === 'step' && inner0.duration).toEqual({ kind: 'lap_button' });
+      expect(inner0.kind === 'step' && inner0.target).toEqual({ paceZone: 'FREE' });
+      expect(inner1.kind === 'step' && inner1.duration).toEqual({ kind: 'lap_button' });
+      expect(inner1.kind === 'step' && inner1.target).toEqual({ paceZone: 'FREE' });
+    }
+    const unwrapped = w1Steps[2]!;
+    expect(unwrapped.kind === 'step' && unwrapped.duration).toEqual({ kind: 'lap_button' });
+
+    // workouts[2]: cross_training seconds: 0 & target: null repaired
+    const w2Step0 = week.workouts[2]!.primary.steps[0]!;
+    expect(w2Step0.kind === 'step' && w2Step0.duration).toEqual({ kind: 'lap_button' });
+    expect(w2Step0.kind === 'step' && w2Step0.target).toEqual({ paceZone: 'FREE' });
+
+    // workouts[3]: missing steps synthesized for rest day
+    const w3Step0 = week.workouts[3]!.primary.steps[0]!;
+    expect(w3Step0.kind).toBe('step');
+    if (w3Step0.kind === 'step') {
+      expect(w3Step0.role).toBe('recovery');
+      expect(w3Step0.label).toBe('Active Recovery Rest');
+      expect(w3Step0.duration).toEqual({ kind: 'lap_button' });
+      expect(w3Step0.target).toEqual({ paceZone: 'FREE' });
+    }
+
+    // workouts[4]: empty steps[] synthesized for cross_training day
+    const w4Step0 = week.workouts[4]!.primary.steps[0]!;
+    expect(w4Step0.kind).toBe('step');
+    if (w4Step0.kind === 'step') {
+      expect(w4Step0.role).toBe('work');
+      expect(w4Step0.label).toBe('Easy Cycling');
+      expect(w4Step0.duration).toEqual({ kind: 'lap_button' });
+      expect(w4Step0.target).toEqual({ paceZone: 'FREE' });
+    }
+
+    expect(res.warnings.length).toBeGreaterThanOrEqual(10);
+  });
+
+  it('strips null optional fields in MacroOutline and repairs replace_workout in patches', () => {
+    const macroRaw = JSON.stringify({
+      schemaVersion: '1.0.0',
+      meta: {
+        title: 'No-Race Aerobic Plan',
+        description: null,
+        goalRace: null,
+        referenceVdot: null,
+        startDate: '2027-01-04',
+      },
+      phases: [{ id: 'base', name: 'Base', type: 'base', startWeek: 1, endWeek: 4, focus: null }],
+      weekOutlines: [
+        {
+          weekNumber: 1,
+          phaseId: 'base',
+          targetDistanceMeters: -50,
+          maxDistanceMeters: null,
+          targetTss: null,
+          keySessionsSummary: 'Easy consistency',
+        },
+      ],
+    });
+    const macroRes = parseAndRepairMacroOutlineJson(macroRaw);
+    expect(macroRes.ok).toBe(true);
+    if (macroRes.ok) {
+      expect(macroRes.data.meta.goalRace).toBeUndefined();
+      expect(macroRes.data.weekOutlines[0]!.targetDistanceMeters).toBe(0);
+    }
+
+    const patchRaw = JSON.stringify({
+      schemaVersion: '1.0.0',
+      planId: 'plan_1',
+      rationale: 'Swap Thursday to rest day',
+      operations: [
+        {
+          op: 'replace_workout',
+          workoutId: 'w01_d4',
+          replacement: {
+            id: 'w01_d4',
+            dayOfWeek: 4,
+            type: 'rest',
+            alternative: null,
+            recommendedShoe: null,
+            primary: {
+              title: 'Full Rest',
+              steps: [
+                {
+                  kind: 'step',
+                  role: 'rest',
+                  duration: { kind: 'time', seconds: 0 },
+                  target: null,
+                },
+              ],
+            },
+          },
+        },
+      ],
+    });
+    const patchRes = parseAndRepairPatchJson(patchRaw);
+    expect(patchRes.ok).toBe(true);
+    if (patchRes.ok) {
+      const op = patchRes.data.operations[0]!;
+      if (op.op === 'replace_workout') {
+        const s0 = op.replacement.primary.steps[0]!;
+        expect(s0.kind === 'step' && s0.duration).toEqual({ kind: 'lap_button' });
+        expect(s0.kind === 'step' && s0.target).toEqual({ paceZone: 'FREE' });
+      }
+    }
+  });
 });
 
 describe('previewPlanPatch (Immutable Diff Preview Engine)', () => {
@@ -1036,6 +1362,20 @@ describe('English-First Prompt Builders', () => {
     expect(prompt).toContain('"schemaVersion": "1.0.0"');
     expect(prompt).toContain('OpenRunnerPlanV1');
     expect(prompt).toContain('paceRangeSecPerKm');
+    expect(prompt).toContain('"kind": "lap_button"');
+    expect(prompt).toContain('"paceZone": "FREE"');
+    expect(prompt).toContain('NEVER emit `"seconds": 0`');
+    expect(prompt).toContain('"target": null');
+    expect(prompt).toContain('"alternative": null');
+
+    // General fitness / no-race plan omits fake race framing
+    const fitnessPrompt = buildExternalCopyPastePrompt(context, {
+      isGeneralFitness: true,
+      totalWeeks: 8,
+      daysPerWeek: 4,
+    });
+    expect(fitnessPrompt).toContain('No specific race named');
+    expect(fitnessPrompt).toContain('omit `meta.goalRace`');
 
     // Imperial formatting check
     const imperialPrompt = buildExternalCopyPastePrompt(
@@ -1110,6 +1450,10 @@ describe('English-First Prompt Builders', () => {
     expect(stage2).not.toContain('Cutback week, 14K easy long run');
     expect(stage2).toContain('Week 4 Sunday: 14K easy long run (RPE 5).');
     expect(stage2).toContain('{ "weeks": [ ... ] }');
+    expect(stage2).toContain('"kind": "lap_button"');
+    expect(stage2).toContain('"paceZone": "FREE"');
+    expect(stage2).toContain('NEVER emit `"seconds": 0`');
+    expect(stage2).toContain('"target": null');
     expect(stage2).toContain('NEVER invent fictional event or city race names');
     expect(stage2).toContain('Match the user\'s language');
 
@@ -1119,6 +1463,7 @@ describe('English-First Prompt Builders', () => {
       daysPerWeek: 4,
     });
     expect(neutralStage1).toContain('No specific race named');
+    expect(neutralStage1).toContain('omit `meta.goalRace`');
   });
 
   it('buildConversationalPatchPrompt and buildAutoRepairPrompt produce structured actionable prompts', () => {

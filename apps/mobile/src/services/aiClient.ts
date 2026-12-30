@@ -301,39 +301,67 @@ function getNextMondayIso(): string {
 }
 
 function buildMockMacroBlueprint(promptText: string, isZh: boolean): string {
-  const is5k = /5k|5公里/i.test(promptText);
-  const is10k = /10k|10公里/i.test(promptText);
+  const is5k = /(?:^|[^0-9])5\s*(?:k|公里)/i.test(promptText);
+  const is10k = /(?:^|[^0-9])10\s*(?:k|公里)/i.test(promptText);
+  const isHm = /half\s*marathon|半马|半程马拉松|\bhm\b/i.test(promptText);
+  const isFm = /full\s*marathon|全马|全程马拉松|\bfm\b|(?<!half\s)\bmarathon\b/i.test(promptText);
   const startDate = getNextMondayIso();
   const raceDate = addDaysIso(startDate, 27);
-  const goalDist = is5k ? 5000 : is10k ? 10000 : 21097.5;
-  const goalTime = is5k ? 1170 : is10k ? 2430 : 5610;
+  const goalDist = is5k ? 5000 : is10k ? 10000 : isFm ? 42195 : isHm ? 21097.5 : undefined;
+  const goalTime = is5k ? 1170 : is10k ? 2430 : isFm ? 11880 : isHm ? 5610 : undefined;
   const title = is5k
     ? isZh
-      ? '4周 5公里速度突破强化计划'
-      : '4-Week 5K Speed & VO2max Block'
+      ? '4周 5公里速度强化计划'
+      : '4-Week 5K Speed & VO2max Plan'
     : is10k
       ? isZh
-        ? '4周 10公里乳酸阈值强化计划'
-        : '4-Week 10K Threshold & Economy Build'
-      : isZh
-        ? '4周半程马拉松破 1:34 冲刺计划'
-        : '4-Week Sub-1:34 Half Marathon Peak Build';
+        ? '4周 10公里阈值强化计划'
+        : '4-Week 10K Threshold Plan'
+      : isFm
+        ? isZh
+          ? '4周全程马拉松周期强化计划'
+          : '4-Week Marathon Build Plan'
+        : isHm
+          ? isZh
+            ? '4周半程马拉松周期强化计划'
+            : '4-Week Half Marathon Build Plan'
+          : isZh
+            ? '4周个性化训练计划'
+            : '4-Week Personalized Running Plan';
+  const goalRace =
+    goalDist !== undefined
+      ? {
+          name: is5k
+            ? isZh
+              ? '5公里目标'
+              : '5K Goal'
+            : is10k
+              ? isZh
+                ? '10公里目标'
+                : '10K Goal'
+              : isFm
+                ? isZh
+                  ? '全程马拉松目标'
+                  : 'Marathon Goal'
+                : isZh
+                  ? '半程马拉松目标'
+                  : 'Half Marathon Goal',
+          date: raceDate,
+          distanceMeters: goalDist,
+          targetTimeSec: goalTime,
+        }
+      : undefined;
 
   const blueprint = {
     schemaVersion: '1.0.0' as const,
     meta: {
       title,
       description: isZh
-        ? '基于 VDOT 49.5 锚点设计的 4 周周期化蓝图：1周有氧巩固 + 2周阈值与间歇强化 + 1周减量比赛周，所有强度课附带 Plan B 防疲劳备选方案。'
+        ? '基于 VDOT 49.5 锚点设计的 4 周周期化蓝图：1周有氧巩固 + 2周阈值与间歇强化 + 1周减量调整周，所有强度课附带 Plan B 防疲劳备选方案。'
         : '4-week periodized blueprint anchored at VDOT 49.5: 1-week Base consolidation, 2-week Threshold/VO2max progression, and 1-week Taper with Plan B fatigue shields.',
       author: 'openRunner AI Coach (Offline Mock)',
       startDate,
-      goalRace: {
-        name: is5k ? 'City Fast 5K' : is10k ? 'City Fast 10K' : 'City Waterfront Half Marathon',
-        date: raceDate,
-        distanceMeters: goalDist,
-        targetTimeSec: goalTime,
-      },
+      ...(goalRace ? { goalRace } : {}),
       paceSystem: 'vdot' as const,
       pacePolicy: 'dynamic' as const,
       referenceVdot: 49.5,
@@ -386,31 +414,65 @@ function buildMockMacroBlueprint(promptText: string, isZh: boolean): string {
 function buildMockFullPlan(promptText: string, isZh: boolean): string {
   const startDate = getNextMondayIso();
   const raceDate = addDaysIso(startDate, 27);
-  const is10k = /10k|10公里/i.test(promptText);
-  const goalDist = is10k ? 10000 : 21097.5;
-  const goalTime = is10k ? 2430 : 5610;
+  const is5k = /(?:^|[^0-9])5\s*(?:k|公里)/i.test(promptText);
+  const is10k = /(?:^|[^0-9])10\s*(?:k|公里)/i.test(promptText);
+  const isHm = /half\s*marathon|半马|半程马拉松|\bhm\b/i.test(promptText);
+  const isFm = /full\s*marathon|全马|全程马拉松|\bfm\b|(?<!half\s)\bmarathon\b/i.test(promptText);
+  const goalDist = is5k ? 5000 : is10k ? 10000 : isFm ? 42195 : isHm ? 21097.5 : undefined;
+  const goalTime = is5k ? 1170 : is10k ? 2430 : isFm ? 11880 : isHm ? 5610 : undefined;
+  const planTitle = is5k
+    ? isZh
+      ? '4周 5公里训练计划'
+      : '4-Week 5K Training Plan'
+    : is10k
+      ? isZh
+        ? '4周 10公里训练计划'
+        : '4-Week 10K Training Plan'
+      : isFm
+        ? isZh
+          ? '4周全程马拉松训练计划'
+          : '4-Week Marathon Training Plan'
+        : isHm
+          ? isZh
+            ? '4周半程马拉松训练计划'
+            : '4-Week Half Marathon Training Plan'
+          : isZh
+            ? '4周个性化训练计划'
+            : '4-Week Personalized Running Plan';
+  const goalRace =
+    goalDist !== undefined
+      ? {
+          name: is5k
+            ? isZh
+              ? '5公里目标'
+              : '5K Goal'
+            : is10k
+              ? isZh
+                ? '10公里目标'
+                : '10K Goal'
+              : isFm
+                ? isZh
+                  ? '全程马拉松目标'
+                  : 'Marathon Goal'
+                : isZh
+                  ? '半程马拉松目标'
+                  : 'Half Marathon Goal',
+          date: raceDate,
+          distanceMeters: goalDist,
+          targetTimeSec: goalTime,
+        }
+      : undefined;
 
   const plan: OpenRunnerPlanV1 = {
     schemaVersion: '1.0.0',
     meta: {
-      title: is10k
-        ? isZh
-          ? 'AI 定制：4周 10K 破 40:30 强化计划'
-          : 'AI Coach: 4-Week 10K Sub-40:30 Block'
-        : isZh
-          ? 'AI 定制：4周半马破 1:34 强化计划'
-          : 'AI Coach: 4-Week Sub-1:34 Half Marathon Build',
+      title: planTitle,
       description: isZh
         ? '由 openRunner 离线模拟教练生成的结构化周期计划（OpenRunnerPlanV1），支持动态 VDOT 配速与 A/B 备选方案。'
         : 'Generated by openRunner Offline Mock Coach (OpenRunnerPlanV1) with dynamic VDOT zones and A/B fatigue alternatives.',
       author: 'openRunner AI Coach (Offline Mock)',
       startDate,
-      goalRace: {
-        name: is10k ? 'City Fast 10K' : 'City Waterfront Half Marathon',
-        date: raceDate,
-        distanceMeters: goalDist,
-        targetTimeSec: goalTime,
-      },
+      ...(goalRace ? { goalRace } : {}),
       paceSystem: 'vdot',
       pacePolicy: 'dynamic',
       referenceVdot: 49.5,
@@ -592,7 +654,7 @@ function buildMockFullPlan(promptText: string, isZh: boolean): string {
                     ],
             },
           },
-          ...(wk === 4
+          ...(wk === 4 && goalDist !== undefined
             ? [
                 {
                   id: 'ai-wk4-race',
@@ -603,11 +665,17 @@ function buildMockFullPlan(promptText: string, isZh: boolean): string {
                   activeVariant: 'A' as const,
                   status: 'planned' as const,
                   primary: {
-                    title: is10k ? 'Goal Race: City Fast 10K' : 'Goal Race: Waterfront Half Marathon',
+                    title: goalRace
+                      ? isZh
+                        ? `目标测试：${goalRace.name}`
+                        : `Goal Effort: ${goalRace.name}`
+                      : isZh
+                        ? '阶段验收跑'
+                        : 'Cycle Time Trial',
                     summary: 'Execute even splits and finish strong!',
                     surface: 'road' as const,
                     estimatedDistanceMeters: goalDist,
-                    estimatedDurationSec: goalTime,
+                    estimatedDurationSec: goalTime ?? 3600,
                     steps: [
                       {
                         kind: 'step' as const,

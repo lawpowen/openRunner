@@ -44,7 +44,9 @@ function OpenRunnerShell(): React.ReactElement {
   const { theme, skinId } = useTheme();
   const { colors, surface } = theme;
   const aiChatState = useAiChatStore();
-  const hasRunningAiJob = Object.values(aiChatState.sendingSessionIds).some(Boolean);
+  const hasRunningAiJob =
+    Object.values(aiChatState.sendingSessionIds).some(Boolean) ||
+    aiChatState.planBuilderJob.status === 'running';
 
   const [activeTab, setActiveTab] = useState<TabKey>('plan');
   const [hasActiveRun, setHasActiveRun] = useState<boolean>(false);
@@ -53,6 +55,7 @@ function OpenRunnerShell(): React.ReactElement {
   const [selectedWorkout, setSelectedWorkout] = useState<PlannedWorkout | null>(null);
   const [statsFocusActivityId, setStatsFocusActivityId] = useState<string | null>(null);
   const [aiInitialTab, setAiInitialTab] = useState<AiSubTab>('chat');
+  const [aiInitialPromptMode, setAiInitialPromptMode] = useState<'generate' | 'extract' | undefined>(undefined);
   const [aiTabNonce, setAiTabNonce] = useState<number>(0);
   const [aiDraftPrompt, setAiDraftPrompt] = useState<string | null>(null);
 
@@ -136,15 +139,12 @@ function OpenRunnerShell(): React.ReactElement {
   }, []);
 
   const handleCreatePlanWithAi = useCallback(() => {
-    setAiInitialTab('chat');
-    setAiDraftPrompt(
-      locale === 'zh-CN'
-        ? '帮我定制一份新的跑步训练计划：请结合我的跑力与近期数据，先和我确认目标赛事、日期和每周可跑天数，再生成结构化训练计划。'
-        : 'Help me build a new personalized running training plan based on my fitness and recent runs. Confirm my target race, date, and weekly days first, then generate a structured plan.',
-    );
+    setAiInitialTab('prompt');
+    setAiInitialPromptMode('generate');
+    setAiDraftPrompt(null);
     setAiTabNonce((n) => n + 1);
     setActiveTab('ai');
-  }, [locale]);
+  }, []);
 
   const handleConsumeAiDraftPrompt = useCallback(() => {
     setAiDraftPrompt(null);
@@ -270,6 +270,7 @@ function OpenRunnerShell(): React.ReactElement {
               <AiCoachScreen
                 key={`ai_${aiTabNonce}`}
                 initialTab={aiInitialTab}
+                initialPromptMode={aiInitialPromptMode}
                 initialDraftPrompt={aiDraftPrompt}
                 onConsumeDraftPrompt={handleConsumeAiDraftPrompt}
                 onPlanApplied={handlePlanApplied}
@@ -370,6 +371,7 @@ function OpenRunnerShell(): React.ReactElement {
                   onPress={() => {
                     if (tab.key === 'ai') {
                       setAiInitialTab('chat');
+                      setAiInitialPromptMode(undefined);
                     }
                     setActiveTab(tab.key);
                   }}

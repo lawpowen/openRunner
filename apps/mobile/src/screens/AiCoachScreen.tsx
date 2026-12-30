@@ -26,6 +26,7 @@ export type AiCoachTab = 'chat' | 'prompt' | 'proposals';
 
 export function AiCoachScreen({
   initialTab,
+  initialPromptMode,
   initialDraftPrompt,
   onConsumeDraftPrompt,
   onPlanApplied,
@@ -34,6 +35,7 @@ export function AiCoachScreen({
   onOpenActivity,
 }: {
   initialTab?: 'chat' | 'prompt' | 'proposals';
+  initialPromptMode?: 'generate' | 'extract';
   initialDraftPrompt?: string | null;
   onConsumeDraftPrompt?: () => void;
   onPlanApplied?: () => void;
@@ -56,6 +58,9 @@ export function AiCoachScreen({
   const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
 
   const [activeTab, setActiveTab] = useState<AiCoachTab>(initialTab ?? 'chat');
+  const [promptMode, setPromptMode] = useState<'generate' | 'extract' | undefined>(
+    initialPromptMode,
+  );
   const [pickerVisible, setPickerVisible] = useState(false);
   const [managerVisible, setManagerVisible] = useState(false);
   const [editingProvider, setEditingProvider] = useState<AiProviderConfig | null>(null);
@@ -67,6 +72,17 @@ export function AiCoachScreen({
       setActiveTab(initialTab);
     }
   }, [initialTab]);
+
+  useEffect(() => {
+    if (initialPromptMode) {
+      setPromptMode(initialPromptMode);
+    }
+  }, [initialPromptMode]);
+
+  const handleOpenPlanBuilder = (): void => {
+    setPromptMode('generate');
+    setActiveTab('prompt');
+  };
 
   useEffect(() => {
     let mounted = true;
@@ -131,10 +147,10 @@ export function AiCoachScreen({
 
   const tabs: Array<{ key: AiCoachTab; label: string }> = [
     { key: 'chat', label: isZh ? '对话调课' : 'Chat' },
-    { key: 'prompt', label: isZh ? '提示词/导入' : 'Prompt' },
+    { key: 'prompt', label: isZh ? '生成/导入' : 'Plan Builder' },
     {
       key: 'proposals',
-      label: `${isZh ? '提案' : 'Inbox'}${
+      label: `${isZh ? '提案' : 'Proposals'}${
         pendingProposals.length > 0 ? ` (${pendingProposals.length})` : ''
       }`,
     },
@@ -210,6 +226,7 @@ export function AiCoachScreen({
             return (
               <Pressable
                 key={tab.key}
+                testID={`ai-tab-${tab.key}`}
                 onPress={() => setActiveTab(tab.key)}
                 accessibilityRole="tab"
                 accessibilityState={{ selected: isActive }}
@@ -245,15 +262,22 @@ export function AiCoachScreen({
             initialDraftPrompt={initialDraftPrompt}
             onConsumeDraftPrompt={onConsumeDraftPrompt}
             onPlanApplied={onPlanApplied}
+            onOpenPlanBuilder={handleOpenPlanBuilder}
             onNavigateTab={onNavigateTab}
             onStartWorkout={onStartWorkout}
             onOpenActivity={onOpenActivity}
           />
         ) : activeTab === 'prompt' ? (
-          <PromptExportImportPane onPlanApplied={onPlanApplied} />
+          <PromptExportImportPane
+            initialMode={promptMode}
+            onPlanApplied={onPlanApplied}
+            onOpenProposals={() => setActiveTab('proposals')}
+            onOpenProviderPicker={() => setPickerVisible(true)}
+          />
         ) : (
           <ProposalsInboxPane
             onPlanApplied={onPlanApplied}
+            onOpenPlanBuilder={handleOpenPlanBuilder}
             onGoToChat={() => setActiveTab('chat')}
           />
         )}

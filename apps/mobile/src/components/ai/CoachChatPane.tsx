@@ -56,6 +56,7 @@ export interface CoachChatPaneProps {
   initialDraftPrompt?: string | null;
   onConsumeDraftPrompt?: () => void;
   onPlanApplied?: () => void;
+  onOpenPlanBuilder?: () => void;
   onNavigateTab?: (tab: AppNavTab) => void;
   onStartWorkout?: (workout: PlannedWorkout) => void;
   onOpenActivity?: (activityId?: string) => void;
@@ -91,6 +92,7 @@ export function CoachChatPane({
   initialDraftPrompt,
   onConsumeDraftPrompt,
   onPlanApplied,
+  onOpenPlanBuilder,
   onNavigateTab,
   onStartWorkout,
   onOpenActivity,
@@ -283,49 +285,42 @@ export function CoachChatPane({
   const quickPrompts = useMemo(
     () => [
       {
-        id: 'qp-custom-plan',
-        label: isZh ? '生成定制训练计划' : 'Generate Training Plan',
-        prompt: isZh
-          ? '帮我定制一份新的跑步训练计划：请结合我的跑力与近期数据，先和我确认目标赛事、日期和每周可跑天数，再生成结构化训练计划。'
-          : 'Help me build a new personalized running training plan based on my fitness and recent runs. Confirm my target race, date, and weekly days first, then generate a structured plan.',
+        id: 'qp-open-builder',
+        label: isZh ? '从 0 填参生成新计划 →' : 'Build New Plan →',
+        prompt: '',
         mode: 'auto' as const,
         primary: true,
+        isNav: true,
       },
       {
-        id: 'qp-organize',
-        label: isZh ? '整理数据并重算' : 'Organize & Recalc',
+        id: 'qp-analyze-volume',
+        label: isZh ? '分析我近期跑量与体能' : 'Analyze Volume & Form',
         prompt: isZh
-          ? '帮我整理全部运动数据，重新计算负荷与体能曲线，并更新长期跑者记忆'
-          : 'Organize all my running data, recalculate training load & fitness, and update Coach Memory',
+          ? '请结合我近期的跑步记录与 CTL / ATL / TSB 状态，分析我的跑量与体能趋势，并给出本周训练强度建议。'
+          : 'Analyze my recent running volume and CTL / ATL / TSB form trends, and recommend training intensity for this week.',
         mode: 'auto' as const,
         primary: false,
+        isNav: false,
       },
       {
-        id: 'qp-hm-plan',
-        label: isZh ? '12 周半马计划' : '12-wk HM Plan',
+        id: 'qp-cut-20',
+        label: isZh ? '本周减量 20% 防疲劳' : 'Cut Week -20%',
         prompt: isZh
-          ? '为我生成 12 周半程马拉松周期计划（两阶段）'
-          : 'Build a 12-week Half Marathon periodized plan (2-stage)',
-        mode: 'stage1' as const,
-        primary: false,
-      },
-      {
-        id: 'qp-sick-week',
-        label: isZh ? '感冒降量 30%' : 'Sick week -30%',
-        prompt: isZh
-          ? '这周有点感冒疲劳，建议将本周跑量降低 30% 并切备选 Plan B'
-          : 'Sick week — reduce this week volume by 30% and swap key session to Plan B',
+          ? '近期有些疲劳，请帮我将本周训练量降低 20% 以预防过度疲劳。'
+          : 'Feeling fatigued — please reduce this week volume by 20% to prevent overtraining.',
         mode: 'patch' as const,
         primary: false,
+        isNav: false,
       },
       {
-        id: 'qp-analyze-tsb',
-        label: isZh ? '分析近两周 TSB' : 'Analyze TSB',
+        id: 'qp-swap-b',
+        label: isZh ? '下节强度课切 B 方案' : 'Swap Next to Plan B',
         prompt: isZh
-          ? '分析我近两周的 CTL / ATL / TSB 状态，给出本周训练强度建议'
-          : 'Analyze my recent 2-week CTL / ATL / TSB form and recommend intensity for this week',
-        mode: 'auto' as const,
+          ? '请将下一节重点强度课切换为更温和的 B 备选方案。'
+          : 'Please switch the next key quality workout to Plan B.',
+        mode: 'patch' as const,
         primary: false,
+        isNav: false,
       },
     ],
     [isZh],
@@ -798,7 +793,7 @@ export function CoachChatPane({
         <View style={[surface.cardStyle, styles.quickCard]}>
           <View style={styles.quickCardHeader}>
             <Text style={[styles.quickCardTitle, { color: colors.textPrimary }]}>
-              {isZh ? '两阶段计划生成 · 快捷指令' : 'Quick AI Coach Prompts'}
+              {isZh ? '快捷调课与分析' : 'Quick Coaching Actions'}
             </Text>
             <Text
               style={[
@@ -820,8 +815,13 @@ export function CoachChatPane({
             {quickPrompts.map((chip) => (
               <Pressable
                 key={chip.id}
-                disabled={isSending}
+                testID={chip.id}
+                disabled={!chip.isNav && isSending}
                 onPress={() => {
+                  if (chip.isNav) {
+                    onOpenPlanBuilder?.();
+                    return;
+                  }
                   handleSend(chip.prompt, chip.mode);
                 }}
                 style={({ pressed }) => [
@@ -832,7 +832,7 @@ export function CoachChatPane({
                     borderRadius: chipRadius,
                     borderWidth: isZine ? 1 : 0,
                     borderColor: colors.border,
-                    opacity: isSending ? 0.5 : pressed ? 0.72 : 1,
+                    opacity: !chip.isNav && isSending ? 0.5 : pressed ? 0.72 : 1,
                   },
                 ]}
               >

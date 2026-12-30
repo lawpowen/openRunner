@@ -442,9 +442,648 @@ function collectPlanCrossReferenceWarnings(
   }
 }
 
+const PLAN_ROOT_OPTIONAL_NULLABLE = ['shoes'] as const;
+
+const META_OPTIONAL_NULLABLE = [
+  'description',
+  'author',
+  'goalRace',
+  'paceSystem',
+  'pacePolicy',
+  'referenceVdot',
+  'tags',
+] as const;
+
+const GOAL_RACE_OPTIONAL_NULLABLE = [
+  'name',
+  'date',
+  'distanceMeters',
+  'targetTimeSec',
+] as const;
+
+const SHOE_OPTIONAL_NULLABLE = [
+  'brand',
+  'initialDistanceMeters',
+  'maxDistanceMeters',
+  'defaultForTypes',
+] as const;
+
+const PHASE_OPTIONAL_NULLABLE = ['focus'] as const;
+
+const WEEK_OPTIONAL_NULLABLE = [
+  'targetDistanceMeters',
+  'maxDistanceMeters',
+  'targetTss',
+  'notes',
+] as const;
+
+const MACRO_WEEK_OPTIONAL_NULLABLE = [
+  'maxDistanceMeters',
+  'targetTss',
+] as const;
+
+const WORKOUT_OPTIONAL_NULLABLE = [
+  'date',
+  'estimatedTss',
+  'recommendedShoe',
+  'alternative',
+  'activeVariant',
+  'status',
+  'linkedActivityId',
+  'notes',
+] as const;
+
+const VARIANT_OPTIONAL_NULLABLE = [
+  'summary',
+  'surface',
+  'estimatedDistanceMeters',
+  'estimatedDurationSec',
+  'recommendedShoe',
+] as const;
+
+const STEP_OPTIONAL_NULLABLE = ['label', 'audioCue'] as const;
+
+const REPEAT_OPTIONAL_NULLABLE = ['label'] as const;
+
+const TARGET_OPTIONAL_NULLABLE = [
+  'paceZone',
+  'paceRangeSecPerKm',
+  'hrZone',
+  'hrBpmRange',
+  'rpeRange',
+  'cadenceRangeSpm',
+  'notes',
+] as const;
+
+const OPEN_DURATION_ALIASES = new Set([
+  'open',
+  'none',
+  'lap',
+  'lap_button',
+  'until_lap',
+  'rest',
+  'free',
+]);
+
+function stripNullOptionalFields(
+  obj: Record<string, unknown>,
+  keys: readonly string[],
+  path: string,
+  warnings: string[],
+): number {
+  let removed = 0;
+  for (const key of keys) {
+    if (key in obj && obj[key] === null) {
+      delete obj[key];
+      removed += 1;
+      warnings.push(`Removed null optional field "${key}" at ${path || '$'}.`);
+    }
+  }
+  return removed;
+}
+
+function clampNonNegativeMetric(
+  obj: Record<string, unknown>,
+  key: string,
+  path: string,
+  warnings: string[],
+): void {
+  const val = obj[key];
+  if (typeof val === 'number' && Number.isFinite(val) && val < 0) {
+    obj[key] = 0;
+    warnings.push(`Clamped negative "${key}" (${val}) to 0 at ${path || '$'}.`);
+  }
+}
+
+function normalizeStepDuration(
+  rawDuration: unknown,
+  path: string,
+  warnings: string[],
+): Record<string, unknown> {
+  if (
+    rawDuration === null ||
+    rawDuration === undefined ||
+    typeof rawDuration !== 'object' ||
+    Array.isArray(rawDuration)
+  ) {
+    warnings.push(
+      `Repaired missing/invalid step duration to { kind: "lap_button" } at ${path}.`,
+    );
+    return { kind: 'lap_button' };
+  }
+
+  const dur = { ...(rawDuration as Record<string, unknown>) };
+  const rawKind =
+    typeof dur.kind === 'string' ? dur.kind.trim().toLowerCase() : '';
+
+  if (rawKind === 'time') {
+    const parsed =
+      typeof dur.seconds === 'number'
+        ? dur.seconds
+        : typeof dur.seconds === 'string' && dur.seconds.trim() !== ''
+          ? Number(dur.seconds)
+          : NaN;
+    if (!Number.isFinite(parsed) || parsed < 5) {
+      warnings.push(
+        `Repaired invalid time duration (${String(dur.seconds)}) to { kind: "lap_button" } at ${path}.`,
+      );
+      return { kind: 'lap_button' };
+    }
+    const intSec = Math.round(parsed);
+    if (intSec !== dur.seconds) {
+      warnings.push(
+        `Normalized time duration seconds (${String(dur.seconds)}) to ${intSec} at ${path}.`,
+      );
+    }
+    if (Object.keys(dur).length > 2) {
+      warnings.push(`Stripped extra fields from time duration at ${path}.`);
+    }
+    return { kind: 'time', seconds: intSec };
+  }
+
+  if (rawKind === 'distance') {
+    const parsed =
+      typeof dur.meters === 'number'
+        ? dur.meters
+        : typeof dur.meters === 'string' && dur.meters.trim() !== ''
+          ? Number(dur.meters)
+          : NaN;
+    if (!Number.isFinite(parsed) || parsed < 10) {
+      warnings.push(
+        `Repaired invalid distance duration (${String(dur.meters)}) to { kind: "lap_button" } at ${path}.`,
+      );
+      return { kind: 'lap_button' };
+    }
+    if (parsed !== dur.meters) {
+      warnings.push(
+        `Normalized distance duration meters (${String(dur.meters)}) to ${parsed} at ${path}.`,
+      );
+    }
+    if (Object.keys(dur).length > 2) {
+      warnings.push(`Stripped extra fields from distance duration at ${path}.`);
+    }
+    return { kind: 'distance', meters: parsed };
+  }
+
+  if (rawKind === 'lap_button') {
+    if (Object.keys(dur).length > 1) {
+      warnings.push(`Stripped extra fields from lap_button duration at ${path}.`);
+    }
+    return { kind: 'lap_button' };
+  }
+
+  if (OPEN_DURATION_ALIASES.has(rawKind)) {
+    warnings.push(
+      `Normalized duration kind "${String(dur.kind)}" to { kind: "lap_button" } at ${path}.`,
+    );
+    return { kind: 'lap_button' };
+  }
+
+  return dur;
+}
+
+function normalizeStepTarget(
+  rawTarget: unknown,
+  path: string,
+  warnings: string[],
+): Record<string, unknown> {
+  if (
+    rawTarget === null ||
+    rawTarget === undefined ||
+    typeof rawTarget !== 'object' ||
+    Array.isArray(rawTarget)
+  ) {
+    warnings.push(
+      `Repaired null/invalid step target to { paceZone: "FREE" } at ${path}.`,
+    );
+    return { paceZone: 'FREE' };
+  }
+
+  const target = { ...(rawTarget as Record<string, unknown>) };
+  stripNullOptionalFields(target, TARGET_OPTIONAL_NULLABLE, path, warnings);
+
+  for (const key of ['paceZone', 'hrZone'] as const) {
+    if (typeof target[key] === 'string' && target[key].trim() === '') {
+      delete target[key];
+      warnings.push(`Removed empty "${key}" from step target at ${path}.`);
+    }
+  }
+
+  for (const key of ['paceRangeSecPerKm', 'hrBpmRange', 'rpeRange'] as const) {
+    if (Array.isArray(target[key]) && target[key].length === 0) {
+      delete target[key];
+      warnings.push(`Removed empty "${key}" array from step target at ${path}.`);
+    }
+  }
+
+  if (Object.keys(target).length === 0) {
+    warnings.push(
+      `Repaired empty step target to { paceZone: "FREE" } at ${path}.`,
+    );
+    return { paceZone: 'FREE' };
+  }
+
+  return target;
+}
+
+function normalizeStepArray(
+  rawSteps: unknown[],
+  path: string,
+  warnings: string[],
+): unknown[] {
+  const out: unknown[] = [];
+
+  for (let i = 0; i < rawSteps.length; i += 1) {
+    const rawNode = rawSteps[i];
+    const nodePath = `${path}[${i}]`;
+
+    if (rawNode === null || typeof rawNode !== 'object' || Array.isArray(rawNode)) {
+      out.push(rawNode);
+      continue;
+    }
+
+    const node = { ...(rawNode as Record<string, unknown>) };
+
+    if (node.kind === 'repeat') {
+      stripNullOptionalFields(node, REPEAT_OPTIONAL_NULLABLE, nodePath, warnings);
+      const innerRaw = Array.isArray(node.steps) ? node.steps : [];
+      const innerSteps = normalizeStepArray(
+        innerRaw,
+        `${nodePath}.steps`,
+        warnings,
+      );
+
+      if (innerSteps.length === 0) {
+        warnings.push(`Dropped empty repeat block at ${nodePath}.`);
+        continue;
+      }
+
+      const rawRepeats =
+        typeof node.repeats === 'number'
+          ? node.repeats
+          : typeof node.repeats === 'string' && node.repeats.trim() !== ''
+            ? Number(node.repeats)
+            : NaN;
+
+      if (!Number.isFinite(rawRepeats) || rawRepeats < 1) {
+        warnings.push(
+          `Dropped repeat block with invalid repeats (${String(node.repeats)}) at ${nodePath}.`,
+        );
+        continue;
+      }
+
+      const roundedRepeats = Math.round(rawRepeats);
+      if (roundedRepeats === 1) {
+        warnings.push(`Unwrapped single-repeat block at ${nodePath}.`);
+        out.push(...innerSteps);
+        continue;
+      }
+
+      if (roundedRepeats > 50) {
+        warnings.push(
+          `Clamped repeat block repeats (${roundedRepeats}) to 50 at ${nodePath}.`,
+        );
+        node.repeats = 50;
+      } else if (roundedRepeats !== node.repeats) {
+        warnings.push(
+          `Normalized repeat block repeats (${String(node.repeats)}) to ${roundedRepeats} at ${nodePath}.`,
+        );
+        node.repeats = roundedRepeats;
+      }
+
+      node.steps = innerSteps;
+      out.push(node);
+      continue;
+    }
+
+    if (node.kind === 'step' || 'duration' in node || 'role' in node) {
+      stripNullOptionalFields(node, STEP_OPTIONAL_NULLABLE, nodePath, warnings);
+      node.duration = normalizeStepDuration(
+        node.duration,
+        `${nodePath}.duration`,
+        warnings,
+      );
+      if ('target' in node) {
+        node.target = normalizeStepTarget(
+          node.target,
+          `${nodePath}.target`,
+          warnings,
+        );
+      }
+      out.push(node);
+      continue;
+    }
+
+    out.push(node);
+  }
+
+  return out;
+}
+
+function normalizeVariantObject(
+  rawVariant: unknown,
+  workoutType: unknown,
+  path: string,
+  warnings: string[],
+): unknown {
+  if (
+    rawVariant === null ||
+    typeof rawVariant !== 'object' ||
+    Array.isArray(rawVariant)
+  ) {
+    return rawVariant;
+  }
+
+  const variant = { ...(rawVariant as Record<string, unknown>) };
+  stripNullOptionalFields(variant, VARIANT_OPTIONAL_NULLABLE, path, warnings);
+
+  if (typeof variant.recommendedShoe === 'string' && variant.recommendedShoe.trim() === '') {
+    delete variant.recommendedShoe;
+    warnings.push(`Removed empty "recommendedShoe" at ${path}.`);
+  }
+
+  clampNonNegativeMetric(variant, 'estimatedDistanceMeters', path, warnings);
+  clampNonNegativeMetric(variant, 'estimatedDurationSec', path, warnings);
+
+  const isRest = workoutType === 'rest';
+  const defaultTitle =
+    typeof variant.title === 'string' && variant.title.trim().length > 0
+      ? variant.title.trim().slice(0, 80)
+      : isRest
+        ? 'Rest Day'
+        : 'Workout';
+
+  const makeFallbackStep = () => ({
+    kind: 'step',
+    role: isRest ? 'recovery' : 'work',
+    label: defaultTitle,
+    duration: { kind: 'lap_button' },
+    target: { paceZone: 'FREE' },
+  });
+
+  if (!Array.isArray(variant.steps)) {
+    variant.steps = [makeFallbackStep()];
+    warnings.push(
+      `Synthesized fallback step for missing steps array at ${path}.`,
+    );
+  } else {
+    const normalizedSteps = normalizeStepArray(
+      variant.steps,
+      `${path}.steps`,
+      warnings,
+    );
+    if (normalizedSteps.length === 0 && !isRest) {
+      variant.steps = [makeFallbackStep()];
+      warnings.push(
+        `Synthesized fallback step for empty steps array at ${path}.`,
+      );
+    } else {
+      variant.steps = normalizedSteps;
+    }
+  }
+
+  return variant;
+}
+
+function normalizeWorkoutObject(
+  rawWorkout: unknown,
+  path: string,
+  warnings: string[],
+): unknown {
+  if (
+    rawWorkout === null ||
+    typeof rawWorkout !== 'object' ||
+    Array.isArray(rawWorkout)
+  ) {
+    return rawWorkout;
+  }
+
+  const workout = { ...(rawWorkout as Record<string, unknown>) };
+  stripNullOptionalFields(workout, WORKOUT_OPTIONAL_NULLABLE, path, warnings);
+
+  if (typeof workout.date === 'string' && workout.date.trim() === '') {
+    delete workout.date;
+    warnings.push(`Removed empty "date" string at ${path}.`);
+  }
+
+  if (
+    typeof workout.recommendedShoe === 'string' &&
+    workout.recommendedShoe.trim() === ''
+  ) {
+    delete workout.recommendedShoe;
+    warnings.push(`Removed empty "recommendedShoe" at ${path}.`);
+  }
+
+  clampNonNegativeMetric(workout, 'estimatedTss', path, warnings);
+
+  if ('primary' in workout) {
+    workout.primary = normalizeVariantObject(
+      workout.primary,
+      workout.type,
+      `${path}.primary`,
+      warnings,
+    );
+  }
+  if ('alternative' in workout && workout.alternative !== undefined) {
+    workout.alternative = normalizeVariantObject(
+      workout.alternative,
+      workout.type,
+      `${path}.alternative`,
+      warnings,
+    );
+  }
+
+  return workout;
+}
+
+function normalizeMetaObject(
+  rawMeta: unknown,
+  path: string,
+  warnings: string[],
+): unknown {
+  if (rawMeta === null || typeof rawMeta !== 'object' || Array.isArray(rawMeta)) {
+    return rawMeta;
+  }
+
+  const meta = { ...(rawMeta as Record<string, unknown>) };
+  stripNullOptionalFields(meta, META_OPTIONAL_NULLABLE, path, warnings);
+
+  if (
+    meta.goalRace !== null &&
+    typeof meta.goalRace === 'object' &&
+    !Array.isArray(meta.goalRace)
+  ) {
+    const goalRace = { ...(meta.goalRace as Record<string, unknown>) };
+    const removedCount = stripNullOptionalFields(
+      goalRace,
+      GOAL_RACE_OPTIONAL_NULLABLE,
+      `${path}.goalRace`,
+      warnings,
+    );
+    if (typeof goalRace.date === 'string' && goalRace.date.trim() === '') {
+      delete goalRace.date;
+      warnings.push(`Removed empty "date" string at ${path}.goalRace.`);
+    }
+    if (removedCount > 0 && Object.keys(goalRace).length === 0) {
+      delete meta.goalRace;
+      warnings.push(`Removed empty "goalRace" object at ${path}.`);
+    } else {
+      meta.goalRace = goalRace;
+    }
+  }
+
+  return meta;
+}
+
+function normalizePhaseList(
+  rawPhases: unknown,
+  path: string,
+  warnings: string[],
+): unknown {
+  if (!Array.isArray(rawPhases)) {
+    return rawPhases;
+  }
+  return rawPhases.map((phase, idx) => {
+    if (phase === null || typeof phase !== 'object' || Array.isArray(phase)) {
+      return phase;
+    }
+    const copy = { ...(phase as Record<string, unknown>) };
+    stripNullOptionalFields(
+      copy,
+      PHASE_OPTIONAL_NULLABLE,
+      `${path}[${idx}]`,
+      warnings,
+    );
+    return copy;
+  });
+}
+
+function normalizePlanStructure(
+  value: unknown,
+  warnings: string[],
+): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+
+  const plan = { ...(value as Record<string, unknown>) };
+  stripNullOptionalFields(plan, PLAN_ROOT_OPTIONAL_NULLABLE, '', warnings);
+
+  if ('meta' in plan) {
+    plan.meta = normalizeMetaObject(plan.meta, 'meta', warnings);
+  }
+
+  if (Array.isArray(plan.shoes)) {
+    plan.shoes = plan.shoes.map((shoe, idx) => {
+      if (shoe === null || typeof shoe !== 'object' || Array.isArray(shoe)) {
+        return shoe;
+      }
+      const copy = { ...(shoe as Record<string, unknown>) };
+      const shoePath = `shoes[${idx}]`;
+      stripNullOptionalFields(copy, SHOE_OPTIONAL_NULLABLE, shoePath, warnings);
+      clampNonNegativeMetric(copy, 'initialDistanceMeters', shoePath, warnings);
+      return copy;
+    });
+  }
+
+  if ('phases' in plan) {
+    plan.phases = normalizePhaseList(plan.phases, 'phases', warnings);
+  }
+
+  if (Array.isArray(plan.weeks)) {
+    plan.weeks = plan.weeks.map((week, wIdx) => {
+      if (week === null || typeof week !== 'object' || Array.isArray(week)) {
+        return week;
+      }
+      const copy = { ...(week as Record<string, unknown>) };
+      const weekPath = `weeks[${wIdx}]`;
+      stripNullOptionalFields(copy, WEEK_OPTIONAL_NULLABLE, weekPath, warnings);
+      clampNonNegativeMetric(copy, 'targetDistanceMeters', weekPath, warnings);
+      clampNonNegativeMetric(copy, 'maxDistanceMeters', weekPath, warnings);
+      clampNonNegativeMetric(copy, 'targetTss', weekPath, warnings);
+      if (Array.isArray(copy.workouts)) {
+        copy.workouts = copy.workouts.map((wo, woIdx) =>
+          normalizeWorkoutObject(wo, `${weekPath}.workouts[${woIdx}]`, warnings),
+        );
+      }
+      return copy;
+    });
+  }
+
+  return plan;
+}
+
+function normalizeMacroOutlineStructure(
+  value: unknown,
+  warnings: string[],
+): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+
+  const outline = { ...(value as Record<string, unknown>) };
+  if ('meta' in outline) {
+    outline.meta = normalizeMetaObject(outline.meta, 'meta', warnings);
+  }
+  if ('phases' in outline) {
+    outline.phases = normalizePhaseList(outline.phases, 'phases', warnings);
+  }
+  if (Array.isArray(outline.weekOutlines)) {
+    outline.weekOutlines = outline.weekOutlines.map((wo, idx) => {
+      if (wo === null || typeof wo !== 'object' || Array.isArray(wo)) {
+        return wo;
+      }
+      const copy = { ...(wo as Record<string, unknown>) };
+      const woPath = `weekOutlines[${idx}]`;
+      stripNullOptionalFields(
+        copy,
+        MACRO_WEEK_OPTIONAL_NULLABLE,
+        woPath,
+        warnings,
+      );
+      clampNonNegativeMetric(copy, 'targetDistanceMeters', woPath, warnings);
+      clampNonNegativeMetric(copy, 'maxDistanceMeters', woPath, warnings);
+      clampNonNegativeMetric(copy, 'targetTss', woPath, warnings);
+      return copy;
+    });
+  }
+
+  return outline;
+}
+
+function normalizePatchStructure(
+  value: unknown,
+  warnings: string[],
+): unknown {
+  if (value === null || typeof value !== 'object' || Array.isArray(value)) {
+    return value;
+  }
+
+  const patch = { ...(value as Record<string, unknown>) };
+  if (Array.isArray(patch.operations)) {
+    patch.operations = patch.operations.map((op, idx) => {
+      if (op === null || typeof op !== 'object' || Array.isArray(op)) {
+        return op;
+      }
+      const copy = { ...(op as Record<string, unknown>) };
+      if (copy.op === 'replace_workout' && 'replacement' in copy) {
+        copy.replacement = normalizeWorkoutObject(
+          copy.replacement,
+          `operations[${idx}].replacement`,
+          warnings,
+        );
+      }
+      return copy;
+    });
+  }
+
+  return patch;
+}
+
 function parseJsonWithRepair(
   rawText: string,
   warnings: string[],
+  mode: 'plan' | 'macro' | 'patch' = 'plan',
 ): { ok: true; value: unknown } | { ok: false; error: ValidationErrorItem } {
   if (!rawText || rawText.trim().length === 0) {
     return {
@@ -458,7 +1097,13 @@ function parseJsonWithRepair(
 
   try {
     const parsed: unknown = JSON.parse(syntaxRepaired);
-    const normalized = normalizeParsedTree(parsed, '', warnings);
+    const treeNormalized = normalizeParsedTree(parsed, '', warnings);
+    const normalized =
+      mode === 'plan'
+        ? normalizePlanStructure(treeNormalized, warnings)
+        : mode === 'macro'
+          ? normalizeMacroOutlineStructure(treeNormalized, warnings)
+          : normalizePatchStructure(treeNormalized, warnings);
     return { ok: true, value: normalized };
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
@@ -478,7 +1123,7 @@ export function parseAndRepairPlanJson(
   rawText: string,
 ): ParseRepairResult<OpenRunnerPlanV1> {
   const warnings: string[] = [];
-  const parsedJson = parseJsonWithRepair(rawText, warnings);
+  const parsedJson = parseJsonWithRepair(rawText, warnings, 'plan');
 
   if (!parsedJson.ok) {
     const errors = [parsedJson.error];
@@ -517,7 +1162,7 @@ export function parseAndRepairPatchJson(
   rawText: string,
 ): ParseRepairResult<OpenRunnerPatchV1> {
   const warnings: string[] = [];
-  const parsedJson = parseJsonWithRepair(rawText, warnings);
+  const parsedJson = parseJsonWithRepair(rawText, warnings, 'patch');
 
   if (!parsedJson.ok) {
     const errors = [parsedJson.error];
@@ -552,7 +1197,7 @@ export function parseAndRepairMacroOutlineJson(
   rawText: string,
 ): ParseRepairResult<MacroOutline> {
   const warnings: string[] = [];
-  const parsedJson = parseJsonWithRepair(rawText, warnings);
+  const parsedJson = parseJsonWithRepair(rawText, warnings, 'macro');
 
   if (!parsedJson.ok) {
     const errors = [parsedJson.error];

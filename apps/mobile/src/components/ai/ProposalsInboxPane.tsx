@@ -22,6 +22,7 @@ import { PlanDiffCard } from './PlanDiffCard';
 
 export interface ProposalsInboxPaneProps {
   onPlanApplied?: () => void;
+  onOpenPlanBuilder?: () => void;
   onGoToChat?: () => void;
 }
 
@@ -41,8 +42,10 @@ function getOriginTitle(origin: AiProposal['origin'], isZh: boolean): string {
 
 export function ProposalsInboxPane({
   onPlanApplied,
+  onOpenPlanBuilder,
   onGoToChat,
 }: ProposalsInboxPaneProps): React.ReactElement {
+  const handleCreateNewPlan = onOpenPlanBuilder ?? onGoToChat;
   const {
     proposals,
     plans,
@@ -384,6 +387,15 @@ export function ProposalsInboxPane({
       contentContainerStyle={styles.content}
       showsVerticalScrollIndicator={false}
     >
+      <View style={styles.purposeBar}>
+        <Ionicons name="shield-checkmark-outline" size={14} color={colors.textMuted} />
+        <Text style={[styles.purposeText, { color: colors.textSecondary }]}>
+          {isZh
+            ? '统一审核与留档所有 AI 生成的新计划与课表微调'
+            : 'Review & apply all AI-generated plans and schedule adjustments'}
+        </Text>
+      </View>
+
       {pendingList.length === 0 && resolvedList.length === 0 ? (
         <View style={[surface.cardStyle, styles.emptyCard]}>
           <View
@@ -402,16 +414,15 @@ export function ProposalsInboxPane({
           </Text>
           <Text style={[styles.subText, { color: colors.textSecondary, textAlign: 'center' }]}>
             {isZh
-              ? '前往对话调课，让 AI 教练结合你的跑力与近期数据定制训练计划。'
-              : 'Head to AI Chat to generate a personalized training plan from your fitness data.'}
+              ? '前往「生成/导入」填入目标与周期参数，由 App 内 AI 或外部 AI 生成新计划。'
+              : 'Head to Plan Builder to enter your goal parameters and generate a plan with in-app or external AI.'}
           </Text>
-          {onGoToChat ? (
+          {handleCreateNewPlan ? (
             <Pressable
-              onPress={onGoToChat}
+              testID="proposals-empty-create-btn"
+              onPress={handleCreateNewPlan}
               accessibilityRole="button"
-              accessibilityLabel={
-                isZh ? '去和 AI 教练生成计划' : 'Create Plan in AI Chat'
-              }
+              accessibilityLabel={isZh ? '去生成新计划' : 'Create New Plan'}
               style={({ pressed }) => [
                 styles.emptyPrimaryBtn,
                 {
@@ -422,9 +433,9 @@ export function ProposalsInboxPane({
                 },
               ]}
             >
-              <Ionicons name="chatbubble-ellipses-outline" size={15} color={colors.accentText} />
+              <Ionicons name="add-circle-outline" size={15} color={colors.accentText} />
               <Text style={[styles.emptyPrimaryBtnText, { color: colors.accentText }]}>
-                {isZh ? '去和 AI 教练生成计划' : 'Create Plan in AI Chat'}
+                {isZh ? '去生成新计划' : 'Create New Plan'}
               </Text>
             </Pressable>
           ) : null}
@@ -456,11 +467,12 @@ export function ProposalsInboxPane({
                 {isResolvedExpanded ? '▾' : '▸'}
               </Text>
             </Pressable>
-            {autoExpandResolved && onGoToChat ? (
+            {autoExpandResolved && handleCreateNewPlan ? (
               <Pressable
-                onPress={onGoToChat}
+                testID="proposals-new-plan-btn"
+                onPress={handleCreateNewPlan}
                 accessibilityRole="button"
-                accessibilityLabel={isZh ? '去对话生成新计划' : 'New Plan in Chat'}
+                accessibilityLabel={isZh ? '生成新计划' : 'New Plan'}
                 style={({ pressed }) => [
                   styles.newPlanLinkBtn,
                   {
@@ -471,7 +483,7 @@ export function ProposalsInboxPane({
                 ]}
               >
                 <Text style={[styles.newPlanLinkText, { color: isZine ? colors.textPrimary : colors.accent }]}>
-                  {isZh ? '+ 去对话生成新计划' : '+ New Plan'}
+                  {isZh ? '+ 生成新计划' : '+ New Plan'}
                 </Text>
               </Pressable>
             ) : null}
@@ -496,7 +508,19 @@ const styles = StyleSheet.create({
     paddingHorizontal: 16,
     paddingTop: 4,
     paddingBottom: 32,
-    gap: 14,
+    gap: 12,
+  },
+  purposeBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+  },
+  purposeText: {
+    fontSize: 12,
+    lineHeight: 16,
+    flex: 1,
   },
   card: {
     padding: 14,
