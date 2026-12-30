@@ -447,8 +447,8 @@ async function upsertActivitySqlite(db: SQLite.SQLiteDatabase, activity: Activit
       started_at, ended_at, elapsed_sec, moving_sec, distance_meters,
       avg_pace_sec_per_km, avg_gap_sec_per_km, elevation_gain_meters, elevation_loss_meters,
       avg_hr, max_hr, avg_cadence_spm, rpe, computed_rtss, computed_trimp,
-      laps_json, notes, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      laps_json, notes, updated_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       planned_workout_id = excluded.planned_workout_id,
       shoe_id = excluded.shoe_id,
@@ -473,6 +473,7 @@ async function upsertActivitySqlite(db: SQLite.SQLiteDatabase, activity: Activit
       computed_trimp = excluded.computed_trimp,
       laps_json = excluded.laps_json,
       notes = excluded.notes,
+      updated_at = excluded.updated_at,
       created_at = excluded.created_at`,
     activity.id,
     activity.plannedWorkoutId ?? null,
@@ -498,6 +499,7 @@ async function upsertActivitySqlite(db: SQLite.SQLiteDatabase, activity: Activit
     activity.computedTrimp ?? null,
     JSON.stringify(activity.laps ?? []),
     activity.notes ?? null,
+    activity.updatedAt ?? null,
     activity.startedAt,
   );
 
@@ -840,6 +842,7 @@ interface ActivityRow {
   computed_trimp: number | null;
   laps_json: string | null;
   notes: string | null;
+  updated_at: string | null;
 }
 
 interface TrackPointRow {
@@ -934,6 +937,26 @@ async function migrateShoeColumns(db: NativeSqliteDb): Promise<void> {
       } catch {
         // Ignore duplicate column errors
       }
+    }
+  }
+}
+
+async function migrateActivityColumns(db: NativeSqliteDb): Promise<void> {
+  try {
+    const columns = await db.getAllAsync<{ name: string }>('PRAGMA table_info(activities)');
+    const existing = new Set(columns.map((c) => c.name));
+    if (!existing.has('updated_at')) {
+      try {
+        await db.execAsync('ALTER TABLE activities ADD COLUMN updated_at TEXT;');
+      } catch {
+        // Column may already exist on upgraded database
+      }
+    }
+  } catch {
+    try {
+      await db.execAsync('ALTER TABLE activities ADD COLUMN updated_at TEXT;');
+    } catch {
+      // Ignore duplicate column errors
     }
   }
 }
@@ -1089,6 +1112,7 @@ async function loadStateFromSqlite(db: SQLite.SQLiteDatabase): Promise<AppStateS
     laps: safeJsonParse<LapSplit[]>(row.laps_json, []),
     trackpoints: tpByActivity.get(row.id) ?? [],
     notes: row.notes ?? undefined,
+    updatedAt: row.updated_at ?? undefined,
   }));
 
   const prRows = await db.getAllAsync<PrRow>('SELECT * FROM personal_records ORDER BY achieved_at DESC');
@@ -1206,6 +1230,7 @@ export async function initDb(): Promise<void> {
 
   const db = await getNativeDb();
   await migrateShoeColumns(db);
+  await migrateActivityColumns(db);
   const countRow = await db.getFirstAsync<{ count: number }>(
     'SELECT COUNT(*) as count FROM athlete_profiles',
   );
@@ -1411,7 +1436,11 @@ export async function updateWorkoutStatus(
 export async function saveActivity(activity: ActivityRecord): Promise<ActivityRecord> {
   await initDb();
   const state = await loadAppState();
-  const enrichedActivity = enrichActivityDerivedMetrics(activity, state.profile);
+  const stampedActivity: ActivityRecord = {
+    ...activity,
+    updatedAt: activity.updatedAt ?? new Date().toISOString(),
+  };
+  const enrichedActivity = enrichActivityDerivedMetrics(stampedActivity, state.profile);
   const idx = state.activities.findIndex((a) => a.id === enrichedActivity.id);
   if (idx >= 0) {
     state.activities[idx] = enrichedActivity;
@@ -1468,19 +1497,27 @@ export async function mergeActivitySensors(
   const existing = state.activities.find((a) => a.id === activityId);
   if (!existing) return null;
 
+  const nextAvgHr = payload.avgHr ?? existing.avgHr;
+  const nextComputedTrimp =
+    payload.computedTrimp !== undefined && payload.computedTrimp > 0
+      ? payload.computedTrimp
+      : payload.avgHr !== undefined && payload.avgHr !== existing.avgHr
+        ? undefined
+        : existing.computedTrimp;
+
   const merged: ActivityRecord = {
     ...existing,
     hrSource: payload.hrSource,
-    avgHr: payload.avgHr ?? existing.avgHr,
+    avgHr: nextAvgHr,
     maxHr: payload.maxHr ?? existing.maxHr,
     avgCadenceSpm: payload.avgCadenceSpm ?? existing.avgCadenceSpm,
-    computedTrimp: payload.computedTrimp ?? existing.computedTrimp,
+    computedTrimp: nextComputedTrimp,
     laps: payload.laps ?? existing.laps,
     trackpoints: payload.trackpoints ?? existing.trackpoints,
+    updatedAt: new Date().toISOString(),
   };
 
-  await saveActivity(merged);
-  return merged;
+  return await saveActivity(merged);
 }
 
 export async function upsertPr(pr: PersonalRecord): Promise<PersonalRecord> {
@@ -1704,7 +1741,13 @@ export async function deleteActivity(activityId: string): Promise<boolean> {
       workouts: week.workouts.map((wo) => {
         if (wo.linkedActivityId === activityId) {
           changed = true;
-          return { ...wo, linkedActivityId: undefined };
+          const replacement = remaining
+            .filter((a) => a.plannedWorkoutId === wo.id)
+            .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+          if (replacement) {
+            return { ...wo, linkedActivityId: replacement.id, status: 'completed' as WorkoutStatus };
+          }
+          return { ...wo, linkedActivityId: undefined, status: 'planned' as WorkoutStatus };
         }
         return wo;
       }),

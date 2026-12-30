@@ -2055,4 +2055,99 @@ describe('batchImport: consolidateCompanionActivities & isDuplicateActivity', ()
     expect(Math.abs(parsed.avgGapSecPerKm! - parsed.avgPaceSecPerKm)).toBeLessThanOrEqual(15);
     expect(parsed.avgHr).toBe(155);
   });
+
+  it('reconciles GPX <totalDistance> with noisy 1Hz trackpoints so splits and GAP match calibrated distance', () => {
+    const startMs = Date.UTC(2026, 11, 20, 17, 14, 32);
+    const totalSec = 4240;
+    const baseLat = 3.033;
+    const baseLon = 101.624;
+    const pts: string[] = [];
+    for (let s = 0; s <= totalSec; s += 1) {
+      const lat = baseLat + (s * 2.51) / 111_195;
+      const lon = baseLon + (s % 2 === 0 ? 0.000009 : -0.000009); // ±1m => 2m swing => ~3.21 m/s (~13.6 km)
+      const ele = 30 + 3 * Math.sin(s / 180);
+      pts.push(
+        `<trkpt lat="${lat.toFixed(7)}" lon="${lon.toFixed(7)}"><ele>${ele.toFixed(1)}</ele><time>${new Date(startMs + s * 1000).toISOString()}</time></trkpt>`,
+      );
+    }
+
+    const gpxXml = `<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" creator="openRunner" xmlns="http://www.topografix.com/GPX/1/1">
+  <metadata><time>${new Date(startMs).toISOString()}</time></metadata>
+  <trk>
+    <name>Calibrated GPX 10.64km</name>
+    <extensions><totalDistance>10641</totalDistance></extensions>
+    <trkseg>${pts.join('')}</trkseg>
+  </trk>
+</gpx>`;
+
+    const parsed = parseGpxActivity(gpxXml);
+    expect(parsed.distanceMeters).toBe(10641);
+    expect(parsed.trackpoints?.at(-1)?.cumDistanceM).toBe(10641);
+    expect(parsed.laps).toHaveLength(11);
+    expect(parsed.avgPaceSecPerKm).toBe(398);
+    expect(parsed.avgGapSecPerKm).toBeDefined();
+    expect(parsed.avgGapSecPerKm!).toBeGreaterThanOrEqual(380);
+    expect(parsed.avgGapSecPerKm!).toBeLessThanOrEqual(415);
+  });
+
+  it('reconciles jitter-inflated GPX trackpoints when paired with an accurate watch TCX (consolidate + mergeIntoExisting)', () => {
+    const startMs = Date.UTC(2026, 11, 20, 17, 14, 32);
+    const totalSec = 4240;
+    const baseLat = 3.033;
+    const baseLon = 101.624;
+    const pts: string[] = [];
+    for (let s = 0; s <= totalSec; s += 1) {
+      const lat = baseLat + (s * 2.51) / 111_195;
+      const lon = baseLon + (s % 2 === 0 ? 0.000009 : -0.000009); // ±1m => 2m swing => ~3.21 m/s (~13.6 km)
+      const ele = 30 + 3 * Math.sin(s / 180);
+      pts.push(
+        `<trkpt lat="${lat.toFixed(7)}" lon="${lon.toFixed(7)}"><ele>${ele.toFixed(1)}</ele><time>${new Date(startMs + s * 1000).toISOString()}</time></trkpt>`,
+      );
+    }
+
+    const jitteredGpx = parseGpxActivity(`<?xml version="1.0" encoding="UTF-8"?>
+<gpx version="1.1" xmlns="http://www.topografix.com/GPX/1/1">
+  <trk><name>Jittered GPX</name><trkseg>${pts.join('')}</trkseg></trk>
+</gpx>`);
+    expect(jitteredGpx.distanceMeters).toBeGreaterThan(13000);
+    expect(jitteredGpx.laps.length).toBeGreaterThanOrEqual(13);
+
+    const watchTcx: ActivityRecord = {
+      id: 'tcx-watch-10641',
+      source: 'tcx_import',
+      title: 'Watch TCX 10.64km',
+      startedAt: new Date(startMs).toISOString(),
+      endedAt: new Date(startMs + totalSec * 1000).toISOString(),
+      elapsedSec: totalSec,
+      movingSec: totalSec,
+      distanceMeters: 10641,
+      avgPaceSecPerKm: 398,
+      avgHr: 155,
+      maxHr: 171,
+      elevationGainMeters: 42,
+      elevationLossMeters: 40,
+      laps: [
+        { lapIndex: 0, label: 'Lap 1', distanceMeters: 10641, elapsedSec: totalSec, movingSec: totalSec, avgPaceSecPerKm: 398, avgHr: 155 },
+      ],
+    };
+
+    const consolidated = consolidateCompanionActivities([jitteredGpx, watchTcx]);
+    expect(consolidated.mergedCompanionCount).toBe(1);
+    expect(consolidated.activities).toHaveLength(1);
+    const fused = consolidated.activities[0]!;
+    expect(fused.distanceMeters).toBe(10641);
+    expect(fused.trackpoints?.at(-1)?.cumDistanceM).toBe(10641);
+    expect(fused.laps).toHaveLength(11);
+    expect(fused.avgGapSecPerKm).toBeDefined();
+    expect(Math.abs(fused.avgGapSecPerKm! - 398)).toBeLessThanOrEqual(15);
+    expect(fused.avgHr).toBe(155);
+
+    const mergedExisting = mergeIntoExistingActivity(jitteredGpx, watchTcx);
+    expect(mergedExisting.changed).toBe(true);
+    expect(mergedExisting.merged.distanceMeters).toBe(10641);
+    expect(mergedExisting.merged.trackpoints?.at(-1)?.cumDistanceM).toBe(10641);
+    expect(mergedExisting.merged.laps).toHaveLength(11);
+    expect(Math.abs(mergedExisting.merged.avgGapSecPerKm! - 398)).toBeLessThanOrEqual(15);
+  });
 });

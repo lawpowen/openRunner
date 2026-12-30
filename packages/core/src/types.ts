@@ -316,6 +316,7 @@ export interface ActivityRecord {
   laps: LapSplit[];
   trackpoints?: TrackPoint[];
   notes?: string;
+  updatedAt?: string;
 }
 
 export interface ShoeRecord {

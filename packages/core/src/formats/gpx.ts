@@ -532,7 +532,6 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
   });
 
   const stats = computeTrackpointMetrics(trackpoints, elevationDeadbandM);
-  const laps = buildKmSplitsFromTrackpoints(trackpoints);
   const startedAt = new Date(trackpoints[0]!.timestampMs).toISOString();
   const endedAt = new Date(trackpoints[trackpoints.length - 1]!.timestampMs).toISOString();
 
@@ -559,16 +558,19 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
       ? Math.round(extDecreaseVal * 10) / 10
       : stats.elevationLossMeters;
 
+  const reconciledTrackpoints = reconcileTrackpointsToDistance(trackpoints, distanceMeters);
+  const laps = buildKmSplitsFromTrackpoints(reconciledTrackpoints);
+
   const paceBaseSec = stats.movingSec > 0 ? stats.movingSec : stats.elapsedSec;
   const avgPaceSecPerKm =
     distanceMeters > 0 && paceBaseSec > 0
       ? Math.round((paceBaseSec / distanceMeters) * 1000)
       : stats.avgPaceSecPerKm;
-  const rawAvgGap = computeActivityAverageGap(trackpoints);
+  const rawAvgGap = computeActivityAverageGap(reconciledTrackpoints);
   const avgGapSecPerKm = rawAvgGap !== null ? Math.round(rawAvgGap) : undefined;
 
   return {
-    id: options.id ?? `gpx_${trackpoints[0]!.timestampMs}`,
+    id: options.id ?? `gpx_${reconciledTrackpoints[0]!.timestampMs}`,
     source: options.source ?? 'gpx_import',
     externalId: options.externalId,
     title,
@@ -586,6 +588,6 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
     maxHr: stats.maxHr,
     avgCadenceSpm: stats.avgCadenceSpm,
     laps,
-    trackpoints,
+    trackpoints: reconciledTrackpoints,
   };
 }

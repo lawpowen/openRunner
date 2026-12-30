@@ -163,7 +163,7 @@ export function WatchHrMergeModal({
         try {
           const parsed = await parsePickedActivityAsset(asset, {
             isZh: locale === 'zh-CN',
-            ignoreFitCrc: false,
+            ignoreFitCrc: true,
           });
           parsedList.push(parsed);
         } catch (err) {

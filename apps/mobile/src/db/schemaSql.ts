@@ -99,6 +99,7 @@ CREATE TABLE IF NOT EXISTS activities (
   computed_trimp REAL,
   laps_json TEXT,
   notes TEXT,
+  updated_at TEXT,
   created_at TEXT NOT NULL,
   FOREIGN KEY (shoe_id) REFERENCES shoes(id) ON DELETE SET NULL
 );

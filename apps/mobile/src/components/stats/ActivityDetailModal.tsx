@@ -16,6 +16,7 @@ import {
   buildKmSplitsFromTrackpoints,
   computeActivityAverageGap,
   computeRtss,
+  computeTrimp,
   estimateThresholdPaceFromVdot,
   formatDistance,
   formatDuration,
@@ -63,6 +64,12 @@ export function ActivityDetailModal({
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
+  const selectableShoes = useMemo(() => {
+    const currentRetired = activity?.shoeId
+      ? shoes.find((s) => s.id === activity.shoeId && s.isRetired)
+      : undefined;
+    return currentRetired ? [...activeShoes, currentRetired] : activeShoes;
+  }, [activeShoes, shoes, activity?.shoeId]);
 
   const [routeMode, setRouteMode] = useState<RouteColorMode>('pace');
   const [mapWidth, setMapWidth] = useState(320);
@@ -174,8 +181,24 @@ export function ActivityDetailModal({
     const loadPaceSecPerKm = nextAvgGapSecPerKm ?? nextPaceSecPerKm;
     const nextRtss =
       loadPaceSecPerKm > 0 && nextMovingSec > 0
-        ? Math.round(computeRtss(nextMovingSec, loadPaceSecPerKm, thresholdPace))
+        ? Math.round(computeRtss(nextMovingSec, loadPaceSecPerKm, thresholdPace) * 10) / 10
         : activity.computedRtss;
+    const nextTrimp =
+      nextAvgHr !== undefined && nextAvgHr > 0 && nextMovingSec > 0
+        ? Math.round(
+            computeTrimp(
+              nextMovingSec,
+              nextAvgHr,
+              profile.restingHr ?? 50,
+              profile.maxHr ?? 190,
+              profile.gender === 'female'
+                ? 'female'
+                : profile.gender === 'male'
+                  ? 'male'
+                  : 'unspecified',
+            ) * 10,
+          ) / 10
+        : undefined;
 
     setSavingCal(true);
     setCalError(null);
@@ -192,8 +215,10 @@ export function ActivityDetailModal({
         avgCadenceSpm: nextCadence,
         shoeId: calShoeId,
         computedRtss: nextRtss,
+        computedTrimp: nextTrimp,
         laps: nextLaps,
         trackpoints: nextTrackpoints,
+        updatedAt: new Date().toISOString(),
       });
       setEditingCalibration(false);
       setExportNotice(isZh ? '已校准距离与配速' : 'Calibrated distance & pace');
@@ -793,7 +818,7 @@ export function ActivityDetailModal({
                   </View>
                 </View>
 
-                {activeShoes.length > 0 ? (
+                {selectableShoes.length > 0 ? (
                   <View style={{ gap: 4 }}>
                     <Text style={[typography.micro, { color: colors.textMuted }]}>
                       {isZh ? '关联跑鞋' : 'Shoe'}
@@ -822,7 +847,7 @@ export function ActivityDetailModal({
                           {isZh ? '不指定' : 'None'}
                         </Text>
                       </Pressable>
-                      {activeShoes.map((s) => {
+                      {selectableShoes.map((s) => {
                         const active = calShoeId === s.id;
                         return (
                           <Pressable
@@ -843,6 +868,7 @@ export function ActivityDetailModal({
                               }}
                             >
                               {s.name}
+                              {s.isRetired ? (isZh ? ' (已退役)' : ' (Retired)') : ''}
                             </Text>
                           </Pressable>
                         );

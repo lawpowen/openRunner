@@ -13,6 +13,7 @@ import type {
   ShoeRecord,
 } from '../types';
 import { reconcileShoesWithActivities } from '../stats/shoeMileage';
+import { reconcileTrackpointsToDistance } from './gpx';
 import { isDuplicateActivity, mergeIntoExistingActivity } from './batchImport';
 
 export interface SyncableStoredPlan {
@@ -427,6 +428,14 @@ function mergePlans(
   return { plans, addedPlans, resolvedConflicts };
 }
 
+function trackDriftRatio(act: ActivityRecord): number | null {
+  const tps = act.trackpoints;
+  if (!tps || tps.length < 2 || act.distanceMeters <= 0) return null;
+  const lastCum = tps[tps.length - 1]?.cumDistanceM ?? 0;
+  if (!Number.isFinite(lastCum) || lastCum <= 0) return null;
+  return Math.abs(lastCum - act.distanceMeters) / Math.max(1, act.distanceMeters);
+}
+
 function mergeActivities(
   localActivities: ReadonlyArray<ActivityRecord>,
   remoteActivities: ReadonlyArray<ActivityRecord>,
@@ -442,6 +451,45 @@ function mergeActivities(
     const existingIdx = idxById.get(remoteAct.id);
     if (existingIdx !== undefined) {
       const localAct = result[existingIdx]!;
+      const localUpdatedMs = parseTimestampMs(localAct.updatedAt);
+      const remoteUpdatedMs = parseTimestampMs(remoteAct.updatedAt);
+
+      if (localUpdatedMs !== remoteUpdatedMs && Math.max(localUpdatedMs, remoteUpdatedMs) > 0) {
+        const newer = remoteUpdatedMs > localUpdatedMs ? remoteAct : localAct;
+        const older = newer === remoteAct ? localAct : remoteAct;
+        const carryTrack = (newer.trackpoints?.length ?? 0) === 0 && (older.trackpoints?.length ?? 0) > 0;
+        const carryHr = !(newer.avgHr && newer.avgHr > 0) && Boolean(older.avgHr && older.avgHr > 0);
+        const carryCadence =
+          !(newer.avgCadenceSpm && newer.avgCadenceSpm > 0) &&
+          Boolean(older.avgCadenceSpm && older.avgCadenceSpm > 0);
+
+        const nextTrackpoints = carryTrack
+          ? newer.distanceMeters > 0
+            ? reconcileTrackpointsToDistance(older.trackpoints!, newer.distanceMeters)
+            : older.trackpoints
+          : newer.trackpoints;
+
+        const mergedAct: ActivityRecord = {
+          ...newer,
+          trackpoints: nextTrackpoints,
+          ...(carryHr
+            ? {
+                avgHr: older.avgHr,
+                maxHr: older.maxHr,
+                hrSource: newer.hrSource ?? older.hrSource,
+                computedTrimp: newer.computedTrimp ?? older.computedTrimp,
+              }
+            : {}),
+          ...(carryCadence ? { avgCadenceSpm: older.avgCadenceSpm } : {}),
+        };
+
+        result[existingIdx] = mergedAct;
+        if (newer === remoteAct || carryTrack || carryHr || carryCadence) {
+          mergedActivities += 1;
+        }
+        continue;
+      }
+
       const { merged, changed } = mergeIntoExistingActivity(localAct, remoteAct);
       // Also preserve notes/rpe/shoeId/plannedWorkoutId if local lacked them
       const enriched: ActivityRecord = {
@@ -451,13 +499,33 @@ function mergeActivities(
         shoeId: localAct.shoeId ?? remoteAct.shoeId,
         plannedWorkoutId: localAct.plannedWorkoutId ?? remoteAct.plannedWorkoutId,
       };
+      const localDrift = trackDriftRatio(localAct);
+      const remoteDrift = trackDriftRatio(remoteAct);
+      const preferReconciledRemote =
+        remoteDrift !== null &&
+        remoteDrift <= 0.05 &&
+        localDrift !== null &&
+        localDrift >= 0.15;
+
+      const finalAct: ActivityRecord = preferReconciledRemote
+        ? {
+            ...enriched,
+            distanceMeters: remoteAct.distanceMeters,
+            avgPaceSecPerKm: remoteAct.avgPaceSecPerKm,
+            avgGapSecPerKm: remoteAct.avgGapSecPerKm,
+            laps: remoteAct.laps,
+            trackpoints: remoteAct.trackpoints,
+            computedRtss: remoteAct.computedRtss,
+          }
+        : enriched;
+
       const metaChanged =
         enriched.notes !== localAct.notes ||
         enriched.rpe !== localAct.rpe ||
         enriched.shoeId !== localAct.shoeId ||
         enriched.plannedWorkoutId !== localAct.plannedWorkoutId;
-      result[existingIdx] = enriched;
-      if (changed || metaChanged) {
+      result[existingIdx] = finalAct;
+      if (changed || metaChanged || preferReconciledRemote) {
         mergedActivities += 1;
       }
       continue;

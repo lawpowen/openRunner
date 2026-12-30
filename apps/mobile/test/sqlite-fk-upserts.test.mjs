@@ -86,6 +86,7 @@ test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackp
       92,
       '[]',
       null,
+      '2026-12-20T18:30:00.000Z',
       '2026-12-20T17:14:32.000Z',
     );
 
@@ -157,13 +158,15 @@ test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackp
       92,
       '[]',
       'updated note',
+      '2026-12-30T14:00:00.000Z',
       '2026-12-20T17:14:32.000Z',
     );
 
     // Assert NO foreign key was wiped to NULL and NO trackpoint was cascaded away
-    const act = db.prepare('SELECT shoe_id, notes FROM activities WHERE id = ?').get('tcx_1797786872000');
+    const act = db.prepare('SELECT shoe_id, notes, updated_at FROM activities WHERE id = ?').get('tcx_1797786872000');
     assert.equal(act.shoe_id, 'shoe-flamemix-5', 'activities.shoe_id must survive shoe re-upsert');
     assert.equal(act.notes, 'updated note');
+    assert.equal(act.updated_at, '2026-12-30T14:00:00.000Z');
 
     const tpCount = db.prepare('SELECT COUNT(*) AS cnt FROM activity_trackpoints WHERE activity_id = ?').get('tcx_1797786872000');
     assert.equal(tpCount.cnt, 1, 'activity_trackpoints must survive activity re-upsert');
@@ -176,4 +179,27 @@ test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackp
   } finally {
     db.close();
   }
+});
+
+test('v0.1.28 audit regression checks: WatchHrMergeModal wiring, FIT CRC tolerance, skipAutoSync pulls, and deleteActivity status reset', () => {
+  const planScreenSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/PlanScreen.tsx'), 'utf8');
+  assert.ok(planScreenSrc.includes('<WatchHrMergeModal'), 'PlanScreen must render WatchHrMergeModal');
+  assert.ok(planScreenSrc.includes('setMergeActivityId'), 'PlanScreen must wire setMergeActivityId');
+
+  const watchHrSrc = readFileSync(resolve(import.meta.dirname, '../src/components/stats/WatchHrMergeModal.tsx'), 'utf8');
+  assert.ok(watchHrSrc.includes('ignoreFitCrc: true'), 'WatchHrMergeModal must pass ignoreFitCrc: true');
+  assert.ok(!watchHrSrc.includes('ignoreFitCrc: false'), 'WatchHrMergeModal must not pass ignoreFitCrc: false');
+
+  const syncSectionSrc = readFileSync(resolve(import.meta.dirname, '../src/components/settings/SelfHostedSyncSection.tsx'), 'utf8');
+  const skipMatches = syncSectionSrc.match(/importFullJsonBackup\(pulled\.snapshotJson,\s*\{\s*skipAutoSync:\s*true\s*\}\)/g) ?? [];
+  assert.equal(skipMatches.length, 2, 'Both Force Pull and Restore Revision must pass { skipAutoSync: true }');
+
+  assert.ok(
+    repoSrc.includes("return { ...wo, linkedActivityId: undefined, status: 'planned' as WorkoutStatus };"),
+    'deleteActivity must reset workout status to planned when sole linked activity is deleted',
+  );
+  assert.ok(
+    repoSrc.includes('migrateActivityColumns(db)'),
+    'initDb must migrate activities.updated_at for existing SQLite databases',
+  );
 });

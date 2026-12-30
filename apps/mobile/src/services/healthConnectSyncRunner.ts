@@ -7,6 +7,7 @@ import {
   formatHealthConnectSourceLabel,
   matchActivityToPlannedWorkout,
   planHealthConnectSyncBatch,
+  resolveImportedActivityShoeId,
   type ActivityRecord,
   type AthleteProfile,
   type DistanceCategory,
@@ -14,6 +15,7 @@ import {
   type Locale,
   type PersonalRecord,
   type PlannedWorkout,
+  type ShoeRecord,
   type WorkoutStatus,
 } from '@openrunner/core';
 import {
@@ -41,6 +43,7 @@ export interface HealthConnectSyncCallbacks {
     activities: ActivityRecord[];
     profile: AthleteProfile;
     prs: PersonalRecord[];
+    shoes?: ShoeRecord[];
     activePlan?: {
       id: string;
       plan: {
@@ -491,29 +494,43 @@ export async function runHealthConnectSync(
       }
 
       for (const item of plan.imports) {
-        const saved = await options.callbacks.saveActivity(item.activity);
+        let candidate = item.activity;
+        let matchedWorkout: PlannedWorkout | undefined;
+        if (activePlan && mutableWorkouts.length > 0) {
+          const match = matchActivityToPlannedWorkout(candidate, mutableWorkouts);
+          if (match) {
+            matchedWorkout = match.workout;
+            candidate = { ...candidate, plannedWorkoutId: match.workoutId };
+          }
+        }
+        const assignedShoeId = resolveImportedActivityShoeId(candidate, {
+          shoes: state.shoes,
+          matchedWorkout,
+        });
+        if (assignedShoeId && !candidate.shoeId) {
+          candidate = { ...candidate, shoeId: assignedShoeId };
+        }
+
+        const saved = await options.callbacks.saveActivity(candidate);
         if (item.sourcePackage) allSourcePackages.add(item.sourcePackage);
         importedCount += 1;
 
-        if (activePlan && mutableWorkouts.length > 0) {
-          const match = matchActivityToPlannedWorkout(saved, mutableWorkouts);
-          if (match) {
-            await options.callbacks.updateWorkoutStatus(
-              activePlan.id,
-              match.workoutId,
-              'completed',
-              saved.id,
-            );
-            const woIdx = mutableWorkouts.findIndex((w) => w.id === match.workoutId);
-            if (woIdx >= 0) {
-              mutableWorkouts[woIdx] = {
-                ...mutableWorkouts[woIdx]!,
-                status: 'completed',
-                linkedActivityId: saved.id,
-              };
-            }
-            matchedWorkouts += 1;
+        if (activePlan && matchedWorkout) {
+          await options.callbacks.updateWorkoutStatus(
+            activePlan.id,
+            matchedWorkout.id,
+            'completed',
+            saved.id,
+          );
+          const woIdx = mutableWorkouts.findIndex((w) => w.id === matchedWorkout!.id);
+          if (woIdx >= 0) {
+            mutableWorkouts[woIdx] = {
+              ...mutableWorkouts[woIdx]!,
+              status: 'completed',
+              linkedActivityId: saved.id,
+            };
           }
+          matchedWorkouts += 1;
         }
 
         if (saved.trackpoints && saved.trackpoints.length >= 2) {

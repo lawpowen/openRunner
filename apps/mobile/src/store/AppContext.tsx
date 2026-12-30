@@ -318,7 +318,10 @@ export interface AppContextValue {
   resetToCleanState: (options?: CleanStateOptions) => Promise<AppStateSnapshot>;
   resetToSeedData: () => Promise<AppStateSnapshot>;
   exportFullJsonBackup: () => Promise<string>;
-  importFullJsonBackup: (jsonString: string) => Promise<AppStateSnapshot>;
+  importFullJsonBackup: (
+    jsonString: string,
+    options?: { skipAutoSync?: boolean },
+  ) => Promise<AppStateSnapshot>;
 
   // Automatic bidirectional sync state & controls
   syncState: LiveSyncState;
@@ -979,6 +982,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
                 activities: current.activities,
                 profile: current.profile,
                 prs: current.prs,
+                shoes: current.shoes,
                 activePlan: active,
               };
             },
@@ -1426,12 +1430,19 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   }, []);
 
   const importFullJsonBackup = useCallback(
-    async (jsonString: string) => {
+    async (jsonString: string, options?: { skipAutoSync?: boolean }) => {
       const restored = await repoImportFullJsonBackup(jsonString);
       setSnapshot(restored);
       writeUiPrefs({ onboardingCompleted: true });
       setNeedsOnboarding(false);
-      markLocalDirtyAndScheduleSync();
+      if (options?.skipAutoSync) {
+        if (debounceSyncTimerRef.current) {
+          clearTimeout(debounceSyncTimerRef.current);
+          debounceSyncTimerRef.current = null;
+        }
+      } else {
+        markLocalDirtyAndScheduleSync();
+      }
       return restored;
     },
     [markLocalDirtyAndScheduleSync],

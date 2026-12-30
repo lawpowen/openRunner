@@ -189,13 +189,14 @@ export function SelfHostedSyncSection({
       const pulled = await pullSyncSnapshot(cfg, locale, { revision });
       const preBackup = await exportFullJsonBackup();
       await savePreSyncRollbackBackup(preBackup);
-      await importFullJsonBackup(pulled.snapshotJson);
+      await importFullJsonBackup(pulled.snapshotJson, { skipAutoSync: true });
+      await refreshSyncConfig();
       setConfirmRestoreRev(null);
       setFeedback({
         kind: 'success',
         text: isZh
-          ? `已回滚到版本 #${revision}（本地已保留回滚备份）`
-          : `Restored revision #${revision} (local backup saved).`,
+          ? `已回滚到版本 #${revision}（本地生效，如需覆盖云端请点强制推送）`
+          : `Restored revision #${revision} locally (use Force Push to overwrite cloud).`,
       });
     } catch (err) {
       setFeedback({
@@ -241,7 +242,7 @@ export function SelfHostedSyncSection({
       const pulled = await pullSyncSnapshot(cfg, locale);
       const preBackup = await exportFullJsonBackup();
       await savePreSyncRollbackBackup(preBackup);
-      await importFullJsonBackup(pulled.snapshotJson);
+      await importFullJsonBackup(pulled.snapshotJson, { skipAutoSync: true });
       await refreshSyncConfig();
       setConfirmAdvanced(null);
       const sizeKb = Math.max(1, Math.round(pulled.sizeBytes / 1024));

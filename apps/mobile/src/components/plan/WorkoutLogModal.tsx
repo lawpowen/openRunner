@@ -15,17 +15,23 @@ import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import { InfoTipButton } from '../common/InfoTipButton';
 import {
+  buildKmSplitsFromTrackpoints,
+  computeActivityAverageGap,
   computeRtss,
+  computeTrimp,
   consolidateCompanionActivities,
   estimateThresholdPaceFromVdot,
   expandWorkout,
+  findMatchingExistingActivity,
   formatDistance,
   formatDuration,
   formatPace,
   isDuplicateActivity,
   kmToMeters,
   matchActivityToPlannedWorkout,
+  mergeIntoExistingActivity,
   milesToMeters,
+  reconcileTrackpointsToDistance,
   resolveShoeIdByName,
   type ActivityRecord,
   type PaceZoneTable,
@@ -91,6 +97,12 @@ export function WorkoutLogModal({
   const chipRadius = isZine || isChrono ? 6 : 999;
 
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
+  const selectableShoes = useMemo(() => {
+    const currentRetired = linkedActivity?.shoeId
+      ? shoes.find((s) => s.id === linkedActivity.shoeId && s.isRetired)
+      : undefined;
+    return currentRetired ? [...activeShoes, currentRetired] : activeShoes;
+  }, [activeShoes, shoes, linkedActivity?.shoeId]);
 
   const [tab, setTab] = useState<LogTab>('manual');
   const [distanceInput, setDistanceInput] = useState('');
@@ -126,7 +138,7 @@ export function WorkoutLogModal({
     );
     const defaultShoe =
       (linkedActivity?.shoeId
-        ? activeShoes.find((s) => s.id === linkedActivity.shoeId)
+        ? shoes.find((s) => s.id === linkedActivity.shoeId)
         : undefined) ??
       (recommendedShoeId ? activeShoes.find((s) => s.id === recommendedShoeId) : undefined) ??
       activeShoes.find((s) => s.defaultForTypes.includes(workout.type));
@@ -177,7 +189,7 @@ export function WorkoutLogModal({
       setNotesInput('');
     }
     setLastEditedTiming('duration');
-  }, [visible, workout?.id, linkedActivity?.id, expanded, unitSystem, activeShoes]);
+  }, [visible, workout?.id, linkedActivity?.id, expanded, unitSystem, activeShoes, shoes]);
 
   // Existing activities sorted by proximity to workout.date
   const sortedExistingActivities = useMemo(() => {
@@ -319,10 +331,19 @@ export function WorkoutLogModal({
     setErrorText(null);
     try {
       const hrNum = Number(hrInput.replace(/\D/g, ''));
-      const avgHr = Number.isFinite(hrNum) && hrNum >= 50 && hrNum <= 240 ? Math.round(hrNum) : undefined;
+      const avgHr =
+        hrInput.trim().length === 0
+          ? undefined
+          : Number.isFinite(hrNum) && hrNum >= 40 && hrNum <= 240
+            ? Math.round(hrNum)
+            : linkedActivity?.avgHr;
       const cadNum = Number(cadenceInput.replace(/\D/g, ''));
       const avgCadenceSpm =
-        Number.isFinite(cadNum) && cadNum >= 100 && cadNum <= 250 ? Math.round(cadNum) : undefined;
+        cadenceInput.trim().length === 0
+          ? undefined
+          : Number.isFinite(cadNum) && cadNum >= 100 && cadNum <= 250
+            ? Math.round(cadNum)
+            : linkedActivity?.avgCadenceSpm;
 
       const dateBase = workout.date && /^\d{4}-\d{2}-\d{2}/.test(workout.date)
         ? workout.date.slice(0, 10)
@@ -334,6 +355,70 @@ export function WorkoutLogModal({
       // Always update an existing linked activity instead of creating a duplicate manual_* record
       const reuseId = linkedActivity ? linkedActivity.id : `manual_${workout.id}_${Date.now()}`;
       const isUpdatingExistingNonManual = Boolean(linkedActivity && linkedActivity.source !== 'manual');
+
+      const hasTracks = Boolean(
+        isUpdatingExistingNonManual &&
+          linkedActivity!.trackpoints &&
+          linkedActivity!.trackpoints.length >= 2,
+      );
+      const nextTrackpoints = hasTracks
+        ? reconcileTrackpointsToDistance(linkedActivity!.trackpoints!, resolvedPreview.meters)
+        : isUpdatingExistingNonManual
+          ? linkedActivity!.trackpoints
+          : [];
+      const nextGapRaw =
+        hasTracks && nextTrackpoints ? computeActivityAverageGap(nextTrackpoints) : null;
+      const nextAvgGapSecPerKm =
+        nextGapRaw !== null
+          ? Math.round(nextGapRaw)
+          : isUpdatingExistingNonManual
+            ? linkedActivity!.avgGapSecPerKm
+            : undefined;
+      const canRebuildKmLaps =
+        hasTracks &&
+        nextTrackpoints &&
+        (linkedActivity!.laps.length === 0 ||
+          linkedActivity!.laps.every((l) => /^KM\s+\d+/i.test(l.label)));
+      const nextLaps = canRebuildKmLaps
+        ? buildKmSplitsFromTrackpoints(nextTrackpoints!)
+        : isUpdatingExistingNonManual && (linkedActivity!.laps?.length ?? 0) > 0
+          ? linkedActivity!.laps
+          : [
+              {
+                lapIndex: 0,
+                label: isZh ? '全程' : 'Total',
+                distanceMeters: resolvedPreview.meters,
+                elapsedSec: resolvedPreview.elapsedSec,
+                movingSec: resolvedPreview.elapsedSec,
+                avgPaceSecPerKm: resolvedPreview.avgPaceSecPerKm,
+                avgHr,
+                avgCadenceSpm,
+              },
+            ];
+
+      const thresholdPace =
+        profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot);
+      const loadPaceSecPerKm = nextAvgGapSecPerKm ?? resolvedPreview.avgPaceSecPerKm;
+      const nextRtss =
+        loadPaceSecPerKm > 0 && resolvedPreview.elapsedSec > 0
+          ? Math.round(computeRtss(resolvedPreview.elapsedSec, loadPaceSecPerKm, thresholdPace) * 10) / 10
+          : resolvedPreview.rtss;
+      const nextTrimp =
+        avgHr !== undefined && avgHr > 0 && resolvedPreview.elapsedSec > 0
+          ? Math.round(
+              computeTrimp(
+                resolvedPreview.elapsedSec,
+                avgHr,
+                profile.restingHr ?? 50,
+                profile.maxHr ?? 190,
+                profile.gender === 'female'
+                  ? 'female'
+                  : profile.gender === 'male'
+                    ? 'male'
+                    : 'unspecified',
+              ) * 10,
+            ) / 10
+          : undefined;
 
       const record: ActivityRecord = {
         id: reuseId,
@@ -349,33 +434,19 @@ export function WorkoutLogModal({
         movingSec: resolvedPreview.elapsedSec,
         distanceMeters: resolvedPreview.meters,
         avgPaceSecPerKm: resolvedPreview.avgPaceSecPerKm,
-        avgGapSecPerKm: isUpdatingExistingNonManual ? linkedActivity!.avgGapSecPerKm : undefined,
+        avgGapSecPerKm: nextAvgGapSecPerKm,
         elevationGainMeters: isUpdatingExistingNonManual ? linkedActivity!.elevationGainMeters : 0,
         elevationLossMeters: isUpdatingExistingNonManual ? linkedActivity!.elevationLossMeters : 0,
-        avgHr: avgHr ?? (isUpdatingExistingNonManual ? linkedActivity!.avgHr : undefined),
-        maxHr: isUpdatingExistingNonManual ? linkedActivity!.maxHr : undefined,
-        avgCadenceSpm:
-          avgCadenceSpm ?? (isUpdatingExistingNonManual ? linkedActivity!.avgCadenceSpm : undefined),
+        avgHr,
+        maxHr: avgHr !== undefined && isUpdatingExistingNonManual ? linkedActivity!.maxHr : undefined,
+        avgCadenceSpm,
         rpe,
-        computedRtss: resolvedPreview.rtss,
-        computedTrimp: isUpdatingExistingNonManual ? linkedActivity!.computedTrimp : undefined,
+        computedRtss: nextRtss,
+        computedTrimp: nextTrimp,
         notes: notesInput.trim() || undefined,
-        laps:
-          isUpdatingExistingNonManual && (linkedActivity!.laps?.length ?? 0) > 0
-            ? linkedActivity!.laps
-            : [
-                {
-                  lapIndex: 0,
-                  label: isZh ? '全程' : 'Total',
-                  distanceMeters: resolvedPreview.meters,
-                  elapsedSec: resolvedPreview.elapsedSec,
-                  movingSec: resolvedPreview.elapsedSec,
-                  avgPaceSecPerKm: resolvedPreview.avgPaceSecPerKm,
-                  avgHr,
-                  avgCadenceSpm,
-                },
-              ],
-        trackpoints: isUpdatingExistingNonManual ? linkedActivity!.trackpoints : [],
+        laps: nextLaps,
+        trackpoints: nextTrackpoints,
+        updatedAt: new Date().toISOString(),
       };
 
       const saved = await saveActivity(record);
@@ -451,11 +522,30 @@ export function WorkoutLogModal({
       }
 
       const primary = consolidated[primaryIndex]!;
-      const boundRecord: ActivityRecord = {
-        ...primary,
-        plannedWorkoutId: workout.id,
-        shoeId: selectedShoeId ?? primary.shoeId,
-      };
+      let boundRecord: ActivityRecord;
+      if (
+        linkedActivity &&
+        (linkedActivity.source === 'manual' ||
+          findMatchingExistingActivity(primary, [linkedActivity]) !== null)
+      ) {
+        const { merged } = mergeIntoExistingActivity(linkedActivity, primary, {
+          shoes,
+          matchedWorkout: workout,
+        });
+        boundRecord = {
+          ...merged,
+          plannedWorkoutId: workout.id,
+          shoeId: selectedShoeId ?? merged.shoeId,
+          updatedAt: new Date().toISOString(),
+        };
+      } else {
+        boundRecord = {
+          ...primary,
+          plannedWorkoutId: workout.id,
+          shoeId: selectedShoeId ?? primary.shoeId,
+          updatedAt: new Date().toISOString(),
+        };
+      }
 
       const saved = await saveActivity(boundRecord);
       if (activePlan) {
@@ -800,7 +890,7 @@ export function WorkoutLogModal({
                           {isZh ? '不指定' : 'None'}
                         </Text>
                       </Pressable>
-                      {activeShoes.map((shoe) => {
+                      {selectableShoes.map((shoe) => {
                         const active = selectedShoeId === shoe.id;
                         return (
                           <Pressable
@@ -821,6 +911,7 @@ export function WorkoutLogModal({
                               ]}
                             >
                               {shoe.name}
+                              {shoe.isRetired ? (isZh ? ' (已退役)' : ' (Retired)') : ''}
                             </Text>
                           </Pressable>
                         );
@@ -963,7 +1054,7 @@ export function WorkoutLogModal({
                           {isZh ? '不指定' : 'None'}
                         </Text>
                       </Pressable>
-                      {activeShoes.map((shoe) => {
+                      {selectableShoes.map((shoe) => {
                         const active = selectedShoeId === shoe.id;
                         return (
                           <Pressable
@@ -984,6 +1075,7 @@ export function WorkoutLogModal({
                               ]}
                             >
                               {shoe.name}
+                              {shoe.isRetired ? (isZh ? ' (已退役)' : ' (Retired)') : ''}
                             </Text>
                           </Pressable>
                         );

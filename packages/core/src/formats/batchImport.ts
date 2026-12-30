@@ -1,5 +1,7 @@
+import { computeActivityAverageGap } from '../pace/gap';
 import { resolveShoeIdByName } from '../stats/shoeMileage';
 import type { ActivityRecord, PlannedWorkout, ShoeRecord } from '../types';
+import { buildKmSplitsFromTrackpoints, reconcileTrackpointsToDistance } from './gpx';
 import { mergeWatchSensorsIntoActivity } from './sensorMerge';
 
 export interface ConsolidatedBatchResult {
@@ -107,30 +109,51 @@ function fuseCompanionIntoPrimary(
     result.elevationGainMeters > 0 ? result.elevationGainMeters : companion.elevationGainMeters;
   const nextElevLoss =
     result.elevationLossMeters > 0 ? result.elevationLossMeters : companion.elevationLossMeters;
-  const nextAvgGap = result.avgGapSecPerKm ?? companion.avgGapSecPerKm;
+  let nextAvgGap = result.avgGapSecPerKm ?? companion.avgGapSecPerKm;
+  let nextTrackpoints = result.trackpoints;
+  let nextLaps =
+    result.laps.length <= 1 && companion.laps.length > result.laps.length
+      ? companion.laps
+      : result.laps;
 
-  // Prefer watch-calibrated TCX/FIT distance when primary GPX is slightly shorter (<= 8% chord clipping)
+  // Prefer watch-calibrated TCX/FIT distance for both chord clipping and GPS jitter inflation
   let nextDistance = result.distanceMeters;
   let nextAvgPace = result.avgPaceSecPerKm;
   const companionIsWatchSummary =
     companion.source === 'tcx_import' || companion.source === 'fit_import';
+  const resultIsGpsTrack = result.source === 'gpx_import' || result.source === 'phone_gps';
+  const maxDist = Math.max(1, companion.distanceMeters, result.distanceMeters);
   if (
     companionIsWatchSummary &&
-    companion.distanceMeters > result.distanceMeters &&
-    (companion.distanceMeters - result.distanceMeters) / Math.max(1, companion.distanceMeters) <= 0.08
+    companion.distanceMeters > 0 &&
+    ((resultIsGpsTrack && Math.abs(companion.distanceMeters - result.distanceMeters) / maxDist <= 0.35) ||
+      (companion.distanceMeters > result.distanceMeters &&
+        (companion.distanceMeters - result.distanceMeters) / Math.max(1, companion.distanceMeters) <= 0.08))
   ) {
     nextDistance = companion.distanceMeters;
+  }
+
+  if (nextDistance !== result.distanceMeters) {
     const durSec = result.movingSec > 0 ? result.movingSec : result.elapsedSec;
     if (durSec > 0 && nextDistance > 0) {
       nextAvgPace = Math.round((durSec / nextDistance) * 1000);
     }
+    if ((result.trackpoints?.length ?? 0) >= 2) {
+      nextTrackpoints = reconcileTrackpointsToDistance(result.trackpoints!, nextDistance);
+      const recomputedGap = computeActivityAverageGap(nextTrackpoints);
+      if (recomputedGap !== null && recomputedGap > 0) {
+        nextAvgGap = Math.round(recomputedGap);
+      } else {
+        nextAvgGap = companion.avgGapSecPerKm ?? result.avgGapSecPerKm;
+      }
+      if (
+        result.laps.length <= 1 ||
+        result.laps.every((l) => /^KM\s+\d+/i.test(l.label))
+      ) {
+        nextLaps = buildKmSplitsFromTrackpoints(nextTrackpoints);
+      }
+    }
   }
-
-  // Prefer richer laps if primary had none or only 1 flat lap while companion has split laps
-  const nextLaps =
-    result.laps.length <= 1 && companion.laps.length > result.laps.length
-      ? companion.laps
-      : result.laps;
 
   return {
     ...result,
@@ -144,6 +167,7 @@ function fuseCompanionIntoPrimary(
     elevationGainMeters: nextElevGain,
     elevationLossMeters: nextElevLoss,
     laps: nextLaps,
+    trackpoints: nextTrackpoints,
   };
 }
 
@@ -162,6 +186,23 @@ function isGenericImportedTitle(title?: string): boolean {
   return !title?.trim() || /^(TCX|GPX|FIT)\s+Run\b/i.test(title.trim());
 }
 
+function isSameDuration(a: ActivityRecord, b: ActivityRecord): boolean {
+  const aDur = a.movingSec > 0 ? a.movingSec : a.elapsedSec;
+  const bDur = b.movingSec > 0 ? b.movingSec : b.elapsedSec;
+  if (aDur <= 0 || bDur <= 0) return false;
+  const maxDur = Math.max(aDur, bDur, 1);
+  const diffDur = Math.abs(aDur - bDur);
+  return diffDur <= 120 || diffDur / maxDur <= 0.1;
+}
+
+function isGpsVsWatchPair(a: ActivityRecord, b: ActivityRecord): boolean {
+  const aGps = a.source === 'gpx_import' || a.source === 'phone_gps';
+  const bGps = b.source === 'gpx_import' || b.source === 'phone_gps';
+  const aWatch = a.source === 'tcx_import' || a.source === 'fit_import';
+  const bWatch = b.source === 'tcx_import' || b.source === 'fit_import';
+  return (aGps && bWatch) || (bGps && aWatch);
+}
+
 function isSamePhysicalRun(a: ActivityRecord, b: ActivityRecord): boolean {
   if (a.externalId && b.externalId && a.externalId === b.externalId) {
     return true;
@@ -172,6 +213,10 @@ function isSamePhysicalRun(a: ActivityRecord, b: ActivityRecord): boolean {
   const diffDist = Math.abs(a.distanceMeters - b.distanceMeters);
   if (aMs !== null && bMs !== null && Math.abs(aMs - bMs) <= 180_000) {
     if (diffDist <= 400 || diffDist / maxDist <= 0.15) return true;
+    // Allow wider distance tolerance when a jitter-inflated GPX pairs with a watch TCX/FIT of matching duration
+    if (isGpsVsWatchPair(a, b) && diffDist / maxDist <= 0.35 && isSameDuration(a, b)) {
+      return true;
+    }
   }
 
   const isManualSensorPair = (a.source === 'manual') !== (b.source === 'manual');
@@ -388,9 +433,9 @@ export function mergeIntoExistingActivity(
     (existing.elevationGainMeters <= 0 && merged.elevationGainMeters > 0) ||
     (existing.elevationLossMeters <= 0 && merged.elevationLossMeters > 0);
   const gainedLaps = merged.laps.length > existing.laps.length;
-  const gainedDistance =
-    merged.distanceMeters > existing.distanceMeters &&
-    merged.distanceMeters - existing.distanceMeters >= 10;
+  const gainedDistance = Math.abs(merged.distanceMeters - existing.distanceMeters) >= 10;
+  const gainedGap =
+    merged.avgGapSecPerKm !== existing.avgGapSecPerKm && merged.avgGapSecPerKm !== undefined;
   const gainedShoe = !existing.shoeId && Boolean(merged.shoeId);
   const gainedManualSensorUpgrade = upgradingManualToSensor && existing.source !== merged.source;
 
@@ -403,6 +448,7 @@ export function mergeIntoExistingActivity(
     gainedElevation ||
     gainedLaps ||
     gainedDistance ||
+    gainedGap ||
     gainedShoe ||
     gainedManualSensorUpgrade;
 
@@ -437,7 +483,11 @@ export function consolidateCompanionActivities(
         if (Math.abs(actMs - repMs) <= 180_000) {
           const maxDist = Math.max(act.distanceMeters, rep.distanceMeters, 1);
           const diffDist = Math.abs(act.distanceMeters - rep.distanceMeters);
-          if (diffDist <= 400 || diffDist / maxDist <= 0.15) {
+          if (
+            diffDist <= 400 ||
+            diffDist / maxDist <= 0.15 ||
+            (isGpsVsWatchPair(act, rep) && diffDist / maxDist <= 0.35 && isSameDuration(act, rep))
+          ) {
             matchedGroup = group;
             break;
           }

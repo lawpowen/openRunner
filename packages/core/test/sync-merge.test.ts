@@ -307,4 +307,138 @@ describe('syncMerge & data-safety helpers', () => {
     expect(merged.activities[0]!.trackpoints).toHaveLength(2);
     expect(stats.mergedActivities).toBe(1);
   });
+
+  it('mergeSyncSnapshots honors newer updatedAt for shoe edits, shoe clears, and downward distance/lap calibration', () => {
+    const localStale = makeState({
+      activities: [
+        makeActivity({
+          id: 'act-cal-1',
+          shoeId: 'shoe-old',
+          distanceMeters: 13689,
+          avgPaceSecPerKm: 310,
+          avgGapSecPerKm: 309,
+          computedRtss: 130,
+          laps: Array.from({ length: 14 }, (_, i) => ({
+            lapIndex: i,
+            label: `KM ${i + 1}`,
+            distanceMeters: 1000,
+            elapsedSec: 310,
+            movingSec: 310,
+            avgPaceSecPerKm: 310,
+          })),
+          avgHr: 155,
+          maxHr: 171,
+          updatedAt: '2026-12-29T10:00:00.000Z',
+        }),
+        makeActivity({
+          id: 'act-clear-shoe',
+          shoeId: 'shoe-wrong',
+          updatedAt: '2026-12-29T10:00:00.000Z',
+        }),
+      ],
+    });
+
+    const remoteEdited = makeState({
+      activities: [
+        makeActivity({
+          id: 'act-cal-1',
+          shoeId: 'shoe-flamemix-5',
+          distanceMeters: 10641,
+          avgPaceSecPerKm: 398,
+          avgGapSecPerKm: 396,
+          computedRtss: 78.8,
+          laps: Array.from({ length: 11 }, (_, i) => ({
+            lapIndex: i,
+            label: `KM ${i + 1}`,
+            distanceMeters: i < 10 ? 1000 : 641,
+            elapsedSec: 398,
+            movingSec: 398,
+            avgPaceSecPerKm: 398,
+          })),
+          updatedAt: '2026-12-30T12:00:00.000Z',
+        }),
+        makeActivity({
+          id: 'act-clear-shoe',
+          shoeId: undefined,
+          updatedAt: '2026-12-30T12:00:00.000Z',
+        }),
+      ],
+    });
+
+    const { merged, stats } = mergeSyncSnapshots(localStale, remoteEdited);
+    const calibrated = merged.activities.find((a) => a.id === 'act-cal-1')!;
+    expect(calibrated.shoeId).toBe('shoe-flamemix-5');
+    expect(calibrated.distanceMeters).toBe(10641);
+    expect(calibrated.avgGapSecPerKm).toBe(396);
+    expect(calibrated.laps).toHaveLength(11);
+    expect(calibrated.computedRtss).toBe(78.8);
+    // Preserves non-conflicting HR enrichment from older record when newer omitted HR
+    expect(calibrated.avgHr).toBe(155);
+    expect(calibrated.maxHr).toBe(171);
+
+    const cleared = merged.activities.find((a) => a.id === 'act-clear-shoe')!;
+    expect(cleared.shoeId).toBeUndefined();
+    expect(stats.mergedActivities).toBe(2);
+  });
+
+  it('mergeSyncSnapshots prefers reconciled remote trackpoints over drifted local legacy record without updatedAt', () => {
+    const localDrifted = makeState({
+      activities: [
+        makeActivity({
+          id: 'act-legacy-drift',
+          source: 'tcx_import',
+          distanceMeters: 10641,
+          avgPaceSecPerKm: 398,
+          avgGapSecPerKm: 309,
+          computedRtss: 129.5,
+          laps: Array.from({ length: 14 }, (_, i) => ({
+            lapIndex: i,
+            label: `KM ${i + 1}`,
+            distanceMeters: 1000,
+            elapsedSec: 309,
+            movingSec: 309,
+            avgPaceSecPerKm: 309,
+          })),
+          trackpoints: [
+            { seq: 0, timestampMs: 1000, lat: 3.03, lon: 101.62, cumDistanceM: 0 },
+            { seq: 1, timestampMs: 4241000, lat: 3.12, lon: 101.62, cumDistanceM: 13689.5 },
+          ],
+        }),
+      ],
+    });
+
+    const remoteReconciled = makeState({
+      activities: [
+        makeActivity({
+          id: 'act-legacy-drift',
+          source: 'tcx_import',
+          distanceMeters: 10641,
+          avgPaceSecPerKm: 398,
+          avgGapSecPerKm: 396,
+          computedRtss: 78.8,
+          laps: Array.from({ length: 11 }, (_, i) => ({
+            lapIndex: i,
+            label: `KM ${i + 1}`,
+            distanceMeters: i < 10 ? 1000 : 641,
+            elapsedSec: 398,
+            movingSec: 398,
+            avgPaceSecPerKm: 398,
+          })),
+          trackpoints: [
+            { seq: 0, timestampMs: 1000, lat: 3.03, lon: 101.62, cumDistanceM: 0 },
+            { seq: 1, timestampMs: 4241000, lat: 3.12, lon: 101.62, cumDistanceM: 10641 },
+          ],
+        }),
+      ],
+    });
+
+    const { merged, stats } = mergeSyncSnapshots(localDrifted, remoteReconciled);
+    const out = merged.activities[0]!;
+    expect(out.distanceMeters).toBe(10641);
+    expect(out.avgGapSecPerKm).toBe(396);
+    expect(out.computedRtss).toBe(78.8);
+    expect(out.laps).toHaveLength(11);
+    expect(out.trackpoints?.at(-1)?.cumDistanceM).toBe(10641);
+    expect(stats.mergedActivities).toBe(1);
+  });
 });

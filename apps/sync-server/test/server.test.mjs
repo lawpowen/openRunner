@@ -5,7 +5,57 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { createOpenRunnerHubServer } from '../src/server.mjs';
+import { createOpenRunnerHubServer as createRawOpenRunnerHubServer } from '../src/server.mjs';
+
+const WHATWG_BAD_PORTS = new Set([
+  1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95,
+  101, 102, 103, 104, 109, 110, 111, 113, 115, 117, 119, 123, 135, 137, 139, 143, 161, 179,
+  389, 427, 465, 512, 513, 514, 515, 526, 530, 531, 532, 540, 548, 554, 556, 563, 587, 601,
+  636, 989, 990, 993, 995, 1719, 1720, 1723, 2049, 3659, 4045, 4190, 5060, 5061, 6000, 6566,
+  6665, 6666, 6667, 6668, 6669, 6697, 10080,
+]);
+
+async function listenOnSafePort(server, host = '127.0.0.1') {
+  for (let attempt = 0; attempt < 20; attempt++) {
+    await new Promise((resolve) => server.listen(0, host, resolve));
+    const addr = server.address();
+    if (addr && typeof addr === 'object' && !WHATWG_BAD_PORTS.has(addr.port)) {
+      return addr.port;
+    }
+    await new Promise((resolve) => server.close(resolve));
+  }
+  throw new Error('Failed to bind an ephemeral port outside WHATWG_BAD_PORTS');
+}
+
+function createOpenRunnerHubServer(options) {
+  const host = options.host ?? '127.0.0.1';
+  if (options.port !== 0) {
+    return createRawOpenRunnerHubServer(options);
+  }
+  let inner = createRawOpenRunnerHubServer(options);
+  return {
+    get server() {
+      return inner.server;
+    },
+    get db() {
+      return inner.db;
+    },
+    async listen() {
+      for (let attempt = 0; attempt < 20; attempt++) {
+        const res = await inner.listen();
+        if (!WHATWG_BAD_PORTS.has(res.port)) {
+          return res;
+        }
+        await inner.close();
+        inner = createRawOpenRunnerHubServer({ ...options, host, port: 0 });
+      }
+      throw new Error('Failed to bind hub on an ephemeral port outside WHATWG_BAD_PORTS');
+    },
+    close() {
+      return inner.close();
+    },
+  };
+}
 
 function makeTempDirs() {
   const root = fs.mkdtempSync(path.join(os.tmpdir(), 'openrunner-hub-test-'));
@@ -133,9 +183,8 @@ function createMockLlmUpstream() {
     server,
     receivedRequests,
     async listen() {
-      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
-      const addr = server.address();
-      return { port: addr.port, url: `http://127.0.0.1:${addr.port}` };
+      const port = await listenOnSafePort(server, '127.0.0.1');
+      return { port, url: `http://127.0.0.1:${port}` };
     },
     async close() {
       await new Promise((resolve) => server.close(resolve));
@@ -846,8 +895,7 @@ test('Gemini proxy reports health flag, enforces syncToken auth, injects x-goog-
     });
   });
 
-  await new Promise((resolve) => geminiUpstream.listen(0, '127.0.0.1', resolve));
-  const upstreamPort = geminiUpstream.address().port;
+  const upstreamPort = await listenOnSafePort(geminiUpstream, '127.0.0.1');
   const upstreamUrl = `http://127.0.0.1:${upstreamPort}`;
 
   // 1. Hub without OPENRUNNER_GEMINI_API_KEY -> health reports false, route returns 503
@@ -994,8 +1042,7 @@ test('Gemini public proxy mode allows unauthenticated /gemini/* while keeping /a
     });
   });
 
-  await new Promise((resolve) => geminiUpstream.listen(0, '127.0.0.1', resolve));
-  const upstreamPort = geminiUpstream.address().port;
+  const upstreamPort = await listenOnSafePort(geminiUpstream, '127.0.0.1');
   const upstreamUrl = `http://127.0.0.1:${upstreamPort}`;
 
   const publicHub = createOpenRunnerHubServer({

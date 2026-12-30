@@ -22,6 +22,7 @@ import { WorkoutCard } from '../components/plan/WorkoutCard';
 import { WorkoutDetailModal } from '../components/plan/WorkoutDetailModal';
 import { WorkoutLogModal } from '../components/plan/WorkoutLogModal';
 import { ActivityDetailModal } from '../components/stats/ActivityDetailModal';
+import { WatchHrMergeModal } from '../components/stats/WatchHrMergeModal';
 import { ShareRunCardModal } from '../components/stats/ShareRunCardModal';
 import {
   findInitialWeekNumber,
@@ -65,6 +66,7 @@ export function PlanScreen({
   const [detailWorkoutId, setDetailWorkoutId] = useState<string | null>(null);
   const [logWorkoutId, setLogWorkoutId] = useState<string | null>(null);
   const [detailActivityId, setDetailActivityId] = useState<string | null>(null);
+  const [mergeActivityId, setMergeActivityId] = useState<string | null>(null);
   const [shareActivity, setShareActivity] = useState<ActivityRecord | null>(null);
   const [importModalVisible, setImportModalVisible] = useState(false);
   const [zonesExpanded, setZonesExpanded] = useState(false);
@@ -297,6 +299,10 @@ export function PlanScreen({
   const detailActivity = useMemo(
     () => (detailActivityId ? activities.find((a) => a.id === detailActivityId) ?? null : null),
     [activities, detailActivityId],
+  );
+  const mergeActivity = useMemo(
+    () => (mergeActivityId ? activities.find((a) => a.id === mergeActivityId) ?? null : null),
+    [activities, mergeActivityId],
   );
 
   const findLinkedActivity = (wo: PlannedWorkout | null) => {
@@ -682,7 +688,7 @@ export function PlanScreen({
 
       {/* Full Details Modal (Complete Transit-Rail & Status Controls) */}
       <WorkoutDetailModal
-        visible={detailWorkout !== null && detailActivity === null && shareActivity === null}
+        visible={detailWorkout !== null && detailActivity === null && mergeActivity === null && shareActivity === null}
         workout={detailWorkout}
         paceZones={paceZones}
         linkedActivity={findLinkedActivity(detailWorkout)}
@@ -711,14 +717,24 @@ export function PlanScreen({
 
       {/* Activity Detail Modal when opening completed run directly from Plan */}
       <ActivityDetailModal
-        visible={detailActivity !== null && shareActivity === null}
+        visible={detailActivity !== null && mergeActivity === null && shareActivity === null}
         activity={detailActivity}
         onClose={() => setDetailActivityId(null)}
-        onOpenWatchHrMerge={() => setDetailActivityId(null)}
+        onOpenWatchHrMerge={(act) => {
+          setDetailActivityId(null);
+          setMergeActivityId(act.id);
+        }}
         onOpenShareCard={(act) => {
           setDetailActivityId(null);
           setShareActivity(act);
         }}
+      />
+
+      {/* Watch HR / Cadence Sensor Merge Modal */}
+      <WatchHrMergeModal
+        visible={mergeActivity !== null}
+        activity={mergeActivity}
+        onClose={() => setMergeActivityId(null)}
       />
 
       {/* Manual Log / File Import / Bind Existing Run Modal */}
