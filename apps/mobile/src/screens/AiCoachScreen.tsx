@@ -26,12 +26,16 @@ export type AiCoachTab = 'chat' | 'prompt' | 'proposals';
 
 export function AiCoachScreen({
   initialTab,
+  initialDraftPrompt,
+  onConsumeDraftPrompt,
   onPlanApplied,
   onNavigateTab,
   onStartWorkout,
   onOpenActivity,
 }: {
   initialTab?: 'chat' | 'prompt' | 'proposals';
+  initialDraftPrompt?: string | null;
+  onConsumeDraftPrompt?: () => void;
   onPlanApplied?: () => void;
   onNavigateTab?: (tab: AppNavTab) => void;
   onStartWorkout?: (workout: PlannedWorkout) => void;
@@ -238,6 +242,8 @@ export function AiCoachScreen({
       <View style={styles.body}>
         {activeTab === 'chat' ? (
           <CoachChatPane
+            initialDraftPrompt={initialDraftPrompt}
+            onConsumeDraftPrompt={onConsumeDraftPrompt}
             onPlanApplied={onPlanApplied}
             onNavigateTab={onNavigateTab}
             onStartWorkout={onStartWorkout}
@@ -246,7 +252,10 @@ export function AiCoachScreen({
         ) : activeTab === 'prompt' ? (
           <PromptExportImportPane onPlanApplied={onPlanApplied} />
         ) : (
-          <ProposalsInboxPane onPlanApplied={onPlanApplied} />
+          <ProposalsInboxPane
+            onPlanApplied={onPlanApplied}
+            onGoToChat={() => setActiveTab('chat')}
+          />
         )}
       </View>
 

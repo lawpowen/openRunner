@@ -54,6 +54,7 @@ function OpenRunnerShell(): React.ReactElement {
   const [statsFocusActivityId, setStatsFocusActivityId] = useState<string | null>(null);
   const [aiInitialTab, setAiInitialTab] = useState<AiSubTab>('chat');
   const [aiTabNonce, setAiTabNonce] = useState<number>(0);
+  const [aiDraftPrompt, setAiDraftPrompt] = useState<string | null>(null);
 
   const handleDeepLink = useCallback(
     async (url: string | null | undefined) => {
@@ -134,6 +135,21 @@ function OpenRunnerShell(): React.ReactElement {
     setActiveTab('ai');
   }, []);
 
+  const handleCreatePlanWithAi = useCallback(() => {
+    setAiInitialTab('chat');
+    setAiDraftPrompt(
+      locale === 'zh-CN'
+        ? '帮我定制一份新的跑步训练计划：请结合我的跑力与近期数据，先和我确认目标赛事、日期和每周可跑天数，再生成结构化训练计划。'
+        : 'Help me build a new personalized running training plan based on my fitness and recent runs. Confirm my target race, date, and weekly days first, then generate a structured plan.',
+    );
+    setAiTabNonce((n) => n + 1);
+    setActiveTab('ai');
+  }, [locale]);
+
+  const handleConsumeAiDraftPrompt = useCallback(() => {
+    setAiDraftPrompt(null);
+  }, []);
+
   const handleNavigateToStats = useCallback((activityId?: string) => {
     setStatsFocusActivityId(activityId ?? null);
     setActiveTab('stats');
@@ -158,6 +174,9 @@ function OpenRunnerShell(): React.ReactElement {
     return (
       <OnboardingWizard
         onFinished={(targetTab) => {
+          if (targetTab === 'ai') {
+            setAiInitialTab('chat');
+          }
           setActiveTab(targetTab);
         }}
       />
@@ -228,6 +247,7 @@ function OpenRunnerShell(): React.ReactElement {
               <PlanScreen
                 onStartWorkout={handleStartWorkout}
                 onOpenAiProposals={handleOpenAiProposals}
+                onCreatePlanWithAi={handleCreatePlanWithAi}
               />
             )}
             {(activeTab === 'run' || hasActiveRun) && (
@@ -250,6 +270,8 @@ function OpenRunnerShell(): React.ReactElement {
               <AiCoachScreen
                 key={`ai_${aiTabNonce}`}
                 initialTab={aiInitialTab}
+                initialDraftPrompt={aiDraftPrompt}
+                onConsumeDraftPrompt={handleConsumeAiDraftPrompt}
                 onPlanApplied={handlePlanApplied}
                 onNavigateTab={(tab) => setActiveTab(tab)}
                 onStartWorkout={handleStartWorkout}
@@ -345,7 +367,12 @@ function OpenRunnerShell(): React.ReactElement {
                   accessibilityRole="tab"
                   accessibilityState={{ selected: isActive }}
                   accessibilityLabel={tab.label}
-                  onPress={() => setActiveTab(tab.key)}
+                  onPress={() => {
+                    if (tab.key === 'ai') {
+                      setAiInitialTab('chat');
+                    }
+                    setActiveTab(tab.key);
+                  }}
                   style={({ pressed }) => [
                     styles.tabItem,
                     { opacity: pressed ? 0.72 : 1 },

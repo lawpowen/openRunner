@@ -52,6 +52,8 @@ import { MarkdownText } from './MarkdownText';
 import { PlanDiffCard } from './PlanDiffCard';
 
 export interface CoachChatPaneProps {
+  initialDraftPrompt?: string | null;
+  onConsumeDraftPrompt?: () => void;
   onPlanApplied?: () => void;
   onNavigateTab?: (tab: AppNavTab) => void;
   onStartWorkout?: (workout: PlannedWorkout) => void;
@@ -85,6 +87,8 @@ function formatSessionTime(iso: string): string {
 }
 
 export function CoachChatPane({
+  initialDraftPrompt,
+  onConsumeDraftPrompt,
   onPlanApplied,
   onNavigateTab,
   onStartWorkout,
@@ -219,8 +223,16 @@ export function CoachChatPane({
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
   const [contextModalOpen, setContextModalOpen] = useState(false);
+  const [draftGuideVisible, setDraftGuideVisible] = useState(false);
   const [exportFlash, setExportFlash] = useState<string | null>(null);
   const memoryCount = profile.coachMemory?.entries.length ?? 0;
+
+  useEffect(() => {
+    if (!initialDraftPrompt) return;
+    setChatDraft(sessionId, initialDraftPrompt);
+    setDraftGuideVisible(true);
+    onConsumeDraftPrompt?.();
+  }, [initialDraftPrompt, onConsumeDraftPrompt, sessionId]);
 
   useEffect(() => {
     shouldAutoScrollRef.current = true;
@@ -269,20 +281,31 @@ export function CoachChatPane({
   const quickPrompts = useMemo(
     () => [
       {
+        id: 'qp-custom-plan',
+        label: isZh ? '生成定制训练计划' : 'Generate Training Plan',
+        prompt: isZh
+          ? '帮我定制一份新的跑步训练计划：请结合我的跑力与近期数据，先和我确认目标赛事、日期和每周可跑天数，再生成结构化训练计划。'
+          : 'Help me build a new personalized running training plan based on my fitness and recent runs. Confirm my target race, date, and weekly days first, then generate a structured plan.',
+        mode: 'stage1' as const,
+        primary: true,
+      },
+      {
         id: 'qp-organize',
         label: isZh ? '整理数据并重算' : 'Organize & Recalc',
         prompt: isZh
           ? '帮我整理全部运动数据，重新计算负荷与体能曲线，并更新长期跑者记忆'
           : 'Organize all my running data, recalculate training load & fitness, and update Coach Memory',
         mode: 'auto' as const,
+        primary: false,
       },
       {
         id: 'qp-hm-plan',
-        label: isZh ? '生成 12 周半马周期计划' : 'Build 12-wk HM Plan',
+        label: isZh ? '12 周半马计划' : '12-wk HM Plan',
         prompt: isZh
           ? '为我生成 12 周半程马拉松周期计划（两阶段）'
           : 'Build a 12-week Half Marathon periodized plan (2-stage)',
         mode: 'stage1' as const,
+        primary: false,
       },
       {
         id: 'qp-sick-week',
@@ -291,6 +314,7 @@ export function CoachChatPane({
           ? '这周有点感冒疲劳，建议将本周跑量降低 30% 并切备选 Plan B'
           : 'Sick week — reduce this week volume by 30% and swap key session to Plan B',
         mode: 'patch' as const,
+        primary: false,
       },
       {
         id: 'qp-analyze-tsb',
@@ -299,6 +323,7 @@ export function CoachChatPane({
           ? '分析我近两周的 CTL / ATL / TSB 状态，给出本周训练强度建议'
           : 'Analyze my recent 2-week CTL / ATL / TSB form and recommend intensity for this week',
         mode: 'auto' as const,
+        primary: false,
       },
     ],
     [isZh],
@@ -379,6 +404,7 @@ export function CoachChatPane({
     const raw = (overrideText ?? inputText).trim();
     if (!raw || isSending) return;
     if (!overrideText) setChatDraft(sessionId, '');
+    setDraftGuideVisible(false);
     setHistoryOpen(false);
     Keyboard.dismiss();
     scrollToEnd(true);
@@ -762,8 +788,9 @@ export function CoachChatPane({
                 }}
                 style={({ pressed }) => [
                   styles.quickChip,
+                  chip.primary ? styles.quickChipPrimary : null,
                   {
-                    backgroundColor: colors.surfaceMuted,
+                    backgroundColor: chip.primary ? colors.accentSoft : colors.surfaceMuted,
                     borderRadius: chipRadius,
                     borderWidth: isZine ? 1 : 0,
                     borderColor: colors.border,
@@ -771,7 +798,26 @@ export function CoachChatPane({
                   },
                 ]}
               >
-                <Text style={[styles.quickChipText, { color: colors.textPrimary }]}>
+                {chip.primary ? (
+                  <Ionicons
+                    name="sparkles-outline"
+                    size={12}
+                    color={isZine ? colors.textPrimary : colors.accent}
+                  />
+                ) : null}
+                <Text
+                  style={[
+                    styles.quickChipText,
+                    {
+                      color: chip.primary
+                        ? isZine
+                          ? colors.textPrimary
+                          : colors.accent
+                        : colors.textPrimary,
+                      fontWeight: chip.primary ? '600' : '500',
+                    },
+                  ]}
+                >
                   {chip.label}
                 </Text>
               </Pressable>
@@ -1163,6 +1209,43 @@ export function CoachChatPane({
         ) : null}
       </ScrollView>
 
+      {/* Guided Draft Prompt Banner (only shown when handed off from Plan screen) */}
+      {draftGuideVisible && inputText.trim().length > 0 ? (
+        <View
+          style={[
+            styles.draftBanner,
+            {
+              backgroundColor: colors.accentSoft,
+              borderTopColor: hairlineColor,
+            },
+          ]}
+        >
+          <Ionicons
+            name="sparkles-outline"
+            size={14}
+            color={isZine ? colors.textPrimary : colors.accent}
+          />
+          <Text
+            style={[
+              styles.draftBannerText,
+              { color: isZine ? colors.textPrimary : colors.textPrimary },
+            ]}
+          >
+            {isZh
+              ? '已为你填入定制计划开场白，可编辑目标后点击发送'
+              : 'Plan prompt pre-filled — edit your goal if needed, then tap Send'}
+          </Text>
+          <Pressable
+            onPress={() => setDraftGuideVisible(false)}
+            hitSlop={8}
+            accessibilityRole="button"
+            accessibilityLabel={isZh ? '关闭提示' : 'Dismiss tip'}
+          >
+            <Ionicons name="close" size={14} color={colors.textSecondary} />
+          </Pressable>
+        </View>
+      ) : null}
+
       {/* Compact Uncluttered Input Bar */}
       <View
         style={[
@@ -1175,7 +1258,12 @@ export function CoachChatPane({
       >
         <TextInput
           value={inputText}
-          onChangeText={(txt) => setChatDraft(sessionId, txt)}
+          onChangeText={(txt) => {
+            setChatDraft(sessionId, txt);
+            if (draftGuideVisible && txt.trim().length === 0) {
+              setDraftGuideVisible(false);
+            }
+          }}
           placeholder={t('coach.chatPlaceholder')}
           placeholderTextColor={colors.textMuted}
           multiline
@@ -1338,6 +1426,11 @@ const styles = StyleSheet.create({
   quickChip: {
     paddingHorizontal: 10,
     paddingVertical: 6,
+  },
+  quickChipPrimary: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
   },
   quickChipText: {
     fontSize: 11,
@@ -1549,6 +1642,20 @@ const styles = StyleSheet.create({
   confirmResult: {
     fontSize: 11.5,
     fontWeight: '600',
+  },
+  draftBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+    borderTopWidth: StyleSheet.hairlineWidth,
+  },
+  draftBannerText: {
+    flex: 1,
+    fontSize: 11.5,
+    lineHeight: 16,
+    fontWeight: '500',
   },
   composerBar: {
     flexDirection: 'row',

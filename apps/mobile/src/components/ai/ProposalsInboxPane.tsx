@@ -7,6 +7,7 @@ import {
   Text,
   View,
 } from 'react-native';
+import { Ionicons } from '@expo/vector-icons';
 import {
   formatDistance,
   parseAndRepairPatchJson,
@@ -20,6 +21,7 @@ import { PlanDiffCard } from './PlanDiffCard';
 
 export interface ProposalsInboxPaneProps {
   onPlanApplied?: () => void;
+  onGoToChat?: () => void;
 }
 
 function getOriginTitle(origin: AiProposal['origin'], isZh: boolean): string {
@@ -38,6 +40,7 @@ function getOriginTitle(origin: AiProposal['origin'], isZh: boolean): string {
 
 export function ProposalsInboxPane({
   onPlanApplied,
+  onGoToChat,
 }: ProposalsInboxPaneProps): React.ReactElement {
   const {
     proposals,
@@ -377,9 +380,48 @@ export function ProposalsInboxPane({
     >
       {pendingList.length === 0 ? (
         <View style={[surface.cardStyle, styles.emptyCard]}>
-          <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>
+          <View
+            style={[
+              styles.emptyIconWrap,
+              {
+                backgroundColor: colors.surfaceMuted,
+                borderRadius: isZine || isChrono ? 6 : 10,
+              },
+            ]}
+          >
+            <Ionicons name="sparkles-outline" size={20} color={colors.textSecondary} />
+          </View>
+          <Text style={[styles.cardTitle, { color: colors.textPrimary, textAlign: 'center' }]}>
             {t('coach.noPendingProposals')}
           </Text>
+          <Text style={[styles.subText, { color: colors.textSecondary, textAlign: 'center' }]}>
+            {isZh
+              ? '前往对话调课，让 AI 教练结合你的跑力与近期数据定制训练计划。'
+              : 'Head to AI Chat to generate a personalized training plan from your fitness data.'}
+          </Text>
+          {onGoToChat ? (
+            <Pressable
+              onPress={onGoToChat}
+              accessibilityRole="button"
+              accessibilityLabel={
+                isZh ? '去和 AI 教练生成计划' : 'Create Plan in AI Chat'
+              }
+              style={({ pressed }) => [
+                styles.emptyPrimaryBtn,
+                {
+                  backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                  borderRadius: isZine || isChrono ? 6 : 10,
+                  borderWidth: isZine ? 1.5 : 0,
+                  borderColor: '#0D0D0D',
+                },
+              ]}
+            >
+              <Ionicons name="chatbubble-ellipses-outline" size={15} color={colors.accentText} />
+              <Text style={[styles.emptyPrimaryBtnText, { color: colors.accentText }]}>
+                {isZh ? '去和 AI 教练生成计划' : 'Create Plan in AI Chat'}
+              </Text>
+            </Pressable>
+          ) : null}
         </View>
       ) : (
         pendingList.map((proposal) => renderProposalCard(proposal))
@@ -430,8 +472,30 @@ const styles = StyleSheet.create({
     gap: 10,
   },
   emptyCard: {
-    padding: 14,
-    gap: 6,
+    padding: 24,
+    alignItems: 'center',
+    gap: 10,
+  },
+  emptyIconWrap: {
+    width: 40,
+    height: 40,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 2,
+  },
+  emptyPrimaryBtn: {
+    marginTop: 6,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 16,
+    paddingVertical: 10,
+  },
+  emptyPrimaryBtnText: {
+    fontSize: 13,
+    lineHeight: 17,
+    fontWeight: '700',
   },
   topRow: {
     flexDirection: 'row',

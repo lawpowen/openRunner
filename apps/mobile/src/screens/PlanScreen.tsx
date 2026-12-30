@@ -35,9 +35,11 @@ import {
 export function PlanScreen({
   onStartWorkout,
   onOpenAiProposals,
+  onCreatePlanWithAi,
 }: {
   onStartWorkout: (workout: PlannedWorkout) => void;
   onOpenAiProposals: () => void;
+  onCreatePlanWithAi?: () => void;
 }): React.ReactElement {
   const {
     profile,
@@ -520,7 +522,7 @@ export function PlanScreen({
                 </Text>
               </Pressable>
               <Pressable
-                onPress={onOpenAiProposals}
+                onPress={onCreatePlanWithAi ?? onOpenAiProposals}
                 style={[
                   styles.emptySecondaryBtn,
                   surface.subtleWellStyle,
