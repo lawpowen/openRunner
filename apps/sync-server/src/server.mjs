@@ -16,6 +16,7 @@ const DEFAULT_WEB_DIR = '/app/public';
 const DEFAULT_DOWNLOADS_DIR = '/downloads';
 const DEFAULT_LLM_UPSTREAM = 'http://host.docker.internal:11434';
 const DEFAULT_GEMINI_UPSTREAM = 'https://generativelanguage.googleapis.com';
+const DEFAULT_GEMINI_DEFAULT_MODEL = 'gemini-4-helium';
 const DEFAULT_MAX_SNAPSHOT_BYTES = 32 * 1024 * 1024;
 const DEFAULT_LLM_TIMEOUT_MS = 300_000;
 
@@ -80,6 +81,23 @@ function parseInteger(value, fallback, { min = 0 } = {}) {
   return num;
 }
 
+function parseBoolean(value, fallback = false) {
+  if (value === undefined || value === null || value === '') {
+    return fallback;
+  }
+  if (typeof value === 'boolean') {
+    return value;
+  }
+  const normalized = String(value).trim().toLowerCase();
+  if (normalized === 'true' || normalized === '1' || normalized === 'yes') {
+    return true;
+  }
+  if (normalized === 'false' || normalized === '0' || normalized === 'no') {
+    return false;
+  }
+  return fallback;
+}
+
 function resolveConfig(overrides = {}) {
   const host = String(overrides.host ?? process.env.HOST ?? DEFAULT_HOST);
   const port = parseInteger(overrides.port ?? process.env.PORT, DEFAULT_PORT, { min: 0 });
@@ -111,6 +129,16 @@ function resolveConfig(overrides = {}) {
   const geminiApiKey = String(
     overrides.geminiApiKey ?? process.env.OPENRUNNER_GEMINI_API_KEY ?? '',
   ).trim();
+  const geminiProxyPublic = parseBoolean(
+    overrides.geminiProxyPublic ?? process.env.OPENRUNNER_GEMINI_PUBLIC_PROXY,
+    false,
+  );
+  const geminiDefaultModel =
+    String(
+      overrides.geminiDefaultModel ??
+        process.env.OPENRUNNER_GEMINI_DEFAULT_MODEL ??
+        DEFAULT_GEMINI_DEFAULT_MODEL,
+    ).trim() || DEFAULT_GEMINI_DEFAULT_MODEL;
   const maxSnapshotBytes = parseInteger(
     overrides.maxSnapshotBytes ?? process.env.MAX_SNAPSHOT_BYTES,
     DEFAULT_MAX_SNAPSHOT_BYTES,
@@ -138,6 +166,8 @@ function resolveConfig(overrides = {}) {
     llmApiKey,
     geminiUpstream,
     geminiApiKey,
+    geminiProxyPublic,
+    geminiDefaultModel,
     maxSnapshotBytes,
     llmTimeoutMs,
     historyLimit,
@@ -840,6 +870,8 @@ export function createOpenRunnerHubServer(overrides = {}) {
       hasSyncToken: Boolean(config.syncToken),
       llmUpstreamConfigured: Boolean(config.llmUpstream),
       geminiProxyConfigured: Boolean(config.geminiApiKey),
+      geminiProxyPublic: Boolean(config.geminiApiKey && config.geminiProxyPublic),
+      geminiDefaultModel: config.geminiDefaultModel,
       hasWeb: hasWebIndex(),
       apkFiles: listApkFilenames(),
     });
@@ -1279,7 +1311,7 @@ export function createOpenRunnerHubServer(overrides = {}) {
       return;
     }
 
-    if (!isAuthorized(req, config.syncToken)) {
+    if (!config.geminiProxyPublic && !isAuthorized(req, config.syncToken)) {
       sendUnauthorized(res, 'openRunner Gemini Proxy');
       return;
     }

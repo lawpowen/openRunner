@@ -331,6 +331,81 @@ export interface AppContextValue {
   pullStravaNow: (options?: { daysBack?: number; silent?: boolean }) => Promise<StravaPullResult>;
 }
 
+const DEFAULT_GEMINI_HELIUM_MODEL = 'gemini-4-helium';
+const DEFAULT_GEMINI_FLASH_MODEL = 'gemini-3-flash-preview';
+
+async function maybeAutoDiscoverWebHomelabGemini(
+  currentState: AppStateSnapshot,
+): Promise<AppStateSnapshot | null> {
+  if (Platform.OS !== 'web') return null;
+  if (currentState.aiProviders.length > 0) return null;
+  if (
+    typeof window === 'undefined' ||
+    !window.location?.origin ||
+    !window.location.origin.startsWith('http')
+  ) {
+    return null;
+  }
+
+  const origin = window.location.origin.replace(/\/+$/, '');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 3000);
+  try {
+    const res = await fetch(`${origin}/health`, {
+      method: 'GET',
+      signal: controller.signal,
+      headers: { Accept: 'application/json' },
+    });
+    if (!res.ok) return null;
+
+    const health = (await res.json()) as {
+      ok?: boolean;
+      geminiProxyConfigured?: boolean;
+      geminiProxyPublic?: boolean;
+      geminiDefaultModel?: string;
+    };
+    if (
+      health?.ok !== true ||
+      health?.geminiProxyConfigured !== true ||
+      health?.geminiProxyPublic !== true
+    ) {
+      return null;
+    }
+
+    // Re-check persisted state right before saving so we never overwrite user-configured providers
+    const latest = await loadAppState();
+    if (latest.aiProviders.length > 0) return null;
+
+    const baseUrl = `${origin}/gemini/v1beta`;
+    const heliumModel =
+      typeof health.geminiDefaultModel === 'string' && health.geminiDefaultModel.trim()
+        ? health.geminiDefaultModel.trim()
+        : DEFAULT_GEMINI_HELIUM_MODEL;
+
+    await repoSaveAiProvider({
+      id: 'hub-gemini-helium',
+      name: 'Homelab Gemini 4 Helium',
+      providerType: 'gemini',
+      baseUrl,
+      modelId: heliumModel,
+      isDefault: true,
+    });
+    await repoSaveAiProvider({
+      id: 'hub-gemini-flash',
+      name: 'Homelab Gemini 3 Flash',
+      providerType: 'gemini',
+      baseUrl,
+      modelId: DEFAULT_GEMINI_FLASH_MODEL,
+      isDefault: false,
+    });
+    return await loadAppState();
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 const AppContext = createContext<AppContextValue | null>(null);
 
 export interface AppProviderProps {
@@ -727,6 +802,13 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       }
       const loaded = await loadAppState();
       setSnapshot(loaded);
+      if (loaded.aiProviders.length === 0) {
+        void maybeAutoDiscoverWebHomelabGemini(loaded).then((discovered) => {
+          if (discovered) {
+            setSnapshot(discovered);
+          }
+        });
+      }
 
       const untouchedDemo = isUntouchedDemoState(loaded);
       const isFreshClean =
@@ -1313,6 +1395,13 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       pendingPush: false,
       status: prev.configured ? 'idle' : 'idle',
     }));
+    if (clean.aiProviders.length === 0) {
+      void maybeAutoDiscoverWebHomelabGemini(clean).then((discovered) => {
+        if (discovered) {
+          setSnapshot(discovered);
+        }
+      });
+    }
     return clean;
   }, []);
 

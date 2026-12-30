@@ -173,6 +173,8 @@ test('GET /health reports hub metadata, SQLite WAL mode, web status, and APK lis
       hasSyncToken: true,
       llmUpstreamConfigured: true,
       geminiProxyConfigured: false,
+      geminiProxyPublic: false,
+      geminiDefaultModel: 'gemini-4-helium',
       hasWeb: true,
       apkFiles: ['openrunner-v0.1.0.apk'],
     });
@@ -957,6 +959,125 @@ test('Gemini proxy reports health flag, enforces syncToken auth, injects x-goog-
     assert.equal(forwarded.body, requestBody);
   } finally {
     await configuredHub.close();
+    await new Promise((resolve) => geminiUpstream.close(resolve));
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Gemini public proxy mode allows unauthenticated /gemini/* while keeping /api/sync/* locked behind syncToken', async () => {
+  const dirs = makeTempDirs();
+  const receivedRequests = [];
+  const geminiUpstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (chunk) => chunks.push(chunk));
+    req.on('end', () => {
+      receivedRequests.push({
+        method: req.method,
+        url: req.url,
+        headers: { ...req.headers },
+        body: Buffer.concat(chunks).toString('utf8'),
+      });
+      const reply = JSON.stringify({
+        candidates: [
+          {
+            content: {
+              parts: [{ text: 'Tempo run looks solid.' }],
+            },
+          },
+        ],
+      });
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Content-Length': Buffer.byteLength(reply),
+      });
+      res.end(reply);
+    });
+  });
+
+  await new Promise((resolve) => geminiUpstream.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = geminiUpstream.address().port;
+  const upstreamUrl = `http://127.0.0.1:${upstreamPort}`;
+
+  const publicHub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'hub-sync-secret',
+    geminiUpstream: upstreamUrl,
+    geminiApiKey: 'server-side-gemini-key',
+    geminiProxyPublic: true,
+    geminiDefaultModel: '  gemini-4-helium  ',
+  });
+
+  try {
+    const { url } = await publicHub.listen();
+
+    // /health advertises geminiProxyPublic: true and trimmed geminiDefaultModel
+    const health = await (await fetch(`${url}/health`)).json();
+    assert.equal(health.geminiProxyConfigured, true);
+    assert.equal(health.geminiProxyPublic, true);
+    assert.equal(health.geminiDefaultModel, 'gemini-4-helium');
+
+    // /gemini/* succeeds WITHOUT Authorization header and injects server-side API key
+    const requestBody = JSON.stringify({
+      contents: [{ parts: [{ text: 'Give me a tempo cue.' }] }],
+    });
+    const proxyRes = await fetch(
+      `${url}/gemini/v1beta/models/gemini-4-helium:generateContent?key=client-key`,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'x-goog-api-key': 'client-header-key',
+        },
+        body: requestBody,
+      },
+    );
+    assert.equal(proxyRes.status, 200);
+    const proxyJson = await proxyRes.json();
+    assert.equal(proxyJson.candidates[0].content.parts[0].text, 'Tempo run looks solid.');
+    assert.equal(receivedRequests.length, 1);
+    assert.equal(receivedRequests[0].url, '/v1beta/models/gemini-4-helium:generateContent');
+    assert.equal(receivedRequests[0].headers['x-goog-api-key'], 'server-side-gemini-key');
+    assert.equal(receivedRequests[0].headers.authorization, undefined);
+
+    // /api/sync/snapshot MUST still reject unauthenticated callers with 401
+    const unauthSnapshot = await fetch(`${url}/api/sync/snapshot`);
+    assert.equal(unauthSnapshot.status, 401);
+    const unauthStatus = await fetch(`${url}/api/sync/status`);
+    assert.equal(unauthStatus.status, 401);
+  } finally {
+    await publicHub.close();
+  }
+
+  // When geminiApiKey is missing, /health must report geminiProxyPublic: false even if flag is true
+  const unkeyedPublicHub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'hub-sync-secret',
+    geminiUpstream: upstreamUrl,
+    geminiApiKey: '',
+    geminiProxyPublic: 'yes',
+    geminiDefaultModel: 'gemini-3-flash-preview',
+  });
+
+  try {
+    const { url } = await unkeyedPublicHub.listen();
+    const health = await (await fetch(`${url}/health`)).json();
+    assert.equal(health.geminiProxyConfigured, false);
+    assert.equal(health.geminiProxyPublic, false);
+    assert.equal(health.geminiDefaultModel, 'gemini-3-flash-preview');
+
+    // No 401 when public proxy flag is true, returns 503 because key is unset
+    const res = await fetch(`${url}/gemini/v1beta/models`);
+    assert.equal(res.status, 503);
+  } finally {
+    await unkeyedPublicHub.close();
     await new Promise((resolve) => geminiUpstream.close(resolve));
     cleanupTempDir(dirs.root);
   }

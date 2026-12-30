@@ -99,7 +99,9 @@ export function ProviderManagerModal({
         setHasExistingKey(exists);
       });
     } else {
-      const defaultPreset = AI_PROVIDER_PRESETS[3] ?? AI_PROVIDER_PRESETS[0]!;
+      const defaultPreset =
+        AI_PROVIDER_PRESETS.find((p) => p.id === 'preset-ollama') ??
+        AI_PROVIDER_PRESETS[0]!;
       setSelectedExistingId(null);
       setName(defaultPreset.label);
       setProviderType(defaultPreset.providerType);
@@ -113,7 +115,9 @@ export function ProviderManagerModal({
 
   useEffect(() => {
     if (!visible) return;
-    loadProviderIntoForm(editingProvider ?? activeAiProvider ?? null);
+    loadProviderIntoForm(
+      editingProvider !== undefined ? editingProvider : (activeAiProvider ?? null),
+    );
   }, [visible, editingProvider, activeAiProvider]);
 
   const applyPreset = (preset: AiProviderPreset): void => {
@@ -208,7 +212,9 @@ export function ProviderManagerModal({
     }
   };
 
-  const isLanEndpoint = providerType === 'openai_compat' && isLocalNetworkUrl(baseUrl);
+  const isLanEndpoint =
+    (providerType === 'openai_compat' || providerType === 'gemini') &&
+    isLocalNetworkUrl(baseUrl);
 
   return (
     <Modal
@@ -470,7 +476,12 @@ export function ProviderManagerModal({
               />
               {isLanEndpoint ? (
                 <Text style={[styles.hintText, { color: colors.success }]}>
-                  ● {t('coach.lanHint')}
+                  ✓{' '}
+                  {providerType === 'gemini'
+                    ? isZh
+                      ? '本地 / Homelab 代理地址，可直接免 Key 使用。'
+                      : 'Local / Homelab proxy endpoint — ready without an API key.'
+                    : t('coach.lanHint')}
                 </Text>
               ) : null}
             </View>

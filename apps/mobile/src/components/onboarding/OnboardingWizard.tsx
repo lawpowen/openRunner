@@ -85,7 +85,7 @@ const QUICK_AI_TEMPLATES: Array<{
     nameZh: 'Google Gemini',
     nameEn: 'Google Gemini',
     baseUrl: 'https://generativelanguage.googleapis.com/v1beta',
-    modelId: 'gemini-2.5-flash',
+    modelId: 'gemini-4-helium',
   },
   {
     id: 'openai',
@@ -207,7 +207,9 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
     return /^https?:\/\//i.test(aiBaseUrl.trim()) && aiModelId.trim().length > 0;
   }, [aiBaseUrl, aiModelId]);
 
-  const isLocalAi = aiProtocol === 'openai_compat' && isLocalNetworkUrl(aiBaseUrl.trim());
+  const isLocalAi =
+    (aiProtocol === 'openai_compat' || aiProtocol === 'gemini') &&
+    isLocalNetworkUrl(aiBaseUrl.trim());
 
   const handleApplyAiTemplate = (tpl: (typeof QUICK_AI_TEMPLATES)[number]) => {
     setAiProtocol(tpl.providerType);

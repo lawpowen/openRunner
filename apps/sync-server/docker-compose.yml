@@ -15,6 +15,8 @@ services:
     environment:
       OPENRUNNER_GEMINI_UPSTREAM: ${OPENRUNNER_GEMINI_UPSTREAM:-https://generativelanguage.googleapis.com}
       OPENRUNNER_GEMINI_API_KEY: ${OPENRUNNER_GEMINI_API_KEY:-}
+      OPENRUNNER_GEMINI_PUBLIC_PROXY: ${OPENRUNNER_GEMINI_PUBLIC_PROXY:-false}
+      OPENRUNNER_GEMINI_DEFAULT_MODEL: ${OPENRUNNER_GEMINI_DEFAULT_MODEL:-gemini-4-helium}
     volumes:
       - ./data:/data
       - ./downloads:/downloads:ro
