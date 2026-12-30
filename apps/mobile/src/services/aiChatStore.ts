@@ -20,6 +20,7 @@ import {
   selectContextWindow,
   stripLlmThinkingTags,
   type ActivePlanSummary,
+  type AiProposal,
   type AiProviderConfig,
   type AthleteContextSnapshot,
   type Locale,
@@ -76,6 +77,7 @@ export interface ChatItem {
   generatedPlan?: OpenRunnerPlanV1;
   generatedPlanWarnings?: string[];
   planStatus?: 'pending' | 'applied' | 'rejected';
+  proposalId?: string;
   patchData?: {
     patch: OpenRunnerPatchV1;
     updatedPlan: OpenRunnerPlanV1;
@@ -491,6 +493,103 @@ export function updateChatMessage(
   }));
 }
 
+export function syncChatProposalStatus(
+  proposalId: string,
+  status: 'applied' | 'rejected',
+): void {
+  if (!proposalId) return;
+  const hasMatch = state.sessions.some((s) =>
+    s.messages.some(
+      (m) =>
+        m.proposalId === proposalId &&
+        ((m.generatedPlan && m.planStatus !== status) ||
+          (m.patchData && m.patchStatus !== status)),
+    ),
+  );
+  if (!hasMatch) return;
+
+  const nowIso = new Date().toISOString();
+  setState((prev) => ({
+    ...prev,
+    sessions: prev.sessions.map((s) => {
+      let changed = false;
+      const nextMessages = s.messages.map((m) => {
+        if (m.proposalId !== proposalId) return m;
+        const next: ChatItem = { ...m };
+        if (m.generatedPlan && m.planStatus !== status) {
+          next.planStatus = status;
+          changed = true;
+        }
+        if (m.patchData && m.patchStatus !== status) {
+          next.patchStatus = status;
+          changed = true;
+        }
+        return changed ? next : m;
+      });
+      if (!changed) return s;
+      return {
+        ...s,
+        updatedAt: nowIso,
+        messages: nextMessages,
+      };
+    }),
+  }));
+}
+
+async function persistChatPlanProposal(
+  plan: OpenRunnerPlanV1,
+  isApplied: boolean,
+  saveProposal?: (proposal: AiProposal) => Promise<AiProposal>,
+  nowIso = new Date().toISOString(),
+): Promise<string | undefined> {
+  if (!saveProposal) return undefined;
+  const proposalId = `prop-chat-plan-${Date.now()}`;
+  try {
+    await saveProposal({
+      id: proposalId,
+      origin: 'in_app_chat',
+      proposalType: 'full_plan',
+      summary: plan.meta.title,
+      payloadJson: JSON.stringify(plan),
+      status: isApplied ? 'applied' : 'pending',
+      createdAt: nowIso,
+      ...(isApplied ? { resolvedAt: nowIso } : {}),
+    });
+    return proposalId;
+  } catch {
+    return undefined;
+  }
+}
+
+async function persistChatPatchProposal(
+  patchData: NonNullable<ChatItem['patchData']>,
+  isApplied: boolean,
+  isZh: boolean,
+  saveProposal?: (proposal: AiProposal) => Promise<AiProposal>,
+  nowIso = new Date().toISOString(),
+): Promise<string | undefined> {
+  if (!saveProposal) return undefined;
+  const proposalId = `prop-chat-patch-${Date.now()}`;
+  try {
+    await saveProposal({
+      id: proposalId,
+      origin: 'in_app_chat',
+      proposalType: 'plan_patch',
+      targetPlanId: patchData.targetPlanId,
+      summary:
+        patchData.patch.rationale ||
+        (isZh ? 'AI 教练课表调整' : 'AI Coach Schedule Adjustment'),
+      payloadJson: JSON.stringify(patchData.patch),
+      status: isApplied ? 'applied' : 'pending',
+      createdAt: nowIso,
+      ...(isApplied ? { resolvedAt: nowIso } : {}),
+    });
+    return proposalId;
+  } catch {
+    return undefined;
+  }
+}
+
 function appendChatMessage(sessionId: string, item: ChatItem, maybeTitle?: string): void {
   const nowIso = new Date().toISOString();
   setState((prev) => {
@@ -523,6 +622,7 @@ export interface SendChatContext {
   activePlanSummary: ActivePlanSummary | null;
   locale: Locale;
   agentBridge?: AgentRuntimeBridge;
+  saveProposal?: (proposal: AiProposal) => Promise<AiProposal>;
 }
 
 const MAX_AGENT_TOOL_ROUNDS = 6;
@@ -542,6 +642,7 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
     activePlanSummary,
     locale,
     agentBridge,
+    saveProposal,
   } = ctx;
   const raw = rawText.trim();
   const isZh = locale === 'zh-CN';
@@ -745,6 +846,29 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
         }
       }
 
+      const nowIso = new Date().toISOString();
+      let attachedProposalId: string | undefined;
+      if (attachedPlan) {
+        attachedProposalId = await persistChatPlanProposal(
+          attachedPlan,
+          true,
+          saveProposal,
+          nowIso,
+        );
+      }
+      if (attachedPatch) {
+        const patchPropId = await persistChatPatchProposal(
+          attachedPatch,
+          attachedPatchStatus === 'applied',
+          isZh,
+          saveProposal,
+          nowIso,
+        );
+        if (!attachedProposalId) {
+          attachedProposalId = patchPropId;
+        }
+      }
+
       const assistantItem: ChatItem = {
         id: `asst-${Date.now()}`,
         role: 'assistant',
@@ -757,13 +881,14 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
             : isZh
               ? '（模型未返回正文内容，请重试）'
               : '(Model returned empty text. Please retry.)'),
-        createdAt: new Date().toISOString(),
+        createdAt: nowIso,
         providerLabel: lastProviderLabel,
         latencyMs: totalLatencyMs,
         isMock: lastIsMock,
         ...(toolExecutions.length > 0 ? { toolExecutions } : {}),
         ...(attachedPatch ? { patchData: attachedPatch, patchStatus: attachedPatchStatus } : {}),
         ...(attachedPlan ? { generatedPlan: attachedPlan, planStatus: 'applied' as const } : {}),
+        ...(attachedProposalId ? { proposalId: attachedProposalId } : {}),
         ...(attachedPendingAction ? { pendingAction: attachedPendingAction } : {}),
       };
       appendChatMessage(sessionId, assistantItem);
@@ -942,6 +1067,12 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
           assistantItem.generatedPlan = fullRes.data;
           assistantItem.generatedPlanWarnings = fullRes.warnings;
           assistantItem.planStatus = 'pending';
+          assistantItem.proposalId = await persistChatPlanProposal(
+            fullRes.data,
+            false,
+            saveProposal,
+            assistantItem.createdAt,
+          );
           assistantItem.text = stripJsonFencesForDisplay(cleanedContent);
         }
       }
@@ -949,14 +1080,22 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
       const patchRes = parseAndRepairPatchJson(candidateJson);
       if (patchRes.ok && activePlan) {
         const preview = previewPlanPatch(activePlan.plan, patchRes.data);
-        assistantItem.patchData = {
+        const patchData = {
           patch: patchRes.data,
           updatedPlan: preview.updatedPlan,
           diffs: preview.diffs,
           errors: preview.errors,
           targetPlanId: activePlan.id,
         };
+        assistantItem.patchData = patchData;
         assistantItem.patchStatus = 'pending';
+        assistantItem.proposalId = await persistChatPatchProposal(
+          patchData,
+          false,
+          isZh,
+          saveProposal,
+          assistantItem.createdAt,
+        );
         assistantItem.text = stripJsonFencesForDisplay(cleanedContent);
       } else {
         const planRes = parseAndRepairPlanJson(candidateJson);
@@ -964,6 +1103,12 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
           assistantItem.generatedPlan = planRes.data;
           assistantItem.generatedPlanWarnings = planRes.warnings;
           assistantItem.planStatus = 'pending';
+          assistantItem.proposalId = await persistChatPlanProposal(
+            planRes.data,
+            false,
+            saveProposal,
+            assistantItem.createdAt,
+          );
           assistantItem.text = stripJsonFencesForDisplay(cleanedContent);
         }
       }
@@ -1033,6 +1178,7 @@ export async function expandMacroOutlineInBackground(ctx: {
   activePlan: StoredTrainingPlan | null;
   locale: Locale;
   autoApplyPlan?: (plan: OpenRunnerPlanV1) => Promise<void>;
+  saveProposal?: (proposal: AiProposal) => Promise<AiProposal>;
 }): Promise<void> {
   const {
     sessionId,
@@ -1043,6 +1189,7 @@ export async function expandMacroOutlineInBackground(ctx: {
     activePlan,
     locale,
     autoApplyPlan,
+    saveProposal,
   } = ctx;
   const isZh = locale === 'zh-CN';
 
@@ -1061,11 +1208,18 @@ export async function expandMacroOutlineInBackground(ctx: {
         applyError = applyErr instanceof Error ? applyErr.message : String(applyErr);
       }
     }
+    const nowIso = new Date().toISOString();
+    const proposalId = await persistChatPlanProposal(
+      planData,
+      applied,
+      saveProposal,
+      nowIso,
+    );
     updateChatMessage(sessionId, messageId, { macroStatus: 'expanded' });
     appendChatMessage(sessionId, {
       id: `stage2-${Date.now()}`,
       role: 'assistant',
-      createdAt: new Date().toISOString(),
+      createdAt: nowIso,
       providerLabel: meta.providerLabel,
       latencyMs: meta.latencyMs,
       isMock: meta.isMock,
@@ -1078,6 +1232,7 @@ export async function expandMacroOutlineInBackground(ctx: {
       generatedPlan: planData,
       generatedPlanWarnings: warnings,
       planStatus: applied ? 'applied' : 'pending',
+      ...(proposalId ? { proposalId } : {}),
     });
   };
 

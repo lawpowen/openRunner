@@ -36,6 +36,7 @@ import {
   selectChatSession,
   sendAiChatMessageInBackground,
   setChatDraft,
+  syncChatProposalStatus,
   updateChatMessage,
   useAiChatStore,
   type ChatItem,
@@ -121,6 +122,7 @@ export function CoachChatPane({
     updateProfile,
     updateCoachMemory,
     recalculateAllMetrics,
+    saveProposal,
     resolveProposal,
     setLocale,
     setUnitSystem,
@@ -381,6 +383,7 @@ export function CoachChatPane({
         { setActive: true },
       );
       await resolveProposal(proposal.id, 'applied');
+      syncChatProposalStatus(proposal.id, 'applied');
       onPlanApplied?.();
     } finally {
       setApplyingId(null);
@@ -392,6 +395,7 @@ export function CoachChatPane({
     setApplyingId(featuredProposalPreview.proposal.id);
     try {
       await resolveProposal(featuredProposalPreview.proposal.id, 'rejected');
+      syncChatProposalStatus(featuredProposalPreview.proposal.id, 'rejected');
     } finally {
       setApplyingId(null);
     }
@@ -420,6 +424,7 @@ export function CoachChatPane({
       activePlanSummary,
       locale,
       agentBridge: agentBridgeRef.current ?? undefined,
+      saveProposal,
     }).finally(() => {
       if (shouldAutoScrollRef.current) {
         scrollToEnd(true);
@@ -436,6 +441,7 @@ export function CoachChatPane({
       athleteContext,
       activePlan,
       locale,
+      saveProposal,
       autoApplyPlan: !activePlan
         ? async (plan) => {
             const nowIso = new Date().toISOString();
@@ -458,6 +464,7 @@ export function CoachChatPane({
   const handleApplyGeneratedPlan = async (
     messageId: string,
     plan: OpenRunnerPlanV1,
+    proposalId?: string,
   ): Promise<void> => {
     setApplyingId(messageId);
     try {
@@ -472,15 +479,29 @@ export function CoachChatPane({
       };
       await savePlan(storedPlan, { setActive: true });
       updateChatMessage(sessionId, messageId, { planStatus: 'applied' });
+      if (proposalId) {
+        await resolveProposal(proposalId, 'applied');
+      }
       onPlanApplied?.();
     } finally {
       setApplyingId(null);
     }
   };
 
+  const handleRejectGeneratedPlan = async (
+    messageId: string,
+    proposalId?: string,
+  ): Promise<void> => {
+    updateChatMessage(sessionId, messageId, { planStatus: 'rejected' });
+    if (proposalId) {
+      await resolveProposal(proposalId, 'rejected');
+    }
+  };
+
   const handleApplyPatch = async (
     messageId: string,
     patchData: NonNullable<ChatItem['patchData']>,
+    proposalId?: string,
   ): Promise<void> => {
     if (!activePlan) return;
     setApplyingId(messageId);
@@ -493,6 +514,9 @@ export function CoachChatPane({
       };
       await savePlan(updatedStored, { setActive: true });
       updateChatMessage(sessionId, messageId, { patchStatus: 'applied' });
+      if (proposalId) {
+        await resolveProposal(proposalId, 'applied');
+      }
       onPlanApplied?.();
     } finally {
       setApplyingId(null);
@@ -1080,30 +1104,71 @@ export function CoachChatPane({
                         </Pressable>
                       ) : null}
                     </View>
-                  ) : (
-                    <Pressable
-                      onPress={() => {
-                        void handleApplyGeneratedPlan(item.id, item.generatedPlan!);
-                      }}
-                      disabled={applyingId === item.id}
-                      style={({ pressed }) => [
-                        styles.applyPlanBtn,
+                  ) : item.planStatus === 'rejected' ? (
+                    <View
+                      style={[
+                        styles.appliedPill,
                         {
-                          backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                          backgroundColor: colors.surfaceMuted,
                           borderRadius: blockRadius,
-                          borderWidth: isZine ? 1.5 : 0,
-                          borderColor: '#0D0D0D',
+                          alignSelf: 'flex-start',
                         },
                       ]}
                     >
-                      {applyingId === item.id ? (
-                        <ActivityIndicator size="small" color={colors.accentText} />
-                      ) : (
-                        <Text style={[styles.applyPlanBtnText, { color: colors.accentText }]}>
-                          {t('coach.applyGeneratedPlan')}
-                        </Text>
-                      )}
-                    </Pressable>
+                      <Text style={[styles.appliedText, { color: colors.textMuted }]}>
+                        {isZh ? '已忽略此计划提案' : 'Plan Proposal Dismissed'}
+                      </Text>
+                    </View>
+                  ) : (
+                    <View style={styles.pendingPlanActions}>
+                      <Pressable
+                        onPress={() => {
+                          void handleApplyGeneratedPlan(
+                            item.id,
+                            item.generatedPlan!,
+                            item.proposalId,
+                          );
+                        }}
+                        disabled={applyingId === item.id}
+                        style={({ pressed }) => [
+                          styles.applyPlanBtn,
+                          {
+                            backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                            borderRadius: blockRadius,
+                            borderWidth: isZine ? 1.5 : 0,
+                            borderColor: '#0D0D0D',
+                          },
+                        ]}
+                      >
+                        {applyingId === item.id ? (
+                          <ActivityIndicator size="small" color={colors.accentText} />
+                        ) : (
+                          <Text style={[styles.applyPlanBtnText, { color: colors.accentText }]}>
+                            {t('coach.applyGeneratedPlan')}
+                          </Text>
+                        )}
+                      </Pressable>
+                      <View style={styles.inboxSyncFooterRow}>
+                        {item.proposalId ? (
+                          <Text style={[styles.inboxSyncHint, { color: colors.textMuted }]}>
+                            {isZh ? '已同步至「提案」箱' : 'Also saved in Inbox'}
+                          </Text>
+                        ) : (
+                          <View />
+                        )}
+                        <Pressable
+                          onPress={() => {
+                            void handleRejectGeneratedPlan(item.id, item.proposalId);
+                          }}
+                          disabled={applyingId === item.id}
+                          hitSlop={6}
+                        >
+                          <Text style={[styles.dismissPlanText, { color: colors.textMuted }]}>
+                            {isZh ? '忽略' : 'Dismiss'}
+                          </Text>
+                        </Pressable>
+                      </View>
+                    </View>
                   )}
                 </View>
               ) : null}
@@ -1196,7 +1261,7 @@ export function CoachChatPane({
                     onApply={
                       item.patchStatus === 'pending'
                         ? () => {
-                            void handleApplyPatch(item.id, item.patchData!);
+                            void handleApplyPatch(item.id, item.patchData!, item.proposalId);
                           }
                         : undefined
                     }
@@ -1204,10 +1269,24 @@ export function CoachChatPane({
                       item.patchStatus === 'pending'
                         ? () => {
                             updateChatMessage(sessionId, item.id, { patchStatus: 'rejected' });
+                            if (item.proposalId) {
+                              void resolveProposal(item.proposalId, 'rejected');
+                            }
                           }
                         : undefined
                     }
                   />
+                  {item.patchStatus === 'pending' && item.proposalId ? (
+                    <Text
+                      style={[
+                        styles.inboxSyncHint,
+                        styles.patchInboxSyncHint,
+                        { color: colors.textMuted },
+                      ]}
+                    >
+                      {isZh ? '已同步至「提案」箱' : 'Also saved in Inbox'}
+                    </Text>
+                  ) : null}
                 </View>
               ) : null}
             </View>
@@ -1602,6 +1681,28 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 16,
     fontWeight: '700',
+  },
+  pendingPlanActions: {
+    gap: 6,
+  },
+  inboxSyncFooterRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 2,
+  },
+  inboxSyncHint: {
+    fontSize: 10.5,
+    lineHeight: 14,
+  },
+  patchInboxSyncHint: {
+    marginTop: 4,
+    paddingHorizontal: 4,
+  },
+  dismissPlanText: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
   },
   thinkingRow: {
     width: '100%',

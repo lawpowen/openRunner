@@ -16,6 +16,7 @@ import {
   type AiProposal,
 } from '@openrunner/core';
 import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
+import { syncChatProposalStatus } from '../../services/aiChatStore';
 import { estimatePlanStats } from './athleteContext';
 import { PlanDiffCard } from './PlanDiffCard';
 
@@ -60,7 +61,7 @@ export function ProposalsInboxPane({
   const blockRadius = isZine || isChrono ? 6 : 12;
 
   const [busyId, setBusyId] = useState<string | null>(null);
-  const [showResolved, setShowResolved] = useState(false);
+  const [userToggledResolved, setUserToggledResolved] = useState<boolean | null>(null);
 
   const pendingList = useMemo(
     () => proposals.filter((p) => p.status === 'pending'),
@@ -70,6 +71,8 @@ export function ProposalsInboxPane({
     () => proposals.filter((p) => p.status !== 'pending'),
     [proposals],
   );
+  const autoExpandResolved = pendingList.length === 0 && resolvedList.length > 0;
+  const isResolvedExpanded = userToggledResolved ?? autoExpandResolved;
 
   const handleApprovePatchProposal = async (
     proposal: AiProposal,
@@ -88,6 +91,7 @@ export function ProposalsInboxPane({
         { setActive: true },
       );
       await resolveProposal(proposal.id, 'applied');
+      syncChatProposalStatus(proposal.id, 'applied');
       onPlanApplied?.();
     } finally {
       setBusyId(null);
@@ -113,6 +117,7 @@ export function ProposalsInboxPane({
         { setActive: true },
       );
       await resolveProposal(proposal.id, 'applied');
+      syncChatProposalStatus(proposal.id, 'applied');
       onPlanApplied?.();
     } finally {
       setBusyId(null);
@@ -123,6 +128,7 @@ export function ProposalsInboxPane({
     setBusyId(proposalId);
     try {
       await resolveProposal(proposalId, 'rejected');
+      syncChatProposalStatus(proposalId, 'rejected');
     } finally {
       setBusyId(null);
     }
@@ -378,7 +384,7 @@ export function ProposalsInboxPane({
       contentContainerStyle={styles.content}
       showsVerticalScrollIndicator={false}
     >
-      {pendingList.length === 0 ? (
+      {pendingList.length === 0 && resolvedList.length === 0 ? (
         <View style={[surface.cardStyle, styles.emptyCard]}>
           <View
             style={[
@@ -423,30 +429,55 @@ export function ProposalsInboxPane({
             </Pressable>
           ) : null}
         </View>
-      ) : (
+      ) : pendingList.length > 0 ? (
         pendingList.map((proposal) => renderProposalCard(proposal))
-      )}
+      ) : null}
 
       {resolvedList.length > 0 ? (
         <View style={styles.historySection}>
-          <Pressable
-            onPress={() => setShowResolved((v) => !v)}
-            style={[
-              styles.historyBar,
-              { backgroundColor: colors.surfaceMuted, borderRadius: blockRadius },
-            ]}
-          >
-            <Text style={[styles.historyLabel, { color: colors.textSecondary }]}>
-              {isZh
-                ? `历史提案 (${resolvedList.length})`
-                : `Resolved History (${resolvedList.length})`}
-            </Text>
-            <Text style={[styles.historyToggle, { color: colors.textMuted }]}>
-              {showResolved ? '▾' : '▸'}
-            </Text>
-          </Pressable>
+          <View style={styles.historyHeaderRow}>
+            <Pressable
+              onPress={() => setUserToggledResolved(!isResolvedExpanded)}
+              style={[
+                styles.historyBar,
+                {
+                  flex: 1,
+                  backgroundColor: colors.surfaceMuted,
+                  borderRadius: blockRadius,
+                },
+              ]}
+            >
+              <Text style={[styles.historyLabel, { color: colors.textSecondary }]}>
+                {isZh
+                  ? `已处理提案 (${resolvedList.length})`
+                  : `Resolved Proposals (${resolvedList.length})`}
+              </Text>
+              <Text style={[styles.historyToggle, { color: colors.textMuted }]}>
+                {isResolvedExpanded ? '▾' : '▸'}
+              </Text>
+            </Pressable>
+            {autoExpandResolved && onGoToChat ? (
+              <Pressable
+                onPress={onGoToChat}
+                accessibilityRole="button"
+                accessibilityLabel={isZh ? '去对话生成新计划' : 'New Plan in Chat'}
+                style={({ pressed }) => [
+                  styles.newPlanLinkBtn,
+                  {
+                    backgroundColor: colors.accentSoft,
+                    borderRadius: blockRadius,
+                    opacity: pressed ? 0.72 : 1,
+                  },
+                ]}
+              >
+                <Text style={[styles.newPlanLinkText, { color: isZine ? colors.textPrimary : colors.accent }]}>
+                  {isZh ? '+ 去对话生成新计划' : '+ New Plan'}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
 
-          {showResolved ? (
+          {isResolvedExpanded ? (
             <View style={styles.historyList}>
               {resolvedList.map((proposal) => renderProposalCard(proposal))}
             </View>
@@ -580,6 +611,22 @@ const styles = StyleSheet.create({
   },
   historySection: {
     gap: 10,
+  },
+  historyHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  newPlanLinkBtn: {
+    paddingHorizontal: 10,
+    paddingVertical: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  newPlanLinkText: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '700',
   },
   historyBar: {
     flexDirection: 'row',
