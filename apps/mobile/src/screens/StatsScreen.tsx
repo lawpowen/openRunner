@@ -1,16 +1,20 @@
 import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
+  Platform,
   Pressable,
   ScrollView,
   StyleSheet,
   Text,
   View,
 } from 'react-native';
+import * as SecureStore from 'expo-secure-store';
 import { Ionicons } from '@expo/vector-icons';
 import {
+  detectReadyRecaps,
   formatDistance,
   formatPace,
   type ActivityRecord,
+  type RecapPeriodType,
 } from '@openrunner/core';
 import { useApp } from '../store/AppContext';
 import { PrWallSection } from '../components/stats/PrWallSection';
@@ -21,11 +25,47 @@ import { RouteSvg } from '../components/stats/RouteSvg';
 import { ActivityDetailModal } from '../components/stats/ActivityDetailModal';
 import { WatchHrMergeModal } from '../components/stats/WatchHrMergeModal';
 import { ShareRunCardModal, type ShareCardTemplate } from '../components/stats/ShareRunCardModal';
+import { RecapPosterModal } from '../components/stats/RecapPosterModal';
 import { formatShortDate } from '../components/stats/statsHelpers';
 
 type ActivityFilter = 'all' | 'missing_hr';
 
 const DEFAULT_VISIBLE_RUNS = 2;
+const DISMISSED_RECAPS_WEB_KEY = 'openrunner_dismissed_recaps_v1';
+const DISMISSED_RECAPS_NATIVE_KEY = 'openrunner.dismissed_recaps.v1';
+
+async function loadDismissedRecapIds(): Promise<string[]> {
+  try {
+    let raw: string | null = null;
+    if (Platform.OS === 'web') {
+      if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+        raw = globalThis.localStorage.getItem(DISMISSED_RECAPS_WEB_KEY);
+      }
+    } else {
+      raw = await SecureStore.getItemAsync(DISMISSED_RECAPS_NATIVE_KEY);
+    }
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed.filter((x): x is string => typeof x === 'string') : [];
+  } catch {
+    return [];
+  }
+}
+
+async function saveDismissedRecapIds(ids: string[]): Promise<void> {
+  const serialized = JSON.stringify(ids.slice(-30));
+  try {
+    if (Platform.OS === 'web') {
+      if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+        globalThis.localStorage.setItem(DISMISSED_RECAPS_WEB_KEY, serialized);
+      }
+    } else {
+      await SecureStore.setItemAsync(DISMISSED_RECAPS_NATIVE_KEY, serialized);
+    }
+  } catch {
+    // Ignore storage write errors
+  }
+}
 
 export function StatsScreen({
   initialActivityId,
@@ -34,7 +74,7 @@ export function StatsScreen({
   initialActivityId?: string | null;
   onClearInitialActivity?: () => void;
 }): React.ReactElement {
-  const { activities, profile, unitSystem, locale, theme, t } = useApp();
+  const { activities, prs, shoes, activePlan, profile, unitSystem, locale, theme, t } = useApp();
   const { colors, surface, typography } = theme;
   const isZine = theme.skinId === 'zine';
   const isChrono = theme.skinId === 'chrono';
@@ -51,7 +91,48 @@ export function StatsScreen({
   const [shareActivityId, setShareActivityId] = useState<string | null>(null);
   const [shareInitialVariant, setShareInitialVariant] =
     useState<ShareCardTemplate>('card');
+  const [recapModalVisible, setRecapModalVisible] = useState(false);
+  const [recapInitialPeriod, setRecapInitialPeriod] = useState<RecapPeriodType>('year');
+  const [dismissedRecapIds, setDismissedRecapIds] = useState<string[]>([]);
   const [mergeToast, setMergeToast] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    void loadDismissedRecapIds().then((ids) => {
+      if (active) setDismissedRecapIds(ids);
+    });
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const readyRecaps = useMemo(
+    () =>
+      detectReadyRecaps({
+        activities,
+        prs,
+        shoes,
+        profile,
+        activePlan: activePlan?.plan ?? null,
+        dismissedIds: dismissedRecapIds,
+      }),
+    [activities, prs, shoes, profile, activePlan, dismissedRecapIds],
+  );
+  const topRecap = readyRecaps[0] ?? null;
+
+  const handleOpenRecap = useCallback((period: RecapPeriodType) => {
+    setRecapInitialPeriod(period);
+    setRecapModalVisible(true);
+  }, []);
+
+  const handleDismissRecap = useCallback((triggerId: string) => {
+    setDismissedRecapIds((prev) => {
+      if (prev.includes(triggerId)) return prev;
+      const next = [...prev, triggerId];
+      void saveDismissedRecapIds(next);
+      return next;
+    });
+  }, []);
 
   // Auto-open ActivityDetailModal whenever navigation passes initialActivityId
   useEffect(() => {
@@ -173,29 +254,119 @@ export function StatsScreen({
             </Text>
           </Pressable>
 
-          {latestActivity ? (
+          <View style={styles.headerActions}>
             <Pressable
-              onPress={() => handleOpenShareCard(latestActivity)}
+              onPress={() => handleOpenRecap(topRecap?.period ?? 'year')}
               style={({ pressed }) => [
-                styles.shareStickerPill,
+                styles.headerActionPill,
                 {
-                  backgroundColor: colors.accentSoft,
+                  backgroundColor: colors.surface,
                   borderRadius: headerPillRadius,
-                  borderWidth: isZine ? 1.5 : 0,
-                  borderColor: isZine ? '#0D0D0D' : 'transparent',
+                  borderWidth: isZine ? 1.5 : StyleSheet.hairlineWidth,
+                  borderColor: isZine ? '#0D0D0D' : colors.border,
                   opacity: pressed ? 0.78 : 1,
                 },
               ]}
               accessibilityRole="button"
-              accessibilityLabel={locale === 'zh-CN' ? '分享最新训练' : 'Share latest run'}
+              accessibilityLabel={locale === 'zh-CN' ? '跑步总结海报' : 'Open recap poster'}
             >
-              <Ionicons name="share-outline" size={14} color={softAccentFg} />
-              <Text style={[styles.shareStickerText, { color: softAccentFg }]}>
-                {locale === 'zh-CN' ? '分享' : 'Share'}
+              <Ionicons name="sparkles-outline" size={14} color={colors.textPrimary} />
+              <Text style={[styles.shareStickerText, { color: colors.textPrimary }]}>
+                {locale === 'zh-CN' ? '总结' : 'Recap'}
               </Text>
             </Pressable>
-          ) : null}
+
+            {latestActivity ? (
+              <Pressable
+                onPress={() => handleOpenShareCard(latestActivity)}
+                style={({ pressed }) => [
+                  styles.headerActionPill,
+                  {
+                    backgroundColor: colors.accentSoft,
+                    borderRadius: headerPillRadius,
+                    borderWidth: isZine ? 1.5 : 0,
+                    borderColor: isZine ? '#0D0D0D' : 'transparent',
+                    opacity: pressed ? 0.78 : 1,
+                  },
+                ]}
+                accessibilityRole="button"
+                accessibilityLabel={locale === 'zh-CN' ? '分享最新训练' : 'Share latest run'}
+              >
+                <Ionicons name="share-outline" size={14} color={softAccentFg} />
+                <Text style={[styles.shareStickerText, { color: softAccentFg }]}>
+                  {locale === 'zh-CN' ? '分享' : 'Share'}
+                </Text>
+              </Pressable>
+            ) : null}
+          </View>
         </View>
+
+        {/* Dismissible Smart Recap Banner */}
+        {topRecap ? (
+          <View
+            style={[
+              styles.recapBanner,
+              {
+                backgroundColor: colors.surface,
+                borderRadius: isZine || isChrono ? 8 : 12,
+                borderWidth: isZine ? 1.5 : StyleSheet.hairlineWidth,
+                borderColor: isZine ? '#0D0D0D' : colors.border,
+              },
+            ]}
+          >
+            <Pressable
+              onPress={() => handleOpenRecap(topRecap.period)}
+              style={({ pressed }) => [
+                styles.recapBannerBody,
+                { opacity: pressed ? 0.76 : 1 },
+              ]}
+              accessibilityRole="button"
+              accessibilityLabel={topRecap.title}
+            >
+              <View
+                style={[
+                  styles.recapBadge,
+                  {
+                    backgroundColor: colors.accentSoft,
+                    borderRadius: 6,
+                  },
+                ]}
+              >
+                <Ionicons name="sparkles" size={12} color={softAccentFg} />
+                <Text style={[styles.recapBadgeText, { color: softAccentFg }]}>
+                  {topRecap.badgeLabel}
+                </Text>
+              </View>
+              <View style={{ flex: 1, gap: 2 }}>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.recapTitle, { color: colors.textPrimary }]}
+                >
+                  {topRecap.title}
+                </Text>
+                <Text
+                  numberOfLines={1}
+                  style={[styles.recapSubtitle, { color: colors.textSecondary }]}
+                >
+                  {topRecap.subtitle}
+                </Text>
+              </View>
+              <Ionicons name="chevron-forward" size={16} color={colors.textMuted} />
+            </Pressable>
+            <Pressable
+              onPress={() => handleDismissRecap(topRecap.id)}
+              hitSlop={8}
+              accessibilityRole="button"
+              accessibilityLabel={locale === 'zh-CN' ? '暂不提醒' : 'Dismiss recap banner'}
+              style={({ pressed }) => [
+                styles.recapDismissBtn,
+                { opacity: pressed ? 0.55 : 1 },
+              ]}
+            >
+              <Ionicons name="close" size={16} color={colors.textMuted} />
+            </Pressable>
+          </View>
+        ) : null}
 
         {/* Merge Confirmation Toast */}
         {mergeToast && (
@@ -414,7 +585,8 @@ export function StatsScreen({
         visible={
           selectedActivity !== null &&
           mergeActivity === null &&
-          shareActivity === null
+          shareActivity === null &&
+          !recapModalVisible
         }
         activity={selectedActivity}
         onClose={handleCloseDetail}
@@ -434,6 +606,12 @@ export function StatsScreen({
         activity={shareActivity}
         initialVariant={shareInitialVariant}
         onClose={() => setShareActivityId(null)}
+      />
+
+      <RecapPosterModal
+        visible={recapModalVisible}
+        initialPeriod={recapInitialPeriod}
+        onClose={() => setRecapModalVisible(false)}
       />
     </View>
   );
@@ -471,7 +649,12 @@ const styles = StyleSheet.create({
     letterSpacing: -0.4,
     fontVariant: ['tabular-nums'],
   },
-  shareStickerPill: {
+  headerActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  headerActionPill: {
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
@@ -482,6 +665,52 @@ const styles = StyleSheet.create({
     fontSize: 12,
     lineHeight: 16,
     fontWeight: '600',
+  },
+  recapBanner: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingVertical: 10,
+    paddingLeft: 12,
+    paddingRight: 8,
+    gap: 8,
+  },
+  recapBannerBody: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    minWidth: 0,
+  },
+  recapBadge: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 7,
+    paddingVertical: 4,
+    flexShrink: 0,
+  },
+  recapBadgeText: {
+    fontSize: 10,
+    lineHeight: 12,
+    fontWeight: '700',
+    fontVariant: ['tabular-nums'],
+  },
+  recapTitle: {
+    fontSize: 12.5,
+    lineHeight: 16,
+    fontWeight: '600',
+  },
+  recapSubtitle: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '400',
+  },
+  recapDismissBtn: {
+    width: 28,
+    height: 28,
+    alignItems: 'center',
+    justifyContent: 'center',
+    flexShrink: 0,
   },
   toastBanner: {
     flexDirection: 'row',

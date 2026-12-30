@@ -33,3 +33,7 @@ export * from './formats/batchImport';
 export * from './formats/stravaImport';
 export * from './formats/backup';
 export * from './formats/syncMerge';
+export * from './formats/healthConnectSync';
+
+// Recap & Multi-Route Heatmap Posters
+export * from './stats/recapEngine';

@@ -1,0 +1,6 @@
+{
+  "name": "openrunner-health-connect",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Local Expo module for Android Health Connect heart-rate, cadence, and running session integration in openRunner"
+}

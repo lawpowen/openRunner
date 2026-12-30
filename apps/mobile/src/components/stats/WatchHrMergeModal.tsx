@@ -28,6 +28,13 @@ import {
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
 import { parsePickedActivityAsset } from '../../services/activityFileImport';
+import {
+  getHealthConnectAvailability,
+  getHealthConnectGrantedPermissions,
+  isHealthConnectNativeSupported,
+  requestHealthConnectPermissions,
+} from '../../services/healthConnect';
+import { backfillSingleActivityFromHealthConnect } from '../../services/healthConnectSyncRunner';
 import { formatHrSourceLabel } from './statsHelpers';
 
 export interface WatchHrMergeModalProps {
@@ -59,6 +66,7 @@ export function WatchHrMergeModal({
   const [isCommitting, setIsCommitting] = useState(false);
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [pastedXml, setPastedXml] = useState('');
+  const showHealthConnectBtn = Platform.OS === 'android' && isHealthConnectNativeSupported();
 
   useEffect(() => {
     if (!visible) {
@@ -258,6 +266,82 @@ export function WatchHrMergeModal({
     }
   };
 
+  const handleSyncFromHealthConnect = async () => {
+    setIsProcessing(true);
+    setErrorMsg(null);
+    setPreview(null);
+    try {
+      const avail = await getHealthConnectAvailability();
+      if (!avail.available) {
+        setErrorMsg(
+          locale === 'zh-CN'
+            ? avail.status === 'provider_update_required'
+              ? '请先更新系统 Health Connect 组件后再同步心率。'
+              : '当前设备暂不支持 Health Connect。'
+            : avail.status === 'provider_update_required'
+              ? 'Please update Health Connect before syncing heart rate.'
+              : 'Health Connect is unavailable on this device.',
+        );
+        return;
+      }
+
+      let perms = await getHealthConnectGrantedPermissions();
+      if (!perms.allGranted && perms.granted.length === 0) {
+        perms = await requestHealthConnectPermissions();
+      }
+      if (!perms.allGranted && perms.granted.length === 0) {
+        setErrorMsg(
+          locale === 'zh-CN'
+            ? '未获得 Health Connect 读取权限，请先授权后再试。'
+            : 'Health Connect read permission is required before syncing.',
+        );
+        return;
+      }
+
+      const result = await backfillSingleActivityFromHealthConnect(
+        activity,
+        profile,
+        locale,
+      );
+
+      if (result.matchedHrPoints === 0 && !result.merged.avgHr) {
+        setErrorMsg(
+          locale === 'zh-CN'
+            ? '在 Health Connect 中未找到本次跑步时段的心率数据，请确认小米运动健康已开启同步。'
+            : 'No Health Connect heart-rate samples matched this run window. Verify Mi Fitness sync is enabled.',
+        );
+        return;
+      }
+
+      const mergedAct = result.merged;
+      setIsCommitting(true);
+      const updated = await mergeActivitySensors(activity.id, {
+        hrSource: 'health_connect_merge',
+        avgHr: mergedAct.avgHr,
+        maxHr: mergedAct.maxHr,
+        avgCadenceSpm: mergedAct.avgCadenceSpm,
+        computedTrimp: mergedAct.computedTrimp,
+        trackpoints: mergedAct.trackpoints,
+        laps: mergedAct.laps,
+      });
+      if (updated) {
+        onMerged?.(updated);
+      }
+      onClose();
+    } catch (err) {
+      setErrorMsg(
+        err instanceof Error
+          ? err.message
+          : locale === 'zh-CN'
+            ? '从 Health Connect 同步心率失败。'
+            : 'Failed to sync heart rate from Health Connect.',
+      );
+    } finally {
+      setIsCommitting(false);
+      setIsProcessing(false);
+    }
+  };
+
   const handleCommitMerge = async () => {
     if (!preview) return;
     setIsCommitting(true);
@@ -317,6 +401,38 @@ export function WatchHrMergeModal({
           <ScrollView contentContainerStyle={styles.body} keyboardShouldPersistTaps="handled">
             {/* Primary Source Actions */}
             <View style={styles.actionsStack}>
+              {showHealthConnectBtn ? (
+                <Pressable
+                  onPress={() => void handleSyncFromHealthConnect()}
+                  disabled={isProcessing || isCommitting}
+                  style={({ pressed }) => [
+                    styles.healthConnectBtn,
+                    {
+                      backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                      borderRadius: surface.buttonRadius,
+                      opacity: isProcessing || isCommitting ? 0.7 : 1,
+                    },
+                  ]}
+                >
+                  <Ionicons
+                    name="heart-outline"
+                    size={16}
+                    color={colors.accentText}
+                  />
+                  <Text
+                    numberOfLines={1}
+                    style={[
+                      typography.captionStrong,
+                      { color: colors.accentText, flexShrink: 1 },
+                    ]}
+                  >
+                    {locale === 'zh-CN'
+                      ? '从 Health Connect 自动同步心率'
+                      : 'Sync HR from Health Connect'}
+                  </Text>
+                </Pressable>
+              ) : null}
+
               {/* Pick Local .GPX / .FIT / .TCX File */}
               <View style={styles.secondaryActionRow}>
                 <Pressable
@@ -588,6 +704,14 @@ const styles = StyleSheet.create({
   },
   actionsStack: {
     gap: 10,
+  },
+  healthConnectBtn: {
+    height: 40,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 8,
+    paddingHorizontal: 14,
   },
   demoBtn: {
     flexDirection: 'row',

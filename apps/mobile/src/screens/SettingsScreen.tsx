@@ -15,6 +15,7 @@ import { ToggleSwitch } from '../components/common/ToggleSwitch';
 import { AthleteProfileCard } from '../components/settings/AthleteProfileCard';
 import { ProviderManagerModal } from '../components/settings/ProviderManagerModal';
 import { AndroidGeminiSection } from '../components/settings/AndroidGeminiSection';
+import { HealthConnectSection } from '../components/settings/HealthConnectSection';
 import { SelfHostedSyncSection } from '../components/settings/SelfHostedSyncSection';
 import { DataMigrationSection } from '../components/settings/DataMigrationSection';
 import { AppIconPickerCard } from '../components/settings/AppIconPickerCard';
@@ -791,6 +792,9 @@ export function SettingsScreen(): React.ReactElement {
                 </Text>
               </Pressable>
             ) : null}
+
+            {/* Row 7b: Android Health Connect Watch HR & Run Sync */}
+            <HealthConnectSection embedded hairlineColor={hairlineColor} />
 
             {/* Row 8: Android Gemini AppFunctions (embedded hairline row + clean expandable drawer) */}
             <AndroidGeminiSection embedded hairlineColor={hairlineColor} />

@@ -71,6 +71,10 @@ import {
   saveSyncConfig,
   SyncConflictError,
 } from '../services/syncClient';
+import {
+  getHealthConnectSyncMeta,
+  runHealthConnectSync,
+} from '../services/healthConnectSyncRunner';
 
 export type {
   AppStateSnapshot,
@@ -327,6 +331,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const syncInFlightRef = useRef<Promise<{ ok: boolean; message: string }> | null>(null);
   const debounceSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastForegroundSyncMsRef = useRef<number>(0);
+  const lastForegroundHcSyncMsRef = useRef<number>(0);
   const localeRef = useRef<Locale>(snapshot.profile.locale);
   localeRef.current = snapshot.profile.locale;
 
@@ -730,9 +735,54 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       void runBidirectionalSync('foreground');
     };
 
+    const triggerForegroundHealthConnect = () => {
+      if (Platform.OS !== 'android') return;
+      const now = Date.now();
+      if (now - lastForegroundHcSyncMsRef.current < 5 * 60 * 1000) return;
+      lastForegroundHcSyncMsRef.current = now;
+      void (async () => {
+        const meta = await getHealthConnectSyncMeta();
+        if (!meta.autoBackfillEnabled) return;
+        const result = await runHealthConnectSync({
+          days: 14,
+          requestPermissionsIfMissing: false,
+          silent: true,
+          locale: localeRef.current,
+          callbacks: {
+            getState: async () => {
+              const current = await loadAppState();
+              const active =
+                current.plans.find((p) => p.status === 'active') ?? current.plans[0] ?? null;
+              return {
+                activities: current.activities,
+                profile: current.profile,
+                prs: current.prs,
+                activePlan: active,
+              };
+            },
+            saveActivity: repoSaveActivity,
+            updateWorkoutStatus: repoUpdateWorkoutStatus,
+            upsertPr: repoUpsertPr,
+          },
+        });
+        if (
+          result.ok &&
+          (result.backfilledCount > 0 ||
+            result.mergedCount > 0 ||
+            result.importedCount > 0 ||
+            result.newPrCount > 0)
+        ) {
+          const reloaded = await loadAppState();
+          setSnapshot(reloaded);
+          markLocalDirtyAndScheduleSync();
+        }
+      })();
+    };
+
     const appSub = AppState.addEventListener('change', (nextState) => {
       if (nextState === 'active') {
         triggerForeground(false);
+        triggerForegroundHealthConnect();
       }
     });
 
