@@ -43,7 +43,7 @@ Most running apps lock basic training tools behind recurring paywalls — fitnes
 - **Local-first by default**: Plans, PRs, shoes, and GPS/HR trackpoints live in SQLite right on your phone.
 - **Open formats, zero lock-in**: Training plans use an open, versioned JSON Schema (`OpenRunnerPlanV1`), and every run exports cleanly to GPX / JSON.
 - **Bring Your Own AI (or none at all)**: Plug in your own OpenAI-compatible key, Anthropic, Gemini, a local LAN **Ollama / LM Studio** server, or just copy/paste prompts for free.
-- **Free forever under AGPL-3.0**: No ads, no subscription tiers, no telemetry, and no hidden commercial edition.
+- **Free forever under AGPL-3.0**: No ads, no core feature paywalls, no telemetry, and full self-hosting freedom.
 
 ---
 
@@ -164,6 +164,12 @@ openRunner is free, open source, and built for the running community. If it save
 <!-- Uncomment once Ko-fi is configured:
 - [Ko-fi](https://ko-fi.com/your-kofi-handle)
 -->
+
+## Sustainability & Brand
+
+- **Core app & self-hosting are forever free**: The openRunner app, all local training/GPS/analytics features, and the self-hosted sync server (`apps/sync-server`) remain open source under **AGPL-3.0**. Running it locally or on your own server will always be free.
+- **Optional hosted sync (future)**: To cover ongoing server, backup, bandwidth, and maintenance costs for runners who do not want to manage their own server, we may offer an optional paid **official hosted cloud sync** service (e.g., via our website or Google Play Billing). Core running features will never be locked behind this subscription, and self-hosted instances retain feature parity.
+- **Trademarks**: While the source code is licensed under AGPL-3.0, the **openRunner** name and official app icons are reserved by the project maintainer. You are welcome to fork and redistribute the code under AGPL-3.0, but modified or unofficial distributions (including app store listings) must use a distinct name and icon so users are not confused.
 
 ## License
 

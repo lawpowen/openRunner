@@ -4,6 +4,8 @@ Thank you for helping make **openRunner** better for runners everywhere!
 
 openRunner is licensed under **GNU AGPL-3.0**. By submitting a pull request, you agree that your contributions will be licensed under the same license.
 
+> **Transparency & Sustainability:** The openRunner app and self-hosted sync server will always remain free and open source under AGPL-3.0 with no paywalls on core running features. In the future, the maintainer may offer an optional paid **official hosted cloud sync** service to cover ongoing infrastructure, storage, and maintenance costs — self-hosting remains free with full feature parity. The **openRunner** name and official app icon remain reserved trademarks of the project maintainer; forks and third-party store builds must use their own name and icon.
+
 ---
 
 ## Ways to Contribute
