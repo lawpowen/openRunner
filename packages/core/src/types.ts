@@ -339,6 +339,29 @@ export interface DailyFitnessMetric {
   tsb: number; // Form = prevCtl - prevAtl
 }
 
+export type CoachMemoryCategory =
+  | 'goal'
+  | 'preference'
+  | 'injury'
+  | 'lifestyle'
+  | 'insight'
+  | 'data_summary';
+
+export interface CoachMemoryEntry {
+  id: string;
+  category: CoachMemoryCategory;
+  content: string;
+  updatedAt: string;
+  source: 'ai' | 'user';
+}
+
+export interface CoachMemory {
+  entries: CoachMemoryEntry[];
+  runnerSummary?: string;
+  lastOrganizedAt?: string;
+  updatedAt: string;
+}
+
 export interface AthleteProfile {
   id: string;
   displayName: string;
@@ -353,6 +376,7 @@ export interface AthleteProfile {
   heightCm?: number;
   weightKg?: number;
   bio?: string;
+  coachMemory?: CoachMemory;
   allowOsAiDirectWrite: boolean;
   updatedAt: string;
 }

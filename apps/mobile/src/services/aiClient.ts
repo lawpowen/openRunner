@@ -1,7 +1,15 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import {
+  buildPromptToolsInstructions,
+  extractPromptToolCalls,
+  formatToolsForAnthropic,
+  formatToolsForGemini,
+  formatToolsForOpenAi,
   stripLlmThinkingTags,
+  stripToolCallMarkup,
+  type AgentToolCall,
+  type AgentToolDefinition,
   type AiProviderConfig,
   type Locale,
   type OpenRunnerPatchV1,
@@ -10,8 +18,11 @@ import {
 import { addDaysIso, formatIsoDate } from '../db/seedData';
 
 export interface AiChatMessage {
-  role: 'system' | 'user' | 'assistant';
+  role: 'system' | 'user' | 'assistant' | 'tool';
   content: string;
+  tool_calls?: AgentToolCall[];
+  tool_call_id?: string;
+  name?: string;
 }
 
 export interface AiCompletionOptions {
@@ -20,6 +31,8 @@ export interface AiCompletionOptions {
   jsonMode?: boolean;
   timeoutMs?: number;
   signal?: AbortSignal;
+  tools?: readonly AgentToolDefinition[];
+  preferPromptTools?: boolean;
   forceMock?: boolean;
   allowReasoningFallback?: boolean;
   activePlanId?: string;
@@ -33,6 +46,8 @@ export interface AiCompletionResult {
   providerName: string;
   isMock: boolean;
   latencyMs: number;
+  toolCalls?: AgentToolCall[];
+  usedFallbackToolPrompt?: boolean;
   usage?: {
     promptTokens?: number;
     completionTokens?: number;
@@ -759,12 +774,183 @@ async function fetchWithTimeout(
   }
 }
 
+function buildOfflineMockAgentTurn(
+  messages: AiChatMessage[],
+  options?: AiCompletionOptions,
+): { content: string; toolCalls?: AgentToolCall[] } | null {
+  if (!options?.tools || options.tools.length === 0) return null;
+
+  const lastMsg = messages[messages.length - 1];
+  const lastUser = [...messages].reverse().find((m) => m.role === 'user')?.content ?? '';
+  const isZh = options?.locale === 'zh-CN' || containsChinese(lastUser);
+
+  // Round 2: tool results already arrived — produce a grounded final answer
+  if (lastMsg?.role === 'tool') {
+    const toolMsgs = messages.filter((m) => m.role === 'tool');
+    const summaryLines = toolMsgs.slice(-6).map((tm) => {
+      let short = tm.content;
+      try {
+        const parsed = JSON.parse(tm.content) as { summary?: string; ok?: boolean; error?: string };
+        short = parsed.summary ?? parsed.error ?? (parsed.ok ? 'OK' : short.slice(0, 140));
+      } catch {
+        short = short.slice(0, 140);
+      }
+      return `- **\`${tm.name ?? 'tool'}\`**：${short}`;
+    });
+
+    return {
+      content: isZh
+        ? [
+            '### 已完成整理与执行（离线模拟代理）',
+            ...summaryLines,
+            '',
+            '所有变更已直接同步至本地数据库并更新 **跑者记忆**（可在顶部「记忆」按钮中随时查看或编辑）。',
+          ].join('\n')
+        : [
+            '### Completed (Offline Mock Agent)',
+            ...summaryLines,
+            '',
+            'All updates have been persisted locally and recorded in **Coach Memory**.',
+          ].join('\n'),
+    };
+  }
+
+  // Round 1: detect tool-worthy requests deterministically
+  if (/整理|盘点|画像|memory|记忆|重算|校准|recalc|organize/i.test(lastUser)) {
+    const calls: AgentToolCall[] = [
+      { id: `mock-tc-1-${Date.now()}`, name: 'get_full_athlete_digest', arguments: {} },
+    ];
+    if (/重算|校准|负荷|体能|recalc|calibrat/i.test(lastUser)) {
+      calls.push({
+        id: `mock-tc-2-${Date.now()}`,
+        name: 'recalculate_metrics',
+        arguments: {
+          forceActivityLoad: true,
+          recomputeFitnessCurve: true,
+          recomputeShoes: true,
+          rescanPrs: true,
+        },
+      });
+    }
+    calls.push({
+      id: `mock-tc-3-${Date.now()}`,
+      name: 'update_coach_memory',
+      arguments: {
+        runnerSummary: isZh
+          ? '已完成全量训练数据整理与负荷重算，建议持续保持有氧基础并关注恢复状态。'
+          : 'Completed full training history digest and load recalculation.',
+        upsertEntries: [
+          {
+            category: 'data_summary',
+            content: isZh
+              ? '已通过全量数据整理核查跑量、配速分布、PR 进展与跑鞋里程。'
+              : 'Reviewed lifetime mileage, pace zone mix, PR progression, and shoe rotation.',
+          },
+        ],
+        markOrganized: true,
+      },
+    });
+    return {
+      content: isZh ? '正在读取你的全部运动数据并执行重算与整理…' : 'Reading full data and running recalculation…',
+      toolCalls: calls,
+    };
+  }
+
+  if (/查.*跑|全部.*记录|历史.*跑步|list.*runs|query.*activit/i.test(lastUser)) {
+    return {
+      content: isZh ? '正在检索全部跑步记录…' : 'Querying recorded activities…',
+      toolCalls: [
+        { id: `mock-q-${Date.now()}`, name: 'query_activities', arguments: { limit: 20 } },
+      ],
+    };
+  }
+
+  return null;
+}
+
+function injectPromptToolsIntoMessages(
+  messages: AiChatMessage[],
+  tools: readonly AgentToolDefinition[],
+  locale: Locale,
+): Array<{ role: 'system' | 'user' | 'assistant'; content: string }> {
+  const instructions = buildPromptToolsInstructions(tools, locale);
+  const out: Array<{ role: 'system' | 'user' | 'assistant'; content: string }> = [];
+  let injected = false;
+
+  for (const m of messages) {
+    if (m.role === 'system' && !injected) {
+      out.push({ role: 'system', content: `${m.content}\n\n${instructions}` });
+      injected = true;
+    } else if (m.role === 'tool') {
+      const content = `[TOOL_RESULT name="${m.name ?? 'tool'}"]\n${m.content}\n[/TOOL_RESULT]`;
+      const prev = out[out.length - 1];
+      if (prev && prev.role === 'user') {
+        prev.content = `${prev.content}\n\n${content}`;
+      } else {
+        out.push({ role: 'user', content });
+      }
+    } else if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
+      const tags = m.tool_calls
+        .map((tc) => `<tool_call>${JSON.stringify({ name: tc.name, arguments: tc.arguments })}</tool_call>`)
+        .join('\n');
+      out.push({ role: 'assistant', content: [m.content, tags].filter(Boolean).join('\n') });
+    } else {
+      const role: 'system' | 'user' | 'assistant' =
+        m.role === 'system' ? 'system' : m.role === 'assistant' ? 'assistant' : 'user';
+      out.push({ role, content: m.content });
+    }
+  }
+
+  if (!injected) {
+    out.unshift({ role: 'system', content: instructions });
+  }
+  return out;
+}
+
+function parseNativeOpenAiToolCalls(rawCalls: unknown): AgentToolCall[] {
+  if (!Array.isArray(rawCalls)) return [];
+  const parsed: AgentToolCall[] = [];
+  for (let i = 0; i < rawCalls.length; i += 1) {
+    const tc = rawCalls[i] as {
+      id?: string;
+      function?: { name?: string; arguments?: string | Record<string, unknown> };
+    };
+    const name = tc?.function?.name;
+    if (!name || typeof name !== 'string') continue;
+    let args: Record<string, unknown> = {};
+    const rawArgs = tc.function?.arguments;
+    if (typeof rawArgs === 'string' && rawArgs.trim()) {
+      try {
+        const obj = JSON.parse(rawArgs) as unknown;
+        if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+          args = obj as Record<string, unknown>;
+        }
+      } catch {
+        args = {};
+      }
+    } else if (rawArgs && typeof rawArgs === 'object' && !Array.isArray(rawArgs)) {
+      args = rawArgs as Record<string, unknown>;
+    }
+    parsed.push({
+      id: typeof tc.id === 'string' && tc.id.trim() ? tc.id : `tc-${Date.now()}-${i}`,
+      name: name.trim(),
+      arguments: args,
+    });
+  }
+  return parsed;
+}
+
 async function callOpenAiCompat(
   provider: AiProviderConfig,
   apiKey: string | null,
   messages: AiChatMessage[],
   options: AiCompletionOptions,
-): Promise<{ content: string; usage?: AiCompletionResult['usage'] }> {
+): Promise<{
+  content: string;
+  toolCalls?: AgentToolCall[];
+  usedFallbackToolPrompt?: boolean;
+  usage?: AiCompletionResult['usage'];
+}> {
   const base = normalizeBaseUrl(provider.baseUrl);
   const url = base.endsWith('/chat/completions')
     ? base
@@ -781,14 +967,49 @@ async function callOpenAiCompat(
   }
 
   const isLocal = isLocalNetworkUrl(provider.baseUrl);
+  const hasTools = Boolean(options.tools && options.tools.length > 0);
+  const usePromptFallback = hasTools && Boolean(options.preferPromptTools);
+
+  const wireMessages = usePromptFallback
+    ? injectPromptToolsIntoMessages(messages, options.tools!, options.locale ?? 'zh-CN')
+    : messages.map((m) => {
+        if (m.role === 'tool') {
+          return {
+            role: 'tool',
+            tool_call_id: m.tool_call_id ?? 'tc-unknown',
+            name: m.name ?? 'tool',
+            content: m.content,
+          };
+        }
+        if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
+          return {
+            role: 'assistant',
+            content: m.content || null,
+            tool_calls: m.tool_calls.map((tc) => ({
+              id: tc.id,
+              type: 'function',
+              function: {
+                name: tc.name,
+                arguments: JSON.stringify(tc.arguments ?? {}),
+              },
+            })),
+          };
+        }
+        return { role: m.role, content: m.content };
+      });
+
   const body: Record<string, unknown> = {
     model: provider.modelId,
-    messages,
+    messages: wireMessages,
     temperature: options.temperature ?? 0.4,
     max_tokens: options.maxTokens ?? (isLocal ? 8192 : 4096),
   };
   if (options.jsonMode) {
     body.response_format = { type: 'json_object' };
+  }
+  if (hasTools && !usePromptFallback) {
+    body.tools = formatToolsForOpenAi(options.tools);
+    body.tool_choice = 'auto';
   }
 
   const defaultTimeoutMs = isLocal ? 300000 : 60000;
@@ -799,13 +1020,32 @@ async function callOpenAiCompat(
     options.signal,
   );
 
+  // Automatic fallback for local llama-server / providers lacking native tool calling
+  if (
+    !res.ok &&
+    hasTools &&
+    !usePromptFallback &&
+    (res.status === 400 || res.status === 404 || res.status === 422 || res.status === 500)
+  ) {
+    return callOpenAiCompat(provider, apiKey, messages, {
+      ...options,
+      preferPromptTools: true,
+    });
+  }
+
   if (!res.ok) {
     const errText = await res.text().catch(() => '');
     throw new Error(`OpenAI-compat HTTP ${res.status}: ${errText.slice(0, 280)}`);
   }
 
   const json = (await res.json()) as {
-    choices?: Array<{ message?: { content?: string | null; reasoning_content?: string | null } }>;
+    choices?: Array<{
+      message?: {
+        content?: string | null;
+        reasoning_content?: string | null;
+        tool_calls?: unknown;
+      };
+    }>;
     usage?: { prompt_tokens?: number; completion_tokens?: number; total_tokens?: number };
   };
 
@@ -814,15 +1054,26 @@ async function callOpenAiCompat(
   const strippedContent = stripLlmThinkingTags(rawContent);
   const reasoningText = typeof msg?.reasoning_content === 'string' ? msg.reasoning_content.trim() : '';
   const strippedReasoning = reasoningText ? stripLlmThinkingTags(reasoningText) || reasoningText : '';
+  const nativeCalls = parseNativeOpenAiToolCalls(msg?.tool_calls);
+  const promptCalls =
+    nativeCalls.length === 0 && hasTools ? extractPromptToolCalls(strippedContent) : [];
+  const toolCalls = nativeCalls.length > 0 ? nativeCalls : promptCalls;
+  const visibleContent =
+    promptCalls.length > 0 ? stripToolCallMarkup(strippedContent) : strippedContent;
   const content =
-    strippedContent ||
-    (options.allowReasoningFallback || isLocal ? strippedReasoning : '');
-  if (!content) {
+    visibleContent ||
+    (toolCalls.length === 0 && (options.allowReasoningFallback || isLocal)
+      ? strippedReasoning
+      : '');
+
+  if (!content && toolCalls.length === 0) {
     throw new Error('Empty response content from OpenAI-compatible provider.');
   }
 
   return {
     content,
+    ...(toolCalls.length > 0 ? { toolCalls } : {}),
+    ...(usePromptFallback ? { usedFallbackToolPrompt: true } : {}),
     usage: json.usage
       ? {
           promptTokens: json.usage.prompt_tokens,
@@ -838,7 +1089,11 @@ async function callAnthropic(
   apiKey: string,
   messages: AiChatMessage[],
   options: AiCompletionOptions,
-): Promise<{ content: string; usage?: AiCompletionResult['usage'] }> {
+): Promise<{
+  content: string;
+  toolCalls?: AgentToolCall[];
+  usage?: AiCompletionResult['usage'];
+}> {
   const base = normalizeBaseUrl(provider.baseUrl);
   const url = base.endsWith('/messages')
     ? base
@@ -851,12 +1106,35 @@ async function callAnthropic(
     .map((m) => m.content)
     .join('\n\n');
 
-  const chatMessages = messages
-    .filter((m) => m.role !== 'system')
-    .map((m) => ({
-      role: m.role === 'assistant' ? 'assistant' : 'user',
-      content: m.content,
-    }));
+  const chatMessages: Array<{ role: 'assistant' | 'user'; content: unknown }> = [];
+  for (const m of messages) {
+    if (m.role === 'system') continue;
+    if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
+      const blocks: Array<Record<string, unknown>> = [];
+      if (m.content.trim()) blocks.push({ type: 'text', text: m.content });
+      for (const tc of m.tool_calls) {
+        blocks.push({ type: 'tool_use', id: tc.id, name: tc.name, input: tc.arguments ?? {} });
+      }
+      chatMessages.push({ role: 'assistant', content: blocks });
+    } else if (m.role === 'tool') {
+      const resultBlock = {
+        type: 'tool_result',
+        tool_use_id: m.tool_call_id ?? 'tc-unknown',
+        content: m.content,
+      };
+      const prev = chatMessages[chatMessages.length - 1];
+      if (prev && prev.role === 'user' && Array.isArray(prev.content)) {
+        (prev.content as Array<unknown>).push(resultBlock);
+      } else {
+        chatMessages.push({ role: 'user', content: [resultBlock] });
+      }
+    } else {
+      chatMessages.push({
+        role: m.role === 'assistant' ? 'assistant' : 'user',
+        content: m.content,
+      });
+    }
+  }
 
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
@@ -865,6 +1143,7 @@ async function callAnthropic(
     ...(provider.customHeaders ?? {}),
   };
 
+  const hasTools = Boolean(options.tools && options.tools.length > 0);
   const body: Record<string, unknown> = {
     model: provider.modelId,
     max_tokens: options.maxTokens ?? 2400,
@@ -873,6 +1152,9 @@ async function callAnthropic(
   };
   if (systemText) {
     body.system = systemText;
+  }
+  if (hasTools) {
+    body.tools = formatToolsForAnthropic(options.tools);
   }
 
   const defaultTimeoutMs = isLocalNetworkUrl(provider.baseUrl) ? 180000 : 45000;
@@ -889,21 +1171,35 @@ async function callAnthropic(
   }
 
   const json = (await res.json()) as {
-    content?: Array<{ type?: string; text?: string }>;
+    content?: Array<{ type?: string; text?: string; id?: string; name?: string; input?: Record<string, unknown> }>;
     usage?: { input_tokens?: number; output_tokens?: number };
   };
 
-  const content = (json.content ?? [])
+  const blocks = json.content ?? [];
+  const rawText = blocks
     .filter((block) => block.type === 'text' && typeof block.text === 'string')
     .map((block) => block.text ?? '')
     .join('\n');
 
-  if (!content) {
+  const nativeCalls: AgentToolCall[] = blocks
+    .filter((b) => b.type === 'tool_use' && typeof b.name === 'string')
+    .map((b, i) => ({
+      id: b.id ?? `ant-${Date.now()}-${i}`,
+      name: b.name!,
+      arguments: b.input && typeof b.input === 'object' ? b.input : {},
+    }));
+
+  const promptCalls = nativeCalls.length === 0 && hasTools ? extractPromptToolCalls(rawText) : [];
+  const toolCalls = nativeCalls.length > 0 ? nativeCalls : promptCalls;
+  const content = promptCalls.length > 0 ? stripToolCallMarkup(rawText) : rawText;
+
+  if (!content && toolCalls.length === 0) {
     throw new Error('Empty response content from Anthropic API.');
   }
 
   return {
     content,
+    ...(toolCalls.length > 0 ? { toolCalls } : {}),
     usage: json.usage
       ? {
           promptTokens: json.usage.input_tokens,
@@ -919,7 +1215,11 @@ async function callGemini(
   apiKey: string,
   messages: AiChatMessage[],
   options: AiCompletionOptions,
-): Promise<{ content: string; usage?: AiCompletionResult['usage'] }> {
+): Promise<{
+  content: string;
+  toolCalls?: AgentToolCall[];
+  usage?: AiCompletionResult['usage'];
+}> {
   const base = normalizeBaseUrl(provider.baseUrl);
   const endpoint = base.includes(':generateContent')
     ? base
@@ -932,12 +1232,38 @@ async function callGemini(
     .map((m) => m.content)
     .join('\n\n');
 
-  const contents = messages
-    .filter((m) => m.role !== 'system')
-    .map((m) => ({
-      role: m.role === 'assistant' ? 'model' : 'user',
-      parts: [{ text: m.content }],
-    }));
+  const contents: Array<{ role: 'model' | 'user'; parts: Array<Record<string, unknown>> }> = [];
+  for (const m of messages) {
+    if (m.role === 'system') continue;
+    if (m.role === 'assistant' && m.tool_calls && m.tool_calls.length > 0) {
+      const parts: Array<Record<string, unknown>> = [];
+      if (m.content.trim()) parts.push({ text: m.content });
+      for (const tc of m.tool_calls) {
+        parts.push({ functionCall: { name: tc.name, args: tc.arguments ?? {} } });
+      }
+      contents.push({ role: 'model', parts });
+    } else if (m.role === 'tool') {
+      let responseObj: Record<string, unknown>;
+      try {
+        const parsed = JSON.parse(m.content) as unknown;
+        responseObj =
+          parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+            ? (parsed as Record<string, unknown>)
+            : { result: parsed };
+      } catch {
+        responseObj = { result: m.content };
+      }
+      contents.push({
+        role: 'user',
+        parts: [{ functionResponse: { name: m.name ?? 'tool', response: responseObj } }],
+      });
+    } else {
+      contents.push({
+        role: m.role === 'assistant' ? 'model' : 'user',
+        parts: [{ text: m.content }],
+      });
+    }
+  }
 
   const generationConfig: Record<string, unknown> = {
     temperature: options.temperature ?? 0.4,
@@ -947,6 +1273,7 @@ async function callGemini(
     generationConfig.responseMimeType = 'application/json';
   }
 
+  const hasTools = Boolean(options.tools && options.tools.length > 0);
   const body: Record<string, unknown> = {
     contents: contents.length > 0 ? contents : [{ role: 'user', parts: [{ text: 'Hello' }] }],
     generationConfig,
@@ -954,16 +1281,14 @@ async function callGemini(
   if (systemText) {
     body.systemInstruction = { parts: [{ text: systemText }] };
   }
-
-  const headers: Record<string, string> = {
-    'Content-Type': 'application/json',
-    ...(provider.customHeaders ?? {}),
-  };
+  if (hasTools) {
+    body.tools = formatToolsForGemini(options.tools);
+  }
 
   const defaultTimeoutMs = isLocalNetworkUrl(provider.baseUrl) ? 180000 : 45000;
   const res = await fetchWithTimeout(
     url,
-    { method: 'POST', headers, body: JSON.stringify(body) },
+    { method: 'POST', headers: { 'Content-Type': 'application/json', ...(provider.customHeaders ?? {}) }, body: JSON.stringify(body) },
     options.timeoutMs ?? defaultTimeoutMs,
     options.signal,
   );
@@ -974,7 +1299,14 @@ async function callGemini(
   }
 
   const json = (await res.json()) as {
-    candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    candidates?: Array<{
+      content?: {
+        parts?: Array<{
+          text?: string;
+          functionCall?: { name?: string; args?: Record<string, unknown> };
+        }>;
+      };
+    }>;
     usageMetadata?: {
       promptTokenCount?: number;
       candidatesTokenCount?: number;
@@ -983,13 +1315,32 @@ async function callGemini(
   };
 
   const parts = json.candidates?.[0]?.content?.parts ?? [];
-  const content = parts.map((p) => p.text ?? '').join('\n');
-  if (!content) {
+  const rawText = parts
+    .filter((p) => typeof p.text === 'string')
+    .map((p) => p.text ?? '')
+    .join('\n');
+  const nativeCalls: AgentToolCall[] = parts
+    .filter((p) => p.functionCall && typeof p.functionCall.name === 'string')
+    .map((p, i) => ({
+      id: `gem-${Date.now()}-${i}`,
+      name: p.functionCall!.name!,
+      arguments:
+        p.functionCall!.args && typeof p.functionCall!.args === 'object'
+          ? p.functionCall!.args
+          : {},
+    }));
+
+  const promptCalls = nativeCalls.length === 0 && hasTools ? extractPromptToolCalls(rawText) : [];
+  const toolCalls = nativeCalls.length > 0 ? nativeCalls : promptCalls;
+  const content = promptCalls.length > 0 ? stripToolCallMarkup(rawText) : rawText;
+
+  if (!content && toolCalls.length === 0) {
     throw new Error('Empty response content from Gemini API.');
   }
 
   return {
     content,
+    ...(toolCalls.length > 0 ? { toolCalls } : {}),
     usage: json.usageMetadata
       ? {
           promptTokens: json.usageMetadata.promptTokenCount,
@@ -1029,11 +1380,13 @@ export async function sendChatCompletion(
 
   if (useMock) {
     // Brief realistic thinking delay so UI loading transitions feel crisp
-    await new Promise((resolve) => setTimeout(resolve, 260));
-    const content = buildOfflineMockResponse(messages, options);
+    await new Promise((resolve) => setTimeout(resolve, 220));
     const isZh = options.locale === 'zh-CN';
+    const mockAgentTurn = buildOfflineMockAgentTurn(messages, options);
+    const content = mockAgentTurn ? mockAgentTurn.content : buildOfflineMockResponse(messages, options);
     return {
       content,
+      ...(mockAgentTurn?.toolCalls ? { toolCalls: mockAgentTurn.toolCalls } : {}),
       model: 'openrunner-offline-mock-v1',
       providerName: provider
         ? `${provider.name}${isZh ? '（离线模拟）' : ' (Offline Mock)'}`
@@ -1045,7 +1398,12 @@ export async function sendChatCompletion(
     };
   }
 
-  let result: { content: string; usage?: AiCompletionResult['usage'] };
+  let result: {
+    content: string;
+    toolCalls?: AgentToolCall[];
+    usedFallbackToolPrompt?: boolean;
+    usage?: AiCompletionResult['usage'];
+  };
 
   if (provider.providerType === 'anthropic') {
     result = await callAnthropic(provider, resolvedKey ?? '', messages, options);
@@ -1057,6 +1415,8 @@ export async function sendChatCompletion(
 
   return {
     content: result.content,
+    ...(result.toolCalls ? { toolCalls: result.toolCalls } : {}),
+    ...(result.usedFallbackToolPrompt ? { usedFallbackToolPrompt: true } : {}),
     model: provider.modelId,
     providerName: provider.name,
     isMock: false,

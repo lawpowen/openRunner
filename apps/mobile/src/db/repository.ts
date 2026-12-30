@@ -3,9 +3,13 @@ import { File as ExpoFile, Paths } from 'expo-file-system';
 import type * as SQLite from 'expo-sqlite';
 import {
   computeActivityAverageGap,
+  computeFitnessCurve,
+  estimateRealisticFitnessAndRaces,
   computeRtss,
   computeTrimp,
+  detectBestEfforts,
   estimateThresholdPaceFromVdot,
+  evaluateNewPrs,
   extractPlanShoeSpecs,
   sanitizeAiProvidersForSync,
   type ActivityRecord,
@@ -13,6 +17,7 @@ import {
   type AiProposal,
   type AiProviderConfig,
   type AthleteProfile,
+  type CoachMemory,
   type DailyFitnessMetric,
   type DistanceCategory,
   type HrMergeSource,
@@ -159,13 +164,45 @@ async function getNativeDb(): Promise<NativeSqliteDb> {
   return openOpenRunnerNativeDb();
 }
 
+export interface RecalculateMetricsOptions {
+  forceActivityLoad?: boolean;
+  recomputeFitnessCurve?: boolean;
+  recomputeShoes?: boolean;
+  rescanPrs?: boolean;
+  calibrateVdot?: boolean;
+  targetVdot?: number;
+}
+
+export interface RecalculateMetricsReport {
+  updatedActivities: number;
+  recomputedShoes: number;
+  fitnessDays: number;
+  newPrsAdded: number;
+  calibratedVdot: boolean;
+  before: {
+    vdot: number;
+    thresholdPaceSecPerKm?: number;
+    ctl: number;
+    atl: number;
+    tsb: number;
+  };
+  after: {
+    vdot: number;
+    thresholdPaceSecPerKm?: number;
+    ctl: number;
+    atl: number;
+    tsb: number;
+  };
+}
+
 function enrichActivityDerivedMetrics(
   activity: ActivityRecord,
   profile: AthleteProfile,
+  force = false,
 ): ActivityRecord {
   let avgGapSecPerKm = activity.avgGapSecPerKm;
   if (
-    (avgGapSecPerKm === undefined || avgGapSecPerKm <= 0) &&
+    (force || avgGapSecPerKm === undefined || avgGapSecPerKm <= 0) &&
     activity.trackpoints &&
     activity.trackpoints.length >= 2
   ) {
@@ -180,7 +217,7 @@ function enrichActivityDerivedMetrics(
     avgGapSecPerKm && avgGapSecPerKm > 0 ? avgGapSecPerKm : activity.avgPaceSecPerKm;
 
   let computedRtss = activity.computedRtss;
-  if ((computedRtss === undefined || computedRtss <= 0) && durationSec > 0 && paceForLoad > 0) {
+  if ((force || computedRtss === undefined || computedRtss <= 0) && durationSec > 0 && paceForLoad > 0) {
     const thresholdPace =
       profile.thresholdPaceSecPerKm ??
       estimateThresholdPaceFromVdot(profile.fitnessVdot || 45);
@@ -192,7 +229,7 @@ function enrichActivityDerivedMetrics(
 
   let computedTrimp = activity.computedTrimp;
   if (
-    (computedTrimp === undefined || computedTrimp <= 0) &&
+    (force || computedTrimp === undefined || computedTrimp <= 0) &&
     durationSec > 0 &&
     activity.avgHr !== undefined &&
     activity.avgHr > 0
@@ -221,9 +258,12 @@ function enrichActivityDerivedMetrics(
   };
 }
 
-function recomputeShoesAndFitness(state: AppStateSnapshot): AppStateSnapshot {
+function recomputeShoesAndFitness(
+  state: AppStateSnapshot,
+  forceActivityLoad = false,
+): AppStateSnapshot {
   const activities = state.activities.map((act) =>
-    enrichActivityDerivedMetrics(act, state.profile),
+    enrichActivityDerivedMetrics(act, state.profile, forceActivityLoad),
   );
   const loggedByShoe = new Map<string, number>();
   for (const act of activities) {
@@ -237,16 +277,30 @@ function recomputeShoesAndFitness(state: AppStateSnapshot): AppStateSnapshot {
   }));
 
   const todayIso = formatIsoDate(new Date());
+  const startIso = addDaysIso(todayIso, -89);
   const isLegacyDemo =
     state.profile.id === 'athlete-01' &&
     activities.some((a) => /^act-0[1-9]$/.test(a.id));
-  const dailyFitness = computeDailyFitnessSeries(
-    activities,
+
+  const rawCurve = computeFitnessCurve(
+    activities.map((a) => ({
+      startedAt: a.startedAt,
+      distanceMeters: a.distanceMeters,
+      computedTrimp: a.computedTrimp,
+      computedRtss: a.computedRtss,
+    })),
+    startIso,
     todayIso,
-    28,
-    isLegacyDemo ? 41.2 : 0,
-    isLegacyDemo ? 37.8 : 0,
+    isLegacyDemo ? { initialCtl: 41.2, initialAtl: 37.8 } : {},
   );
+  const dailyFitness = rawCurve.map((pt) => ({
+    date: pt.date,
+    totalDistanceMeters: Math.round(pt.totalDistanceMeters),
+    dailyLoad: Math.round(pt.dailyLoad * 10) / 10,
+    ctl: Math.round(pt.ctl * 10) / 10,
+    atl: Math.round(pt.atl * 10) / 10,
+    tsb: Math.round(pt.tsb * 10) / 10,
+  }));
 
   return {
     ...state,
@@ -316,9 +370,9 @@ async function upsertProfileSqlite(db: SQLite.SQLiteDatabase, profile: AthletePr
   await db.runAsync(
     `INSERT OR REPLACE INTO athlete_profiles (
       id, display_name, unit_system, locale, fitness_vdot, threshold_pace_sec_per_km,
-      max_hr, resting_hr, gender, birth_year, height_cm, weight_kg, bio,
+      max_hr, resting_hr, gender, birth_year, height_cm, weight_kg, bio, coach_memory_json,
       custom_pace_zones_json, allow_os_ai_direct_write, updated_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
     profile.id,
     profile.displayName,
     profile.unitSystem,
@@ -332,6 +386,7 @@ async function upsertProfileSqlite(db: SQLite.SQLiteDatabase, profile: AthletePr
     profile.heightCm ?? null,
     profile.weightKg ?? null,
     profile.bio ?? null,
+    profile.coachMemory ? JSON.stringify(profile.coachMemory) : null,
     null,
     profile.allowOsAiDirectWrite ? 1 : 0,
     profile.updatedAt,
@@ -634,6 +689,7 @@ interface ProfileRow {
   height_cm: number | null;
   weight_kg: number | null;
   bio: string | null;
+  coach_memory_json: string | null;
   allow_os_ai_direct_write: number;
   updated_at: string;
 }
@@ -787,6 +843,7 @@ async function loadStateFromSqlite(db: SQLite.SQLiteDatabase): Promise<AppStateS
     heightCm: profileRow.height_cm ?? undefined,
     weightKg: profileRow.weight_kg ?? undefined,
     bio: profileRow.bio ?? undefined,
+    coachMemory: safeJsonParse<CoachMemory | undefined>(profileRow.coach_memory_json, undefined),
     allowOsAiDirectWrite: profileRow.allow_os_ai_direct_write === 1,
     updatedAt: profileRow.updated_at,
   };
@@ -1478,6 +1535,240 @@ export async function resetToSeedData(): Promise<AppStateSnapshot> {
   const db = await getNativeDb();
   await persistFullStateToSqlite(db, seeded);
   return seeded;
+}
+
+export async function deleteActivity(activityId: string): Promise<boolean> {
+  await initDb();
+  const state = await loadAppState();
+  const exists = state.activities.some((a) => a.id === activityId);
+  if (!exists) return false;
+
+  const remaining = state.activities.filter((a) => a.id !== activityId);
+  const nowIso = new Date().toISOString();
+  const cleanedPlans = state.plans.map((sp) => {
+    let changed = false;
+    const nextWeeks = sp.plan.weeks.map((week) => ({
+      ...week,
+      workouts: week.workouts.map((wo) => {
+        if (wo.linkedActivityId === activityId) {
+          changed = true;
+          return { ...wo, linkedActivityId: undefined };
+        }
+        return wo;
+      }),
+    }));
+    if (!changed) return sp;
+    const nextPlan: OpenRunnerPlanV1 = { ...sp.plan, weeks: nextWeeks };
+    return {
+      ...sp,
+      plan: nextPlan,
+      rawSourceJson: JSON.stringify(nextPlan, null, 2),
+      updatedAt: nowIso,
+    };
+  });
+
+  const recomputed = recomputeShoesAndFitness({
+    ...state,
+    activities: remaining,
+    plans: cleanedPlans,
+  });
+
+  if (isWeb) {
+    writeWebStore(recomputed);
+    return true;
+  }
+
+  const db = await getNativeDb();
+  await db.withTransactionAsync(async () => {
+    await db.runAsync('DELETE FROM activities WHERE id = ?', activityId);
+    for (const sp of cleanedPlans) {
+      if (sp.updatedAt === nowIso) {
+        await upsertPlanSqlite(db, sp);
+      }
+    }
+    for (const shoe of recomputed.shoes) {
+      await upsertShoeSqlite(db, shoe);
+    }
+    await replaceDailyFitnessSqlite(db, recomputed.dailyFitness);
+    await recordSyncChangelogSqlite(db, 'activity', activityId, 'delete', { id: activityId });
+  });
+  return true;
+}
+
+export async function recalculateAllMetrics(
+  options: RecalculateMetricsOptions = {},
+): Promise<{ state: AppStateSnapshot; report: RecalculateMetricsReport }> {
+  await initDb();
+  const current = await loadAppState();
+  const forceActivityLoad = options.forceActivityLoad ?? true;
+  const shouldRecomputeFitness = options.recomputeFitnessCurve ?? true;
+  const shouldRecomputeShoes = options.recomputeShoes ?? true;
+  const shouldRescanPrs = options.rescanPrs ?? true;
+  const shouldCalibrateVdot = Boolean(options.calibrateVdot);
+
+  const prevLatestFit = current.dailyFitness[current.dailyFitness.length - 1];
+  const before = {
+    vdot: current.profile.fitnessVdot,
+    thresholdPaceSecPerKm: current.profile.thresholdPaceSecPerKm,
+    ctl: prevLatestFit?.ctl ?? 0,
+    atl: prevLatestFit?.atl ?? 0,
+    tsb: prevLatestFit?.tsb ?? 0,
+  };
+
+  let nextProfile = current.profile;
+  let calibratedVdot = false;
+  if (shouldCalibrateVdot) {
+    const forecast = estimateRealisticFitnessAndRaces({
+      prs: current.prs,
+      activities: current.activities,
+      anchorVdot: current.profile.fitnessVdot,
+      maxHr: current.profile.maxHr,
+      dailyFitness: current.dailyFitness,
+    });
+    const rawTarget =
+      typeof options.targetVdot === 'number' &&
+      Number.isFinite(options.targetVdot) &&
+      options.targetVdot >= 20 &&
+      options.targetVdot <= 90
+        ? options.targetVdot
+        : forecast.effectiveVdot;
+    const roundedTarget = Math.round(rawTarget * 10) / 10;
+    nextProfile = {
+      ...current.profile,
+      fitnessVdot: roundedTarget,
+      thresholdPaceSecPerKm: estimateThresholdPaceFromVdot(roundedTarget),
+      updatedAt: new Date().toISOString(),
+    };
+    calibratedVdot = true;
+  }
+
+  let nextPrs = [...current.prs];
+  let newPrsAdded = 0;
+  if (shouldRescanPrs) {
+    const bestByCat: Partial<Record<DistanceCategory, PersonalRecord>> = {};
+    for (const pr of nextPrs) {
+      const existing = bestByCat[pr.distanceCategory];
+      if (!existing || pr.durationSec < existing.durationSec) {
+        bestByCat[pr.distanceCategory] = pr;
+      }
+    }
+    const sortedActs = [...current.activities].sort((a, b) =>
+      a.startedAt.localeCompare(b.startedAt),
+    );
+    for (const act of sortedActs) {
+      if (!act.trackpoints || act.trackpoints.length < 2) continue;
+      const candidates = detectBestEfforts(act.trackpoints);
+      if (candidates.length === 0) continue;
+      const evalRes = evaluateNewPrs(candidates, bestByCat, nextProfile.fitnessVdot);
+      for (const cand of evalRes.newPrs) {
+        const duplicate = nextPrs.some(
+          (p) =>
+            p.distanceCategory === cand.distanceCategory &&
+            p.activityId === act.id &&
+            Math.abs(p.durationSec - Math.round(cand.durationSec)) <= 2,
+        );
+        if (duplicate) continue;
+        const created: PersonalRecord = {
+          id: `pr-recalc-${cand.distanceCategory}-${Date.now()}-${newPrsAdded}`,
+          distanceCategory: cand.distanceCategory,
+          distanceMeters: cand.distanceMeters,
+          durationSec: Math.round(cand.durationSec),
+          avgPaceSecPerKm: Math.round(cand.avgPaceSecPerKm),
+          estimatedVdot: Math.round(cand.estimatedVdot * 10) / 10,
+          achievedAt: act.startedAt,
+          source: 'gps_auto',
+          activityId: act.id,
+          isAllTimeBest: true,
+        };
+        nextPrs.unshift(created);
+        bestByCat[cand.distanceCategory] = created;
+        newPrsAdded += 1;
+      }
+    }
+    nextPrs = normalizePrAllTimeFlags(nextPrs);
+  }
+
+  const prevActMap = new Map(current.activities.map((a) => [a.id, a]));
+  const workingState: AppStateSnapshot = {
+    ...current,
+    profile: nextProfile,
+    prs: nextPrs,
+  };
+  const recomputed = recomputeShoesAndFitness(workingState, forceActivityLoad);
+
+  const finalState: AppStateSnapshot = {
+    ...recomputed,
+    activities: forceActivityLoad ? recomputed.activities : current.activities,
+    shoes: shouldRecomputeShoes ? recomputed.shoes : current.shoes,
+    dailyFitness: shouldRecomputeFitness ? recomputed.dailyFitness : current.dailyFitness,
+  };
+
+  let updatedActivities = 0;
+  for (const act of finalState.activities) {
+    const prev = prevActMap.get(act.id);
+    if (
+      !prev ||
+      prev.avgGapSecPerKm !== act.avgGapSecPerKm ||
+      prev.computedRtss !== act.computedRtss ||
+      prev.computedTrimp !== act.computedTrimp
+    ) {
+      updatedActivities += 1;
+    }
+  }
+
+  if (isWeb) {
+    writeWebStore(finalState);
+  } else {
+    const db = await getNativeDb();
+    await db.withTransactionAsync(async () => {
+      if (calibratedVdot) {
+        await upsertProfileSqlite(db, finalState.profile);
+      }
+      if (forceActivityLoad) {
+        for (const act of finalState.activities) {
+          await db.runAsync(
+            `UPDATE activities SET avg_gap_sec_per_km = ?, computed_rtss = ?, computed_trimp = ? WHERE id = ?`,
+            act.avgGapSecPerKm ?? null,
+            act.computedRtss ?? null,
+            act.computedTrimp ?? null,
+            act.id,
+          );
+        }
+      }
+      if (shouldRecomputeShoes) {
+        for (const shoe of finalState.shoes) {
+          await upsertShoeSqlite(db, shoe);
+        }
+      }
+      if (shouldRescanPrs && newPrsAdded > 0) {
+        for (const pr of finalState.prs) {
+          await upsertPrSqlite(db, pr);
+        }
+      }
+      if (shouldRecomputeFitness) {
+        await replaceDailyFitnessSqlite(db, finalState.dailyFitness);
+      }
+    });
+  }
+
+  const afterLatestFit = finalState.dailyFitness[finalState.dailyFitness.length - 1];
+  const report: RecalculateMetricsReport = {
+    updatedActivities,
+    recomputedShoes: shouldRecomputeShoes ? finalState.shoes.length : 0,
+    fitnessDays: finalState.dailyFitness.length,
+    newPrsAdded,
+    calibratedVdot,
+    before,
+    after: {
+      vdot: finalState.profile.fitnessVdot,
+      thresholdPaceSecPerKm: finalState.profile.thresholdPaceSecPerKm,
+      ctl: afterLatestFit?.ctl ?? 0,
+      atl: afterLatestFit?.atl ?? 0,
+      tsb: afterLatestFit?.tsb ?? 0,
+    },
+  };
+
+  return { state: cloneState(finalState), report };
 }
 
 export async function exportFullJsonBackup(): Promise<string> {

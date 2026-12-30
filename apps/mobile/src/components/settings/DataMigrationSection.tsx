@@ -149,6 +149,7 @@ export function DataMigrationSection(): React.ReactElement {
     updateWorkoutStatus,
     exportFullJsonBackup,
     importFullJsonBackup,
+    recalculateAllMetrics,
     resetToCleanState,
     resetToSeedData,
     restartOnboarding,
@@ -1080,11 +1081,62 @@ export function DataMigrationSection(): React.ReactElement {
         >
           {/* Row 1: Re-run Setup Wizard (keeps current data) */}
           <Pressable
-            onPress={() => restartOnboarding()}
+            onPress={() => {
+              void (async () => {
+                setStatusBanner(null);
+                setBusyAction('recalc');
+                try {
+                  const report = await recalculateAllMetrics({
+                    forceActivityLoad: true,
+                    recomputeFitnessCurve: true,
+                    recomputeShoes: true,
+                    rescanPrs: true,
+                  });
+                  setStatusBanner({
+                    kind: 'success',
+                    text: isZh
+                      ? `已重算 ${report.updatedActivities} 次负荷 · CTL ${report.before.ctl.toFixed(1)}→${report.after.ctl.toFixed(1)} · ATL ${report.after.atl.toFixed(1)} · TSB ${report.after.tsb >= 0 ? '+' : ''}${report.after.tsb.toFixed(1)}${report.newPrsAdded > 0 ? ` · 新增 ${report.newPrsAdded} PR` : ''}`
+                      : `Recalculated ${report.updatedActivities} runs · CTL ${report.before.ctl.toFixed(1)}→${report.after.ctl.toFixed(1)} · TSB ${report.after.tsb >= 0 ? '+' : ''}${report.after.tsb.toFixed(1)}`,
+                  });
+                } catch (err) {
+                  setStatusBanner({
+                    kind: 'error',
+                    text: err instanceof Error ? err.message : String(err),
+                  });
+                } finally {
+                  setBusyAction(null);
+                }
+              })();
+            }}
             disabled={busyAction !== null}
             style={({ pressed }) => [
               styles.row,
               { opacity: pressed ? 0.65 : 1 },
+            ]}
+          >
+            <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>
+              {isZh ? '重新计算负荷与体能数据' : 'Recalculate Load & Fitness'}
+            </Text>
+            {busyAction === 'recalc' ? (
+              <ActivityIndicator size="small" color={colors.accent} />
+            ) : (
+              <Text style={[styles.headerHint, { color: colors.accent }]}>
+                {isZh ? '重算 →' : 'Run →'}
+              </Text>
+            )}
+          </Pressable>
+
+          {/* Row 2: Re-run Setup Wizard (keeps current data) */}
+          <Pressable
+            onPress={() => restartOnboarding()}
+            disabled={busyAction !== null}
+            style={({ pressed }) => [
+              styles.row,
+              {
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: lineColor,
+                opacity: pressed ? 0.65 : 1,
+              },
             ]}
           >
             <Text style={[styles.rowLabel, { color: colors.textPrimary }]}>

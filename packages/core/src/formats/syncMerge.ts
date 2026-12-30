@@ -3,6 +3,8 @@ import type {
   AiProposal,
   AiProviderConfig,
   AthleteProfile,
+  CoachMemory,
+  CoachMemoryEntry,
   DailyFitnessMetric,
   DistanceCategory,
   OpenRunnerPlanV1,
@@ -245,6 +247,63 @@ function parseTimestampMs(iso?: string): number {
   return Number.isFinite(ms) ? ms : 0;
 }
 
+function mergeCoachMemory(
+  local?: CoachMemory,
+  remote?: CoachMemory,
+): CoachMemory | undefined {
+  if (!local && !remote) return undefined;
+  if (!local) return remote;
+  if (!remote) return local;
+
+  const byId = new Map<string, CoachMemoryEntry>();
+  const semanticToId = new Map<string, string>();
+
+  const makeKey = (entry: CoachMemoryEntry) =>
+    `${entry.category}|${entry.content.trim().toLowerCase().replace(/\s+/g, ' ')}`;
+
+  const ingest = (entry: CoachMemoryEntry) => {
+    const key = makeKey(entry);
+    const existingId = byId.has(entry.id) ? entry.id : semanticToId.get(key);
+    if (!existingId) {
+      byId.set(entry.id, entry);
+      semanticToId.set(key, entry.id);
+      return;
+    }
+    const existing = byId.get(existingId)!;
+    const prevMs = parseTimestampMs(existing.updatedAt);
+    const nextMs = parseTimestampMs(entry.updatedAt);
+    if (nextMs >= prevMs) {
+      byId.delete(existingId);
+      byId.set(entry.id, entry);
+      semanticToId.set(key, entry.id);
+    }
+  };
+
+  for (const e of local.entries ?? []) ingest(e);
+  for (const e of remote.entries ?? []) ingest(e);
+
+  const localMs = parseTimestampMs(local.updatedAt);
+  const remoteMs = parseTimestampMs(remote.updatedAt);
+  const primary = remoteMs > localMs ? remote : local;
+  const secondary = remoteMs > localMs ? local : remote;
+
+  const localOrgMs = parseTimestampMs(local.lastOrganizedAt);
+  const remoteOrgMs = parseTimestampMs(remote.lastOrganizedAt);
+  const lastOrganizedAt =
+    remoteOrgMs > localOrgMs ? remote.lastOrganizedAt : local.lastOrganizedAt;
+
+  const mergedEntries = Array.from(byId.values()).sort(
+    (a, b) => parseTimestampMs(b.updatedAt) - parseTimestampMs(a.updatedAt),
+  );
+
+  return {
+    entries: mergedEntries,
+    runnerSummary: primary.runnerSummary ?? secondary.runnerSummary,
+    lastOrganizedAt,
+    updatedAt: new Date(Math.max(localMs, remoteMs, Date.now())).toISOString(),
+  };
+}
+
 function mergeProfiles(local: AthleteProfile, remote: AthleteProfile): AthleteProfile {
   const localMs = parseTimestampMs(local.updatedAt);
   const remoteMs = parseTimestampMs(remote.updatedAt);
@@ -261,6 +320,7 @@ function mergeProfiles(local: AthleteProfile, remote: AthleteProfile): AthletePr
     heightCm: primary.heightCm ?? secondary.heightCm,
     weightKg: primary.weightKg ?? secondary.weightKg,
     bio: primary.bio ?? secondary.bio,
+    coachMemory: mergeCoachMemory(local.coachMemory, remote.coachMemory),
     updatedAt:
       remoteMs > localMs
         ? remote.updatedAt

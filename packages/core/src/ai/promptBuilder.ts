@@ -1,5 +1,6 @@
 import type {
   AthleteContextSnapshot,
+  CoachMemory,
   DistanceCategory,
   Locale,
   OpenRunnerPlanV1,
@@ -579,16 +580,25 @@ export function buildAutoRepairPrompt(
   ].join('\n');
 }
 
+export interface CoachChatSystemPromptExtras {
+  fullDigestText?: string;
+  coachMemory?: CoachMemory;
+  sessionSummary?: string;
+  enableAgentTools?: boolean;
+}
+
 /**
  * Rich grounded system prompt for conversational multi-turn AI coaching.
  * Includes Banister/Coggan load definitions (preventing km/week guesses and
- * ATL-CTL sign inversions), pace zones, PRs, recent runs, shoes, and the
- * active training week.
+ * ATL-CTL sign inversions), pace zones, PRs, recent runs, shoes, the
+ * active training week, full-history digest, Coach Memory, rolling summary,
+ * and autonomous agent tool guidance.
  */
 export function buildCoachChatSystemPrompt(
   context: AthleteContextSnapshot,
   activePlanSummary: ActivePlanSummary | null,
   locale: Locale,
+  extras?: CoachChatSystemPromptExtras,
 ): string {
   const isZh = locale === 'zh-CN';
   const unit = context.profile.unitSystem;
@@ -599,7 +609,7 @@ export function buildCoachChatSystemPrompt(
     'Do NOT output HTML tags such as `<br>` and do NOT output raw JSON unless the user explicitly asks for JSON.',
     '',
     '## Coaching Rules & Metric Definitions (CRITICAL)',
-    '1. Rely ONLY on the athlete metrics provided below. Do NOT invent missing workouts, distances, or physiological values.',
+    '1. Rely ONLY on the athlete metrics provided below (or fetched via tools). Do NOT invent missing workouts, distances, or physiological values.',
     '2. Training load uses the Banister/Coggan impulse-response model in daily TRIMP/rTSS load points (NOT km/week):',
     '   - `CTL` = 42-day exponential moving average of daily load (Fitness).',
     '   - `ATL` = 7-day exponential moving average of daily load (Fatigue).',
@@ -609,6 +619,27 @@ export function buildCoachChatSystemPrompt(
     '',
     formatAthleteProfileSection(context),
   ];
+
+  if (extras?.fullDigestText?.trim()) {
+    lines.push('');
+    lines.push('## Full Training History Digest');
+    lines.push(extras.fullDigestText.trim());
+  }
+
+  const memory = extras?.coachMemory ?? context.profile.coachMemory;
+  if (memory && (memory.runnerSummary?.trim() || memory.entries.length > 0)) {
+    lines.push('');
+    lines.push('## Coach Memory (Long-Term Runner Dossier)');
+    if (memory.runnerSummary?.trim()) {
+      lines.push(`- Summary: ${memory.runnerSummary.trim()}`);
+    }
+    if (memory.lastOrganizedAt) {
+      lines.push(`- Last Organized: ${memory.lastOrganizedAt.slice(0, 10)}`);
+    }
+    for (const entry of memory.entries.slice(0, 24)) {
+      lines.push(`- [${entry.category}] (${entry.id}) ${entry.content}`);
+    }
+  }
 
   if (activePlanSummary) {
     const currentWeek =
@@ -652,6 +683,32 @@ export function buildCoachChatSystemPrompt(
     lines.push('');
     lines.push('## Active Plan Summary');
     lines.push('- No active training plan.');
+  }
+
+  if (extras?.sessionSummary?.trim()) {
+    lines.push('');
+    lines.push('## Earlier Conversation Summary');
+    lines.push(extras.sessionSummary.trim());
+  }
+
+  if (extras?.enableAgentTools) {
+    lines.push('');
+    lines.push('## Autonomous Agent Capabilities');
+    lines.push(
+      '- You have tools to read ALL historical activities, splits/laps, PR progressions, training plans, shoes, settings, and Coach Memory.',
+    );
+    lines.push(
+      '- You can organize user data and save lasting runner facts/preferences/injuries/insights via `update_coach_memory`.',
+    );
+    lines.push(
+      '- You can trigger full recalculation (GAP/rTSS/TRIMP, 90-day CTL/ATL/TSB, shoe mileage, PR rescan, VDOT calibration) via `recalculate_metrics`.',
+    );
+    lines.push(
+      '- You can perform every non-destructive user action directly (edit profile, log/calibrate runs, manage PRs/shoes, switch Plan A/B, patch/create plans, change settings/skin/icon/voice, run cloud sync, navigate, or launch workouts).',
+    );
+    lines.push(
+      '- For destructive actions (deleting a run, resetting all data, restoring rollback backup), ALWAYS call `request_destructive_action` so the user gets an explicit confirmation card.',
+    );
   }
 
   return lines.join('\n');

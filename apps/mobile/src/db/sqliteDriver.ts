@@ -11,6 +11,7 @@ const ATHLETE_PROFILE_MIGRATION_COLUMNS: Array<{ name: string; sqlType: string }
   { name: 'height_cm', sqlType: 'REAL' },
   { name: 'weight_kg', sqlType: 'REAL' },
   { name: 'bio', sqlType: 'TEXT' },
+  { name: 'coach_memory_json', sqlType: 'TEXT' },
 ];
 
 async function migrateAthleteProfileColumns(db: NativeSqliteDb): Promise<void> {

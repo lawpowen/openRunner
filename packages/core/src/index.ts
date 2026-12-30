@@ -7,6 +7,9 @@ export * from './schema/validator';
 export * from './ai/patchApplier';
 export * from './ai/promptBuilder';
 export * from './ai/chatUtils';
+export * from './ai/athleteAnalytics';
+export * from './ai/contextManager';
+export * from './ai/agentTools';
 
 // Pace, VDOT, GAP, Plan Expansion, PRs & Training Load / Fitness Curve
 export * from './pace/units';

@@ -17,6 +17,7 @@ import {
   type AiProposal,
   type AiProviderConfig,
   type AthleteProfile,
+  type CoachMemory,
   type DailyFitnessMetric,
   type Locale,
   type PaceSmoothingProfile,
@@ -27,6 +28,7 @@ import {
   type WorkoutStatus,
 } from '@openrunner/core';
 import {
+  deleteActivity as repoDeleteActivity,
   deleteAiProvider as repoDeleteAiProvider,
   exportFullJsonBackup as repoExportFullJsonBackup,
   importFullJsonBackup as repoImportFullJsonBackup,
@@ -34,6 +36,7 @@ import {
   loadAppState,
   loadPreSyncRollbackBackup,
   mergeActivitySensors as repoMergeActivitySensors,
+  recalculateAllMetrics as repoRecalculateAllMetrics,
   resetToCleanState as repoResetToCleanState,
   resetToSeedData as repoResetToSeedData,
   resolveProposal as repoResolveProposal,
@@ -51,6 +54,8 @@ import {
   deletePr as repoDeletePr,
   type AppStateSnapshot,
   type CleanStateOptions,
+  type RecalculateMetricsOptions,
+  type RecalculateMetricsReport,
   type SensorMergePayload,
   type StoredTrainingPlan,
 } from '../db/repository';
@@ -67,7 +72,13 @@ import {
   SyncConflictError,
 } from '../services/syncClient';
 
-export type { AppStateSnapshot, SensorMergePayload, StoredTrainingPlan };
+export type {
+  AppStateSnapshot,
+  RecalculateMetricsOptions,
+  RecalculateMetricsReport,
+  SensorMergePayload,
+  StoredTrainingPlan,
+};
 
 export interface CoachingSettings {
   autoPause: boolean;
@@ -245,10 +256,17 @@ export interface AppContextValue {
   ) => Promise<StoredTrainingPlan | null>;
 
   saveActivity: (activity: ActivityRecord) => Promise<ActivityRecord>;
+  deleteActivity: (activityId: string) => Promise<boolean>;
   mergeActivitySensors: (
     activityId: string,
     payload: SensorMergePayload,
   ) => Promise<ActivityRecord | null>;
+  recalculateAllMetrics: (
+    options?: RecalculateMetricsOptions,
+  ) => Promise<RecalculateMetricsReport>;
+  updateCoachMemory: (
+    updater: (prev: CoachMemory) => CoachMemory,
+  ) => Promise<CoachMemory>;
 
   upsertPr: (pr: PersonalRecord) => Promise<PersonalRecord>;
   deletePr: (prId: string) => Promise<boolean>;
@@ -918,6 +936,19 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     [markLocalDirtyAndScheduleSync],
   );
 
+  const deleteActivity = useCallback(
+    async (activityId: string) => {
+      const deleted = await repoDeleteActivity(activityId);
+      if (deleted) {
+        const reloaded = await loadAppState();
+        setSnapshot(reloaded);
+        markLocalDirtyAndScheduleSync();
+      }
+      return deleted;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
+
   const mergeActivitySensors = useCallback(
     async (activityId: string, payload: SensorMergePayload) => {
       const merged = await repoMergeActivitySensors(activityId, payload);
@@ -927,6 +958,39 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
         markLocalDirtyAndScheduleSync();
       }
       return merged;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
+
+  const recalculateAllMetrics = useCallback(
+    async (options?: RecalculateMetricsOptions) => {
+      const { state: nextState, report } = await repoRecalculateAllMetrics(options);
+      setSnapshot(nextState);
+      markLocalDirtyAndScheduleSync();
+      return report;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
+
+  const updateCoachMemory = useCallback(
+    async (updater: (prev: CoachMemory) => CoachMemory) => {
+      const current = await loadAppState();
+      const base: CoachMemory = current.profile.coachMemory ?? {
+        entries: [],
+        updatedAt: new Date().toISOString(),
+      };
+      const nextMemory: CoachMemory = {
+        ...updater(base),
+        updatedAt: new Date().toISOString(),
+      };
+      const savedProfile = await repoSaveProfile({
+        ...current.profile,
+        coachMemory: nextMemory,
+        updatedAt: new Date().toISOString(),
+      });
+      setSnapshot((prev) => ({ ...prev, profile: savedProfile }));
+      markLocalDirtyAndScheduleSync();
+      return nextMemory;
     },
     [markLocalDirtyAndScheduleSync],
   );
@@ -1182,7 +1246,10 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       toggleWorkoutVariant,
       updateWorkoutStatus,
       saveActivity,
+      deleteActivity,
       mergeActivitySensors,
+      recalculateAllMetrics,
+      updateCoachMemory,
       upsertPr,
       deletePr,
       saveShoe,
@@ -1234,7 +1301,10 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       toggleWorkoutVariant,
       updateWorkoutStatus,
       saveActivity,
+      deleteActivity,
       mergeActivitySensors,
+      recalculateAllMetrics,
+      updateCoachMemory,
       upsertPr,
       deletePr,
       saveShoe,

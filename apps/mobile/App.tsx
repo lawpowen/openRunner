@@ -251,6 +251,9 @@ function OpenRunnerShell(): React.ReactElement {
                 key={`ai_${aiTabNonce}`}
                 initialTab={aiInitialTab}
                 onPlanApplied={handlePlanApplied}
+                onNavigateTab={(tab) => setActiveTab(tab)}
+                onStartWorkout={handleStartWorkout}
+                onOpenActivity={handleNavigateToStats}
               />
             )}
             {activeTab === 'settings' && <SettingsScreen />}

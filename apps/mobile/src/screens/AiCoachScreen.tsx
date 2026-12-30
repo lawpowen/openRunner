@@ -18,15 +18,23 @@ import {
 import { CoachChatPane } from '../components/ai/CoachChatPane';
 import { PromptExportImportPane } from '../components/ai/PromptExportImportPane';
 import { ProposalsInboxPane } from '../components/ai/ProposalsInboxPane';
+import type { AppNavTab } from '../services/aiAgentTools';
+import type { PlannedWorkout } from '@openrunner/core';
 
 export type AiCoachTab = 'chat' | 'prompt' | 'proposals';
 
 export function AiCoachScreen({
   initialTab,
   onPlanApplied,
+  onNavigateTab,
+  onStartWorkout,
+  onOpenActivity,
 }: {
   initialTab?: 'chat' | 'prompt' | 'proposals';
   onPlanApplied?: () => void;
+  onNavigateTab?: (tab: AppNavTab) => void;
+  onStartWorkout?: (workout: PlannedWorkout) => void;
+  onOpenActivity?: (activityId?: string) => void;
 }): React.ReactElement {
   const {
     aiProviders,
@@ -199,7 +207,12 @@ export function AiCoachScreen({
       {/* Active Sub-Tab Body */}
       <View style={styles.body}>
         {activeTab === 'chat' ? (
-          <CoachChatPane onPlanApplied={onPlanApplied} />
+          <CoachChatPane
+            onPlanApplied={onPlanApplied}
+            onNavigateTab={onNavigateTab}
+            onStartWorkout={onStartWorkout}
+            onOpenActivity={onOpenActivity}
+          />
         ) : activeTab === 'prompt' ? (
           <PromptExportImportPane onPlanApplied={onPlanApplied} />
         ) : (

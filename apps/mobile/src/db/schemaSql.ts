@@ -50,6 +50,7 @@ CREATE TABLE IF NOT EXISTS athlete_profiles (
   height_cm REAL,
   weight_kg REAL,
   bio TEXT,
+  coach_memory_json TEXT,
   custom_pace_zones_json TEXT,
   allow_os_ai_direct_write INTEGER NOT NULL DEFAULT 0,
   updated_at TEXT NOT NULL

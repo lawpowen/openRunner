@@ -23,6 +23,7 @@ import {
   type AiProposal,
   type MacroOutline,
   type OpenRunnerPlanV1,
+  type PlannedWorkout,
 } from '@openrunner/core';
 import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
 import {
@@ -31,6 +32,7 @@ import {
   deleteChatSession,
   expandMacroOutlineInBackground,
   exportChatSessionToMarkdown,
+  resolvePendingAgentAction,
   selectChatSession,
   sendAiChatMessageInBackground,
   setChatDraft,
@@ -38,17 +40,22 @@ import {
   useAiChatStore,
   type ChatItem,
 } from '../../services/aiChatStore';
+import type { AgentRuntimeBridge, AppNavTab } from '../../services/aiAgentTools';
 import {
   buildActivePlanSummary,
   buildAthleteContextSnapshot,
   estimatePlanStats,
 } from './athleteContext';
+import { CoachContextModal } from './CoachContextModal';
 import { MacroOutlineCard } from './MacroOutlineCard';
 import { MarkdownText } from './MarkdownText';
 import { PlanDiffCard } from './PlanDiffCard';
 
 export interface CoachChatPaneProps {
   onPlanApplied?: () => void;
+  onNavigateTab?: (tab: AppNavTab) => void;
+  onStartWorkout?: (workout: PlannedWorkout) => void;
+  onOpenActivity?: (activityId?: string) => void;
 }
 
 function getProposalOriginTitle(
@@ -77,7 +84,12 @@ function formatSessionTime(iso: string): string {
   return `${m}-${d} ${hh}:${mm}`;
 }
 
-export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.ReactElement {
+export function CoachChatPane({
+  onPlanApplied,
+  onNavigateTab,
+  onStartWorkout,
+  onOpenActivity,
+}: CoachChatPaneProps): React.ReactElement {
   const {
     profile,
     prs,
@@ -87,21 +99,106 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
     plans,
     activePlan,
     activeAiProvider,
+    proposals,
     pendingProposals,
+    coachingSettings,
+    skinId,
+    syncState,
     savePlan,
+    setActivePlan,
+    toggleWorkoutVariant,
+    updateWorkoutStatus,
+    saveActivity,
+    deleteActivity,
+    upsertPr,
+    deletePr,
+    saveShoe,
+    retireShoe,
+    updateProfile,
+    updateCoachMemory,
+    recalculateAllMetrics,
     resolveProposal,
+    setLocale,
+    setUnitSystem,
+    setSkinId,
+    updateCoachingSettings,
+    setAutoSyncEnabled,
+    triggerSyncNow,
+    resetToCleanState,
+    restoreLocalRollbackBackup,
     theme,
     unitSystem,
     locale,
     t,
   } = useApp();
-  const { colors, surface, skinId } = theme;
+  const { colors, surface } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
   const isChrono = skinId === 'chrono';
   const blockRadius = isZine || isChrono ? 6 : 12;
-  const chipRadius = isZine || isChrono ? 6 : 999;
+  const chipRadius = isZine || isChrono ? 6 : 8;
   const hairlineColor = isZine ? 'rgba(13, 13, 13, 0.18)' : colors.border;
+
+  const liveSnapshotRef = useRef({
+    profile,
+    plans,
+    activePlan,
+    activities,
+    prs,
+    shoes,
+    dailyFitness,
+    proposals,
+    coachingSettings,
+    skinId,
+    syncState,
+    locale,
+    unitSystem,
+  });
+  liveSnapshotRef.current = {
+    profile,
+    plans,
+    activePlan,
+    activities,
+    prs,
+    shoes,
+    dailyFitness,
+    proposals,
+    coachingSettings,
+    skinId,
+    syncState,
+    locale,
+    unitSystem,
+  };
+
+  const agentBridgeRef = useRef<AgentRuntimeBridge | null>(null);
+  agentBridgeRef.current = {
+    getState: () => liveSnapshotRef.current,
+    updateProfile,
+    updateCoachMemory,
+    recalculateAllMetrics,
+    saveActivity,
+    deleteActivity,
+    upsertPr,
+    deletePr,
+    saveShoe,
+    retireShoe,
+    savePlan,
+    setActivePlan,
+    toggleWorkoutVariant,
+    updateWorkoutStatus,
+    resolveProposal,
+    setLocale,
+    setUnitSystem,
+    setSkinId,
+    updateCoachingSettings,
+    setAutoSyncEnabled,
+    triggerSyncNow,
+    resetToCleanState,
+    restoreLocalRollbackBackup,
+    navigateTab: onNavigateTab,
+    openActivity: (id: string) => onOpenActivity?.(id),
+    startWorkout: onStartWorkout,
+  };
 
   const chatState = useAiChatStore();
   const activeSession =
@@ -110,6 +207,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
   const sessionId = activeSession.id;
   const messages = activeSession.messages;
   const isSending = Boolean(chatState.sendingSessionIds[sessionId]);
+  const agentStatus = chatState.agentStatusBySession[sessionId];
   const inputText = chatState.draftBySession[sessionId] ?? '';
   const otherBackgroundJobs = Object.entries(chatState.sendingSessionIds).filter(
     ([id, running]) => running && id !== sessionId,
@@ -120,7 +218,9 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
   const scrollMetricsRef = useRef({ y: 0, contentH: 0, layoutH: 0 });
   const [applyingId, setApplyingId] = useState<string | null>(null);
   const [historyOpen, setHistoryOpen] = useState(false);
+  const [contextModalOpen, setContextModalOpen] = useState(false);
   const [exportFlash, setExportFlash] = useState<string | null>(null);
+  const memoryCount = profile.coachMemory?.entries.length ?? 0;
 
   useEffect(() => {
     shouldAutoScrollRef.current = true;
@@ -168,6 +268,14 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
 
   const quickPrompts = useMemo(
     () => [
+      {
+        id: 'qp-organize',
+        label: isZh ? '整理数据并重算' : 'Organize & Recalc',
+        prompt: isZh
+          ? '帮我整理全部运动数据，重新计算负荷与体能曲线，并更新长期跑者记忆'
+          : 'Organize all my running data, recalculate training load & fitness, and update Coach Memory',
+        mode: 'auto' as const,
+      },
       {
         id: 'qp-hm-plan',
         label: isZh ? '生成 12 周半马周期计划' : 'Build 12-wk HM Plan',
@@ -285,6 +393,7 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
       activePlan,
       activePlanSummary,
       locale,
+      agentBridge: agentBridgeRef.current ?? undefined,
     }).finally(() => {
       if (shouldAutoScrollRef.current) {
         scrollToEnd(true);
@@ -445,6 +554,31 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
         </Pressable>
 
         <View style={styles.toolbarRight}>
+          <Pressable
+            onPress={() => setContextModalOpen(true)}
+            accessibilityRole="button"
+            accessibilityLabel={isZh ? '跑者记忆与上下文' : 'Memory and context'}
+            style={({ pressed }) => [
+              styles.toolbarBtn,
+              {
+                backgroundColor: colors.surfaceMuted,
+                borderRadius: chipRadius,
+                opacity: pressed ? 0.72 : 1,
+              },
+            ]}
+          >
+            <Ionicons name="albums-outline" size={13} color={colors.textSecondary} />
+            <Text style={[styles.toolbarBtnText, { color: colors.textPrimary }]}>
+              {isZh
+                ? memoryCount > 0
+                  ? `记忆 (${memoryCount})`
+                  : '记忆'
+                : memoryCount > 0
+                  ? `Memory (${memoryCount})`
+                  : 'Memory'}
+            </Text>
+          </Pressable>
+
           {messages.length > 0 ? (
             <Pressable
               onPress={() => void handleExportMarkdown()}
@@ -673,6 +807,44 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                       : [surface.cardStyle, styles.assistantBubble],
                   ]}
                 >
+                  {!isUser && item.toolExecutions && item.toolExecutions.length > 0 ? (
+                    <View
+                      style={[
+                        styles.toolListBlock,
+                        { backgroundColor: colors.surfaceMuted, borderRadius: chipRadius },
+                      ]}
+                    >
+                      {item.toolExecutions.map((te) => {
+                        const iconName =
+                          te.status === 'error'
+                            ? 'alert-circle'
+                            : te.status === 'pending_confirm'
+                              ? 'time'
+                              : 'checkmark-circle';
+                        const iconColor =
+                          te.status === 'error'
+                            ? colors.danger
+                            : te.status === 'pending_confirm'
+                              ? colors.warning
+                              : colors.emerald;
+                        return (
+                          <View key={te.id} style={styles.toolBadgeRow}>
+                            <Ionicons name={iconName} size={13} color={iconColor} />
+                            <Text style={[styles.toolBadgeLabel, { color: colors.textPrimary }]}>
+                              {te.label}
+                            </Text>
+                            <Text
+                              numberOfLines={1}
+                              style={[styles.toolBadgeSummary, { color: colors.textSecondary }]}
+                            >
+                              {te.summary}
+                            </Text>
+                          </View>
+                        );
+                      })}
+                    </View>
+                  ) : null}
+
                   {isUser ? (
                     <Text style={[styles.bubbleText, { color: colors.accentText }]}>
                       {item.text}
@@ -851,6 +1023,79 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
                 </View>
               ) : null}
 
+              {item.pendingAction ? (
+                <View style={[styles.cardWrap, surface.cardStyle, styles.confirmCard]}>
+                  <View style={styles.confirmHeader}>
+                    <Ionicons
+                      name={
+                        item.pendingAction.status === 'confirmed'
+                          ? 'checkmark-circle'
+                          : item.pendingAction.status === 'cancelled'
+                            ? 'close-circle'
+                            : 'warning-outline'
+                      }
+                      size={16}
+                      color={
+                        item.pendingAction.status === 'confirmed'
+                          ? colors.emerald
+                          : item.pendingAction.status === 'cancelled'
+                            ? colors.textMuted
+                            : colors.danger
+                      }
+                    />
+                    <Text style={[styles.confirmTitle, { color: colors.textPrimary }]}>
+                      {item.pendingAction.label}
+                    </Text>
+                  </View>
+                  <Text style={[styles.confirmSummary, { color: colors.textSecondary }]}>
+                    {item.pendingAction.summary}
+                  </Text>
+                  {item.pendingAction.reason ? (
+                    <Text style={[styles.confirmReason, { color: colors.textMuted }]}>
+                      {item.pendingAction.reason}
+                    </Text>
+                  ) : null}
+                  {item.pendingAction.status === 'pending' ? (
+                    <View style={styles.confirmActions}>
+                      <Pressable
+                        onPress={() => {
+                          if (agentBridgeRef.current) {
+                            void resolvePendingAgentAction(sessionId, item.id, false, agentBridgeRef.current);
+                          }
+                        }}
+                        style={[
+                          styles.confirmBtn,
+                          { backgroundColor: colors.surfaceMuted, borderRadius: 10 },
+                        ]}
+                      >
+                        <Text style={[styles.confirmBtnText, { color: colors.textPrimary }]}>
+                          {isZh ? '取消' : 'Cancel'}
+                        </Text>
+                      </Pressable>
+                      <Pressable
+                        onPress={() => {
+                          if (agentBridgeRef.current) {
+                            void resolvePendingAgentAction(sessionId, item.id, true, agentBridgeRef.current);
+                          }
+                        }}
+                        style={[
+                          styles.confirmBtn,
+                          { backgroundColor: colors.danger, borderRadius: 10 },
+                        ]}
+                      >
+                        <Text style={[styles.confirmBtnText, { color: '#FFFFFF' }]}>
+                          {isZh ? '确认执行' : 'Confirm'}
+                        </Text>
+                      </Pressable>
+                    </View>
+                  ) : (
+                    <Text style={[styles.confirmResult, { color: colors.textSecondary }]}>
+                      {item.pendingAction.resultSummary}
+                    </Text>
+                  )}
+                </View>
+              ) : null}
+
               {item.patchData ? (
                 <View style={styles.cardWrap}>
                   <PlanDiffCard
@@ -889,9 +1134,10 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
             <View style={styles.thinkingLeft}>
               <ActivityIndicator size="small" color={colors.accent} />
               <Text style={[styles.thinkingText, { color: colors.textSecondary }]}>
-                {isZh
-                  ? '正在后台生成回复（切换其他页面不会中断）…'
-                  : 'Generating in background (safe to switch tabs)…'}
+                {agentStatus ??
+                  (isZh
+                    ? '正在后台生成回复（切换其他页面不会中断）…'
+                    : 'Generating in background (safe to switch tabs)…')}
               </Text>
             </View>
             <Pressable
@@ -978,6 +1224,20 @@ export function CoachChatPane({ onPlanApplied }: CoachChatPaneProps): React.Reac
           />
         </Pressable>
       </View>
+
+      <CoachContextModal
+        visible={contextModalOpen}
+        session={activeSession}
+        onClose={() => setContextModalOpen(false)}
+        onTriggerOrganize={() => {
+          handleSend(
+            isZh
+              ? '帮我整理全部运动数据，重新计算负荷与体能曲线，并更新长期跑者记忆'
+              : 'Organize all my running data, recalculate training load & fitness, and update Coach Memory',
+            'auto',
+          );
+        }}
+      />
     </View>
   );
 }
@@ -1226,6 +1486,69 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 14,
     fontWeight: '700',
+  },
+  toolListBlock: {
+    paddingHorizontal: 10,
+    paddingVertical: 8,
+    gap: 5,
+    marginBottom: 8,
+  },
+  toolBadgeRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  toolBadgeLabel: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
+  },
+  toolBadgeSummary: {
+    fontSize: 11,
+    lineHeight: 15,
+    flex: 1,
+    fontVariant: ['tabular-nums'],
+  },
+  confirmCard: {
+    padding: 14,
+    gap: 8,
+  },
+  confirmHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  confirmTitle: {
+    fontSize: 13,
+    lineHeight: 18,
+    fontWeight: '700',
+  },
+  confirmSummary: {
+    fontSize: 12,
+    lineHeight: 17,
+  },
+  confirmReason: {
+    fontSize: 11.5,
+    lineHeight: 16,
+  },
+  confirmActions: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 4,
+  },
+  confirmBtn: {
+    flex: 1,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  confirmBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+  },
+  confirmResult: {
+    fontSize: 11.5,
+    fontWeight: '600',
   },
   composerBar: {
     flexDirection: 'row',

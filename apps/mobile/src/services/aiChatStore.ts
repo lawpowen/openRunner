@@ -6,13 +6,18 @@ import {
   buildAutoRepairPrompt,
   buildCoachChatSystemPrompt,
   buildConversationalPatchPrompt,
+  buildFullAthleteDigest,
   buildStage1MacroPrompt,
   buildStage2WeeksPrompt,
   classifyCoachChatIntent,
+  compactChatHistoryDeterministically,
+  formatFullDigestForPrompt,
+  OPENRUNNER_AGENT_TOOLS,
   parseAndRepairMacroOutlineJson,
   parseAndRepairPatchJson,
   parseAndRepairPlanJson,
   previewPlanPatch,
+  selectContextWindow,
   stripLlmThinkingTags,
   type ActivePlanSummary,
   type AiProviderConfig,
@@ -25,12 +30,27 @@ import {
   type PlanWeek,
 } from '@openrunner/core';
 import { sendChatCompletion, type AiChatMessage } from './aiClient';
+import {
+  executeAgentTool,
+  executeConfirmedDestructiveAction,
+  getToolDisplayLabel,
+  type AgentRuntimeBridge,
+  type PendingAgentAction,
+} from './aiAgentTools';
 import { addDaysIso, formatIsoDate } from '../db/seedData';
 import {
   extractJsonCandidate,
   stripJsonFencesForDisplay,
 } from '../components/ai/athleteContext';
 import type { StoredTrainingPlan } from '../store/AppContext';
+
+export interface ToolExecutionBadge {
+  id: string;
+  name: string;
+  label: string;
+  status: 'ok' | 'error' | 'pending_confirm';
+  summary: string;
+}
 
 export interface ChatItem {
   id: string;
@@ -41,6 +61,11 @@ export interface ChatItem {
   latencyMs?: number;
   isMock?: boolean;
   errorText?: string;
+  toolExecutions?: ToolExecutionBadge[];
+  pendingAction?: PendingAgentAction & {
+    status: 'pending' | 'confirmed' | 'cancelled';
+    resultSummary?: string;
+  };
   macroOutline?: MacroOutline;
   macroStatus?: 'pending' | 'expanding' | 'expanded' | 'rejected';
   generatedPlan?: OpenRunnerPlanV1;
@@ -61,6 +86,8 @@ export interface ChatSession {
   title: string;
   createdAt: string;
   updatedAt: string;
+  contextSummary?: string;
+  summarizedCount?: number;
   messages: ChatItem[];
 }
 
@@ -69,6 +96,7 @@ export interface AiChatStoreState {
   sessions: ChatSession[];
   activeSessionId: string;
   sendingSessionIds: Record<string, boolean>;
+  agentStatusBySession: Record<string, string>;
   draftBySession: Record<string, string>;
 }
 
@@ -129,6 +157,7 @@ let state: AiChatStoreState = {
   sessions: [initialSession],
   activeSessionId: initialSession.id,
   sendingSessionIds: {},
+  agentStatusBySession: {},
   draftBySession: {},
 };
 
@@ -136,22 +165,107 @@ const listeners = new Set<() => void>();
 const activeControllers = new Map<string, AbortController>();
 let hydrationStarted = false;
 
+function setSessionAgentStatus(sessionId: string, label?: string): void {
+  setState(
+    (prev) => {
+      const next = { ...prev.agentStatusBySession };
+      if (label) next[sessionId] = label;
+      else delete next[sessionId];
+      return { ...prev, agentStatusBySession: next };
+    },
+    false,
+  );
+}
+
 export function cancelAiChatRequest(sessionId: string): void {
   const controller = activeControllers.get(sessionId);
   if (controller) {
     activeControllers.delete(sessionId);
     controller.abort();
   }
-  if (state.sendingSessionIds[sessionId]) {
+  if (state.sendingSessionIds[sessionId] || state.agentStatusBySession[sessionId]) {
     setState(
       (prev) => {
         const nextSending = { ...prev.sendingSessionIds };
+        const nextStatus = { ...prev.agentStatusBySession };
         delete nextSending[sessionId];
-        return { ...prev, sendingSessionIds: nextSending };
+        delete nextStatus[sessionId];
+        return { ...prev, sendingSessionIds: nextSending, agentStatusBySession: nextStatus };
       },
       false,
     );
   }
+}
+
+export function compactChatSessionNow(sessionId: string): string {
+  const sess = state.sessions.find((s) => s.id === sessionId);
+  if (!sess) return '';
+  const valid = sess.messages.filter((m) => !m.errorText && !m.id.startsWith('err-'));
+  const keepCount = Math.min(4, valid.length);
+  const cutIdx = Math.max(0, valid.length - keepCount);
+  if (cutIdx <= (sess.summarizedCount ?? 0)) {
+    return sess.contextSummary ?? '';
+  }
+  const toCompact = valid.slice(sess.summarizedCount ?? 0, cutIdx).map((m) => ({
+    id: m.id,
+    role: m.role,
+    text: m.text,
+    createdAt: m.createdAt,
+    toolSummaries: m.toolExecutions?.map((te) => `${te.name}: ${te.summary}`),
+    cardSummary: m.generatedPlan
+      ? `Plan: ${m.generatedPlan.meta.title}`
+      : m.patchData
+        ? `Patch: ${m.patchData.patch.rationale}`
+        : undefined,
+  }));
+  const nextSummary = compactChatHistoryDeterministically(toCompact, sess.contextSummary);
+  setState((prev) => ({
+    ...prev,
+    sessions: prev.sessions.map((s) =>
+      s.id !== sessionId
+        ? s
+        : {
+            ...s,
+            contextSummary: nextSummary,
+            summarizedCount: cutIdx,
+            updatedAt: new Date().toISOString(),
+          },
+    ),
+  }));
+  return nextSummary;
+}
+
+export async function resolvePendingAgentAction(
+  sessionId: string,
+  messageId: string,
+  approved: boolean,
+  bridge: AgentRuntimeBridge,
+): Promise<void> {
+  const sess = state.sessions.find((s) => s.id === sessionId);
+  const msg = sess?.messages.find((m) => m.id === messageId);
+  const pending = msg?.pendingAction;
+  if (!pending || pending.status !== 'pending') return;
+  const isZh = bridge.getState().locale === 'zh-CN';
+
+  if (!approved) {
+    updateChatMessage(sessionId, messageId, {
+      pendingAction: {
+        ...pending,
+        status: 'cancelled',
+        resultSummary: isZh ? '已取消操作' : 'Cancelled',
+      },
+    });
+    return;
+  }
+
+  const res = await executeConfirmedDestructiveAction(pending, bridge);
+  updateChatMessage(sessionId, messageId, {
+    pendingAction: {
+      ...pending,
+      status: res.ok ? 'confirmed' : 'cancelled',
+      resultSummary: res.summary,
+    },
+  });
 }
 
 function emit(): void {
@@ -403,7 +517,10 @@ export interface SendChatContext {
   activePlan: StoredTrainingPlan | null;
   activePlanSummary: ActivePlanSummary | null;
   locale: Locale;
+  agentBridge?: AgentRuntimeBridge;
 }
+
+const MAX_AGENT_TOOL_ROUNDS = 6;
 
 /**
  * Dispatches an AI chat request in the module-level store so it continues running
@@ -419,6 +536,7 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
     activePlan,
     activePlanSummary,
     locale,
+    agentBridge,
   } = ctx;
   const raw = rawText.trim();
   const isZh = locale === 'zh-CN';
@@ -447,6 +565,205 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
 
   try {
     const mode = classifyCoachChatIntent(raw, Boolean(activePlanSummary), forcedMode);
+    const useAgentLoop = mode === 'general' && Boolean(agentBridge);
+
+    if (useAgentLoop && agentBridge) {
+      // Automatic rolling context compaction (keeps prompt crisp over long conversations)
+      const contextWindow = selectContextWindow({
+        messages: priorMessages.map((m) => ({
+          id: m.id,
+          role: m.role,
+          text: m.text,
+          createdAt: m.createdAt,
+          isError: Boolean(m.errorText) || m.id.startsWith('err-'),
+          toolSummaries: m.toolExecutions?.map((te) => `${te.name}: ${te.summary}`),
+          cardSummary: m.generatedPlan
+            ? `Generated plan: ${m.generatedPlan.meta.title}`
+            : m.patchData
+              ? `Proposed plan patch: ${m.patchData.patch.rationale}`
+              : m.macroOutline
+                ? `Proposed macro outline: ${m.macroOutline.meta.title}`
+                : undefined,
+        })),
+        existingSummary: existingSession?.contextSummary,
+        summarizedCount: existingSession?.summarizedCount ?? 0,
+        keepRecentCount: 6,
+        tokenTrigger: 3600,
+      });
+
+      let activeSummary = existingSession?.contextSummary;
+      if (contextWindow.shouldCompact) {
+        activeSummary = compactChatHistoryDeterministically(
+          contextWindow.toCompact,
+          existingSession?.contextSummary,
+        );
+        setState((prev) => ({
+          ...prev,
+          sessions: prev.sessions.map((s) =>
+            s.id !== sessionId
+              ? s
+              : {
+                  ...s,
+                  contextSummary: activeSummary,
+                  summarizedCount: contextWindow.nextSummarizedCount,
+                },
+          ),
+        }));
+      }
+
+      const liveView = agentBridge.getState();
+      const digest = buildFullAthleteDigest({
+        profile: liveView.profile,
+        prs: liveView.prs,
+        activities: liveView.activities,
+        dailyFitness: liveView.dailyFitness,
+        shoes: liveView.shoes,
+        activePlanTitle: liveView.activePlan?.plan.meta.title,
+      });
+      const fullDigestText = formatFullDigestForPrompt(digest, liveView.unitSystem);
+
+      const sysPrompt = buildCoachChatSystemPrompt(
+        { ...athleteContext, profile: liveView.profile },
+        activePlanSummary,
+        locale,
+        {
+          fullDigestText,
+          coachMemory: liveView.profile.coachMemory,
+          sessionSummary: activeSummary,
+          enableAgentTools: true,
+        },
+      );
+
+      const llmMessages: AiChatMessage[] = buildAlternatingLlmMessages(
+        sysPrompt,
+        contextWindow.recentMessages.map((m) => ({
+          role: m.role,
+          text: m.text,
+          isError: m.isError,
+          cardSummary: m.cardSummary,
+        })),
+        raw,
+        10,
+      );
+
+      const toolExecutions: ToolExecutionBadge[] = [];
+      let attachedPatch: ChatItem['patchData'] | undefined;
+      let attachedPatchStatus: ChatItem['patchStatus'] | undefined;
+      let attachedPlan: OpenRunnerPlanV1 | undefined;
+      let attachedPendingAction: ChatItem['pendingAction'] | undefined;
+      let preferPromptTools = false;
+      let totalLatencyMs = 0;
+      let lastProviderLabel: string | undefined;
+      let lastIsMock = false;
+      let finalText = '';
+
+      for (let round = 0; round < MAX_AGENT_TOOL_ROUNDS; round += 1) {
+        if (controller.signal.aborted) {
+          throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+        }
+        const allowTools = round < MAX_AGENT_TOOL_ROUNDS - 1;
+        setSessionAgentStatus(
+          sessionId,
+          round === 0
+            ? isZh ? '正在分析你的全量数据与记忆…' : 'Analyzing full data & memory…'
+            : isZh ? `正在整合工具结果（第 ${round + 1} 轮）…` : `Synthesizing results (step ${round + 1})…`,
+        );
+
+        const completion = await sendChatCompletion(activeAiProvider, llmMessages, {
+          tools: allowTools ? OPENRUNNER_AGENT_TOOLS : undefined,
+          preferPromptTools,
+          signal: controller.signal,
+          activePlanId: activePlan?.id,
+          activePlan: activePlan?.plan,
+          locale,
+        });
+
+        totalLatencyMs += completion.latencyMs;
+        lastProviderLabel = completion.providerName;
+        lastIsMock = completion.isMock;
+        if (completion.usedFallbackToolPrompt) {
+          preferPromptTools = true;
+        }
+
+        const cleanedText = stripLlmThinkingTags(completion.content) || completion.content.trim();
+        const calls = completion.toolCalls ?? [];
+
+        if (!allowTools || calls.length === 0) {
+          finalText = cleanedText;
+          break;
+        }
+
+        llmMessages.push({
+          role: 'assistant',
+          content: cleanedText,
+          tool_calls: calls,
+        });
+
+        for (const call of calls) {
+          if (controller.signal.aborted) {
+            throw Object.assign(new Error('Aborted'), { name: 'AbortError' });
+          }
+          const label = getToolDisplayLabel(call.name, isZh);
+          setSessionAgentStatus(sessionId, isZh ? `正在执行：${label}…` : `Running: ${label}…`);
+
+          const execRes = await executeAgentTool(call, agentBridge);
+          toolExecutions.push({
+            id: call.id,
+            name: call.name,
+            label,
+            status: execRes.status,
+            summary: execRes.summary,
+          });
+          if (execRes.attachedPatchData) {
+            attachedPatch = {
+              patch: execRes.attachedPatchData.patch,
+              updatedPlan: execRes.attachedPatchData.updatedPlan,
+              diffs: execRes.attachedPatchData.diffs,
+              errors: execRes.attachedPatchData.errors,
+              targetPlanId: execRes.attachedPatchData.targetPlanId,
+            };
+            attachedPatchStatus = execRes.attachedPatchData.applied ? 'applied' : 'pending';
+          }
+          if (execRes.attachedPlan) {
+            attachedPlan = execRes.attachedPlan;
+          }
+          if (execRes.pendingAction) {
+            attachedPendingAction = { ...execRes.pendingAction, status: 'pending' };
+          }
+
+          llmMessages.push({
+            role: 'tool',
+            tool_call_id: call.id,
+            name: call.name,
+            content: JSON.stringify(execRes.payload),
+          });
+        }
+      }
+
+      const assistantItem: ChatItem = {
+        id: `asst-${Date.now()}`,
+        role: 'assistant',
+        text:
+          finalText ||
+          (toolExecutions.length > 0
+            ? isZh
+              ? '已完成上述操作。'
+              : 'Completed the requested actions above.'
+            : isZh
+              ? '（模型未返回正文内容，请重试）'
+              : '(Model returned empty text. Please retry.)'),
+        createdAt: new Date().toISOString(),
+        providerLabel: lastProviderLabel,
+        latencyMs: totalLatencyMs,
+        isMock: lastIsMock,
+        ...(toolExecutions.length > 0 ? { toolExecutions } : {}),
+        ...(attachedPatch ? { patchData: attachedPatch, patchStatus: attachedPatchStatus } : {}),
+        ...(attachedPlan ? { generatedPlan: attachedPlan, planStatus: 'applied' as const } : {}),
+        ...(attachedPendingAction ? { pendingAction: attachedPendingAction } : {}),
+      };
+      appendChatMessage(sessionId, assistantItem);
+      return;
+    }
 
     let llmMessages: AiChatMessage[];
     let jsonMode = false;
@@ -622,8 +939,10 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
     setState(
       (prev) => {
         const nextSending = { ...prev.sendingSessionIds };
+        const nextStatus = { ...prev.agentStatusBySession };
         delete nextSending[sessionId];
-        return { ...prev, sendingSessionIds: nextSending };
+        delete nextStatus[sessionId];
+        return { ...prev, sendingSessionIds: nextSending, agentStatusBySession: nextStatus };
       },
       false,
     );

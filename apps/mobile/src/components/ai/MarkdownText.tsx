@@ -227,9 +227,14 @@ function renderInlineMarkdown(
       (token.startsWith('**') && token.endsWith('**')) ||
       (token.startsWith('__') && token.endsWith('__'))
     ) {
+      const inner = token.slice(2, -2);
+      const renderedInner =
+        /`[^`]+`|\*[^*\n]+\*|~~[^~]+~~/.test(inner)
+          ? renderInlineMarkdown(inner, opts)
+          : inner;
       nodes.push(
         <Text key={`b-${keyIdx}`} style={{ fontWeight: '800', color: opts.baseColor }}>
-          {token.slice(2, -2)}
+          {renderedInner}
         </Text>,
       );
     } else if (token.startsWith('~~') && token.endsWith('~~')) {
@@ -242,6 +247,7 @@ function renderInlineMarkdown(
         </Text>,
       );
     } else if (token.startsWith('`') && token.endsWith('`')) {
+      const codeInner = token.slice(1, -1).replace(/\*\*([^*]+)\*\*/g, '$1');
       nodes.push(
         <Text
           key={`c-${keyIdx}`}
@@ -252,7 +258,7 @@ function renderInlineMarkdown(
             fontSize: 12,
           }}
         >
-          {` ${token.slice(1, -1)} `}
+          {` ${codeInner} `}
         </Text>,
       );
     } else if (token.startsWith('[')) {
