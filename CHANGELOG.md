@@ -7,7 +7,72 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.33] - 2026-12-31
+
 ### Added
+
+- **Rear-Waistband Orientation-Invariant 3D IMU Sensor Fusion (`@openrunner/core` & `@openrunner/mobile`)**
+  - Added pure-TS `imuKinematics.ts` (`OrientationInvariantImuProcessor`, `quaternionToUpBody`, `rotateBodyVector`) mirroring the Android Kotlin 50 Hz -> 1 Hz pipeline for arbitrary-orientation testing.
+  - Upgraded `OpenRunnerTelemetryManager.kt` onto a dedicated zero-allocation `HandlerThread("openrunner-imu")` with AOSP `TYPE_GAME_ROTATION_VECTOR` `upHatBody` projection (`TYPE_GRAVITY` / turn-frozen 0.25 Hz accel-LPF fallbacks), CCW ENU yaw integration (`omega_yaw = +dot(gyro, upHatBody)`), 1.8–4.2 Hz biquad bandpass stepping with `verticalOscillationRmsG` and `carryModeHint`, optional low-pass barometer relative altitude, and `(constellationType, svid)` deduplicated `top4AvgCn0DbHz` + `l5UsedCount`.
+  - Added an independent 1 Hz monotonic scheduler emitting sequenced immutable fusion frames (`onNativeFusionFrame`) into a 600-slot non-destructive ring buffer (`readBufferedFramesAfterAsync`) so IMU/PDR keeps streaming in tunnels and replays cleanly after screen-off throttling (`RunScreen.tsx` & `nativeTelemetry.ts`).
+
+- **Gen-2 `GpsPaceSmoother` & Post-Run Bidirectional Cholesky RTS Reconstruction**
+  - Added coordinated-turn 2D ENU Kalman transition + covariance propagation, noise-shrunk chord-to-arc compensation applied exclusively to position chords, log-linear dynamic step-length calibration, U-turn satellite-switch damping, Top-4 CN0 proactive covariance adjustment, and surge-latched non-binary multipath discrimination (preserving full backward compatibility when Gen-2 fields are omitted).
+  - Added zero-dep `trajectoryReconstructor.ts` (`reconstructTrajectoryRts`) with variable-`dt` `Q(dt)`, Joseph-form forward EKF, 4×4 Cholesky RTS backward smoother with scale-aware regularization, overshoot-guarded cubic Hermite 4-point Gauss-Legendre arc-length integration, and continuous 3D slope distance (~178 ms for 10,800 1 Hz marathon points). Wired into `RunScreen.tsx` `finalizeRun()` and `PostRunSummaryModal.tsx` with non-destructive `distanceAudit`.
+
+- **Zero-Phase GAP Smoothing & Sub-Second Boundary Crossing Interpolation**
+  - Added `smoothElevationByDistance` in `gap.ts` (local-linear Gaussian smoothing, ~32m FWHM GPS / ~12m barometric, segment-split across pauses/gaps) eliminating flat-ground Minetti convexity bias (`< 1.5 s/km` at ±1.2m GPS noise) while preserving true climbs.
+  - Upgraded `WorkoutRunnerEngine.tick()` and `buildKmSplitsFromTrackpoints` to perform `while`-loop sub-second linear boundary interpolation carrying leftover meters and fractional time cleanly into the next split/step; hardened `bestEfforts.ts` against interpolating across pauses or post-spike recoveries.
+
+- **Multi-Brand Watch Adapter, Figure-8 Loop Calibrator & Documentation**
+  - Added `watchAdapter.ts` and `loopCalibrator.ts` supporting **Garmin, COROS, Apple Watch, Huawei, Xiaomi / Zepp (Amazfit), Suunto, Polar, and Stryd** with verified official FIT manufacturer IDs (`1`, `129/294`, `348`, `339`, `23`, `123`, `95`; `255` kept `unknown`), stream-level cadence unit normalization (no walking double-count), FIT `event` timer slicing (`0/1/4/8/9`), multi-`<trkseg>` and implicit stop-gap detection enforcing `0 <= movingSec <= elapsedSec`, 3-tier authoritative distance arbitration, and oval/figure-8 repeated-loop manifold self-healing audit (`distanceAudit`).
+  - Published [WATCH_COMPATIBILITY_AND_GPS_ENGINE.md](docs/WATCH_COMPATIBILITY_AND_GPS_ENGINE.md) and updated `README.md` with the 8-brand compatibility matrix.
+  - Added adversarial suites `gps-fusion-rts.test.ts`, `watch-compat-loop.test.ts`, and `watch-adapter-loops.test.ts` (**216/216** `@openrunner/core` tests passing, **8/8** mobile tests, **11/11** sync-server tests, **14/14** E2E journeys, and clean `:openrunner-run-service:compileReleaseKotlin`).
+
+### Fixed
+
+- Fixed real-time `paceSmoother.ts` baseline EMA catching up during 20s interval surges under tree cover and falsely triggering `flatSpike` damping (caught by adversarial interval-surge test).
+
+## [0.1.32] - 2026-12-31
+
+### Fixed
+
+- Eliminated live outdoor GPS distance stalls/jumps (`1.3 -> 1.6 km`) and car-test dropouts (`5.2 km -> 2.98 km`, 6-min false pause): added native Android 1 Hz `LocationManager.GPS_PROVIDER` event stream, kept accelerometer fallback active alongside `TYPE_STEP_DETECTOR`, widened live GPS soft-accuracy damping (`softAccuracyM: 20`, `maxAccuracyM: 45`), added coherent high-speed GNSS continuity (up to 35 m/s while blocking isolated running spikes), introduced reconciled 1 Hz `advanceLiveBridgeTick` coasting with `distanceDebtM`, fixed signed GNSS-to-wall-clock offset and live resume clock sync, and lowered lock-screen notification throttle to `950 ms`.
+- Added Android `useSafeAreaInsets` + `StatusBar.currentHeight` top/bottom padding to `PostRunSummaryModal` and `ActivityDetailModal` so headers never overlap the status bar.
+
+## [0.1.31] - 2026-12-30
+
+### Fixed
+
+- Hardened AI Coach plan adjustments (`apply_plan_patch`): added explicit operation schema examples, fixed recursive uppercase `items.type` for Gemini, upgraded `parseAndRepairPatchJson` with `basePlan` hydration/aliases/fuzzy matching while rejecting unsafe `scaleFactor`, defaulted `applyImmediately` to `false` so edits land in Proposals (`提案`), and added agent-loop prose JSON fallback with self-correction hints.
+
+## [0.1.30] - 2026-12-30
+
+### Added
+
+- Rendered unplanned/extra same-day runs as separate `FreeRunCard` entries tagged `自由跑` / `FREE RUN` on `PlanScreen` alongside planned workouts.
+- Added pure-digit auto-formatted ISO date inputs (`YYYY-MM-DD`, `number-pad`) across Plan Builder, PR Wall, and Shoe Tracker forms.
+
+## [0.1.29] - 2026-12-30
+
+### Fixed
+
+- Decluttered daily workout cards in `WorkoutCard.tsx`: collapsed cards hide prose summaries and rest-day tips, and expanded cards show the full description once without duplicating truncated lines.
+
+## [0.1.28] - 2026-12-30
+
+### Fixed
+
+- Comprehensive codebase audit hardening: GPX `<totalDistance>` and jittered GPX+TCX companion track reconciliation, `activities.updated_at` timestamp conflict merge, `PlanScreen` `<WatchHrMergeModal>` wiring, retired shoe retention and TRIMP recalculation in detail/log modals, `ignoreFitCrc: true` in watch HR merge, `deleteActivity` workout status reset, `{ skipAutoSync: true }` on Force Pull/Restore, Health Connect `shoeId` auto-binding, and safe ephemeral port binding in `sync-server` tests.
+
+## [0.1.27] - 2026-12-30
+
+### Fixed
+
+- Replaced `INSERT OR REPLACE` with `INSERT ... ON CONFLICT DO UPDATE` across SQLite upserts in `repository.ts` so `ON DELETE SET NULL`/`CASCADE` no longer wipes `activities.shoe_id` or child trackpoints/PRs under `PRAGMA foreign_keys = ON`.
+- Reconciled noisy 1 Hz TCX Haversine zig-zag drift to authoritative `<Lap><DistanceMeters>` so summary distance, splits, GAP, and rTSS stay consistent.
+
+### Earlier Unreleased (v0.1.1 – v0.1.26)
 
 - **Core Running Engine (`@openrunner/core`)**
   - Periodized Open JSON plan & diff contracts (`OpenRunnerPlanV1` and `OpenRunnerPatchV1`, Draft 2020-12 JSON Schemas in `docs/schemas/`) with Zod validation and deterministic LLM JSON repair.
@@ -17,7 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - Banister **CTL / ATL / TSB** (Fitness / Fatigue / Form) curve and `rTSS` / `TRIMP` training load math.
   - Live run engine primitives: 1D Kalman + 12s rolling pace smoother, Auto-Pause, structured workout step state machine (`Warmup` -> `Repeat` -> `Cooldown`), and hysteresis + cooldown anti-spam alert policy.
   - Activity & backup formats: GPX 1.1 parser/serializer, TCX & binary FIT parser, timestamp-aligned dual-source Watch HR/Cadence merge, one-tap Strava Archive (`.zip`) importer, and full JSON backup/restore.
-  - 64 Vitest unit tests covering physiology, schemas/AI repair, and activity formats.
+  - 35B AI Coach anti-hallucination harness (`pmcDiagnostics`, `knowledgeRouter`, `planLoadSimulator`, `memoryFirewall`, `outputVerifier`), shoe mileage baseline lock, duplicate detection, and recap poster v2 templates.
 
 - **Mobile & Web App (`@openrunner/mobile`, Expo SDK 58)**
   - Local-first SQLite persistence with pre-seeded sample training plan and history for instant exploration.

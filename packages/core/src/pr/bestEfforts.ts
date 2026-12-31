@@ -34,6 +34,14 @@ interface CleanPoint {
   seq: number;
   timestampMs: number;
   dist: number;
+  /** True when this point is an auto/manual pause sample. */
+  paused: boolean;
+  /**
+   * True when the segment ending at this point must NOT be linearly interpolated (it touches a
+   * pause, or credits distance recovered after a reverted GPS spike). Window boundaries landing
+   * inside such a segment snap conservatively to the slower (wider) endpoint timestamp.
+   */
+  noInterpFromPrev: boolean;
 }
 
 const DEFAULT_MAX_ACCURACY_M = 25;
@@ -71,7 +79,13 @@ function sanitizeTrackpoints(
       lastValidRawDist = startRaw;
       lastValidTimestampMs = pt.timestampMs;
       cleanDist = 0;
-      clean.push({ seq: pt.seq, timestampMs: pt.timestampMs, dist: 0 });
+      clean.push({
+        seq: pt.seq,
+        timestampMs: pt.timestampMs,
+        dist: 0,
+        paused: pt.isPaused === true,
+        noInterpFromPrev: false,
+      });
       continue;
     }
 
@@ -94,7 +108,13 @@ function sanitizeTrackpoints(
           lastValidRawDist = pt.cumDistanceM;
           lastValidTimestampMs = pt.timestampMs;
           lastSegmentWasSpike = false;
-          clean.push({ seq: pt.seq, timestampMs: pt.timestampMs, dist: cleanDist });
+          clean.push({
+            seq: pt.seq,
+            timestampMs: pt.timestampMs,
+            dist: cleanDist,
+            paused: pt.isPaused === true,
+            noInterpFromPrev: true,
+          });
         }
       }
       continue;
@@ -114,10 +134,13 @@ function sanitizeTrackpoints(
       lastSegmentWasSpike = true;
     }
 
+    const paused = pt.isPaused === true;
     clean.push({
       seq: pt.seq,
       timestampMs: pt.timestampMs,
       dist: cleanDist,
+      paused,
+      noInterpFromPrev: paused || prevClean.paused,
     });
   }
 
@@ -195,7 +218,11 @@ function findFastestWindowForDistance(
 
     const prevRightPt = pts[right - 1]!;
     const segDist = rightPt.dist - prevRightPt.dist;
-    const frac = segDist > 0 ? (targetEndDist - prevRightPt.dist) / segDist : 0;
+    const frac = rightPt.noInterpFromPrev
+      ? 1
+      : segDist > 0
+        ? (targetEndDist - prevRightPt.dist) / segDist
+        : 0;
     const endTs = prevRightPt.timestampMs + frac * (rightPt.timestampMs - prevRightPt.timestampMs);
     const elapsedMs = endTs - leftPt.timestampMs;
 
@@ -222,7 +249,11 @@ function findFastestWindowForDistance(
     }
 
     const segDist = nextLeftPt.dist - leftPt.dist;
-    const frac = segDist > 0 ? (targetStartDist - leftPt.dist) / segDist : 0;
+    const frac = nextLeftPt.noInterpFromPrev
+      ? 0
+      : segDist > 0
+        ? (targetStartDist - leftPt.dist) / segDist
+        : 0;
     const startTs = leftPt.timestampMs + frac * (nextLeftPt.timestampMs - leftPt.timestampMs);
     const elapsedMs = rightPt.timestampMs - startTs;
 

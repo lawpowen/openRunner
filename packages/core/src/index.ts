@@ -27,6 +27,8 @@ export * from './load/fitnessCurve';
 export * from './running/paceSmoother';
 export * from './running/workoutRunner';
 export * from './running/alertPolicy';
+export * from './running/imuKinematics';
+export * from './running/trajectoryReconstructor';
 export * from './formats/gpx';
 export * from './formats/tcxFit';
 export * from './formats/sensorMerge';
@@ -37,6 +39,8 @@ export * from './formats/exportGuard';
 export * from './formats/syncMerge';
 export * from './formats/healthConnectSync';
 export * from './formats/stravaApiSync';
+export * from './formats/watchAdapter';
+export * from './formats/loopCalibrator';
 
 // Recap & Multi-Route Heatmap Posters & Gear Mileage Ledger
 export * from './stats/worldGeoData';

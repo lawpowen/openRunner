@@ -344,3 +344,38 @@ test('v0.1.32 live 1 Hz GPS/HUD pipeline, native GNSS event stream, resilient IM
     'ActivityDetailModal must apply Android status bar safe-area top padding',
   );
 });
+
+test('v0.1.33 Gen-2 native fusion bridge, RTS post-run reconstruction, and 8-brand compatibility docs', () => {
+  const ktSrc = readFileSync(
+    resolve(
+      import.meta.dirname,
+      '../modules/openrunner-run-service/android/src/main/java/dev/openrunner/app/runservice/OpenRunnerTelemetryManager.kt',
+    ),
+    'utf8',
+  );
+  for (const sym of ['onNativeFusionFrame', 'readFramesAfter', 'TYPE_GAME_ROTATION_VECTOR', 'top4AvgCn0DbHz']) {
+    assert.ok(ktSrc.includes(sym), `OpenRunnerTelemetryManager.kt must include ${sym}`);
+  }
+
+  const modSrc = readFileSync(
+    resolve(
+      import.meta.dirname,
+      '../modules/openrunner-run-service/android/src/main/java/dev/openrunner/app/runservice/OpenRunnerRunServiceModule.kt',
+    ),
+    'utf8',
+  );
+  assert.ok(
+    modSrc.includes('readBufferedFramesAfterAsync'),
+    'OpenRunnerRunServiceModule.kt must expose readBufferedFramesAfterAsync',
+  );
+
+  const runSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/RunScreen.tsx'), 'utf8');
+  for (const sym of ['subscribeNativeFusionFrames', 'reconstructTrajectoryRts']) {
+    assert.ok(runSrc.includes(sym), `RunScreen.tsx must wire ${sym}`);
+  }
+
+  const docSrc = readFileSync(resolve(import.meta.dirname, '../../../docs/WATCH_COMPATIBILITY_AND_GPS_ENGINE.md'), 'utf8');
+  for (const brand of ['Garmin', 'COROS', 'Apple Watch', 'Huawei', 'Zepp', 'Suunto', 'Polar', 'Stryd']) {
+    assert.ok(docSrc.includes(brand), `docs/WATCH_COMPATIBILITY_AND_GPS_ENGINE.md must document ${brand}`);
+  }
+});

@@ -32,9 +32,11 @@ import {
   GpsPaceSmoother,
   METERS_PER_MILE,
   PaceAlertPolicy,
+  reconstructTrajectoryRts,
   resolvePlanPaceZones,
   resolveShoeIdByName,
   WorkoutRunnerEngine,
+  type ActivityDistanceAudit,
   type BestEffortCandidate,
   type DistanceCategory,
   type ExpandedStep,
@@ -64,9 +66,13 @@ import {
 import {
   getNativeTelemetrySnapshot,
   isNativeTelemetrySupported,
+  readBufferedNativeFramesAfter,
   startNativeTelemetrySensors,
   stopNativeTelemetrySensors,
+  subscribeNativeFusionFrames,
   subscribeNativeLocationFixes,
+  type NativeFusionExtensions,
+  type NativeFusionFrame,
   type NativeTelemetrySnapshot,
 } from '../services/nativeTelemetry';
 import {
@@ -735,6 +741,15 @@ export function RunScreen({
   const hudClockTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const nativeLocUnsubRef = useRef<(() => void) | null>(null);
   const nativeTelemetryRef = useRef<NativeTelemetrySnapshot | null>(null);
+  // Native 1 Hz fusion frame bookkeeping (live dedupe + screen-off replay)
+  const lastFusionSeqRef = useRef<number>(0);
+  const lastFusionReplaySeqRef = useRef<number>(0);
+  const lastFusionSessionRef = useRef<string>('');
+  const latestFusionFrameRef = useRef<NativeFusionFrame | null>(null);
+  const lastNativeFixMonoRef = useRef<number>(0);
+  const pendingDeltaHeadingRef = useRef<number>(0);
+  const baroSeenRef = useRef<boolean>(false);
+  const fusionReplayRef = useRef<(() => Promise<void>) | null>(null);
   const lastAcceptedGpsWallMsRef = useRef<number>(0);
   const lastHudTickWallMsRef = useRef<number>(0);
   const lastSampleWallMsRef = useRef<number>(0);
@@ -853,6 +868,8 @@ export function RunScreen({
     const appStateSub = AppState.addEventListener('change', (next) => {
       if (next === 'active') {
         refreshReadiness();
+        // Replay native fusion frames / fixes missed while JS was throttled with the screen off
+        void fusionReplayRef.current?.().catch(() => undefined);
       }
     });
     return () => {
@@ -1279,9 +1296,10 @@ export function RunScreen({
     const endedAtMs = Date.now();
     const totalElapsedSec = Math.max(snap.totalElapsedSec, smootherState?.elapsedSec ?? 0);
     const totalMovingSec = Math.max(snap.totalMovingSec, smootherState?.movingSec ?? 0);
-    const totalDistanceMeters = isTreadmill
+    const rawLiveDistanceMeters = isTreadmill
       ? snap.totalDistanceMeters
       : Math.max(snap.totalDistanceMeters, smootherState?.cumDistanceM ?? 0);
+    let totalDistanceMeters = rawLiveDistanceMeters;
 
     const startedAtMs = endedAtMs - Math.round(totalElapsedSec * 1000);
     const rawTrackpoints = enrichedTrackPointsRef.current.slice();
@@ -1294,6 +1312,51 @@ export function RunScreen({
           ...pt,
           timestampMs: pt.timestampMs + shiftMs,
         }));
+      }
+    }
+
+    const isSimulated = currentRunMode === 'sim_hills' || currentRunMode === 'sim_track';
+
+    // Offline bidirectional RTS trajectory reconstruction for real outdoor GPS runs
+    let distanceAudit: ActivityDistanceAudit | undefined;
+    if (!isTreadmill && !isSimulated && normalizedTrackpoints.length >= 4) {
+      try {
+        const rts = reconstructTrajectoryRts(normalizedTrackpoints, {
+          elevationSource: baroSeenRef.current ? 'barometric' : 'gps',
+        });
+        const rtsMeters = rts.reconstructedDistanceMeters;
+        const ratio = rawLiveDistanceMeters > 0 ? rtsMeters / rawLiveDistanceMeters : 1;
+        if (
+          Number.isFinite(rtsMeters) &&
+          rtsMeters > 0 &&
+          rts.trackpoints.length >= 2 &&
+          // Sanity guard: live total includes IMU-bridged tunnel distance the track lacks
+          ratio >= 0.7 &&
+          ratio <= 1.3
+        ) {
+          normalizedTrackpoints = rts.trackpoints;
+          totalDistanceMeters = rtsMeters;
+          distanceAudit = {
+            rawTrackMeters: rawLiveDistanceMeters,
+            reconstructedMeters: rtsMeters,
+            selectedSource: 'rts_reconstructed',
+            selectedDistanceMeters: totalDistanceMeters,
+            confidence: Number.isFinite(rts.qualityScore)
+              ? Math.max(0, Math.min(1, rts.qualityScore))
+              : 0,
+          };
+        } else if (Number.isFinite(rtsMeters)) {
+          distanceAudit = {
+            rawTrackMeters: rawLiveDistanceMeters,
+            reconstructedMeters: rtsMeters,
+            selectedSource: 'raw_track',
+            selectedDistanceMeters: rawLiveDistanceMeters,
+            confidence: 0.5,
+            notes: ['rts_rejected_out_of_range'],
+          };
+        }
+      } catch {
+        // Keep live smoother distance & trackpoints on any reconstruction failure
       }
     }
 
@@ -1315,8 +1378,6 @@ export function RunScreen({
       shouldPromptAnchorUpdate: false,
       suggestedVdot: null,
     };
-
-    const isSimulated = currentRunMode === 'sim_hills' || currentRunMode === 'sim_track';
 
     if (!isTreadmill && !isSimulated && normalizedTrackpoints.length >= 2) {
       bestEfforts = detectBestEfforts(normalizedTrackpoints);
@@ -1379,6 +1440,7 @@ export function RunScreen({
       initialShoeId: selectedShoeIdRef.current,
       bestEfforts,
       prEvaluation,
+      distanceAudit,
     });
   }, []);
 
@@ -1561,6 +1623,13 @@ export function RunScreen({
     lastAutoPausedRef.current = false;
     lastKnownPaceRef.current = undefined;
     nativeTelemetryRef.current = null;
+    lastFusionSeqRef.current = 0;
+    lastFusionReplaySeqRef.current = 0;
+    lastFusionSessionRef.current = '';
+    latestFusionFrameRef.current = null;
+    lastNativeFixMonoRef.current = 0;
+    pendingDeltaHeadingRef.current = 0;
+    baroSeenRef.current = false;
     setTelemetryStripMode(0);
     runStartedAtIsoRef.current = new Date(startWallMs).toISOString();
     lastCheckpointAtMsRef.current = startWallMs;
@@ -1719,12 +1788,22 @@ export function RunScreen({
           : 'simulated_outdoor';
 
     const handleGpsSample = (
-      sample: TrackerGpsSample & { speedAccuracyMps?: number | null },
+      sample: TrackerGpsSample &
+        NativeFusionExtensions & { speedAccuracyMps?: number | null; replayWallMs?: number },
     ) => {
       const currentSmoother = smootherRef.current;
       const currentEngine = runnerEngineRef.current;
       const currentPolicy = alertPolicyRef.current;
       if (!currentSmoother || !currentEngine || !currentPolicy || isFinishingRef.current) return;
+
+      // Gyro heading increments accumulate across any fix dropped below so no rotation is lost
+      const hasFusionHeading =
+        !sample.simulated &&
+        typeof sample.deltaHeadingRad === 'number' &&
+        Number.isFinite(sample.deltaHeadingRad);
+      if (hasFusionHeading) {
+        pendingDeltaHeadingRef.current += sample.deltaHeadingRad as number;
+      }
 
       // Advance timestamps cleanly: keep smoother delta time tied to real GPS/sim inter-fix times,
       // while keeping engine tick timestamp monotonic across GPS fixes and 1s wall-clock heartbeats.
@@ -1748,14 +1827,20 @@ export function RunScreen({
         if (sample.timestampMs < runStartWallMsRef.current - 2500) {
           return;
         }
-        // Signed offset keeps GNSS clock aligned to wall clock even when satellite UTC leads Date.now()
-        if (liveGpsClockOffsetMsRef.current === null) {
-          liveGpsClockOffsetMsRef.current = nowWall - sample.timestampMs;
-        }
-        let adjustedLiveTs = sample.timestampMs + liveGpsClockOffsetMsRef.current;
-        if (Math.abs(adjustedLiveTs - nowWall) > 5000) {
-          liveGpsClockOffsetMsRef.current = nowWall - sample.timestampMs;
-          adjustedLiveTs = nowWall;
+        let adjustedLiveTs: number;
+        if (typeof sample.replayWallMs === 'number') {
+          // Buffered native replay: already on the wall-clock timeline (never ahead of now)
+          adjustedLiveTs = Math.min(sample.replayWallMs, nowWall);
+        } else {
+          // Signed offset keeps GNSS clock aligned to wall clock even when satellite UTC leads Date.now()
+          if (liveGpsClockOffsetMsRef.current === null) {
+            liveGpsClockOffsetMsRef.current = nowWall - sample.timestampMs;
+          }
+          adjustedLiveTs = sample.timestampMs + liveGpsClockOffsetMsRef.current;
+          if (Math.abs(adjustedLiveTs - nowWall) > 5000) {
+            liveGpsClockOffsetMsRef.current = nowWall - sample.timestampMs;
+            adjustedLiveTs = nowWall;
+          }
         }
         if (lastLiveSampleTsRef.current !== null && adjustedLiveTs <= lastLiveSampleTsRef.current) {
           return;
@@ -1824,6 +1909,17 @@ export function RunScreen({
             : undefined;
       const fusedCadenceInput = bleCadFresh ? (bleDataNow.cadenceSpm as number) : hwCadenceSpm;
 
+      // Gen-2 native fusion hints (undefined on simulator / older APKs => v0.1.32 arithmetic)
+      const optFinite = (val: number | null | undefined): number | undefined =>
+        !sample.simulated && typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+      const fusionDeltaHeadingRad = hasFusionHeading ? pendingDeltaHeadingRef.current : undefined;
+      pendingDeltaHeadingRef.current = 0;
+      const fusionVertOscG = optFinite(sample.verticalOscillationRmsG);
+      const fusionBaroAltM = optFinite(sample.baroRelativeAltM);
+      if (fusionBaroAltM !== undefined) {
+        baroSeenRef.current = true;
+      }
+
       const update = currentSmoother.addSample({
         timestampMs: smootherTsMs,
         lat: sample.lat,
@@ -1836,6 +1932,16 @@ export function RunScreen({
         cadenceSpm: fusedCadenceInput,
         isStepping: hwIsStepping,
         stepIndex: preStepIdx,
+        monotonicMs: optFinite(sample.monotonicMs),
+        deltaHeadingRad: fusionDeltaHeadingRad,
+        yawRateRadPerSec: hasFusionHeading ? optFinite(sample.yawRateRadPerSec) : undefined,
+        gyroConfidence: hasFusionHeading ? optFinite(sample.gyroConfidence) : undefined,
+        verticalOscillationRmsG:
+          fusionVertOscG !== undefined && fusionVertOscG > 0 ? fusionVertOscG : undefined,
+        top4AvgCn0DbHz: optFinite(sample.top4AvgCn0DbHz),
+        l5UsedCount: optFinite(sample.l5UsedCount),
+        baroRelativeAltM: fusionBaroAltM,
+        carryModeHint: !sample.simulated ? sample.carryModeHint : undefined,
       });
 
       if (update.accepted) {
@@ -2031,6 +2137,11 @@ export function RunScreen({
         nativeLocUnsubRef.current = subscribeNativeLocationFixes((fix) => {
           if (isFinishingRef.current) return;
           if (runnerEngineRef.current?.getSnapshot().status === 'paused') return;
+          // Exact dedupe key shared with fusion-frame replay: native monotonic fix time
+          if (typeof fix.monotonicMs === 'number' && Number.isFinite(fix.monotonicMs)) {
+            if (fix.monotonicMs <= lastNativeFixMonoRef.current) return;
+            lastNativeFixMonoRef.current = fix.monotonicMs;
+          }
           handleGpsSample({
             timestampMs: fix.timestampMs,
             lat: fix.lat,
@@ -2041,8 +2152,96 @@ export function RunScreen({
             speedAccuracyMps: fix.speedAccuracyMps,
             headingDeg: fix.headingDeg,
             simulated: false,
+            monotonicMs: fix.monotonicMs,
+            deltaHeadingRad: fix.deltaHeadingRad,
+            yawRateRadPerSec: fix.yawRateRadPerSec,
+            gyroConfidence: fix.gyroConfidence,
+            verticalOscillationRmsG: fix.verticalOscillationRmsG,
+            carryModeHint: fix.carryModeHint,
+            top4AvgCn0DbHz: fix.top4AvgCn0DbHz,
+            l5UsedCount: fix.l5UsedCount,
+            baroRelativeAltM: fix.baroRelativeAltM,
           });
         });
+
+        const acceptFusionFrameMeta = (frame: NativeFusionFrame): boolean => {
+          if (frame.sessionId && frame.sessionId !== lastFusionSessionRef.current) {
+            lastFusionSessionRef.current = frame.sessionId;
+            lastFusionSeqRef.current = 0;
+            lastFusionReplaySeqRef.current = 0;
+          }
+          if (frame.baroRelativeAltM !== null) {
+            baroSeenRef.current = true;
+          }
+          if (frame.sequenceNumber <= lastFusionSeqRef.current) return false;
+          lastFusionSeqRef.current = frame.sequenceNumber;
+          latestFusionFrameRef.current = frame;
+          return true;
+        };
+        const unsubFusion = subscribeNativeFusionFrames((frame) => {
+          if (isFinishingRef.current) return;
+          acceptFusionFrameMeta(frame);
+        });
+
+        // Screen-off catch-up: replay buffered frames whose GNSS fix never reached JS.
+        // Fixes are deduped by native monotonic fix time, so nothing is double-counted.
+        fusionReplayRef.current = async () => {
+          if (isFinishingRef.current) return;
+          const frames = await readBufferedNativeFramesAfter(lastFusionReplaySeqRef.current);
+          const startFixMono = lastNativeFixMonoRef.current;
+          let batchDeltaHeading = 0;
+          for (const frame of frames) {
+            if (isFinishingRef.current) return;
+            acceptFusionFrameMeta(frame);
+            if (frame.sequenceNumber <= lastFusionReplaySeqRef.current) continue;
+            lastFusionReplaySeqRef.current = frame.sequenceNumber;
+            if (frame.monotonicMs > startFixMono) {
+              batchDeltaHeading += frame.deltaHeadingRad;
+            }
+            if (runnerEngineRef.current?.getSnapshot().status !== 'running') continue;
+            if (
+              !frame.hasFreshGnss ||
+              frame.lat === null ||
+              frame.lon === null ||
+              frame.gnssAgeMs === null
+            ) {
+              continue;
+            }
+            const fixMono = frame.monotonicMs - frame.gnssAgeMs;
+            if (fixMono <= lastNativeFixMonoRef.current) continue;
+            lastNativeFixMonoRef.current = fixMono;
+            const fixWallMs = frame.wallTimeMs - frame.gnssAgeMs;
+            handleGpsSample({
+              timestampMs: fixWallMs,
+              replayWallMs: fixWallMs,
+              lat: frame.lat,
+              lon: frame.lon,
+              elevationM: frame.elevationM ?? 0,
+              accuracyM: frame.accuracyM ?? 12,
+              speedMps: frame.speedMps,
+              speedAccuracyMps: frame.speedAccuracyMps,
+              headingDeg: frame.headingDeg,
+              simulated: false,
+              monotonicMs: fixMono,
+              deltaHeadingRad: batchDeltaHeading,
+              yawRateRadPerSec: frame.yawRateRadPerSec,
+              gyroConfidence: frame.gyroConfidence,
+              verticalOscillationRmsG: frame.verticalOscillationRmsG,
+              carryModeHint: frame.carryModeHint,
+              top4AvgCn0DbHz: frame.top4AvgCn0DbHz,
+              l5UsedCount: frame.l5UsedCount,
+              baroRelativeAltM: frame.baroRelativeAltM,
+            });
+            batchDeltaHeading = 0;
+          }
+        };
+
+        const unsubLocation = nativeLocUnsubRef.current;
+        nativeLocUnsubRef.current = () => {
+          unsubLocation();
+          unsubFusion();
+          fusionReplayRef.current = null;
+        };
         if (telemetryPollRef.current) {
           clearInterval(telemetryPollRef.current);
         }
@@ -2130,10 +2329,21 @@ export function RunScreen({
                   ? false
                   : undefined;
 
+            const latestFrame = latestFusionFrameRef.current;
+            const frameVertOsc =
+              latestFrame !== null && Math.abs(nowMs - latestFrame.wallTimeMs) <= 2500
+                ? latestFrame.verticalOscillationRmsG
+                : hwSnapNow?.verticalOscillationRmsG;
+            const bridgeVertOscG =
+              typeof frameVertOsc === 'number' && Number.isFinite(frameVertOsc) && frameVertOsc > 0
+                ? frameVertOsc
+                : undefined;
+
             const bridgeUpdate = currentSmoother.advanceLiveBridgeTick({
               timestampMs: tickTs,
               cadenceSpm: freshCadenceSpm,
               isStepping: bridgeIsStepping,
+              verticalOscillationRmsG: bridgeVertOscG,
             });
 
             if (bridgeUpdate) {

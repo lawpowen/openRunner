@@ -1,7 +1,24 @@
 import { PermissionsAndroid, Platform } from 'react-native';
 import { requireOptionalNativeModule, type EventSubscription } from 'expo-modules-core';
 
-export interface NativeLocationFix {
+export type NativeCarryModeHint = 'pelvis_pocket' | 'arm_or_hand' | 'unknown';
+
+/** Optional native IMU / GNSS fusion extensions (absent on older APK binaries). */
+export interface NativeFusionExtensions {
+  /** Android elapsedRealtime-based monotonic timestamp (ms). */
+  monotonicMs?: number | null;
+  /** CCW ENU heading change (rad) since the previous fix/frame/window; positive = left turn. */
+  deltaHeadingRad?: number | null;
+  yawRateRadPerSec?: number | null;
+  gyroConfidence?: number | null;
+  verticalOscillationRmsG?: number | null;
+  carryModeHint?: NativeCarryModeHint;
+  top4AvgCn0DbHz?: number | null;
+  l5UsedCount?: number | null;
+  baroRelativeAltM?: number | null;
+}
+
+export interface NativeLocationFix extends NativeFusionExtensions {
   timestampMs: number;
   lat: number;
   lon: number;
@@ -12,7 +29,38 @@ export interface NativeLocationFix {
   headingDeg: number | null;
 }
 
-export interface NativeTelemetrySnapshot {
+/** Immutable sequenced 1 Hz native fusion frame (emitted even when GNSS is silent). */
+export interface NativeFusionFrame {
+  sessionId: string;
+  sequenceNumber: number;
+  monotonicMs: number;
+  wallTimeMs: number;
+  hasFreshGnss: boolean;
+  gnssAgeMs: number | null;
+  lat: number | null;
+  lon: number | null;
+  elevationM: number | null;
+  accuracyM: number | null;
+  speedMps: number | null;
+  speedAccuracyMps: number | null;
+  headingDeg: number | null;
+  deltaHeadingRad: number;
+  yawRateRadPerSec: number;
+  gyroConfidence: number;
+  cadenceSpm: number;
+  isStepping: boolean;
+  sessionSteps: number;
+  verticalOscillationRmsG: number;
+  carryModeHint: NativeCarryModeHint;
+  top4AvgCn0DbHz: number | null;
+  l5UsedCount: number;
+  satellitesUsed: number;
+  hasDualBandL5: boolean;
+  baroRelativeAltM: number | null;
+  droppedFrameCount: number;
+}
+
+export interface NativeTelemetrySnapshot extends NativeFusionExtensions {
   active: boolean;
   satellitesInView: number;
   satellitesUsed: number;
@@ -35,6 +83,7 @@ export interface NativeTelemetrySnapshot {
   sessionSteps: number;
   cadenceSource: 'hardware_step_detector' | 'accelerometer_imu' | 'none';
   imuAvailable: boolean;
+  latestFusionSequence?: number | null;
 }
 
 interface NativeTelemetryModule {
@@ -42,10 +91,86 @@ interface NativeTelemetryModule {
   startTelemetrySensorsAsync?(enableGnss: boolean, enableImu: boolean): Promise<boolean>;
   stopTelemetrySensorsAsync?(): Promise<boolean>;
   getTelemetrySnapshotAsync?(): Promise<Record<string, unknown>>;
+  readBufferedFramesAfterAsync?(lastSeq: number): Promise<unknown>;
+  drainBufferedLocationsAsync?(): Promise<unknown>;
   addListener?(
-    eventName: 'onNativeLocation',
+    eventName: 'onNativeLocation' | 'onNativeFusionFrame',
     listener: (payload: Record<string, unknown>) => void,
   ): EventSubscription;
+}
+
+const numOrNullValue = (val: unknown): number | null =>
+  typeof val === 'number' && Number.isFinite(val) ? val : null;
+
+const numOrZeroValue = (val: unknown): number =>
+  typeof val === 'number' && Number.isFinite(val) ? val : 0;
+
+function parseCarryMode(val: unknown): NativeCarryModeHint {
+  return val === 'pelvis_pocket' || val === 'arm_or_hand' ? val : 'unknown';
+}
+
+/** Parses optional fusion extensions; keys absent in the raw payload stay undefined (older APKs). */
+function parseFusionExtensions(raw: Record<string, unknown>): NativeFusionExtensions {
+  const ext: NativeFusionExtensions = {};
+  if ('monotonicMs' in raw) ext.monotonicMs = numOrNullValue(raw.monotonicMs);
+  if ('deltaHeadingRad' in raw) ext.deltaHeadingRad = numOrNullValue(raw.deltaHeadingRad);
+  if ('yawRateRadPerSec' in raw) ext.yawRateRadPerSec = numOrNullValue(raw.yawRateRadPerSec);
+  if ('gyroConfidence' in raw) ext.gyroConfidence = numOrNullValue(raw.gyroConfidence);
+  if ('verticalOscillationRmsG' in raw) {
+    ext.verticalOscillationRmsG = numOrNullValue(raw.verticalOscillationRmsG);
+  }
+  if ('carryModeHint' in raw) ext.carryModeHint = parseCarryMode(raw.carryModeHint);
+  if ('top4AvgCn0DbHz' in raw) ext.top4AvgCn0DbHz = numOrNullValue(raw.top4AvgCn0DbHz);
+  if ('l5UsedCount' in raw) ext.l5UsedCount = numOrNullValue(raw.l5UsedCount);
+  if ('baroRelativeAltM' in raw) ext.baroRelativeAltM = numOrNullValue(raw.baroRelativeAltM);
+  return ext;
+}
+
+function parseFusionFrame(raw: unknown): NativeFusionFrame | null {
+  if (!raw || typeof raw !== 'object') return null;
+  const r = raw as Record<string, unknown>;
+  const seq = numOrNullValue(r.sequenceNumber);
+  const mono = numOrNullValue(r.monotonicMs);
+  if (seq === null || mono === null) return null;
+  return {
+    sessionId: typeof r.sessionId === 'string' ? r.sessionId : '',
+    sequenceNumber: Math.round(seq),
+    monotonicMs: mono,
+    wallTimeMs: numOrNullValue(r.wallTimeMs) ?? Date.now(),
+    hasFreshGnss: Boolean(r.hasFreshGnss),
+    gnssAgeMs: numOrNullValue(r.gnssAgeMs),
+    lat: numOrNullValue(r.lat),
+    lon: numOrNullValue(r.lon),
+    elevationM: numOrNullValue(r.elevationM),
+    accuracyM: numOrNullValue(r.accuracyM),
+    speedMps: numOrNullValue(r.speedMps),
+    speedAccuracyMps: numOrNullValue(r.speedAccuracyMps),
+    headingDeg: numOrNullValue(r.headingDeg),
+    deltaHeadingRad: numOrZeroValue(r.deltaHeadingRad),
+    yawRateRadPerSec: numOrZeroValue(r.yawRateRadPerSec),
+    gyroConfidence: Math.max(0, Math.min(1, numOrZeroValue(r.gyroConfidence))),
+    cadenceSpm: numOrZeroValue(r.cadenceSpm),
+    isStepping: Boolean(r.isStepping),
+    sessionSteps: Math.round(numOrZeroValue(r.sessionSteps)),
+    verticalOscillationRmsG: numOrZeroValue(r.verticalOscillationRmsG),
+    carryModeHint: parseCarryMode(r.carryModeHint),
+    top4AvgCn0DbHz: numOrNullValue(r.top4AvgCn0DbHz),
+    l5UsedCount: Math.round(numOrZeroValue(r.l5UsedCount)),
+    satellitesUsed: Math.round(numOrZeroValue(r.satellitesUsed)),
+    hasDualBandL5: Boolean(r.hasDualBandL5),
+    baroRelativeAltM: numOrNullValue(r.baroRelativeAltM),
+    droppedFrameCount: Math.round(numOrZeroValue(r.droppedFrameCount)),
+  };
+}
+
+function parseFusionFrameList(raw: unknown): NativeFusionFrame[] {
+  if (!Array.isArray(raw)) return [];
+  const out: NativeFusionFrame[] = [];
+  for (const item of raw) {
+    const frame = parseFusionFrame(item);
+    if (frame) out.push(frame);
+  }
+  return out;
 }
 
 const nativeModule =
@@ -150,6 +275,7 @@ export function subscribeNativeLocationFixes(
       speedMps: numOrNull(raw.speedMps),
       speedAccuracyMps: numOrNull(raw.speedAccuracyMps),
       headingDeg: numOrNull(raw.headingDeg),
+      ...parseFusionExtensions(raw),
     });
   });
   return () => {
@@ -204,8 +330,62 @@ export async function getNativeTelemetrySnapshot(): Promise<NativeTelemetrySnaps
       sessionSteps: Math.round(numOrZero(raw.sessionSteps)),
       cadenceSource,
       imuAvailable: Boolean(raw.imuAvailable),
+      ...('latestFusionSequence' in raw
+        ? { latestFusionSequence: numOrNull(raw.latestFusionSequence) }
+        : {}),
+      ...parseFusionExtensions(raw),
     };
   } catch {
     return EMPTY_SNAPSHOT;
+  }
+}
+
+/** Subscribes to the native 1 Hz fusion frames. No-op on Web/iOS or older APKs. */
+export function subscribeNativeFusionFrames(
+  listener: (frame: NativeFusionFrame) => void,
+): () => void {
+  if (Platform.OS !== 'android' || typeof nativeModule?.addListener !== 'function') {
+    return () => {};
+  }
+  let sub: EventSubscription | null = null;
+  try {
+    sub = nativeModule.addListener('onNativeFusionFrame', (raw) => {
+      const frame = parseFusionFrame(raw);
+      if (frame) listener(frame);
+    });
+  } catch {
+    return () => {};
+  }
+  return () => {
+    try {
+      sub?.remove();
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
+}
+
+/** Non-destructive read of buffered native frames with sequenceNumber > lastSeq (oldest first). */
+export async function readBufferedNativeFramesAfter(lastSeq: number): Promise<NativeFusionFrame[]> {
+  if (Platform.OS !== 'android' || typeof nativeModule?.readBufferedFramesAfterAsync !== 'function') {
+    return [];
+  }
+  try {
+    const cursor = Number.isFinite(lastSeq) ? lastSeq : -1;
+    return parseFusionFrameList(await nativeModule.readBufferedFramesAfterAsync(cursor));
+  } catch {
+    return [];
+  }
+}
+
+/** Compatibility alias: frames not yet returned by a previous drain (native ring is never cleared). */
+export async function drainBufferedNativeLocations(): Promise<NativeFusionFrame[]> {
+  if (Platform.OS !== 'android' || typeof nativeModule?.drainBufferedLocationsAsync !== 'function') {
+    return [];
+  }
+  try {
+    return parseFusionFrameList(await nativeModule.drainBufferedLocationsAsync());
+  } catch {
+    return [];
   }
 }

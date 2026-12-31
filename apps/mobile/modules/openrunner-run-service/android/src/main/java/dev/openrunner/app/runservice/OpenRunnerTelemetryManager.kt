@@ -15,37 +15,124 @@ import android.location.LocationManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
+import android.os.HandlerThread
 import android.os.Looper
 import android.os.SystemClock
+import java.util.Arrays
+import java.util.UUID
+import kotlin.math.PI
+import kotlin.math.abs
+import kotlin.math.cos
+import kotlin.math.exp
+import kotlin.math.max
+import kotlin.math.min
+import kotlin.math.pow
 import kotlin.math.roundToInt
+import kotlin.math.sin
 import kotlin.math.sqrt
 
 /**
  * Hardware GNSS + IMU sensor telemetry manager for sports-watch-grade live running accuracy:
- * - Monitors GnssStatus satellite count, used-in-fix count, CN0 dB-Hz signal strength, and L5/E5a dual-band lock
+ * - Monitors GnssStatus satellite count, unique used-in-fix satellites, top-4 CN0 dB-Hz and L5/E5a dual-band lock
  * - Captures native Android Location.speedAccuracyMetersPerSecond & hardware Doppler speed (stripped by expo-location)
- * - Runs ultra-low-power hardware TYPE_STEP_DETECTOR (with automatic TYPE_ACCELEROMETER footstrike fallback)
- *   for instant real-time running cadence (SPM) and stationary anti-drift verification.
+ * - Runs ultra-low-power hardware TYPE_STEP_DETECTOR with an orientation-invariant vertical-acceleration
+ *   bandpass footstrike fallback (rear-waistband / pocket / hand) for real-time cadence (SPM).
+ * - Fuses TYPE_GAME_ROTATION_VECTOR (fallbacks: TYPE_GRAVITY, LPF accelerometer) gravity up-vector with the
+ *   gyroscope into a CCW ENU yaw rate / per-window heading delta, plus optional barometric relative altitude.
+ * - Emits an immutable, sequenced 1 Hz fusion frame from an independent monotonic scheduler (even when GNSS
+ *   is silent, e.g. in tunnels) into a 600-slot non-destructive ring buffer (10 minutes of history).
+ *
+ * Threading: all high-rate sensor callbacks and the 1 Hz scheduler run on the dedicated "openrunner-imu"
+ * HandlerThread. Sensor callbacks are allocation-free (primitive fields / fixed primitive arrays only) and never
+ * retain the reusable SensorEvent reference.
  */
 class OpenRunnerTelemetryManager(private val appContext: Context) {
+  companion object {
+    private const val GRAVITY_MPS2 = 9.80665
+    private const val TWO_PI = 2.0 * PI
+
+    private const val FRAME_RING_CAPACITY = 600
+    private const val FRAME_INTERVAL_MS = 1000L
+    private const val FRESH_GNSS_MS = 2500L
+
+    private const val STEP_RING_CAPACITY = 64
+    private const val RMS_RING_CAPACITY = 512
+    private const val RMS_WINDOW_MS = 1500L
+    private const val SYMMETRY_RING_CAPACITY = 8
+
+    private const val HW_STEP_QUIET_MS = 2200L
+    private const val PEAK_REFRACTORY_MS = 235L
+    private const val PEAK_MIN_THRESHOLD_MPS2 = 0.9
+    private const val BP_WARMUP_SAMPLES = 12
+
+    private const val MIN_DT_S = 0.005
+    private const val MAX_DT_S = 0.080
+    private const val GAP_RESET_NS = 250_000_000L
+
+    private const val BP_LOW_HZ = 1.8
+    private const val BP_HIGH_HZ = 4.2
+    private const val ACCEL_UP_LPF_HZ = 0.25
+    private const val TURNING_YAW_RATE = 0.12
+    private const val YAW_LPF_HZ = 0.9
+    private const val BARO_LPF_HZ = 0.1
+    private const val BARO_STALE_MS = 10_000L
+
+    private const val UP_FRESH_MS = 1000L
+    private const val GYRO_STALE_MS = 500L
+
+    private const val UP_SRC_NONE = 0
+    private const val UP_SRC_GAME_ROTATION = 1
+    private const val UP_SRC_GRAVITY = 2
+    private const val UP_SRC_ACCEL_LPF = 3
+
+    private const val MAX_GNSS_SLOTS = 256
+
+    private const val CARRY_UNKNOWN = "unknown"
+    private const val CARRY_PELVIS = "pelvis_pocket"
+    private const val CARRY_ARM = "arm_or_hand"
+  }
+
   private val lock = Any()
   private val mainHandler = Handler(Looper.getMainLooper())
 
   private var started = false
+  private var generation = 0
   var onNativeLocation: ((Map<String, Any?>) -> Unit)? = null
+  var onNativeFusionFrame: ((Map<String, Any?>) -> Unit)? = null
   private var sensorManager: SensorManager? = null
   private var locationManager: LocationManager? = null
   private var gnssCallback: GnssStatus.Callback? = null
   private var gpsListener: LocationListener? = null
   private var stepListener: SensorEventListener? = null
-  private var accelListener: SensorEventListener? = null
+  private var fusionListener: SensorEventListener? = null
+
+  // Dedicated IMU / scheduler thread
+  private var imuThread: HandlerThread? = null
+  private var imuHandler: Handler? = null
+  private var tickRunnable: Runnable? = null
+  private var nextTickUptimeMs = 0L
+
+  // Sensor availability
+  private var accelRegistered = false
+  private var gyroRegistered = false
+  private var gameRotationRegistered = false
+  private var gravityRegistered = false
+  private var baroRegistered = false
 
   // GNSS constellation metrics
   private var satellitesInView = 0
   private var satellitesUsed = 0
   private var avgCn0DbHz = 0.0
   private var hasDualBandL5 = false
+  private var top4AvgCn0DbHz = 0.0
+  private var top4Valid = false
+  private var l5UsedCount = 0
   private var lastGnssStatusElapsedMs = 0L
+  // Preallocated GNSS dedup scratch (touched only on the GNSS callback thread)
+  private val gnssKeys = IntArray(MAX_GNSS_SLOTS)
+  private val gnssCn0 = FloatArray(MAX_GNSS_SLOTS)
+  private val gnssL5 = BooleanArray(MAX_GNSS_SLOTS)
+  private val gnssSortScratch = FloatArray(MAX_GNSS_SLOTS)
 
   // Native GPS hardware fix precision metrics
   private var nativeLat: Double? = null
@@ -57,35 +144,118 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private var nativeVerticalAccuracyM: Double? = null
   private var nativeBearingDeg: Double? = null
   private var nativeFixWallMs: Long = 0L
+  // Monotonic (elapsedRealtime-based) fix time, from Location.elapsedRealtimeNanos
   private var nativeFixElapsedMs: Long = 0L
 
-  // IMU step & cadence state
-  private val stepTimestampsMs = ArrayDeque<Long>()
+  // IMU step & cadence state (fixed primitive ring, no boxing)
+  private val stepRing = LongArray(STEP_RING_CAPACITY)
+  private var stepHead = 0
+  private var stepCount = 0
+  private val cadenceScratch = LongArray(STEP_RING_CAPACITY)
   private var sessionSteps = 0
   private var lastStepElapsedMs = 0L
   private var lastHwStepElapsedMs = 0L
   private var hardwareStepDetectorAvailable = false
   private var hardwareStepDetectorFired = false
   private var cadenceSource = "none"
+  private var outCadenceSpm = 0.0
+  private var outIsStepping = false
 
-  // Accelerometer footstrike fallback state (used only when hardware step detector is unavailable/unpermitted)
-  private var accelGravityEma = 9.81
-  private var accelDynSmooth = 0.0
-  private var accelWasAboveThreshold = false
-  private var accelLastPeakElapsedMs = 0L
+  // Gravity up-vector (body frame) per source
+  private var grvUx = 0.0
+  private var grvUy = 0.0
+  private var grvUz = 1.0
+  private var grvElapsedMs = 0L
+  private var gravUx = 0.0
+  private var gravUy = 0.0
+  private var gravUz = 1.0
+  private var gravElapsedMs = 0L
+  private var accelLpfX = 0.0
+  private var accelLpfY = 0.0
+  private var accelLpfZ = GRAVITY_MPS2
+  private var accelLpfInit = false
+  private var upUx = 0.0
+  private var upUy = 0.0
+  private var upUz = 1.0
+  private var upSource = UP_SRC_NONE
+
+  // Vertical acceleration biquad bandpass + peak detector
+  private var accelLastTsNs = 0L
+  private var bpCoefDt = -1.0
+  private var bpB0 = 0.0
+  private var bpB2 = 0.0
+  private var bpA1 = 0.0
+  private var bpA2 = 0.0
+  private var bpX1 = 0.0
+  private var bpX2 = 0.0
+  private var bpY1 = 0.0
+  private var bpY2 = 0.0
+  private var bpWarmup = 0
+  private var pkPrev1 = 0.0
+  private var pkPrev2 = 0.0
+  private var lastPeakEventMs = 0L
+
+  // Rolling 1.5 s RMS of filtered vertical acceleration
+  private val rmsSq = DoubleArray(RMS_RING_CAPACITY)
+  private val rmsTs = LongArray(RMS_RING_CAPACITY)
+  private var rmsHead = 0
+  private var rmsCount = 0
+  private var rmsSum = 0.0
+  private var verticalRmsMps2 = 0.0
+
+  // Step-interval alternating symmetry -> carry mode
+  private val symIntervals = DoubleArray(SYMMETRY_RING_CAPACITY)
+  private var symPushCount = 0
+  private var carryModeHint = CARRY_UNKNOWN
+
+  // Gyro CCW ENU yaw
+  private var gyroLastTsNs = 0L
+  private var gyroLastElapsedMs = 0L
+  private var yawRateRadPerSec = 0.0
+  private var windowDeltaHeadingRad = 0.0
+  private var windowGyroCoveredS = 0.0
+  private var fixDeltaHeadingRad = 0.0
+  private var gyroUpQuality = 0.0
+
+  // Barometer
+  private var baroInit = false
+  private var baroP0 = 0.0
+  private var baroLpf = 0.0
+  private var baroLastTsNs = 0L
+  private var baroLastElapsedMs = 0L
+  private var baroRelativeAltM = 0.0
+
+  // 1 Hz fusion frames + 600-slot non-destructive ring
+  private var sessionId: String = ""
+  private var sequenceNumber = 0L
+  private var lastFrameMonoMs = 0L
+  private var droppedFrameCount = 0L
+  private val frameRing = arrayOfNulls<Map<String, Any?>>(FRAME_RING_CAPACITY)
+  private val frameSeqs = LongArray(FRAME_RING_CAPACITY)
+  private var frameHead = 0
+  private var frameCount = 0
+  private var drainCursorSeq = 0L
 
   fun start(enableGnss: Boolean, enableImu: Boolean): Boolean {
     synchronized(lock) {
       stopLocked()
       started = true
+      generation++
       resetSessionMetricsLocked()
 
+      val thread = HandlerThread("openrunner-imu")
+      thread.start()
+      val handler = Handler(thread.looper)
+      imuThread = thread
+      imuHandler = handler
+
       if (enableImu) {
-        startImuLocked()
+        startImuLocked(handler)
       }
       if (enableGnss) {
         startGnssLocked()
       }
+      startSchedulerLocked(handler)
       return true
     }
   }
@@ -99,12 +269,10 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   fun getSnapshot(): Map<String, Any?> {
     synchronized(lock) {
       val nowElapsed = SystemClock.elapsedRealtime()
-      pruneStepsLocked(nowElapsed)
-
+      computeCadenceStateLocked(nowElapsed)
+      val isStepping = outIsStepping
+      val cadenceSpm = outCadenceSpm
       val msSinceLastStep = if (lastStepElapsedMs > 0L) nowElapsed - lastStepElapsedMs else Long.MAX_VALUE
-      val recent4sCount = stepTimestampsMs.count { nowElapsed - it <= 4000L }
-      val isStepping = msSinceLastStep <= 2600L && recent4sCount >= 2
-      val cadenceSpm = if (isStepping) computeMedianCadenceLocked(nowElapsed) else 0.0
 
       val gnssFresh = lastGnssStatusElapsedMs > 0L && (nowElapsed - lastGnssStatusElapsedMs) <= 8000L
       val fixFresh = nativeFixElapsedMs > 0L && (nowElapsed - nativeFixElapsedMs) <= 4500L
@@ -119,7 +287,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
         "active" to started,
         "satellitesInView" to if (gnssFresh) satellitesInView else 0,
         "satellitesUsed" to if (gnssFresh) satellitesUsed else 0,
-        "avgCn0DbHz" to if (gnssFresh) ((avgCn0DbHz * 10.0).roundToInt() / 10.0) else 0.0,
+        "avgCn0DbHz" to if (gnssFresh) round1(avgCn0DbHz) else 0.0,
         "hasDualBandL5" to (gnssFresh && hasDualBandL5),
         "signalBars" to signalBars,
         "nativeLat" to if (fixFresh) nativeLat else null,
@@ -132,14 +300,61 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
         "nativeBearingDeg" to if (fixFresh) nativeBearingDeg else null,
         "nativeFixAgeMs" to if (nativeFixElapsedMs > 0L) (nowElapsed - nativeFixElapsedMs).toDouble() else null,
         "nativeFixWallMs" to if (fixFresh) nativeFixWallMs.toDouble() else null,
-        "cadenceSpm" to ((cadenceSpm * 10.0).roundToInt() / 10.0),
+        "cadenceSpm" to round1(cadenceSpm),
         "isStepping" to isStepping,
         "msSinceLastStep" to if (lastStepElapsedMs > 0L) msSinceLastStep.toDouble() else null,
         "sessionSteps" to sessionSteps,
         "cadenceSource" to cadenceSource,
-        "imuAvailable" to (stepListener != null || accelListener != null),
+        "imuAvailable" to (stepListener != null || fusionListener != null),
+        // Fusion extensions (optional on the JS side)
+        "monotonicMs" to nowElapsed.toDouble(),
+        "deltaHeadingRad" to windowDeltaHeadingRad,
+        "yawRateRadPerSec" to yawRateRadPerSec,
+        "gyroConfidence" to computeGyroConfidenceLocked(nowElapsed),
+        "verticalOscillationRmsG" to verticalRmsMps2 / GRAVITY_MPS2,
+        "carryModeHint" to carryModeHint,
+        "top4AvgCn0DbHz" to if (gnssFresh && top4Valid) round1(top4AvgCn0DbHz) else null,
+        "l5UsedCount" to if (gnssFresh) l5UsedCount else 0,
+        "baroRelativeAltM" to currentBaroAltLocked(nowElapsed),
+        "latestFusionSequence" to sequenceNumber.toDouble(),
+        "fusionSessionId" to sessionId,
       )
     }
+  }
+
+  /** Non-destructive read of buffered 1 Hz fusion frames with sequenceNumber > [lastSequence], oldest first. */
+  fun readFramesAfter(lastSequence: Long): List<Map<String, Any?>> {
+    synchronized(lock) {
+      return readFramesAfterLocked(lastSequence)
+    }
+  }
+
+  /**
+   * Compatibility alias: returns buffered frames not yet returned by a previous drain call. The ring buffer
+   * itself is never cleared, so [readFramesAfter] still sees the full 10-minute history.
+   */
+  fun drainBufferedLocations(): List<Map<String, Any?>> {
+    synchronized(lock) {
+      val out = readFramesAfterLocked(drainCursorSeq)
+      if (out.isNotEmpty()) {
+        drainCursorSeq = sequenceNumber
+      }
+      return out
+    }
+  }
+
+  private fun readFramesAfterLocked(lastSequence: Long): List<Map<String, Any?>> {
+    if (frameCount == 0) return emptyList()
+    val out = ArrayList<Map<String, Any?>>(frameCount)
+    val start = (frameHead - frameCount + FRAME_RING_CAPACITY) % FRAME_RING_CAPACITY
+    for (i in 0 until frameCount) {
+      val idx = (start + i) % FRAME_RING_CAPACITY
+      if (frameSeqs[idx] > lastSequence) {
+        val f = frameRing[idx]
+        if (f != null) out.add(f)
+      }
+    }
+    return out
   }
 
   private fun resetSessionMetricsLocked() {
@@ -147,6 +362,9 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     satellitesUsed = 0
     avgCn0DbHz = 0.0
     hasDualBandL5 = false
+    top4AvgCn0DbHz = 0.0
+    top4Valid = false
+    l5UsedCount = 0
     lastGnssStatusElapsedMs = 0L
 
     nativeLat = null
@@ -160,18 +378,80 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     nativeFixWallMs = 0L
     nativeFixElapsedMs = 0L
 
-    stepTimestampsMs.clear()
+    stepHead = 0
+    stepCount = 0
     sessionSteps = 0
     lastStepElapsedMs = 0L
     lastHwStepElapsedMs = 0L
     hardwareStepDetectorAvailable = false
     hardwareStepDetectorFired = false
     cadenceSource = "none"
+    outCadenceSpm = 0.0
+    outIsStepping = false
 
-    accelGravityEma = 9.81
-    accelDynSmooth = 0.0
-    accelWasAboveThreshold = false
-    accelLastPeakElapsedMs = 0L
+    accelRegistered = false
+    gyroRegistered = false
+    gameRotationRegistered = false
+    gravityRegistered = false
+    baroRegistered = false
+
+    grvElapsedMs = 0L
+    gravElapsedMs = 0L
+    accelLpfInit = false
+    accelLpfX = 0.0
+    accelLpfY = 0.0
+    accelLpfZ = GRAVITY_MPS2
+    upUx = 0.0
+    upUy = 0.0
+    upUz = 1.0
+    upSource = UP_SRC_NONE
+
+    accelLastTsNs = 0L
+    bpCoefDt = -1.0
+    resetBandpassLocked()
+    lastPeakEventMs = 0L
+
+    rmsHead = 0
+    rmsCount = 0
+    rmsSum = 0.0
+    verticalRmsMps2 = 0.0
+
+    symPushCount = 0
+    carryModeHint = CARRY_UNKNOWN
+
+    gyroLastTsNs = 0L
+    gyroLastElapsedMs = 0L
+    yawRateRadPerSec = 0.0
+    windowDeltaHeadingRad = 0.0
+    windowGyroCoveredS = 0.0
+    fixDeltaHeadingRad = 0.0
+    gyroUpQuality = 0.0
+
+    baroInit = false
+    baroP0 = 0.0
+    baroLpf = 0.0
+    baroLastTsNs = 0L
+    baroLastElapsedMs = 0L
+    baroRelativeAltM = 0.0
+
+    sessionId = UUID.randomUUID().toString()
+    sequenceNumber = 0L
+    lastFrameMonoMs = 0L
+    droppedFrameCount = 0L
+    Arrays.fill(frameRing, null)
+    frameHead = 0
+    frameCount = 0
+    drainCursorSeq = 0L
+  }
+
+  private fun resetBandpassLocked() {
+    bpX1 = 0.0
+    bpX2 = 0.0
+    bpY1 = 0.0
+    bpY2 = 0.0
+    bpWarmup = 0
+    pkPrev1 = 0.0
+    pkPrev2 = 0.0
   }
 
   private fun hasFineLocationPermission(): Boolean {
@@ -185,9 +465,10 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
       PackageManager.PERMISSION_GRANTED
   }
 
-  private fun startImuLocked() {
+  private fun startImuLocked(handler: Handler) {
     val sm = appContext.getSystemService(Context.SENSOR_SERVICE) as? SensorManager ?: return
     sensorManager = sm
+    val myGen = generation
 
     val stepSensor = sm.getDefaultSensor(Sensor.TYPE_STEP_DETECTOR)
     if (stepSensor != null && hasActivityRecognitionPermission()) {
@@ -196,11 +477,11 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
         override fun onSensorChanged(event: SensorEvent) {
           val nowElapsed = SystemClock.elapsedRealtime()
           synchronized(lock) {
-            if (!started) return
+            if (!started || myGen != generation) return
             hardwareStepDetectorFired = true
             lastHwStepElapsedMs = nowElapsed
             cadenceSource = "hardware_step_detector"
-            // Keep accelerometer listener alive as automatic fallback if OEM batches TYPE_STEP_DETECTOR
+            // Accelerometer bandpass fallback stays alive in case the OEM batches TYPE_STEP_DETECTOR
             recordStepLocked(nowElapsed)
           }
         }
@@ -208,7 +489,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
         override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
       }
       try {
-        if (sm.registerListener(listener, stepSensor, SensorManager.SENSOR_DELAY_FASTEST)) {
+        if (sm.registerListener(listener, stepSensor, SensorManager.SENSOR_DELAY_FASTEST, handler)) {
           stepListener = listener
           cadenceSource = "hardware_step_detector"
         }
@@ -217,53 +498,382 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
       }
     }
 
-    // Register lightweight accelerometer footstrike fallback if hardware step detector isn't active yet
-    val accelSensor = sm.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
-    if (accelSensor != null) {
-      val aListener = object : SensorEventListener {
-        override fun onSensorChanged(event: SensorEvent) {
-          if (event.values.size < 3) return
-          val x = event.values[0].toDouble()
-          val y = event.values[1].toDouble()
-          val z = event.values[2].toDouble()
-          val mag = sqrt(x * x + y * y + z * z)
-          val nowElapsed = SystemClock.elapsedRealtime()
-
-          synchronized(lock) {
-            if (!started) return
-            if (hardwareStepDetectorFired && (nowElapsed - lastHwStepElapsedMs) <= 2200L) return
-            accelGravityEma = 0.90 * accelGravityEma + 0.10 * mag
-            val dyn = mag - accelGravityEma
-            accelDynSmooth = 0.62 * accelDynSmooth + 0.38 * dyn
-
-            // Running/walking footstrike peak detector with 255ms refractory window (max ~235 spm)
-            val threshold = 1.65
-            val releaseThreshold = 0.65
-            if (!accelWasAboveThreshold && accelDynSmooth >= threshold) {
-              if (nowElapsed - accelLastPeakElapsedMs >= 255L) {
-                accelLastPeakElapsedMs = nowElapsed
-                cadenceSource = "accelerometer_imu"
-                recordStepLocked(nowElapsed)
-              }
-              accelWasAboveThreshold = true
-            } else if (accelWasAboveThreshold && accelDynSmooth <= releaseThreshold) {
-              accelWasAboveThreshold = false
+    // Single allocation-free fusion listener for accel / gyro / rotation / gravity / pressure
+    val fListener = object : SensorEventListener {
+      override fun onSensorChanged(event: SensorEvent) {
+        val v = event.values
+        val type = event.sensor.type
+        val tsNs = event.timestamp
+        val nowMs = SystemClock.elapsedRealtime()
+        synchronized(lock) {
+          if (!started || myGen != generation) return
+          when (type) {
+            Sensor.TYPE_ACCELEROMETER -> if (v.size >= 3) {
+              onAccelLocked(v[0].toDouble(), v[1].toDouble(), v[2].toDouble(), tsNs, nowMs)
+            }
+            Sensor.TYPE_GYROSCOPE -> if (v.size >= 3) {
+              onGyroLocked(v[0].toDouble(), v[1].toDouble(), v[2].toDouble(), tsNs, nowMs)
+            }
+            Sensor.TYPE_GAME_ROTATION_VECTOR -> onGameRotationLocked(v, nowMs)
+            Sensor.TYPE_GRAVITY -> if (v.size >= 3) {
+              onGravityLocked(v[0].toDouble(), v[1].toDouble(), v[2].toDouble(), nowMs)
+            }
+            Sensor.TYPE_PRESSURE -> if (v.isNotEmpty()) {
+              onPressureLocked(v[0].toDouble(), tsNs, nowMs)
             }
           }
         }
+      }
 
-        override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
-      }
-      try {
-        if (sm.registerListener(aListener, accelSensor, SensorManager.SENSOR_DELAY_GAME)) {
-          accelListener = aListener
-          if (cadenceSource == "none") {
-            cadenceSource = "accelerometer_imu"
-          }
-        }
+      override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {}
+    }
+
+    fun reg(type: Int, delay: Int): Boolean {
+      val s = sm.getDefaultSensor(type) ?: return false
+      return try {
+        sm.registerListener(fListener, s, delay, handler)
       } catch (_: Throwable) {
-        accelListener = null
+        false
       }
+    }
+
+    accelRegistered = reg(Sensor.TYPE_ACCELEROMETER, SensorManager.SENSOR_DELAY_GAME)
+    gameRotationRegistered = reg(Sensor.TYPE_GAME_ROTATION_VECTOR, SensorManager.SENSOR_DELAY_GAME)
+    if (!gameRotationRegistered) {
+      gravityRegistered = reg(Sensor.TYPE_GRAVITY, SensorManager.SENSOR_DELAY_GAME)
+    }
+    gyroRegistered = reg(Sensor.TYPE_GYROSCOPE, SensorManager.SENSOR_DELAY_GAME)
+    baroRegistered = reg(Sensor.TYPE_PRESSURE, SensorManager.SENSOR_DELAY_UI)
+
+    if (accelRegistered || gameRotationRegistered || gravityRegistered || gyroRegistered || baroRegistered) {
+      fusionListener = fListener
+    }
+    if (accelRegistered && cadenceSource == "none") {
+      cadenceSource = "accelerometer_imu"
+    }
+  }
+
+  // ---- High-rate sensor math (all called under lock on the imu thread; zero allocations) ----
+
+  private fun onGameRotationLocked(v: FloatArray, nowMs: Long) {
+    if (v.size < 3) return
+    var qx = v[0].toDouble()
+    var qy = v[1].toDouble()
+    var qz = v[2].toDouble()
+    var qw = if (v.size >= 4) v[3].toDouble() else sqrt(max(0.0, 1.0 - qx * qx - qy * qy - qz * qz))
+    val n = sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+    if (n < 1e-6 || n.isNaN()) return
+    qx /= n
+    qy /= n
+    qz /= n
+    qw /= n
+    // AOSP SensorManager.getRotationMatrixFromVector R[6..8]: world Up expressed in the body frame
+    val ux = 2.0 * (qx * qz - qw * qy)
+    val uy = 2.0 * (qy * qz + qw * qx)
+    val uz = 1.0 - 2.0 * (qx * qx + qy * qy)
+    val un = sqrt(ux * ux + uy * uy + uz * uz)
+    if (un < 1e-6) return
+    grvUx = ux / un
+    grvUy = uy / un
+    grvUz = uz / un
+    grvElapsedMs = nowMs
+  }
+
+  private fun onGravityLocked(gx: Double, gy: Double, gz: Double, nowMs: Long) {
+    val n = sqrt(gx * gx + gy * gy + gz * gz)
+    if (n < 1.0) return
+    gravUx = gx / n
+    gravUy = gy / n
+    gravUz = gz / n
+    gravElapsedMs = nowMs
+  }
+
+  /** Selects the freshest best-quality up-vector source into upUx/upUy/upUz/upSource. */
+  private fun resolveUpLocked(nowMs: Long) {
+    if (grvElapsedMs > 0L && nowMs - grvElapsedMs <= UP_FRESH_MS) {
+      upUx = grvUx
+      upUy = grvUy
+      upUz = grvUz
+      upSource = UP_SRC_GAME_ROTATION
+      return
+    }
+    if (gravElapsedMs > 0L && nowMs - gravElapsedMs <= UP_FRESH_MS) {
+      upUx = gravUx
+      upUy = gravUy
+      upUz = gravUz
+      upSource = UP_SRC_GRAVITY
+      return
+    }
+    if (accelLpfInit) {
+      val n = sqrt(accelLpfX * accelLpfX + accelLpfY * accelLpfY + accelLpfZ * accelLpfZ)
+      if (n > 1.0) {
+        upUx = accelLpfX / n
+        upUy = accelLpfY / n
+        upUz = accelLpfZ / n
+        upSource = UP_SRC_ACCEL_LPF
+        return
+      }
+    }
+    upSource = UP_SRC_NONE
+  }
+
+  private fun onAccelLocked(ax: Double, ay: Double, az: Double, tsNs: Long, nowMs: Long) {
+    var gap = false
+    var dt = 0.02
+    if (accelLastTsNs == 0L || tsNs <= accelLastTsNs || tsNs - accelLastTsNs > GAP_RESET_NS) {
+      gap = true
+    } else {
+      dt = (tsNs - accelLastTsNs) / 1e9
+    }
+    accelLastTsNs = tsNs
+    if (dt < MIN_DT_S) dt = MIN_DT_S
+    if (dt > MAX_DT_S) dt = MAX_DT_S
+    val eventMs = tsNs / 1_000_000L
+
+    // Fallback 2 up-vector: 0.25 Hz LPF on the 3D acceleration vector (before normalizing),
+    // adaptation slowed 20x while turning so centripetal acceleration does not tilt up.
+    if (!accelLpfInit) {
+      accelLpfX = ax
+      accelLpfY = ay
+      accelLpfZ = az
+      accelLpfInit = true
+    } else {
+      var alpha = 1.0 - exp(-TWO_PI * ACCEL_UP_LPF_HZ * dt)
+      if (abs(yawRateRadPerSec) > TURNING_YAW_RATE) alpha *= 0.05
+      accelLpfX += alpha * (ax - accelLpfX)
+      accelLpfY += alpha * (ay - accelLpfY)
+      accelLpfZ += alpha * (az - accelLpfZ)
+    }
+
+    resolveUpLocked(nowMs)
+    if (upSource == UP_SRC_NONE) return
+    val aV = (ax * upUx + ay * upUy + az * upUz) - GRAVITY_MPS2
+
+    if (gap) resetBandpassLocked()
+    if (abs(dt - bpCoefDt) > 0.0005) computeBandpassCoefsLocked(dt)
+    val y = bpB0 * aV + bpB2 * bpX2 - bpA1 * bpY1 - bpA2 * bpY2
+    bpX2 = bpX1
+    bpX1 = aV
+    bpY2 = bpY1
+    bpY1 = y
+    if (bpWarmup < BP_WARMUP_SAMPLES) {
+      bpWarmup++
+      pkPrev2 = pkPrev1
+      pkPrev1 = y
+      return
+    }
+
+    pushRmsLocked(y * y, eventMs)
+
+    // Local maximum on the previous sample with adaptive threshold + 235 ms refractory
+    val threshold = max(PEAK_MIN_THRESHOLD_MPS2, 0.5 * 1.41421356 * verticalRmsMps2)
+    if (pkPrev1 > pkPrev2 && pkPrev1 >= y && pkPrev1 > threshold) {
+      if (lastPeakEventMs == 0L || eventMs - lastPeakEventMs >= PEAK_REFRACTORY_MS) {
+        val interval = if (lastPeakEventMs > 0L) eventMs - lastPeakEventMs else 0L
+        lastPeakEventMs = eventMs
+        if (interval in 240L..1500L) {
+          pushSymmetryIntervalLocked(interval.toDouble())
+        }
+        val hwActive = hardwareStepDetectorFired && (nowMs - lastHwStepElapsedMs) <= HW_STEP_QUIET_MS
+        if (!hwActive) {
+          cadenceSource = "accelerometer_imu"
+          recordStepLocked(nowMs)
+        }
+      }
+    }
+    pkPrev2 = pkPrev1
+    pkPrev1 = y
+  }
+
+  /** RBJ constant-0dB-peak biquad bandpass centred at sqrt(1.8*4.2) Hz spanning 1.8-4.2 Hz. */
+  private fun computeBandpassCoefsLocked(dt: Double) {
+    val f0 = sqrt(BP_LOW_HZ * BP_HIGH_HZ)
+    val q = f0 / (BP_HIGH_HZ - BP_LOW_HZ)
+    val w0 = min(TWO_PI * f0 * dt, PI * 0.95)
+    val alpha = sin(w0) / (2.0 * q)
+    val a0 = 1.0 + alpha
+    bpB0 = alpha / a0
+    bpB2 = -alpha / a0
+    bpA1 = (-2.0 * cos(w0)) / a0
+    bpA2 = (1.0 - alpha) / a0
+    bpCoefDt = dt
+  }
+
+  private fun pushRmsLocked(sq: Double, eventMs: Long) {
+    if (rmsCount == RMS_RING_CAPACITY) {
+      val oldest = (rmsHead - rmsCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      rmsSum -= rmsSq[oldest]
+      rmsCount--
+    }
+    rmsSq[rmsHead] = sq
+    rmsTs[rmsHead] = eventMs
+    rmsHead = (rmsHead + 1) % RMS_RING_CAPACITY
+    rmsCount++
+    rmsSum += sq
+    val cutoff = eventMs - RMS_WINDOW_MS
+    while (rmsCount > 1) {
+      val oldest = (rmsHead - rmsCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      if (rmsTs[oldest] >= cutoff) break
+      rmsSum -= rmsSq[oldest]
+      rmsCount--
+    }
+    if (rmsSum < 0.0) rmsSum = 0.0
+    verticalRmsMps2 = if (rmsCount > 0) sqrt(rmsSum / rmsCount) else 0.0
+  }
+
+  private fun pushSymmetryIntervalLocked(intervalMs: Double) {
+    symIntervals[symPushCount % SYMMETRY_RING_CAPACITY] = intervalMs
+    symPushCount++
+    if (symPushCount < SYMMETRY_RING_CAPACITY) return
+    var even = 0.0
+    var odd = 0.0
+    for (i in 0 until SYMMETRY_RING_CAPACITY) {
+      if (i % 2 == 0) even += symIntervals[i] else odd += symIntervals[i]
+    }
+    val hi = max(even, odd)
+    if (hi <= 0.0) return
+    val ratio = min(even, odd) / hi
+    // Waistband/pelvis sees both footstrikes evenly; arm/hand carry alternates long/short intervals.
+    if (ratio >= 0.88) {
+      carryModeHint = CARRY_PELVIS
+    } else if (ratio < 0.75) {
+      carryModeHint = CARRY_ARM
+    }
+  }
+
+  private fun onGyroLocked(gx: Double, gy: Double, gz: Double, tsNs: Long, nowMs: Long) {
+    val last = gyroLastTsNs
+    gyroLastTsNs = tsNs
+    gyroLastElapsedMs = nowMs
+    if (last == 0L || tsNs <= last || tsNs - last > GAP_RESET_NS) return
+    var dt = (tsNs - last) / 1e9
+    if (dt > MAX_DT_S) dt = MAX_DT_S
+    resolveUpLocked(nowMs)
+    if (upSource == UP_SRC_NONE) {
+      gyroUpQuality = 0.0
+      return
+    }
+    gyroUpQuality = if (upSource == UP_SRC_ACCEL_LPF) 0.6 else 1.0
+    // CCW ENU yaw rate: positive = counter-clockwise viewed from above
+    val omegaYaw = gx * upUx + gy * upUy + gz * upUz
+    val alpha = 1.0 - exp(-TWO_PI * YAW_LPF_HZ * dt)
+    yawRateRadPerSec += alpha * (omegaYaw - yawRateRadPerSec)
+    val dTheta = yawRateRadPerSec * dt
+    windowDeltaHeadingRad += dTheta
+    fixDeltaHeadingRad += dTheta
+    windowGyroCoveredS += dt
+  }
+
+  private fun onPressureLocked(pHpa: Double, tsNs: Long, nowMs: Long) {
+    if (pHpa.isNaN() || pHpa < 300.0 || pHpa > 1100.0) return
+    if (!baroInit) {
+      baroP0 = pHpa
+      baroLpf = pHpa
+      baroInit = true
+    } else {
+      var dt = if (baroLastTsNs > 0L && tsNs > baroLastTsNs) (tsNs - baroLastTsNs) / 1e9 else 0.1
+      if (dt < 0.02) dt = 0.02
+      if (dt > 5.0) dt = 5.0
+      val alpha = 1.0 - exp(-TWO_PI * BARO_LPF_HZ * dt)
+      baroLpf += alpha * (pHpa - baroLpf)
+    }
+    baroLastTsNs = tsNs
+    baroLastElapsedMs = nowMs
+    baroRelativeAltM = 44330.0 * (1.0 - (baroLpf / baroP0).pow(0.190295))
+  }
+
+  private fun currentBaroAltLocked(nowMs: Long): Double? {
+    if (!baroInit || baroLastElapsedMs == 0L || nowMs - baroLastElapsedMs > BARO_STALE_MS) return null
+    return (baroRelativeAltM * 100.0).roundToInt() / 100.0
+  }
+
+  private fun computeGyroConfidenceLocked(nowMs: Long): Double {
+    if (!gyroRegistered || gyroLastElapsedMs == 0L || nowMs - gyroLastElapsedMs > GYRO_STALE_MS) return 0.0
+    val coverage = min(1.0, windowGyroCoveredS / 0.9)
+    return (gyroUpQuality * coverage).coerceIn(0.0, 1.0)
+  }
+
+  // ---- 1 Hz monotonic fusion scheduler ----
+
+  private fun startSchedulerLocked(handler: Handler) {
+    val myGen = generation
+    val runnable = object : Runnable {
+      override fun run() {
+        val frame = emitFrame(myGen) ?: return
+        nextTickUptimeMs += FRAME_INTERVAL_MS
+        val nowUp = SystemClock.uptimeMillis()
+        if (nextTickUptimeMs <= nowUp) {
+          nextTickUptimeMs = nowUp + FRAME_INTERVAL_MS
+        }
+        handler.postAtTime(this, nextTickUptimeMs)
+        try {
+          onNativeFusionFrame?.invoke(frame)
+        } catch (_: Throwable) {
+        }
+      }
+    }
+    tickRunnable = runnable
+    nextTickUptimeMs = SystemClock.uptimeMillis() + FRAME_INTERVAL_MS
+    handler.postAtTime(runnable, nextTickUptimeMs)
+  }
+
+  private fun emitFrame(myGen: Int): Map<String, Any?>? {
+    synchronized(lock) {
+      if (!started || myGen != generation) return null
+      val nowMs = SystemClock.elapsedRealtime()
+      if (lastFrameMonoMs > 0L) {
+        val gap = nowMs - lastFrameMonoMs
+        if (gap > 1500L) {
+          droppedFrameCount += ((gap + 500L) / 1000L) - 1L
+        }
+      }
+      lastFrameMonoMs = nowMs
+      sequenceNumber++
+      computeCadenceStateLocked(nowMs)
+
+      val hasFix = nativeFixElapsedMs > 0L
+      val gnssAge = if (hasFix) nowMs - nativeFixElapsedMs else -1L
+      val hasFreshGnss = hasFix && gnssAge in 0L..FRESH_GNSS_MS
+      val gnssStatusFresh = lastGnssStatusElapsedMs > 0L && (nowMs - lastGnssStatusElapsedMs) <= 8000L
+
+      val frame: Map<String, Any?> = mapOf(
+        "sessionId" to sessionId,
+        "sequenceNumber" to sequenceNumber.toDouble(),
+        "monotonicMs" to nowMs.toDouble(),
+        "wallTimeMs" to System.currentTimeMillis().toDouble(),
+        "hasFreshGnss" to hasFreshGnss,
+        "gnssAgeMs" to if (hasFix) gnssAge.toDouble() else null,
+        "lat" to nativeLat,
+        "lon" to nativeLon,
+        "elevationM" to nativeAltitudeM,
+        "accuracyM" to nativeAccuracyM,
+        "speedMps" to nativeSpeedMps,
+        "speedAccuracyMps" to nativeSpeedAccuracyMps,
+        "headingDeg" to nativeBearingDeg,
+        "deltaHeadingRad" to windowDeltaHeadingRad,
+        "yawRateRadPerSec" to yawRateRadPerSec,
+        "gyroConfidence" to computeGyroConfidenceLocked(nowMs),
+        "cadenceSpm" to round1(outCadenceSpm),
+        "isStepping" to outIsStepping,
+        "sessionSteps" to sessionSteps,
+        "verticalOscillationRmsG" to verticalRmsMps2 / GRAVITY_MPS2,
+        "carryModeHint" to carryModeHint,
+        "top4AvgCn0DbHz" to if (gnssStatusFresh && top4Valid) round1(top4AvgCn0DbHz) else null,
+        "l5UsedCount" to if (gnssStatusFresh) l5UsedCount else 0,
+        "satellitesUsed" to if (gnssStatusFresh) satellitesUsed else 0,
+        "hasDualBandL5" to (gnssStatusFresh && hasDualBandL5),
+        "baroRelativeAltM" to currentBaroAltLocked(nowMs),
+        "droppedFrameCount" to droppedFrameCount.toDouble(),
+      )
+      // Atomic window reset: each angle increment lands in exactly one frame
+      windowDeltaHeadingRad = 0.0
+      windowGyroCoveredS = 0.0
+
+      frameRing[frameHead] = frame
+      frameSeqs[frameHead] = sequenceNumber
+      frameHead = (frameHead + 1) % FRAME_RING_CAPACITY
+      if (frameCount < FRAME_RING_CAPACITY) frameCount++
+      return frame
     }
   }
 
@@ -272,41 +882,69 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     if (!hasFineLocationPermission()) return
     val lm = appContext.getSystemService(Context.LOCATION_SERVICE) as? LocationManager ?: return
     locationManager = lm
+    val myGen = generation
 
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
       val cb = object : GnssStatus.Callback() {
         override fun onSatelliteStatusChanged(status: GnssStatus) {
           val total = status.satelliteCount
-          var used = 0
-          var cn0Sum = 0.0
-          var cn0Count = 0
-          var l5Detected = false
+          var uniqueCount = 0
 
+          // Deduplicate used-in-fix signals per unique satellite (constellation, svid): L1+L5 on the
+          // same SV counts once, keeping the max CN0 and OR-ing the L5 flag.
           for (i in 0 until total) {
-            val isUsed = status.usedInFix(i)
+            if (!status.usedInFix(i)) continue
+            val key = (status.getConstellationType(i) shl 16) or (status.getSvid(i) and 0xFFFF)
             val cn0 = status.getCn0DbHz(i)
-            if (isUsed) {
-              used++
-              if (cn0 > 0f) {
-                cn0Sum += cn0.toDouble()
-                cn0Count++
-              }
-              if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && status.hasCarrierFrequencyHz(i)) {
-                val freqHz = status.getCarrierFrequencyHz(i)
-                // L5 / E5a / B2a dual-frequency band (~1176.45 MHz)
-                if (freqHz in 1_150_000_000f..1_230_000_000f) {
-                  l5Detected = true
-                }
-              }
+            var isL5 = false
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && status.hasCarrierFrequencyHz(i)) {
+              val freqHz = status.getCarrierFrequencyHz(i)
+              // L5 / E5a / B2a dual-frequency band (~1176.45 MHz)
+              isL5 = freqHz in 1_150_000_000f..1_230_000_000f
+            }
+            var j = 0
+            while (j < uniqueCount && gnssKeys[j] != key) j++
+            if (j == uniqueCount) {
+              if (uniqueCount >= MAX_GNSS_SLOTS) continue
+              gnssKeys[j] = key
+              gnssCn0[j] = cn0
+              gnssL5[j] = isL5
+              uniqueCount++
+            } else {
+              if (cn0 > gnssCn0[j]) gnssCn0[j] = cn0
+              if (isL5) gnssL5[j] = true
             }
           }
 
+          var positive = 0
+          var cn0Sum = 0.0
+          var l5Count = 0
+          for (j in 0 until uniqueCount) {
+            if (gnssL5[j]) l5Count++
+            val c = gnssCn0[j]
+            if (c > 0f) {
+              gnssSortScratch[positive++] = c
+              cn0Sum += c.toDouble()
+            }
+          }
+          var top4 = 0.0
+          if (positive > 0) {
+            Arrays.sort(gnssSortScratch, 0, positive)
+            val take = min(4, positive)
+            var s = 0.0
+            for (k in 0 until take) s += gnssSortScratch[positive - 1 - k].toDouble()
+            top4 = s / take
+          }
+
           synchronized(lock) {
-            if (!started) return
+            if (!started || myGen != generation) return
             satellitesInView = total
-            satellitesUsed = used
-            avgCn0DbHz = if (cn0Count > 0) cn0Sum / cn0Count else 0.0
-            hasDualBandL5 = l5Detected
+            satellitesUsed = uniqueCount
+            avgCn0DbHz = if (positive > 0) cn0Sum / positive else 0.0
+            hasDualBandL5 = l5Count > 0
+            l5UsedCount = l5Count
+            top4Valid = positive > 0
+            top4AvgCn0DbHz = top4
             lastGnssStatusElapsedMs = SystemClock.elapsedRealtime()
           }
         }
@@ -333,7 +971,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
       override fun onLocationChanged(loc: Location) {
         val nowElapsed = SystemClock.elapsedRealtime()
         val payload: Map<String, Any?>? = synchronized(lock) {
-          if (!started) return@synchronized null
+          if (!started || myGen != generation) return@synchronized null
           nativeLat = loc.latitude
           nativeLon = loc.longitude
           nativeAltitudeM = if (loc.hasAltitude()) loc.altitude else null
@@ -347,7 +985,13 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
               if (loc.hasVerticalAccuracy()) loc.verticalAccuracyMeters.toDouble() else null
           }
           nativeFixWallMs = loc.time
-          nativeFixElapsedMs = nowElapsed
+          // Monotonic fix time from the GNSS chipset clock; guard against bogus OEM values
+          val fixMono = loc.elapsedRealtimeNanos / 1_000_000L
+          nativeFixElapsedMs = if (fixMono in 1L..nowElapsed) fixMono else nowElapsed
+
+          val fixDelta = fixDeltaHeadingRad
+          fixDeltaHeadingRad = 0.0
+          val gnssStatusFresh = lastGnssStatusElapsedMs > 0L && (nowElapsed - lastGnssStatusElapsedMs) <= 8000L
 
           mapOf(
             "timestampMs" to loc.time.toDouble(),
@@ -358,6 +1002,16 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
             "speedMps" to nativeSpeedMps,
             "speedAccuracyMps" to nativeSpeedAccuracyMps,
             "headingDeg" to nativeBearingDeg,
+            // Optional fusion extensions
+            "monotonicMs" to nativeFixElapsedMs.toDouble(),
+            "deltaHeadingRad" to fixDelta,
+            "yawRateRadPerSec" to yawRateRadPerSec,
+            "gyroConfidence" to computeGyroConfidenceLocked(nowElapsed),
+            "verticalOscillationRmsG" to verticalRmsMps2 / GRAVITY_MPS2,
+            "carryModeHint" to carryModeHint,
+            "top4AvgCn0DbHz" to if (gnssStatusFresh && top4Valid) round1(top4AvgCn0DbHz) else null,
+            "l5UsedCount" to if (gnssStatusFresh) l5UsedCount else 0,
+            "baroRelativeAltM" to currentBaroAltLocked(nowElapsed),
           )
         }
         if (payload != null) {
@@ -399,14 +1053,28 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
       } catch (_: Throwable) {
       }
     }
-    accelListener?.let { l ->
+    fusionListener?.let { l ->
       try {
         sm?.unregisterListener(l)
       } catch (_: Throwable) {
       }
     }
     stepListener = null
-    accelListener = null
+    fusionListener = null
+
+    val handler = imuHandler
+    val runnable = tickRunnable
+    if (handler != null && runnable != null) {
+      handler.removeCallbacks(runnable)
+    }
+    tickRunnable = null
+    imuHandler = null
+    val thread = imuThread
+    imuThread = null
+    try {
+      thread?.quitSafely()
+    } catch (_: Throwable) {
+    }
 
     val lm = locationManager
     val cb = gnssCallback
@@ -432,45 +1100,75 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     }
   }
 
+  // ---- Step ring / cadence ----
+
+  private fun stepAt(i: Int): Long {
+    return stepRing[(stepHead - stepCount + i + STEP_RING_CAPACITY) % STEP_RING_CAPACITY]
+  }
+
   private fun recordStepLocked(nowElapsedMs: Long) {
     if (lastStepElapsedMs > 0L && nowElapsedMs - lastStepElapsedMs < 220L) {
       return
     }
     lastStepElapsedMs = nowElapsedMs
     sessionSteps++
-    stepTimestampsMs.addLast(nowElapsedMs)
+    stepRing[stepHead] = nowElapsedMs
+    stepHead = (stepHead + 1) % STEP_RING_CAPACITY
+    if (stepCount < STEP_RING_CAPACITY) stepCount++
     pruneStepsLocked(nowElapsedMs)
   }
 
   private fun pruneStepsLocked(nowElapsedMs: Long) {
     val cutoff = nowElapsedMs - 10_000L
-    while (stepTimestampsMs.isNotEmpty() && stepTimestampsMs.first() < cutoff) {
-      stepTimestampsMs.removeFirst()
+    while (stepCount > 0 && stepAt(0) < cutoff) {
+      stepCount--
     }
+  }
+
+  /** Writes outIsStepping / outCadenceSpm without allocating. */
+  private fun computeCadenceStateLocked(nowElapsed: Long) {
+    pruneStepsLocked(nowElapsed)
+    val msSinceLastStep = if (lastStepElapsedMs > 0L) nowElapsed - lastStepElapsedMs else Long.MAX_VALUE
+    var recent4sCount = 0
+    for (i in 0 until stepCount) {
+      if (nowElapsed - stepAt(i) <= 4000L) recent4sCount++
+    }
+    outIsStepping = msSinceLastStep <= 2600L && recent4sCount >= 2
+    outCadenceSpm = if (outIsStepping) computeMedianCadenceLocked(nowElapsed) else 0.0
   }
 
   private fun computeMedianCadenceLocked(nowElapsedMs: Long): Double {
     val windowCutoff = nowElapsedMs - 6500L
-    val recent = stepTimestampsMs.filter { it >= windowCutoff }
-    if (recent.size < 3) return 0.0
-
-    val intervals = ArrayList<Long>(recent.size - 1)
-    for (i in 1 until recent.size) {
-      val dt = recent[i] - recent[i - 1]
-      if (dt in 240L..980L) {
-        intervals.add(dt)
+    var n = 0
+    var prev = -1L
+    var recentCount = 0
+    for (i in 0 until stepCount) {
+      val t = stepAt(i)
+      if (t < windowCutoff) continue
+      recentCount++
+      if (prev >= 0L) {
+        val dt = t - prev
+        if (dt in 240L..980L) {
+          cadenceScratch[n++] = dt
+        }
       }
+      prev = t
     }
-    if (intervals.size < 2) return 0.0
-    intervals.sort()
-    val mid = intervals.size / 2
-    val medianMs = if (intervals.size % 2 == 1) {
-      intervals[mid].toDouble()
+    if (recentCount < 3 || n < 2) return 0.0
+    Arrays.sort(cadenceScratch, 0, n)
+    val mid = n / 2
+    val medianMs = if (n % 2 == 1) {
+      cadenceScratch[mid].toDouble()
     } else {
-      (intervals[mid - 1] + intervals[mid]) / 2.0
+      (cadenceScratch[mid - 1] + cadenceScratch[mid]) / 2.0
     }
     if (medianMs <= 0.0) return 0.0
     return (60_000.0 / medianMs).coerceIn(60.0, 230.0)
+  }
+
+  private fun round1(v: Double): Double {
+    if (v.isNaN() || v.isInfinite()) return 0.0
+    return (v * 10.0).roundToInt() / 10.0
   }
 
   private fun computeSignalBarsLocked(satUsed: Int, cn0: Double, accM: Double?): Int {

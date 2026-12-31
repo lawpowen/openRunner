@@ -25,6 +25,7 @@ import {
   metersToKm,
   metersToMiles,
   milesToMeters,
+  type ActivityDistanceAudit,
   type ActivityRecord,
   type BestEffortCandidate,
   type HrMergeSource,
@@ -62,6 +63,8 @@ export interface CompletedRunDraft {
   initialShoeId?: string;
   bestEfforts: BestEffortCandidate[];
   prEvaluation: PrEvaluationResult;
+  /** Distance provenance (live smoother vs RTS-reconstructed) for outdoor GPS runs */
+  distanceAudit?: ActivityDistanceAudit;
 }
 
 export interface PostRunSummaryModalProps {
@@ -301,6 +304,7 @@ export function PostRunSummaryModal({
         laps: draft.laps,
         trackpoints: !isTreadmill && draft.trackpoints.length > 0 ? draft.trackpoints : undefined,
         notes: notes.trim() || undefined,
+        distanceAudit: !isTreadmill ? draft.distanceAudit : undefined,
       };
 
       const saved = await saveActivity(record);

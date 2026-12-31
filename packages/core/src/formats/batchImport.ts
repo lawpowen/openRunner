@@ -1,6 +1,12 @@
 import { computeActivityAverageGap } from '../pace/gap';
 import { resolveShoeIdByName } from '../stats/shoeMileage';
-import type { ActivityRecord, PlannedWorkout, ShoeRecord } from '../types';
+import type {
+  ActivityDeviceMeta,
+  ActivityDistanceAudit,
+  ActivityRecord,
+  PlannedWorkout,
+  ShoeRecord,
+} from '../types';
 import { buildKmSplitsFromTrackpoints, reconcileTrackpointsToDistance } from './gpx';
 import { mergeWatchSensorsIntoActivity } from './sensorMerge';
 
@@ -71,6 +77,69 @@ export function isDuplicateActivity(
 }
 
 /**
+ * Combines device provenance from two files of the same run: prefers a concrete watch brand over
+ * `unknown`, keeps the primary's fields and fills gaps from the companion (never drops `hasStrydAccessory`).
+ */
+function mergeDeviceMeta(
+  primary: ActivityDeviceMeta | undefined,
+  companion: ActivityDeviceMeta | undefined,
+): ActivityDeviceMeta | undefined {
+  if (!primary) return companion ? { ...companion } : undefined;
+  if (!companion) return { ...primary };
+  const primaryKnown = primary.brand !== 'unknown';
+  const base = primaryKnown || companion.brand === 'unknown' ? primary : companion;
+  const other = base === primary ? companion : primary;
+  const merged: ActivityDeviceMeta = { ...other, ...base, brand: base.brand };
+  // Prefer informative values over `unknown` placeholders
+  if (base.samplingMode === undefined || base.samplingMode === 'unknown') {
+    merged.samplingMode = other.samplingMode ?? base.samplingMode;
+  }
+  if (base.elevationSource === undefined || base.elevationSource === 'unknown') {
+    merged.elevationSource = other.elevationSource ?? base.elevationSource;
+  }
+  if (base.cadenceUnitInferred === undefined || base.cadenceUnitInferred === 'none') {
+    merged.cadenceUnitInferred = other.cadenceUnitInferred ?? base.cadenceUnitInferred;
+  }
+  if (primary.hasStrydAccessory || companion.hasStrydAccessory) {
+    merged.hasStrydAccessory = true;
+  }
+  return merged;
+}
+
+/**
+ * Keeps the distance audit consistent with the final fused distance: when a watch-calibrated companion
+ * distance replaced the primary's, the audit records it as watch-authoritative.
+ */
+function reconcileDistanceAudit(
+  primary: ActivityDistanceAudit | undefined,
+  companion: ActivityDistanceAudit | undefined,
+  finalDistanceMeters: number,
+  adoptedCompanionDistance: boolean,
+  companionDistanceMeters: number,
+): ActivityDistanceAudit | undefined {
+  const base = primary ?? companion;
+  if (!base) return undefined;
+  const audit: ActivityDistanceAudit = { ...base };
+  if (!primary && companion) {
+    audit.selectedDistanceMeters = finalDistanceMeters;
+  }
+  if (adoptedCompanionDistance) {
+    audit.sourceTotalMeters = Math.round(companionDistanceMeters * 100) / 100;
+    audit.selectedSource = 'watch_authoritative';
+    audit.selectedDistanceMeters = Math.round(finalDistanceMeters * 100) / 100;
+    audit.confidence = Math.max(audit.confidence, 0.9);
+    audit.notes = [...(audit.notes ?? []), 'Watch companion distance adopted during fusion'];
+  } else if (Math.abs(audit.selectedDistanceMeters - finalDistanceMeters) > 0.5) {
+    audit.selectedDistanceMeters = Math.round(finalDistanceMeters * 100) / 100;
+  }
+  if (!audit.loopCandidate && companion?.loopCandidate) {
+    audit.loopCandidate = companion.loopCandidate;
+    audit.loopCalibratedMeters = audit.loopCalibratedMeters ?? companion.loopCalibratedMeters;
+  }
+  return audit;
+}
+
+/**
  * Fuses a companion export of the same run (e.g. a watch .tcx with calibrated distance/HR/cadence
  * alongside a .gpx GPS track) into the primary activity without losing GPS geometry or sensor data.
  */
@@ -133,6 +202,7 @@ function fuseCompanionIntoPrimary(
     nextDistance = companion.distanceMeters;
   }
 
+  const adoptedCompanionDistance = nextDistance !== result.distanceMeters;
   if (nextDistance !== result.distanceMeters) {
     const durSec = result.movingSec > 0 ? result.movingSec : result.elapsedSec;
     if (durSec > 0 && nextDistance > 0) {
@@ -146,9 +216,13 @@ function fuseCompanionIntoPrimary(
       } else {
         nextAvgGap = companion.avgGapSecPerKm ?? result.avgGapSecPerKm;
       }
+      const tps = result.trackpoints!;
+      const avgSpacingM = nextDistance / Math.max(1, tps.length - 1);
+      // Never fabricate interpolated 1 km splits from a very sparse (> 400 m between points) track
+      const trackDenseEnough = avgSpacingM <= 400;
       if (
-        result.laps.length <= 1 ||
-        result.laps.every((l) => /^KM\s+\d+/i.test(l.label))
+        trackDenseEnough &&
+        (result.laps.length <= 1 || result.laps.every((l) => /^KM\s+\d+/i.test(l.label)))
       ) {
         nextLaps = buildKmSplitsFromTrackpoints(nextTrackpoints);
       }
@@ -168,6 +242,26 @@ function fuseCompanionIntoPrimary(
     elevationLossMeters: nextElevLoss,
     laps: nextLaps,
     trackpoints: nextTrackpoints,
+    ...withProvenance(
+      mergeDeviceMeta(result.deviceMeta, companion.deviceMeta),
+      reconcileDistanceAudit(
+        result.distanceAudit,
+        companion.distanceAudit,
+        nextDistance,
+        adoptedCompanionDistance,
+        companion.distanceMeters,
+      ),
+    ),
+  };
+}
+
+function withProvenance(
+  deviceMeta: ActivityDeviceMeta | undefined,
+  distanceAudit: ActivityDistanceAudit | undefined,
+): Pick<ActivityRecord, 'deviceMeta' | 'distanceAudit'> {
+  return {
+    ...(deviceMeta ? { deviceMeta } : {}),
+    ...(distanceAudit ? { distanceAudit } : {}),
   };
 }
 
@@ -422,6 +516,18 @@ export function mergeIntoExistingActivity(
       : fused.hrSource ?? existing.hrSource ?? incoming.hrSource,
   };
 
+  // Keep provenance coherent with the final merged distance (manual -> sensor upgrades may override it)
+  if (merged.distanceAudit && Math.abs(merged.distanceAudit.selectedDistanceMeters - merged.distanceMeters) > 0.5) {
+    merged.distanceAudit = {
+      ...merged.distanceAudit,
+      selectedDistanceMeters: Math.round(merged.distanceMeters * 100) / 100,
+    };
+  }
+  if (!merged.deviceMeta) {
+    const meta = mergeDeviceMeta(existing.deviceMeta, incoming.deviceMeta);
+    if (meta) merged.deviceMeta = meta;
+  }
+
   const gainedGeo = countGeoPoints(merged) > existingGeo;
   const gainedHrPoints = countHrPoints(merged) > countHrPoints(existing);
   const gainedAvgHr = !(existing.avgHr && existing.avgHr > 0) && Boolean(merged.avgHr && merged.avgHr > 0);
@@ -438,6 +544,9 @@ export function mergeIntoExistingActivity(
     merged.avgGapSecPerKm !== existing.avgGapSecPerKm && merged.avgGapSecPerKm !== undefined;
   const gainedShoe = !existing.shoeId && Boolean(merged.shoeId);
   const gainedManualSensorUpgrade = upgradingManualToSensor && existing.source !== merged.source;
+  const gainedProvenance =
+    (!existing.deviceMeta && Boolean(merged.deviceMeta)) ||
+    (!existing.distanceAudit && Boolean(merged.distanceAudit));
 
   const changed =
     gainedGeo ||
@@ -450,6 +559,7 @@ export function mergeIntoExistingActivity(
     gainedDistance ||
     gainedGap ||
     gainedShoe ||
+    gainedProvenance ||
     gainedManualSensorUpgrade;
 
   return { merged, changed };

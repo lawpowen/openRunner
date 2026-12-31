@@ -27,6 +27,13 @@ class OpenRunnerRunServiceModule : Module() {
         // Ignore event emission errors when JS bridge is tearing down
       }
     }
+    created.onNativeFusionFrame = { payload ->
+      try {
+        sendEvent("onNativeFusionFrame", payload)
+      } catch (_: Throwable) {
+        // Ignore event emission errors when JS bridge is tearing down
+      }
+    }
     telemetryManager = created
     return created
   }
@@ -34,7 +41,7 @@ class OpenRunnerRunServiceModule : Module() {
   override fun definition() = ModuleDefinition {
     Name("OpenRunnerRunService")
 
-    Events("onNativeLocation")
+    Events("onNativeLocation", "onNativeFusionFrame")
 
     OnDestroy {
       telemetryManager?.stop()
@@ -155,6 +162,25 @@ class OpenRunnerRunServiceModule : Module() {
         mgr.getSnapshot()
       } catch (_: Throwable) {
         emptyMap<String, Any?>()
+      }
+    }
+
+    AsyncFunction("readBufferedFramesAfterAsync") { lastSeq: Double ->
+      val mgr = telemetryManager ?: return@AsyncFunction emptyList<Map<String, Any?>>()
+      return@AsyncFunction try {
+        val cursor = if (lastSeq.isNaN() || lastSeq < 0.0) -1L else lastSeq.toLong()
+        mgr.readFramesAfter(cursor)
+      } catch (_: Throwable) {
+        emptyList<Map<String, Any?>>()
+      }
+    }
+
+    AsyncFunction("drainBufferedLocationsAsync") {
+      val mgr = telemetryManager ?: return@AsyncFunction emptyList<Map<String, Any?>>()
+      return@AsyncFunction try {
+        mgr.drainBufferedLocations()
+      } catch (_: Throwable) {
+        emptyList<Map<String, Any?>>()
       }
     }
 

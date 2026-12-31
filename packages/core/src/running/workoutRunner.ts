@@ -120,6 +120,13 @@ interface LapAccumulator {
   gapWeightSum: number;
 }
 
+function clamp01(value: number): number {
+  if (!Number.isFinite(value)) {
+    return 1;
+  }
+  return value < 0 ? 0 : value > 1 ? 1 : value;
+}
+
 function createLapAccumulator(): LapAccumulator {
   return {
     hrSum: 0,
@@ -224,55 +231,121 @@ export class WorkoutRunnerEngine {
 
     const events: RunnerEvent[] = [];
 
-    // Advance moving time
-    this.totalMovingSec += dtSec;
-    this.stepElapsedSec += dtSec;
-    this.stepMovingSec += dtSec;
-
     // Determine distance increment
     const deltaDist = this.resolveDeltaDistance(input, dtSec);
+
+    // Totals *before* this tick's moving contribution (elapsed was already advanced above).
+    const prevTotalDist = this.totalDistanceMeters;
+    const prevElapsedTotal = this.totalElapsedSec - dtSec;
+    const prevMovingTotal = this.totalMovingSec;
+
+    this.totalMovingSec += dtSec;
     this.totalDistanceMeters += deltaDist;
-    this.stepDistanceMeters += deltaDist;
 
-    // Accumulate sensor telemetry for active lap
-    this.recordTelemetry(input, dtSec);
-
-    // Emit any km splits crossed on this tick
+    // Emit any km splits crossed on this tick, interpolating the exact sub-tick crossing so
+    // split times never accumulate 1-5s tick overshoot (fractional seconds carry to the next split).
     if (this.splitDistanceMeters > 0) {
       while (this.totalDistanceMeters >= this.nextSplitNumber * this.splitDistanceMeters - 1e-6) {
         const splitDist = this.splitDistanceMeters;
-        const splitElapsed = Math.max(0, this.totalElapsedSec - this.lastSplitElapsedSec);
-        const splitMoving = Math.max(0, this.totalMovingSec - this.lastSplitMovingSec);
+        const boundaryDist = this.nextSplitNumber * splitDist;
+        const f =
+          deltaDist > 0 ? clamp01((boundaryDist - prevTotalDist) / deltaDist) : 1;
+        const crossTs = prevTickMs + f * (input.timestampMs - prevTickMs);
+        const crossElapsed = prevElapsedTotal + f * dtSec;
+        const crossMoving = prevMovingTotal + f * dtSec;
+
+        const splitElapsed = Math.max(0, crossElapsed - this.lastSplitElapsedSec);
+        const splitMoving = Math.max(0, crossMoving - this.lastSplitMovingSec);
         const splitPace =
           splitDist > 0 ? Math.round(((splitMoving > 0 ? splitMoving : splitElapsed) / splitDist) * 1000) : 0;
 
         events.push({
           type: 'km_split',
-          timestampMs: input.timestampMs,
+          timestampMs: Math.round(crossTs),
           splitNumber: this.nextSplitNumber,
           splitDistanceMeters: splitDist,
-          totalDistanceMeters: Math.round(this.totalDistanceMeters * 100) / 100,
+          totalDistanceMeters: Math.round(Math.max(boundaryDist, prevTotalDist) * 100) / 100,
           splitElapsedSec: Math.round(splitElapsed * 100) / 100,
           splitMovingSec: Math.round(splitMoving * 100) / 100,
           splitPaceSecPerKm: splitPace,
         });
 
-        this.lastSplitElapsedSec = this.totalElapsedSec;
-        this.lastSplitMovingSec = this.totalMovingSec;
-        this.lastSplitDistanceMeters = this.nextSplitNumber * this.splitDistanceMeters;
+        this.lastSplitElapsedSec = Math.max(this.lastSplitElapsedSec, crossElapsed);
+        this.lastSplitMovingSec = Math.max(this.lastSplitMovingSec, crossMoving);
+        this.lastSplitDistanceMeters = boundaryDist;
         this.nextSplitNumber++;
       }
     }
 
-    // Structured workout step evaluation
-    const currentStep = this.steps[this.currentStepIndex];
-    if (currentStep) {
-      const completed = this.isStepTargetReached(currentStep);
+    // Step progression with exact sub-tick boundary interpolation. A single (possibly batched)
+    // tick may complete several steps; leftover meters & seconds carry into the following step.
+    let remDt = dtSec;
+    let remDist = deltaDist;
+    let segStartMs = prevTickMs;
+    let endSampleRecorded = false;
+    let advancedThisTick = false;
+    const EPS = 1e-9;
 
-      if (completed) {
-        this.advanceStep(input.timestampMs, 'target_reached', events);
-      } else {
-        this.emitCountdownBeepsIfNeeded(currentStep, input, events);
+    while (true) {
+      const step = this.status === 'running' ? this.steps[this.currentStepIndex] : undefined;
+      let fraction: number | null = null;
+
+      if (step && step.duration.kind === 'distance') {
+        const need = step.duration.meters - this.stepDistanceMeters;
+        if (remDist >= need - 1e-6) {
+          fraction = need <= 0 ? 0 : remDist > 0 ? clamp01(need / remDist) : 1;
+        }
+      } else if (step && step.duration.kind === 'time') {
+        const need = step.duration.seconds - this.stepMovingSec;
+        if (remDt >= need - 1e-6) {
+          fraction = need <= 0 ? 0 : remDt > 0 ? clamp01(need / remDt) : 1;
+        }
+      }
+
+      if (!step || fraction === null) {
+        // Remainder of this tick stays inside the current step/lap.
+        this.stepElapsedSec += remDt;
+        this.stepMovingSec += remDt;
+        this.stepDistanceMeters += remDist;
+        this.recordGapTelemetry(input, remDt);
+        if (!endSampleRecorded) {
+          this.recordSampleTelemetry(input);
+        }
+        if (step && (!advancedThisTick || remDt > EPS)) {
+          this.emitCountdownBeepsIfNeeded(step, input, events);
+        }
+        break;
+      }
+
+      const usedDt = remDt * fraction;
+      const usedDist = remDist * fraction;
+      if (step.duration.kind === 'distance') {
+        this.stepDistanceMeters = Math.max(this.stepDistanceMeters, step.duration.meters);
+        this.stepMovingSec += usedDt;
+      } else if (step.duration.kind === 'time') {
+        this.stepMovingSec = Math.max(this.stepMovingSec, step.duration.seconds);
+        this.stepDistanceMeters += usedDist;
+      }
+      this.stepElapsedSec += usedDt;
+      this.recordGapTelemetry(input, usedDt);
+
+      remDt = Math.max(0, remDt - usedDt);
+      remDist = Math.max(0, remDist - usedDist);
+      // The tick's instantaneous HR/cadence sample belongs to the step active at `timestampMs`;
+      // when the boundary lands exactly on the tick end it belongs to the completed step.
+      if (remDt <= EPS && !endSampleRecorded) {
+        this.recordSampleTelemetry(input);
+        endSampleRecorded = true;
+      }
+
+      const crossMs =
+        remDt <= EPS ? input.timestampMs : segStartMs + usedDt * 1000;
+      segStartMs = crossMs;
+      this.advanceStep(Math.round(crossMs), 'target_reached', events);
+      advancedThisTick = true;
+
+      if (this.status !== 'running') {
+        break;
       }
     }
 
@@ -494,7 +567,7 @@ export class WorkoutRunnerEngine {
     return 0;
   }
 
-  private recordTelemetry(input: RunnerTickInput, dtSec: number): void {
+  private recordSampleTelemetry(input: RunnerTickInput): void {
     if (input.hrBpm !== undefined && input.hrBpm > 0) {
       this.lapAcc.hrSum += input.hrBpm;
       this.lapAcc.hrCount++;
@@ -506,20 +579,13 @@ export class WorkoutRunnerEngine {
       this.lapAcc.cadenceSum += input.cadenceSpm;
       this.lapAcc.cadenceCount++;
     }
+  }
+
+  private recordGapTelemetry(input: RunnerTickInput, dtSec: number): void {
     if (input.currentGapSecPerKm !== undefined && input.currentGapSecPerKm > 0 && dtSec > 0) {
       this.lapAcc.gapWeightedSum += input.currentGapSecPerKm * dtSec;
       this.lapAcc.gapWeightSum += dtSec;
     }
-  }
-
-  private isStepTargetReached(step: ExpandedStep): boolean {
-    if (step.duration.kind === 'time') {
-      return this.stepMovingSec >= step.duration.seconds - 1e-6;
-    }
-    if (step.duration.kind === 'distance') {
-      return this.stepDistanceMeters >= step.duration.meters - 1e-6;
-    }
-    return false;
   }
 
   private emitCountdownBeepsIfNeeded(

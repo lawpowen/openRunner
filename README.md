@@ -57,7 +57,7 @@ Most running apps lock basic training tools behind recurring paywalls — fitnes
 
 **Live GPS Run & Anti-Spam Voice Coaching**
 
-- **Outdoor-Grade Signal Processing**: 1D Kalman filter + 12s rolling velocity smoother, configurable **Auto-Pause** (strict elapsed time vs. moving time), and Minetti **Grade Adjusted Pace (GAP)** for hilly routes.
+- **Gen-2 Outdoor Signal Processing**: 3D orientation-invariant IMU kinematics (`TYPE_GAME_ROTATION_VECTOR` / gravity / accel fallback for rear-waistband or pocket carry), coordinated-turn Kalman + gyro chord-to-arc smoother, dynamic stride & U-turn satellite-switch damping, zero-phase distance-domain **Minetti GAP**, configurable **Auto-Pause**, and post-run bidirectional **RTS trajectory reconstruction** (see [Watch Compatibility & GPS Engine](docs/WATCH_COMPATIBILITY_AND_GPS_ENGINE.md)).
 - **Anti-Spam Voice Pacing**: Hysteresis + cooldown alert engine prevents noisy tree-cover alerts, paired with `3-2-1` step transition countdowns.
 - **Indoor & Testing Ready**: Dedicated **Indoor Treadmill** timer mode and an interactive **GPS Simulator** for testing workouts indoors or in the browser.
 
@@ -70,7 +70,7 @@ Most running apps lock basic training tools behind recurring paywalls — fitnes
 
 **Watch & Strava Interoperability**
 
-- **Universal Activity Imports**: Parse `.gpx` (1.1 with HR/cadence extensions), `.tcx`, and binary `.fit` files.
+- **Universal 8-Brand Activity Imports**: Parse `.gpx`, `.tcx`, and binary `.fit` files across **Garmin, COROS, Apple Watch, Huawei, Xiaomi / Zepp (Amazfit), Suunto, Polar, and Stryd** — with FIT manufacturer ID detection, single-decision cadence normalization, Smart Recording handling, unified pause slicing, figure-8 loop audit, and authoritative distance protection (see [Watch Compatibility & GPS Engine](docs/WATCH_COMPATIBILITY_AND_GPS_ENGINE.md)).
 - **Dual-Source Watch HR Merge**: Record structured voice workouts on your phone and merge timestamp-aligned heart rate & cadence streams from Xiaomi Watch (Mi Fitness), Garmin, or other watches post-run.
 - **One-Tap Strava Archive Import**: Import your official Strava bulk export `.zip` directly on-device to populate history, CTL/ATL baseline, and PR Wall.
 
@@ -151,6 +151,7 @@ openRunner/
 - [Architecture Design Document](docs/architecture_design.md)
 - [JSON Schema v1.0.0 & Prompt Specification](docs/json_schema_v1.md)
 - [Android Signed APK & Release Guide](docs/ANDROID_RELEASE.md)
+- [Watch Compatibility & Gen-2 GPS Fusion Engine](docs/WATCH_COMPATIBILITY_AND_GPS_ENGINE.md)
 - [OpenRunnerPlanV1 Schema](docs/schemas/plan.v1.json) & [OpenRunnerPatchV1 Schema](docs/schemas/patch.v1.json)
 - [Sample Half Marathon Plan (Sub-1:35)](docs/examples/hm_sub135_sample.json)
 

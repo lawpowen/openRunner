@@ -137,6 +137,139 @@ export interface GpsSample {
   /** Optional explicit hardware IMU motion flag (false when zero footsteps detected for >2.5s) */
   isStepping?: boolean;
   stepIndex?: number;
+
+  // ---------------------------------------------------------------------------
+  // Gen-2 optional fusion hints (all optional; when omitted behavior is identical to v0.1.32)
+  // ---------------------------------------------------------------------------
+  /** Optional monotonic clock (e.g. Android elapsedRealtimeNanos / 1e6) used for GNSS fix spacing */
+  monotonicMs?: number;
+  /** Gyro-integrated CCW-positive ENU heading change since the previous GPS sample (radians) */
+  deltaHeadingRad?: number;
+  /** Stride-smoothed CCW-positive ENU yaw rate (rad/s) */
+  yawRateRadPerSec?: number;
+  /** 0..1 confidence in the gyro heading signal (deltaHeadingRad / yawRateRadPerSec). Default when omitted: 0.6 */
+  gyroConfidence?: number;
+  /** RMS of band-passed vertical acceleration in g over ~1.5s (impact / vertical oscillation proxy) */
+  verticalOscillationRmsG?: number;
+  /** Mean CN0 (dB-Hz) of the 4 strongest unique satellites used in fix */
+  top4AvgCn0DbHz?: number;
+  /** Number of L5/E5a dual-frequency signals used in fix */
+  l5UsedCount?: number;
+  /** Barometric altitude relative to session start (meters) */
+  baroRelativeAltM?: number;
+  /** Device carry-mode classification from the IMU kinematics processor */
+  carryModeHint?: 'pelvis_pocket' | 'arm_or_hand' | 'unknown';
+}
+
+/** Gen-2 IMU kinematics window fields that can be merged into a {@link GpsSample}. */
+export interface GpsSampleImuHints {
+  cadenceSpm?: number;
+  isStepping?: boolean;
+  deltaHeadingRad?: number;
+  yawRateRadPerSec?: number;
+  gyroConfidence?: number;
+  verticalOscillationRmsG?: number;
+  baroRelativeAltM?: number;
+  carryModeHint?: 'pelvis_pocket' | 'arm_or_hand' | 'unknown';
+}
+
+/**
+ * Merges IMU kinematics hints (e.g. the accumulated `ImuKinematicsWindow` fields covering the interval
+ * since the previous GPS fix) into a GPS sample without overriding fields already present on the sample.
+ * Note: `deltaHeadingRad` must cover the interval since the previous GPS fix (sum the 1 s windows).
+ */
+export function mergeImuHintsIntoGpsSample(sample: GpsSample, hints: GpsSampleImuHints): GpsSample {
+  const merged: GpsSample = { ...sample };
+  const keys: Array<keyof GpsSampleImuHints> = [
+    'cadenceSpm',
+    'isStepping',
+    'deltaHeadingRad',
+    'yawRateRadPerSec',
+    'gyroConfidence',
+    'verticalOscillationRmsG',
+    'baroRelativeAltM',
+    'carryModeHint',
+  ];
+  for (const key of keys) {
+    const value = hints[key];
+    if (value !== undefined && merged[key] === undefined) {
+      (merged as unknown as Record<string, unknown>)[key] = value;
+    }
+  }
+  return merged;
+}
+
+function isFiniteNum(v: unknown): v is number {
+  return typeof v === 'number' && Number.isFinite(v);
+}
+
+function clampNum(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
+/** True when the sample carries any Gen-2 fusion hint (monotonicMs alone does not count). */
+function hasGen2Signals(sample: GpsSample): boolean {
+  return (
+    sample.deltaHeadingRad !== undefined ||
+    sample.yawRateRadPerSec !== undefined ||
+    sample.gyroConfidence !== undefined ||
+    sample.verticalOscillationRmsG !== undefined ||
+    sample.top4AvgCn0DbHz !== undefined ||
+    sample.l5UsedCount !== undefined ||
+    sample.baroRelativeAltM !== undefined ||
+    sample.carryModeHint !== undefined
+  );
+}
+
+/**
+ * Exact coordinated-turn (constant speed, constant turn-rate) displacement coefficients:
+ * returns [sin(theta)/theta, (1 - cos(theta))/theta] with small-angle Taylor expansion.
+ */
+export function coordinatedTurnCoefficients(theta: number): [number, number] {
+  if (Math.abs(theta) < 1e-4) {
+    const t2 = theta * theta;
+    return [1 - t2 / 6, theta / 2 - (t2 * theta) / 24];
+  }
+  return [Math.sin(theta) / theta, (1 - Math.cos(theta)) / theta];
+}
+
+/**
+ * Coordinated-turn 2D ENU constant-speed propagation. `vEast/vNorth` are rotated CCW by `theta`
+ * (CCW-positive ENU heading change) while position integrates along the exact circular arc.
+ */
+export function propagateCoordinatedTurn(
+  east: number,
+  north: number,
+  vEast: number,
+  vNorth: number,
+  dtSec: number,
+  theta: number,
+): { east: number; north: number; vEast: number; vNorth: number } {
+  const [sOverT, cOverT] = coordinatedTurnCoefficients(theta);
+  const c = Math.cos(theta);
+  const s = Math.sin(theta);
+  return {
+    east: east + dtSec * (sOverT * vEast - cOverT * vNorth),
+    north: north + dtSec * (cOverT * vEast + sOverT * vNorth),
+    vEast: c * vEast - s * vNorth,
+    vNorth: s * vEast + c * vNorth,
+  };
+}
+
+/**
+ * Controlled chord-to-arc distance factor with heading-noise variance shrinkage.
+ * Returns 1 when the (noise-debiased) heading change is negligible. Capped at 1.06.
+ */
+export function chordToArcFactor(thetaRad: number, dtSec: number): number {
+  if (!isFiniteNum(thetaRad)) return 1;
+  const sigmaTheta = 0.035 * Math.sqrt(Math.max(1, dtSec));
+  const thetaEffSq = Math.max(0, thetaRad * thetaRad - sigmaTheta * sigmaTheta);
+  const thetaEff = Math.sqrt(thetaEffSq);
+  if (thetaEff < 1e-6) return 1;
+  const half = thetaEff / 2;
+  const s = Math.sin(half);
+  if (!(s > 1e-9)) return 1.06;
+  return Math.min(1.06, half / s);
 }
 
 export interface PaceSmootherConfig {
@@ -222,6 +355,21 @@ export interface GpsSmootherSnapshot {
   elevationLossM: number;
 }
 
+interface EnuGen2Options {
+  /** CCW-positive ENU heading change over this GPS interval (rad); undefined -> constant-velocity prediction */
+  turnTheta?: number;
+  /** Heading-change variance (rad^2) used for coordinated-turn covariance propagation */
+  headingVar: number;
+  /** Multiplicative ENU measurement-noise inflation (CN0 canopy x U-turn damping) */
+  rFactor: number;
+  /** U-turn satellite-switch damping active: also protect gyro/PDR-propagated velocity from position jumps */
+  uTurnDamp?: boolean;
+  /** Top-4 CN0 >= 32 dB-Hz: do not over-penalize moderate accuracyM (torso shadowing) */
+  strongSky: boolean;
+  /** Dual-frequency L5 multipath robustness */
+  l5Boost: boolean;
+}
+
 interface RollingSpeedEntry {
   timestampMs: number;
   dtSec: number;
@@ -239,10 +387,26 @@ interface StrideBin {
   count: number;
 }
 
+interface StrideObservationFeatures {
+  /** Gen-2 sample: also train the log-linear dynamic step-length model */
+  gen2: boolean;
+  /** Vertical oscillation RMS (g) impact proxy; only used when > 0.05 */
+  impactG?: number;
+}
+
+const LOG_LINEAR_PRIOR_ALPHA = 0.55;
+const LOG_LINEAR_PRIOR_BETA = 0.18;
+const LOG_LINEAR_MIN_SAMPLES_FOR_EXPONENTS = 20;
+const LOG_LINEAR_MIN_PREDICT_SAMPLES = 6;
+
 /**
- * Online self-calibrating cadence -> stride-length model (5 cadence bands).
- * Learns the individual runner's biomechanics while GNSS confidence is high,
- * then cross-validates GPS spikes and bridges tunnels/underpasses cleanly.
+ * Online self-calibrating cadence -> stride-length model.
+ * - Legacy per-band fallback (5 cadence bands) learned while GNSS confidence is high.
+ * - Gen-2 log-linear dynamic step-length model (only engaged once Gen-2 samples train it):
+ *     log(L) = b + alpha * log(c / 170) + beta * log(impact / refImpact), clamped to [0.52, 2.0] m
+ *   starting from conservative fixed exponents (alpha 0.55, beta 0.18). The intercept b is learned first
+ *   (regularized EWMA); exponents adapt via regularized RLS only after >= 20 samples with sufficient
+ *   cadence-feature variance.
  */
 class StrideCalibrator {
   // 5 bins: <155, 155-165, 165-175, 175-185, >=185 spm
@@ -256,6 +420,23 @@ class StrideCalibrator {
   private globalStrideM = 1.05;
   private totalSamples = 0;
 
+  // Gen-2 log-linear model
+  private gen2Active = false;
+  private llCount = 0;
+  private llB = Math.log(1.05);
+  private llAlpha = LOG_LINEAR_PRIOR_ALPHA;
+  private llBeta = LOG_LINEAR_PRIOR_BETA;
+  private refImpactG: number | undefined = undefined;
+  private impactCount = 0;
+  private x1Mean = 0;
+  private x1M2 = 0;
+  private x1Count = 0;
+  private x2Mean = 0;
+  private x2M2 = 0;
+  private x2Count = 0;
+  /** 3x3 row-major RLS covariance over [b, alpha, beta]; null until exponents may adapt */
+  private rlsP: number[] | null = null;
+
   private getBinIndex(cadenceSpm: number): number {
     if (cadenceSpm < 155) return 0;
     if (cadenceSpm < 165) return 1;
@@ -264,7 +445,7 @@ class StrideCalibrator {
     return 4;
   }
 
-  public observe(gnssSpeedMps: number, cadenceSpm: number): void {
+  public observe(gnssSpeedMps: number, cadenceSpm: number, features?: StrideObservationFeatures): void {
     if (
       !Number.isFinite(gnssSpeedMps) ||
       !Number.isFinite(cadenceSpm) ||
@@ -296,16 +477,126 @@ class StrideCalibrator {
       this.globalStrideM = this.globalStrideM * (1 - gAlpha) + obsStrideM * gAlpha;
     }
     this.totalSamples++;
+
+    if (features?.gen2) {
+      this.observeLogLinear(obsStrideM, cadenceSpm, features.impactG);
+    }
+  }
+
+  private impactTerm(impactG?: number): number {
+    if (impactG === undefined || !Number.isFinite(impactG) || impactG <= 0.05 || this.refImpactG === undefined) {
+      return 0;
+    }
+    return Math.log(clampNum(impactG / this.refImpactG, 0.4, 2.5));
+  }
+
+  private observeLogLinear(strideM: number, cadenceSpm: number, impactG?: number): void {
+    this.gen2Active = true;
+    const useImpact = impactG !== undefined && Number.isFinite(impactG) && impactG > 0.05;
+    if (useImpact) {
+      if (this.refImpactG === undefined) {
+        this.refImpactG = impactG;
+      } else if (this.impactCount < LOG_LINEAR_MIN_SAMPLES_FOR_EXPONENTS) {
+        // Reference impact settles during warm-up, then freezes so beta keeps a stable meaning
+        this.refImpactG = this.refImpactG * 0.85 + impactG * 0.15;
+      }
+      this.impactCount++;
+    }
+
+    const y = Math.log(strideM);
+    const x1 = Math.log(cadenceSpm / 170);
+    const x2 = useImpact ? this.impactTerm(impactG) : 0;
+
+    // Welford feature variance tracking
+    this.x1Count++;
+    const d1 = x1 - this.x1Mean;
+    this.x1Mean += d1 / this.x1Count;
+    this.x1M2 += d1 * (x1 - this.x1Mean);
+    if (useImpact) {
+      this.x2Count++;
+      const d2 = x2 - this.x2Mean;
+      this.x2Mean += d2 / this.x2Count;
+      this.x2M2 += d2 * (x2 - this.x2Mean);
+    }
+
+    const pred = this.llB + this.llAlpha * x1 + this.llBeta * x2;
+    const residual = y - pred;
+
+    if (this.llCount === 0) {
+      this.llB = y - this.llAlpha * x1 - this.llBeta * x2;
+    } else if (this.rlsP === null) {
+      // Phase 1: learn intercept only (regularized EWMA)
+      const k = this.llCount < 8 ? 1 / (this.llCount + 1) : 0.06;
+      this.llB += k * residual;
+      const x1Var = this.x1Count > 1 ? this.x1M2 / (this.x1Count - 1) : 0;
+      if (this.llCount + 1 >= LOG_LINEAR_MIN_SAMPLES_FOR_EXPONENTS && x1Var >= 0.03 * 0.03) {
+        this.rlsP = [0.02, 0, 0, 0, 0.05, 0, 0, 0, 0.03];
+      }
+    } else {
+      // Phase 2: regularized RLS on [b, alpha, beta] (beta frozen until impact variance is sufficient)
+      const x2Var = this.x2Count > 1 ? this.x2M2 / (this.x2Count - 1) : 0;
+      const betaAdapt = useImpact && this.x2Count >= 10 && x2Var >= 0.05 * 0.05;
+      const phi = [1, x1, betaAdapt ? x2 : 0];
+      const P = this.rlsP;
+      const lambda = 0.995;
+      const Pphi = [
+        P[0]! * phi[0]! + P[1]! * phi[1]! + P[2]! * phi[2]!,
+        P[3]! * phi[0]! + P[4]! * phi[1]! + P[5]! * phi[2]!,
+        P[6]! * phi[0]! + P[7]! * phi[1]! + P[8]! * phi[2]!,
+      ];
+      const measVar = 0.004; // ~6% log-stride noise
+      const denom = lambda * measVar + phi[0]! * Pphi[0]! + phi[1]! * Pphi[1]! + phi[2]! * Pphi[2]!;
+      if (denom > 1e-12) {
+        const K = [Pphi[0]! / denom, Pphi[1]! / denom, Pphi[2]! / denom];
+        const resid = residual;
+        this.llB += K[0]! * resid;
+        this.llAlpha = clampNum(this.llAlpha + K[1]! * resid, 0.25, 0.95);
+        if (betaAdapt) {
+          this.llBeta = clampNum(this.llBeta + K[2]! * resid, 0, 0.45);
+        }
+        const caps = [0.02, 0.05, 0.03];
+        const next: number[] = new Array(9).fill(0);
+        for (let i = 0; i < 3; i++) {
+          for (let j = 0; j < 3; j++) {
+            next[i * 3 + j] = (P[i * 3 + j]! - K[i]! * Pphi[j]!) / lambda;
+          }
+        }
+        // Anti-windup: bound diagonal by the prior covariance (keeps regularization toward priors)
+        for (let i = 0; i < 3; i++) {
+          const di = next[i * 3 + i]!;
+          if (!(di > 0) || di > caps[i]!) {
+            const scale = di > 0 ? Math.sqrt(caps[i]! / di) : 0;
+            for (let j = 0; j < 3; j++) {
+              next[i * 3 + j] = next[i * 3 + j]! * scale;
+              next[j * 3 + i] = next[j * 3 + i]! * scale;
+            }
+            next[i * 3 + i] = di > 0 ? caps[i]! : caps[i]! * 0.5;
+          }
+        }
+        this.rlsP = next;
+      }
+    }
+    this.llCount++;
+  }
+
+  /** True once the Gen-2 log-linear model has enough clean Gen-2 training samples to predict. */
+  public isLogLinearActive(): boolean {
+    return this.gen2Active && this.llCount >= LOG_LINEAR_MIN_PREDICT_SAMPLES;
   }
 
   public isCalibrated(): boolean {
     return this.totalSamples >= 6;
   }
 
-  public getStrideLengthM(cadenceSpm?: number): number | undefined {
+  public getStrideLengthM(cadenceSpm?: number, impactG?: number): number | undefined {
     if (!this.isCalibrated()) return undefined;
     if (cadenceSpm === undefined || cadenceSpm < 100) {
       return this.globalStrideM;
+    }
+    if (this.isLogLinearActive()) {
+      const logL =
+        this.llB + this.llAlpha * Math.log(cadenceSpm / 170) + this.llBeta * this.impactTerm(impactG);
+      return clampNum(Math.exp(logL), 0.52, 2.0);
     }
     const idx = this.getBinIndex(cadenceSpm);
     const bin = this.bins[idx]!;
@@ -316,11 +607,11 @@ class StrideCalibrator {
     return this.globalStrideM;
   }
 
-  public predictSpeedMps(cadenceSpm: number): number | undefined {
+  public predictSpeedMps(cadenceSpm: number, impactG?: number): number | undefined {
     if (!this.isCalibrated() || cadenceSpm < 100 || cadenceSpm > 235) {
       return undefined;
     }
-    const stride = this.getStrideLengthM(cadenceSpm);
+    const stride = this.getStrideLengthM(cadenceSpm, impactG);
     if (stride === undefined) return undefined;
     return (cadenceSpm / 60) * stride;
   }
@@ -335,6 +626,20 @@ class StrideCalibrator {
     ];
     this.globalStrideM = 1.05;
     this.totalSamples = 0;
+    this.gen2Active = false;
+    this.llCount = 0;
+    this.llB = Math.log(1.05);
+    this.llAlpha = LOG_LINEAR_PRIOR_ALPHA;
+    this.llBeta = LOG_LINEAR_PRIOR_BETA;
+    this.refImpactG = undefined;
+    this.impactCount = 0;
+    this.x1Mean = 0;
+    this.x1M2 = 0;
+    this.x1Count = 0;
+    this.x2Mean = 0;
+    this.x2M2 = 0;
+    this.x2Count = 0;
+    this.rlsP = null;
   }
 }
 
@@ -434,6 +739,23 @@ export class GpsPaceSmoother {
 
   private trackpoints: TrackPoint[] = [];
 
+  // Gen-2 fusion state (inactive unless Gen-2 GpsSample hints are provided)
+  private turnStreakSign = 0;
+  private turnStreakCount = 0;
+  private headingHistory: Array<{ t: number; d: number }> = [];
+  private uTurnLatched = false;
+  private uTurnDampUntilMs: number | null = null;
+  private uTurnLowInnovStreak = 0;
+  private cadenceBaselineSpm: number | undefined = undefined;
+  private oscBaselineG: number | undefined = undefined;
+  private surgeBaselineCount = 0;
+  private surgeLatchUntilMs: number | null = null;
+  private preSurgeCadenceSpm: number | undefined = undefined;
+  private preSurgeOscG: number | undefined = undefined;
+  private lastImpactG: number | undefined = undefined;
+  private elevationSource: 'gps' | 'baro' = 'gps';
+  private baroOffsetM = 0;
+
   constructor(config: PaceSmootherConfig = {}) {
     this.smoothingProfile = config.smoothingProfile ?? 'balanced';
     const preset = SMOOTHING_PROFILES[this.smoothingProfile];
@@ -504,6 +826,18 @@ export class GpsPaceSmoother {
     this.distanceDebtM = 0;
     this.coherentHighSpeedStreak = 0;
     this.paceConfidence = 'warming';
+    this.turnStreakSign = 0;
+    this.turnStreakCount = 0;
+    this.headingHistory = [];
+    this.uTurnLatched = false;
+    this.uTurnDampUntilMs = null;
+    this.uTurnLowInnovStreak = 0;
+    this.cadenceBaselineSpm = undefined;
+    this.oscBaselineG = undefined;
+    this.surgeBaselineCount = 0;
+    this.surgeLatchUntilMs = null;
+    this.preSurgeCadenceSpm = undefined;
+    this.preSurgeOscG = undefined;
     if (this.lastAccepted !== null) {
       this.reanchorOnNextFix = true;
     }
@@ -534,12 +868,16 @@ export class GpsPaceSmoother {
         this.lastCadenceSpm = sample.cadenceSpm;
       }
 
-      if (sample.elevationM !== undefined && Number.isFinite(sample.elevationM)) {
-        this.elevationAnchorM = sample.elevationM;
+      const firstElevationM = this.resolveElevationM(sample);
+      if (firstElevationM !== undefined) {
+        this.elevationAnchorM = firstElevationM;
         this.elevationHistory.push({
           cumDistanceM: 0,
-          elevationM: sample.elevationM,
+          elevationM: firstElevationM,
         });
+      }
+      if (isFiniteNum(sample.verticalOscillationRmsG) && sample.verticalOscillationRmsG > 0) {
+        this.lastImpactG = sample.carryModeHint !== 'arm_or_hand' ? sample.verticalOscillationRmsG : undefined;
       }
 
       this.paceConfidence = 'warming';
@@ -569,7 +907,13 @@ export class GpsPaceSmoother {
 
     // Enforce monotonic & minimum spacing against the last REAL accepted GPS fix
     // (NOT lastTimelineMs, which 1 Hz bridge/coast ticks advance)
-    const gpsDtSec = (sample.timestampMs - this.lastAccepted.timestampMs) / 1000;
+    // (Gen-2: prefer monotonic clock spacing when both fixes carry monotonicMs, immune to wall-clock jumps)
+    const wallDtSec = (sample.timestampMs - this.lastAccepted.timestampMs) / 1000;
+    const monoDtSec =
+      isFiniteNum(sample.monotonicMs) && isFiniteNum(this.lastAccepted.monotonicMs)
+        ? (sample.monotonicMs - this.lastAccepted.monotonicMs) / 1000
+        : undefined;
+    const gpsDtSec = monoDtSec !== undefined && monoDtSec > 0 ? monoDtSec : wallDtSec;
     if (gpsDtSec <= 0 || gpsDtSec < this.minDeltaSec) {
       this.rejectedCount++;
       return this.buildRejectedUpdate('non_monotonic_time', 0);
@@ -622,9 +966,80 @@ export class GpsPaceSmoother {
       this.reanchorEnuPosition(sample.lat, sample.lon, sample.accuracyM);
     }
 
-    const rawDistM = returningFromTunnelBridge
+    // Gen-2 hint parsing (all optional; inert when omitted)
+    const gen2 = hasGen2Signals(sample);
+    const gyroConf = isFiniteNum(sample.gyroConfidence) ? clampNum(sample.gyroConfidence, 0, 1) : 0.6;
+    const deltaHeading = isFiniteNum(sample.deltaHeadingRad)
+      ? clampNum(sample.deltaHeadingRad, -Math.PI, Math.PI)
+      : undefined;
+    const yawRate = isFiniteNum(sample.yawRateRadPerSec)
+      ? sample.yawRateRadPerSec
+      : deltaHeading !== undefined
+        ? deltaHeading / gpsDtSec
+        : undefined;
+    const top4Cn0 = isFiniteNum(sample.top4AvgCn0DbHz) ? sample.top4AvgCn0DbHz : undefined;
+    const impactG =
+      isFiniteNum(sample.verticalOscillationRmsG) && sample.verticalOscillationRmsG > 0
+        ? sample.verticalOscillationRmsG
+        : undefined;
+    // Impact term is unreliable when the phone swings in a hand/arm band
+    const strideImpactG = impactG !== undefined && sample.carryModeHint !== 'arm_or_hand' ? impactG : undefined;
+    if (impactG !== undefined) {
+      this.lastImpactG = strideImpactG;
+    }
+
+    // Sustained same-sign turn streak (gates chord-to-arc compensation)
+    const turnSign =
+      yawRate !== undefined && Math.abs(yawRate) >= 0.05 && gyroConf >= 0.4 ? Math.sign(yawRate) : 0;
+    if (turnSign !== 0 && turnSign === this.turnStreakSign) {
+      this.turnStreakCount++;
+    } else {
+      this.turnStreakSign = turnSign;
+      this.turnStreakCount = turnSign !== 0 ? 1 : 0;
+    }
+
+    // Rolling 3s signed heading change -> genuine hairpin / U-turn satellite-switch damping
+    if (deltaHeading !== undefined && gyroConf >= 0.35) {
+      this.headingHistory.push({ t: sample.timestampMs, d: deltaHeading });
+    }
+    while (this.headingHistory.length > 0 && this.headingHistory[0]!.t < sample.timestampMs - 3000) {
+      this.headingHistory.shift();
+    }
+    let sumDeltaHeading = 0;
+    for (const h of this.headingHistory) {
+      sumDeltaHeading += h.d;
+    }
+    if (!this.uTurnLatched && Math.abs(sumDeltaHeading) > 1.8) {
+      this.uTurnLatched = true;
+      this.uTurnDampUntilMs = sample.timestampMs + 4000;
+      this.uTurnLowInnovStreak = 0;
+    } else if (this.uTurnLatched && Math.abs(sumDeltaHeading) < 1.2) {
+      this.uTurnLatched = false;
+    }
+    if (this.uTurnDampUntilMs !== null && sample.timestampMs > this.uTurnDampUntilMs) {
+      this.uTurnDampUntilMs = null;
+    }
+    const uTurnDampActive = this.uTurnDampUntilMs !== null;
+
+    const chordDistM = returningFromTunnelBridge
       ? 0
       : haversineMeters(this.lastAccepted.lat, this.lastAccepted.lon, sample.lat, sample.lon);
+    // Controlled chord-to-arc compensation (position chord ONLY; never Doppler / IMU / Hermite distance)
+    const turnSpeedRefMps = this.kalmanInitialized
+      ? this.kalmanSpeed
+      : isFiniteNum(sample.speedMps)
+        ? sample.speedMps
+        : chordDistM / gpsDtSec;
+    const arcFactor =
+      !returningFromTunnelBridge &&
+      deltaHeading !== undefined &&
+      this.turnStreakCount >= 2 &&
+      Math.sign(deltaHeading) === this.turnStreakSign &&
+      gyroConf >= 0.4 &&
+      turnSpeedRefMps >= 1.5
+        ? chordToArcFactor(deltaHeading, gpsDtSec)
+        : 1;
+    const rawDistM = chordDistM * arcFactor;
     const rawPosSpeedMps = returningFromTunnelBridge ? this.kalmanSpeed : rawDistM / gpsDtSec;
 
     // 1. Evaluate hardware GNSS Doppler velocity & speedAccuracyMps
@@ -717,7 +1132,24 @@ export class GpsPaceSmoother {
           sample.accuracyM,
           rawDistM,
           activeMaxSpeedMps,
+          gen2 ? this.buildEnuGen2Options(deltaHeading, gyroConf, gpsDtSec, top4Cn0, sample.l5UsedCount, uTurnDampActive) : undefined,
         );
+    if (!returningFromTunnelBridge && arcFactor !== 1) {
+      enuUpdate.filteredDistM *= arcFactor;
+      enuUpdate.kalmanPosSpeedMps *= arcFactor;
+    }
+    // U-turn damping auto-recovers early once innovation settles for 2 consecutive post-turn fixes
+    if (uTurnDampActive && !returningFromTunnelBridge) {
+      const turnFinished = Math.abs(yawRate ?? 0) < 0.35;
+      if (enuUpdate.zScore < 1.2 && turnFinished) {
+        this.uTurnLowInnovStreak++;
+        if (this.uTurnLowInnovStreak >= 2) {
+          this.uTurnDampUntilMs = null;
+        }
+      } else {
+        this.uTurnLowInnovStreak = 0;
+      }
+    }
 
     // 3. Fuse GNSS Doppler (weighted by speedAccuracyMps) + 2D ENU Position Velocity
     const speedAcc =
@@ -732,11 +1164,19 @@ export class GpsPaceSmoother {
     let multipathDetected = enuUpdate.zScore > 2.4;
     let source: PaceVelocitySource = 'gnss_pos';
 
+    const imuConfirmedStepping =
+      gen2 &&
+      sample.isStepping === true &&
+      typeof sample.cadenceSpm === 'number' &&
+      Number.isFinite(sample.cadenceSpm) &&
+      sample.cadenceSpm >= 115;
     const cleanPosSpeedMps = returningFromTunnelBridge
       ? this.kalmanSpeed
-      : enuUpdate.kalmanPosSpeedMps > rawPosSpeedMps + 0.3
-        ? rawPosSpeedMps
-        : enuUpdate.kalmanPosSpeedMps;
+      : imuConfirmedStepping
+        ? enuUpdate.kalmanPosSpeedMps
+        : enuUpdate.kalmanPosSpeedMps > rawPosSpeedMps + 0.3
+          ? rawPosSpeedMps
+          : enuUpdate.kalmanPosSpeedMps;
 
     if (hasTrustedDoppler) {
       const dopplerSpeed = rawDoppler!;
@@ -790,16 +1230,101 @@ export class GpsPaceSmoother {
     }
 
     // Calibrate personal stride curve only during clean, high-confidence GNSS motion
+    // (Gen-2: strong unique-satellite CN0 tolerates moderate rear-waistband torso-shadow accuracy)
+    const accuracyGateOk =
+      (sample.accuracyM ?? 6) <= 12 ||
+      (gen2 && top4Cn0 !== undefined && top4Cn0 >= 32 && (sample.accuracyM ?? 6) <= 16);
     const gnssHighQuality =
-      (sample.accuracyM ?? 6) <= 12 &&
+      accuracyGateOk &&
       !multipathDetected &&
       enuUpdate.zScore < 1.8 &&
       gnssSpeedMps >= 1.4 &&
       gnssSpeedMps <= this.maxSpeedMps &&
       (!hasTrustedDoppler || Math.abs(enuUpdate.kalmanPosSpeedMps - rawDoppler!) <= 0.75);
 
-    if (gnssHighQuality && activeCadence !== undefined && activeCadence >= 120) {
-      this.strideCalibrator.observe(gnssSpeedMps, activeCadence);
+    // Gen-2: train ONLY on clean straight open-sky segments, never on PDR/bridge output or U-turns
+    const gen2TrainOk =
+      !gen2 ||
+      (((top4Cn0 ?? 35) >= 32 || (sample.accuracyM ?? 6) <= 8) &&
+        Math.abs(yawRate ?? 0) < 0.08 &&
+        !returningFromTunnelBridge &&
+        !uTurnDampActive);
+
+    if (gnssHighQuality && gen2TrainOk && activeCadence !== undefined && activeCadence >= 120) {
+      this.strideCalibrator.observe(
+        gnssSpeedMps,
+        activeCadence,
+        gen2 ? { gen2: true, impactG: strideImpactG } : undefined,
+      );
+    }
+
+    // Gen-2 non-binary IMU confirmation of GNSS acceleration (cadence AND vertical oscillation)
+    let surgeConfirmed = false;
+    let surgeLatchActive = false;
+    let flatSpikeCandidate = false;
+    if (impactG !== undefined && activeCadence !== undefined && activeCadence >= 115 && sample.isStepping !== false) {
+      if (this.surgeLatchUntilMs !== null) {
+        const stillElevated =
+          this.preSurgeCadenceSpm !== undefined &&
+          this.preSurgeOscG !== undefined &&
+          activeCadence >= this.preSurgeCadenceSpm + 5 &&
+          impactG >= this.preSurgeOscG * 1.12;
+        if (sample.timestampMs > this.surgeLatchUntilMs || !stillElevated) {
+          this.surgeLatchUntilMs = null;
+          this.preSurgeCadenceSpm = undefined;
+          this.preSurgeOscG = undefined;
+        } else {
+          surgeLatchActive = true;
+        }
+      }
+
+      if (
+        this.surgeBaselineCount >= 4 &&
+        this.cadenceBaselineSpm !== undefined &&
+        this.oscBaselineG !== undefined &&
+        !returningFromTunnelBridge
+      ) {
+        const refCad =
+          surgeLatchActive && this.preSurgeCadenceSpm !== undefined
+            ? this.preSurgeCadenceSpm
+            : this.cadenceBaselineSpm;
+        const refOsc =
+          surgeLatchActive && this.preSurgeOscG !== undefined ? this.preSurgeOscG : this.oscBaselineG;
+        const cadenceRise = activeCadence - refCad;
+        const oscRatio = impactG / Math.max(1e-3, refOsc);
+        const refSpeed = this.kalmanInitialized ? this.kalmanSpeed : gnssSpeedMps;
+        const gnssAccel = gnssSpeedMps - refSpeed;
+        if (cadenceRise >= 6 && oscRatio >= 1.15 && gnssAccel > 0.25) {
+          surgeConfirmed = true;
+          if (!surgeLatchActive) {
+            this.preSurgeCadenceSpm = this.cadenceBaselineSpm;
+            this.preSurgeOscG = this.oscBaselineG;
+            this.surgeLatchUntilMs = sample.timestampMs + 25000;
+            surgeLatchActive = true;
+          }
+        } else if (
+          !surgeLatchActive &&
+          gnssAccel > 0.8 &&
+          Math.abs(cadenceRise) < 3 &&
+          Math.abs(oscRatio - 1) < 0.08
+        ) {
+          flatSpikeCandidate = true;
+        }
+      }
+
+      const bAlpha =
+        this.surgeBaselineCount < 4
+          ? 1 / (this.surgeBaselineCount + 1)
+          : surgeConfirmed || surgeLatchActive
+            ? 0.01
+            : 0.04;
+      this.cadenceBaselineSpm =
+        this.cadenceBaselineSpm === undefined
+          ? activeCadence
+          : this.cadenceBaselineSpm + bAlpha * (activeCadence - this.cadenceBaselineSpm);
+      this.oscBaselineG =
+        this.oscBaselineG === undefined ? impactG : this.oscBaselineG + bAlpha * (impactG - this.oscBaselineG);
+      this.surgeBaselineCount++;
     }
 
     let measuredSpeedMps = gnssSpeedMps;
@@ -815,12 +1340,23 @@ export class GpsPaceSmoother {
       this.kfEast = prevKfEast;
       this.kfNorth = prevKfNorth;
     } else if (activeCadence !== undefined && activeCadence >= 115) {
-      const imuSpeed = this.strideCalibrator.predictSpeedMps(activeCadence);
+      const imuSpeed = this.strideCalibrator.predictSpeedMps(activeCadence, strideImpactG);
       if (imuSpeed !== undefined) {
         source = 'gnss_imu_fusion';
+        // Only classify a flat-cadence/oscillation GNSS jump as a multipath spike when GNSS also
+        // strongly contradicts the dynamic stride model (prevents false clamping after a real ramp).
+        const flatSpike =
+          flatSpikeCandidate &&
+          !surgeConfirmed &&
+          !surgeLatchActive &&
+          gnssSpeedMps > imuSpeed * 1.28 &&
+          gnssSpeedMps - imuSpeed > 0.7;
 
-        // Rule B: GPS Lie Detector — reject impossible GPS pace spike contradicted by steady IMU cadence!
-        if (gnssSpeedMps > imuSpeed * 1.42 && gnssSpeedMps - imuSpeed > 0.85) {
+        if ((surgeConfirmed || surgeLatchActive) && gnssSpeedMps <= imuSpeed * 2.0) {
+          // Gen-2: real interval surge confirmed by BOTH cadence and vertical oscillation -> follow GNSS quickly
+          measuredSpeedMps = 0.78 * gnssSpeedMps + 0.22 * Math.max(imuSpeed, Math.min(gnssSpeedMps, imuSpeed * 1.35));
+        } else if (gnssSpeedMps > imuSpeed * 1.42 && gnssSpeedMps - imuSpeed > 0.85) {
+          // Rule B: GPS Lie Detector — reject impossible GPS pace spike contradicted by steady IMU cadence!
           imuDisagreement = true;
           measuredSpeedMps = 0.8 * imuSpeed + 0.2 * Math.min(gnssSpeedMps, imuSpeed * 1.35);
           effectiveDistM = Math.min(effectiveDistM, imuSpeed * gpsDtSec * 1.18);
@@ -830,8 +1366,22 @@ export class GpsPaceSmoother {
           measuredSpeedMps = 0.7 * imuSpeed + 0.3 * gnssSpeedMps;
         } else {
           // Normal tight GNSS + IMU synergy (ultra-calm + instant micro-response)
-          const imuWeight = (sample.accuracyM ?? 6) > 12 ? 0.45 : 0.28;
+          const imuWeight =
+            top4Cn0 !== undefined
+              ? top4Cn0 < 24 || (sample.accuracyM ?? 6) > 16
+                ? 0.45
+                : 0.28
+              : (sample.accuracyM ?? 6) > 12
+                ? 0.45
+                : 0.28;
           measuredSpeedMps = (1 - imuWeight) * gnssSpeedMps + imuWeight * imuSpeed;
+        }
+
+        if (flatSpike) {
+          // Gen-2: GNSS acceleration spike while cadence AND oscillation stay flat -> damp with IMU prediction
+          imuDisagreement = true;
+          measuredSpeedMps = Math.min(measuredSpeedMps, 0.85 * imuSpeed + 0.15 * gnssSpeedMps);
+          effectiveDistM = Math.min(effectiveDistM, imuSpeed * gpsDtSec * 1.12);
         }
 
         // Rule C: Adaptive Kalman Q boost for real physical stride accelerations (e.g. 100m strides!)
@@ -845,6 +1395,17 @@ export class GpsPaceSmoother {
         if (cadenceJump >= 8 || alignedShift) {
           adaptiveQBoost = 3.5;
         }
+        if (surgeConfirmed) {
+          adaptiveQBoost = 4.5;
+        } else if (flatSpike) {
+          adaptiveQBoost = 1.0;
+        }
+      } else if (surgeConfirmed) {
+        adaptiveQBoost = 4.5;
+      } else if (flatSpikeCandidate && this.kalmanInitialized) {
+        imuDisagreement = true;
+        measuredSpeedMps = this.kalmanSpeed + 0.3 * (gnssSpeedMps - this.kalmanSpeed);
+        effectiveDistM = Math.min(effectiveDistM, Math.max(measuredSpeedMps, 0) * gpsDtSec * 1.15);
       }
     }
 
@@ -938,7 +1499,11 @@ export class GpsPaceSmoother {
         speedAcc,
         adaptiveQBoost,
         activeMaxSpeedMps,
-        coherentHighSpeedActive ? Math.max(this.maxAccelMps2, 3.0) : undefined,
+        coherentHighSpeedActive
+          ? Math.max(this.maxAccelMps2, 3.0)
+          : surgeConfirmed
+            ? Math.max(this.maxAccelMps2, 2.6)
+            : undefined,
       );
       this.smoothedSpeedMps = Math.min(
         activeMaxSpeedMps,
@@ -953,8 +1518,9 @@ export class GpsPaceSmoother {
     }
 
     // 7. Elevation & Grade
-    if (sample.elevationM !== undefined && Number.isFinite(sample.elevationM)) {
-      this.updateElevation(sample.elevationM, !this.isPaused);
+    const resolvedElevationM = this.resolveElevationM(sample);
+    if (resolvedElevationM !== undefined) {
+      this.updateElevation(resolvedElevationM, !this.isPaused);
     }
 
     this.lastAccepted = sample;
@@ -1009,6 +1575,7 @@ export class GpsPaceSmoother {
     timestampMs: number,
     cadenceSpm: number,
     isStepping: boolean,
+    verticalOscillationRmsG?: number,
   ): GpsSmootherUpdate | null {
     if (this.startTimestampMs === null || this.lastTimelineMs === null) {
       return null;
@@ -1024,7 +1591,11 @@ export class GpsPaceSmoother {
       return null;
     }
 
-    const imuSpeed = this.strideCalibrator.predictSpeedMps(cadenceSpm);
+    const bridgeImpactG =
+      isFiniteNum(verticalOscillationRmsG) && verticalOscillationRmsG > 0
+        ? verticalOscillationRmsG
+        : this.lastImpactG;
+    const imuSpeed = this.strideCalibrator.predictSpeedMps(cadenceSpm, bridgeImpactG);
     if (imuSpeed === undefined || imuSpeed <= 0.5) {
       return null;
     }
@@ -1086,6 +1657,8 @@ export class GpsPaceSmoother {
     cadenceSpm?: number;
     isStepping?: boolean;
     maxCoastSec?: number;
+    /** Optional Gen-2 IMU vertical oscillation RMS (g) for the log-linear step-length model */
+    verticalOscillationRmsG?: number;
   }): GpsSmootherUpdate | null {
     if (this.startTimestampMs === null || this.lastTimelineMs === null || this.isPaused) {
       return null;
@@ -1105,7 +1678,7 @@ export class GpsPaceSmoother {
     ) {
       this.coastedDistM = 0;
       this.coastActiveSec = 0;
-      return this.addImuDeadReckoningTick(options.timestampMs, cadence, true);
+      return this.addImuDeadReckoningTick(options.timestampMs, cadence, true, options.verticalOscillationRmsG);
     }
 
     // Branch B: Reconciled short-gap coasting (or uncalibrated active stepping)
@@ -1249,6 +1822,73 @@ export class GpsPaceSmoother {
     this.gradeInitialized = false;
     this.gradePercent = 0;
     this.trackpoints = [];
+    this.turnStreakSign = 0;
+    this.turnStreakCount = 0;
+    this.headingHistory = [];
+    this.uTurnLatched = false;
+    this.uTurnDampUntilMs = null;
+    this.uTurnLowInnovStreak = 0;
+    this.cadenceBaselineSpm = undefined;
+    this.oscBaselineG = undefined;
+    this.surgeBaselineCount = 0;
+    this.surgeLatchUntilMs = null;
+    this.preSurgeCadenceSpm = undefined;
+    this.preSurgeOscG = undefined;
+    this.lastImpactG = undefined;
+    this.elevationSource = 'gps';
+    this.baroOffsetM = 0;
+  }
+
+  /**
+   * Gen-2 elevation source: once barometric relative altitude is provided, gain/loss/grade track the
+   * barometer exclusively (re-anchored without a fake jump); otherwise GNSS elevation (legacy).
+   */
+  private resolveElevationM(sample: GpsSample): number | undefined {
+    if (isFiniteNum(sample.baroRelativeAltM)) {
+      if (this.elevationSource !== 'baro') {
+        this.elevationSource = 'baro';
+        this.baroOffsetM = isFiniteNum(sample.elevationM)
+          ? sample.elevationM - sample.baroRelativeAltM
+          : (this.elevationAnchorM ?? 0) - sample.baroRelativeAltM;
+        this.elevationAnchorM = null;
+        this.elevationHistory = [];
+        this.gradeInitialized = false;
+      }
+      return sample.baroRelativeAltM + this.baroOffsetM;
+    }
+    if (this.elevationSource === 'baro') {
+      return undefined;
+    }
+    return sample.elevationM !== undefined && Number.isFinite(sample.elevationM) ? sample.elevationM : undefined;
+  }
+
+  private buildEnuGen2Options(
+    deltaHeading: number | undefined,
+    gyroConf: number,
+    gpsDtSec: number,
+    top4Cn0: number | undefined,
+    l5UsedCount: number | undefined,
+    uTurnDampActive: boolean,
+  ): EnuGen2Options {
+    const turnTheta =
+      deltaHeading !== undefined && gyroConf >= 0.35 && Math.abs(deltaHeading) > 1e-4 ? deltaHeading : undefined;
+    const sigmaTheta = (0.035 * Math.sqrt(Math.max(1, gpsDtSec))) / Math.max(0.35, gyroConf);
+    let rFactor = 1;
+    if (top4Cn0 !== undefined && top4Cn0 < 24) {
+      // Proactive canopy/tunnel-entry covariance (2.5x at 24 dB-Hz .. 5x at <= 16 dB-Hz)
+      rFactor *= clampNum(2.5 + (24 - top4Cn0) * (2.5 / 8), 2.5, 5);
+    }
+    if (uTurnDampActive) {
+      rFactor *= 5;
+    }
+    return {
+      turnTheta,
+      headingVar: sigmaTheta * sigmaTheta,
+      rFactor,
+      uTurnDamp: uTurnDampActive,
+      strongSky: top4Cn0 !== undefined && top4Cn0 >= 32,
+      l5Boost: isFiniteNum(l5UsedCount) && l5UsedCount >= 2 && (top4Cn0 ?? 0) >= 28,
+    };
   }
 
   private initEnuOrigin(lat: number, lon: number, accuracyM?: number): void {
@@ -1301,7 +1941,9 @@ export class GpsPaceSmoother {
   }
 
   /**
-   * 2D Constant-Velocity ENU Kalman position update with Huber/Mahalanobis outlier gating.
+   * 2D ENU Kalman position update with Huber/Mahalanobis outlier gating.
+   * Constant-velocity prediction (legacy) or, when a Gen-2 gyro heading change is supplied,
+   * exact coordinated-turn prediction with heading-variance-consistent covariance propagation.
    */
   private stepEnuKalman(
     lat: number,
@@ -1310,6 +1952,7 @@ export class GpsPaceSmoother {
     accuracyM: number | undefined,
     rawDistM: number,
     speedCapMps = this.maxSpeedMps,
+    gen2?: EnuGen2Options,
   ): {
     east: number;
     north: number;
@@ -1343,22 +1986,45 @@ export class GpsPaceSmoother {
     const prevEast = this.kfEast;
     const prevNorth = this.kfNorth;
 
-    // Predict 2D constant-velocity state
-    const predEast = prevEast + this.kfVEast * dtSec;
-    const predNorth = prevNorth + this.kfVNorth * dtSec;
+    // Predict 2D state: constant-velocity (legacy) or exact coordinated turn (Gen-2 gyro heading)
+    let predEast = prevEast + this.kfVEast * dtSec;
+    let predNorth = prevNorth + this.kfVNorth * dtSec;
+    let predVEast = this.kfVEast;
+    let predVNorth = this.kfVNorth;
+    let turnPosVar = 0;
+    let turnVelVar = 0;
+    if (gen2?.turnTheta !== undefined) {
+      const turn = propagateCoordinatedTurn(prevEast, prevNorth, this.kfVEast, this.kfVNorth, dtSec, gen2.turnTheta);
+      predEast = turn.east;
+      predNorth = turn.north;
+      predVEast = turn.vEast;
+      predVNorth = turn.vNorth;
+      // Heading uncertainty maps into lateral position / velocity spread
+      const speed = Math.hypot(this.kfVEast, this.kfVNorth);
+      turnPosVar = 0.25 * gen2.headingVar * (speed * dtSec) * (speed * dtSec);
+      turnVelVar = gen2.headingVar * speed * speed;
+    }
     const qAccelVar = 2.2; // m^2/s^4 lateral/longitudinal maneuver noise (supports corners & tracks)
-    const predPosVar = this.kfPosVar + this.kfVelVar * dtSec * dtSec + 0.25 * qAccelVar * dtSec * dtSec * dtSec * dtSec;
-    const predVelVar = this.kfVelVar + qAccelVar * dtSec * dtSec;
+    const predPosVar =
+      this.kfPosVar + this.kfVelVar * dtSec * dtSec + 0.25 * qAccelVar * dtSec * dtSec * dtSec * dtSec + turnPosVar;
+    const predVelVar = this.kfVelVar + qAccelVar * dtSec * dtSec + turnVelVar;
 
     // Innovation & Mahalanobis outlier score
     const innovE = rawEast - predEast;
     const innovN = rawNorth - predNorth;
     const innovDist = Math.hypot(innovE, innovN);
 
-    const sigmaPos =
+    let sigmaPos =
       accuracyM !== undefined && accuracyM > this.softAccuracyM
         ? Math.max(2.0, accuracyM * 0.65)
         : Math.max(2.0, (accuracyM ?? 6) * 0.55);
+    if (gen2?.strongSky && accuracyM !== undefined && accuracyM > 8) {
+      // Strong unique-satellite CN0: moderate accuracyM is rear-waistband torso shadowing, not multipath
+      sigmaPos = Math.min(sigmaPos, Math.max(2.0, (8 + (accuracyM - 8) * 0.5) * 0.55));
+    }
+    if (gen2?.l5Boost) {
+      sigmaPos = Math.max(2.0, sigmaPos * 0.9);
+    }
     const baseR = sigmaPos * sigmaPos;
     const expectedSpread = Math.max(1.5, Math.sqrt(predPosVar + baseR));
     const zScore = innovDist / expectedSpread;
@@ -1372,14 +2038,27 @@ export class GpsPaceSmoother {
       // Prevent a single multipath outlier from exciting 2D velocity momentum across subsequent fixes
       velOutlierDamp = 0.12;
     }
+    let covR = effectiveR;
+    if (gen2 !== undefined && gen2.rFactor > 1) {
+      // Gen-2 proactive CN0 canopy covariance and/or U-turn satellite-switch damping
+      effectiveR *= gen2.rFactor;
+      // U-turn damping is deliberate distrust of a transient satellite-geometry switch, not genuine
+      // information loss: keep covariance bookkeeping on the undamped R so P does not balloon and
+      // self-cancel the damping (and so the recovery zScore stays meaningful).
+      covR = gen2.uTurnDamp ? effectiveR / 5 : effectiveR;
+    }
 
     const kPos = predPosVar / (predPosVar + effectiveR);
-    const kVel = Math.min(0.6, (kPos / Math.max(0.5, dtSec)) * 0.9) * velOutlierDamp;
+    const kVelBase = Math.min(0.6, (kPos / Math.max(0.5, dtSec)) * 0.9) * velOutlierDamp;
+    const kVel = kVelBase * (gen2?.uTurnDamp ? 0.25 : 1);
+    const kPosCov = covR === effectiveR ? kPos : predPosVar / (predPosVar + covR);
+    const kVelCov =
+      covR === effectiveR ? kVel : Math.min(0.6, (kPosCov / Math.max(0.5, dtSec)) * 0.9) * velOutlierDamp;
 
     this.kfEast = predEast + kPos * innovE;
     this.kfNorth = predNorth + kPos * innovN;
-    this.kfVEast = this.kfVEast + kVel * innovE;
-    this.kfVNorth = this.kfVNorth + kVel * innovN;
+    this.kfVEast = predVEast + kVel * innovE;
+    this.kfVNorth = predVNorth + kVel * innovN;
 
     // Clamp 2D velocity magnitude to active physical speed cap
     const vMag = Math.hypot(this.kfVEast, this.kfVNorth);
@@ -1389,8 +2068,8 @@ export class GpsPaceSmoother {
       this.kfVNorth *= scale;
     }
 
-    this.kfPosVar = Math.max(1.0, (1 - kPos) * predPosVar);
-    this.kfVelVar = Math.max(0.65, (1 - kVel * 0.4) * predVelVar);
+    this.kfPosVar = Math.max(1.0, (1 - kPosCov) * predPosVar);
+    this.kfVelVar = Math.max(0.65, (1 - kVelCov * 0.4) * predVelVar);
 
     const filteredDistM = Math.hypot(this.kfEast - prevEast, this.kfNorth - prevNorth);
     const kalmanPosSpeedMps = filteredDistM / dtSec;

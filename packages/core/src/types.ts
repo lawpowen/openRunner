@@ -290,6 +290,63 @@ export type HrMergeSource =
   | 'tcx_merge'
   | 'gpx_merge';
 
+export type WatchBrand =
+  | 'garmin'
+  | 'coros'
+  | 'apple'
+  | 'huawei'
+  | 'xiaomi_zepp'
+  | 'suunto'
+  | 'polar'
+  | 'stryd'
+  | 'unknown';
+
+export type SamplingMode = '1hz' | 'smart_recording' | 'summary_only' | 'unknown';
+
+export interface ActivityDeviceMeta {
+  brand: WatchBrand;
+  /** Official FIT `manufacturer` enum id (file_id / device_info) when decoded from a .fit file */
+  manufacturerId?: number;
+  productName?: string;
+  /** Raw TCX `<Creator><Name>` / `<Author><Name>` or GPX `creator="..."` string */
+  creator?: string;
+  samplingMode?: SamplingMode;
+  elevationSource?: 'barometric' | 'gps' | 'unknown';
+  /** How the cadence stream was normalized (decided once per coherent stream) */
+  cadenceUnitInferred?: 'half_rpm_doubled' | 'full_spm' | 'none';
+  hasStrydAccessory?: boolean;
+}
+
+export interface LoopCalibrationCandidate {
+  /** Total loops completed including fractional start/end partial laps (e.g. 10.19) */
+  detectedLoops: number;
+  topology: 'oval' | 'figure_eight' | 'closed_loop';
+  referenceLapMeters: number;
+  healthyLapCount: number;
+  damagedLapIndices: number[];
+  rawTotalMeters: number;
+  calibratedTotalMeters: number;
+  /** 0..1 */
+  confidence: number;
+  reason: string;
+}
+
+export interface ActivityDistanceAudit {
+  sourceTotalMeters?: number;
+  rawTrackMeters?: number;
+  reconstructedMeters?: number;
+  loopCalibratedMeters?: number;
+  selectedSource: 'watch_authoritative' | 'rts_reconstructed' | 'loop_calibrated' | 'raw_track';
+  selectedDistanceMeters: number;
+  /** 0..1 */
+  confidence: number;
+  trimmedPreRunPoints?: number;
+  implicitPauseCount?: number;
+  implicitPauseSec?: number;
+  loopCandidate?: LoopCalibrationCandidate;
+  notes?: string[];
+}
+
 export interface ActivityRecord {
   id: string;
   plannedWorkoutId?: string;
@@ -315,6 +372,10 @@ export interface ActivityRecord {
   computedTrimp?: number;
   laps: LapSplit[];
   trackpoints?: TrackPoint[];
+  /** Watch brand / sampling / cadence-unit provenance (optional; absent on legacy records) */
+  deviceMeta?: ActivityDeviceMeta;
+  /** 3-tier distance arbitration provenance (optional; absent on legacy records) */
+  distanceAudit?: ActivityDistanceAudit;
   notes?: string;
   updatedAt?: string;
 }

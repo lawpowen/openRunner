@@ -4,10 +4,19 @@ import type { ActivityRecord, ActivitySource, LapSplit, TrackPoint } from '../ty
 import {
   buildKmSplitsFromTrackpoints,
   computeTrackpointMetrics,
-  normalizeCadenceToSpm,
   reconcileTrackpointsToDistance,
   unescapeXml,
 } from './gpx';
+import {
+  applyCadenceMultiplier,
+  buildDistanceAudit,
+  detectBrandFromText,
+  detectSamplingMode,
+  isTrackSparseVsSummary,
+  normalizeStreamCadence,
+  reconstructTrackpoints,
+  resolveDeviceMeta,
+} from './watchAdapter';
 
 /** FIT epoch: 1989-12-31T00:00:00Z in Unix milliseconds */
 export const FIT_EPOCH_MS = Date.UTC(1989, 11, 31, 0, 0, 0);
@@ -46,6 +55,10 @@ export interface ParseTcxOptions {
   title?: string;
   normalizeHalfCadence?: boolean;
   elevationDeadbandM?: number;
+  /** Apply a detected repeated-loop calibration as the selected distance (default: false, audit only) */
+  autoApplyLoopCalibration?: boolean;
+  /** Optional source file name used as a watch-brand hint */
+  fileName?: string;
 }
 
 export interface ParseFitOptions {
@@ -57,6 +70,10 @@ export interface ParseFitOptions {
   elevationDeadbandM?: number;
   /** Skip strict CRC-16 verification if set to true (default: false) */
   ignoreCrc?: boolean;
+  /** Apply a detected repeated-loop calibration as the selected distance (default: false, audit only) */
+  autoApplyLoopCalibration?: boolean;
+  /** Optional source file name used as a watch-brand hint */
+  fileName?: string;
 }
 
 function extractTag(xml: string, tagName: string): string | undefined {
@@ -110,10 +127,20 @@ function deriveCadenceFromSteps(steps: number | undefined, durationSec: number |
   return spm >= 60 && spm <= 260 ? spm : undefined;
 }
 
+function extractDeviceName(xml: string, containerTag: string): string | undefined {
+  const re = new RegExp(`<(?:[\\w-]+:)?${containerTag}\\b[^>]*>([\\s\\S]*?)<\\/(?:[\\w-]+:)?${containerTag}>`, 'i');
+  const block = re.exec(xml)?.[1];
+  return block ? extractTag(block, 'Name') : undefined;
+}
+
 /**
  * Pure TypeScript TCX (Training Center XML) parser with zero DOM / Node dependencies.
  * Supports full GPS/sensor Trackpoints as well as indoor/treadmill summary-only `<Lap>` exports
  * (including flat `<HeartRateBpm>` and `<Steps>` tags).
+ *
+ * Also normalizes multi-brand watch exports: `<Creator>`/`<Author>` brand detection, implicit stop gaps
+ * (e.g. a 156 s water stop inside one `<Lap>`), stream-level cadence unit inference, multipath spike
+ * suppression before distance reconciliation, and 3-tier distance arbitration.
  */
 export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}): ActivityRecord {
   const normalizeHalfCadence = options.normalizeHalfCadence ?? true;
@@ -126,6 +153,11 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     notes ||
     options.title?.trim() ||
     (activityIdText ? `TCX Run ${activityIdText.slice(0, 10)}` : 'Imported TCX Run');
+
+  const creatorName =
+    extractDeviceName(tcxXml, 'Creator') ?? extractDeviceName(tcxXml, 'Author');
+  const brandHints: Array<string | undefined> = [options.title, options.fileName, notes];
+  const brand = detectBrandFromText(creatorName, ...brandHints);
 
   const lapRegex = /<Lap\b([^>]*)>([\s\S]*?)<\/Lap>/gi;
   const lapBlocks: Array<{ attrs: string; body: string }> = [];
@@ -141,7 +173,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     elevationM?: number;
     distanceM?: number;
     hrBpm?: number;
-    cadenceSpm?: number;
+    rawCadence?: number;
     lapIndex: number;
   }> = [];
 
@@ -151,7 +183,8 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     distanceMeters?: number;
     avgHr?: number;
     maxHr?: number;
-    avgCadenceSpm?: number;
+    /** Raw `<RunCadence>` / `<Cadence>` before stream-level unit normalization */
+    rawCadence?: number;
     steps?: number;
     climbMeters?: number;
     decreaseMeters?: number;
@@ -181,10 +214,6 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
 
       const cadRaw =
         extractNumberTag(body, 'RunCadence') ?? extractNumberTag(body, 'Cadence');
-      const cadenceSpm =
-        cadRaw !== undefined && cadRaw > 0
-          ? normalizeCadenceToSpm(cadRaw, normalizeHalfCadence)
-          : undefined;
 
       rawPoints.push({
         timestampMs,
@@ -193,7 +222,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
         elevationM,
         distanceM,
         hrBpm,
-        cadenceSpm,
+        rawCadence: cadRaw !== undefined && cadRaw > 0 ? cadRaw : undefined,
         lapIndex,
       });
     }
@@ -216,10 +245,6 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
       const steps = extractNumberTag(headerOnly, 'Steps');
       const climbMeters = extractNumberTag(headerOnly, 'CumulativeClimb');
       const decreaseMeters = extractNumberTag(headerOnly, 'CumulativeDecrease');
-      const avgCadenceSpm =
-        cadRaw !== undefined && cadRaw > 0
-          ? normalizeCadenceToSpm(cadRaw, normalizeHalfCadence)
-          : deriveCadenceFromSteps(steps, totalTimeSeconds);
 
       parsedLapMeta.push({
         startTimeMs: Number.isFinite(lapStartMs) ? lapStartMs : undefined,
@@ -227,7 +252,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
         distanceMeters,
         avgHr,
         maxHr,
-        avgCadenceSpm,
+        rawCadence: cadRaw !== undefined && cadRaw > 0 ? cadRaw : undefined,
         steps,
         climbMeters,
         decreaseMeters,
@@ -254,8 +279,6 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
   let lapHrWeightedSum = 0;
   let lapHrWeight = 0;
   let lapMaxHr: number | undefined;
-  let lapCadWeightedSum = 0;
-  let lapCadWeight = 0;
 
   for (const m of parsedLapMeta) {
     const weight = m.totalTimeSeconds && m.totalTimeSeconds > 0 ? m.totalTimeSeconds : 1;
@@ -266,17 +289,34 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     if (m.maxHr !== undefined && (lapMaxHr === undefined || m.maxHr > lapMaxHr)) {
       lapMaxHr = m.maxHr;
     }
-    if (m.avgCadenceSpm !== undefined && m.avgCadenceSpm > 0) {
-      lapCadWeightedSum += m.avgCadenceSpm * weight;
-      lapCadWeight += weight;
-    }
   }
 
   const summaryAvgHr = lapHrWeight > 0 ? Math.round(lapHrWeightedSum / lapHrWeight) : undefined;
-  const summaryAvgCadence =
-    lapCadWeight > 0
-      ? Math.round(lapCadWeightedSum / lapCadWeight)
+
+  /** Per-lap summary cadence with the stream-level multiplier applied once */
+  const lapCadenceSpm = (
+    m: (typeof parsedLapMeta)[number],
+    multiplier: 1 | 2,
+  ): number | undefined =>
+    m.rawCadence !== undefined
+      ? applyCadenceMultiplier(m.rawCadence, multiplier)
+      : deriveCadenceFromSteps(m.steps, m.totalTimeSeconds);
+
+  const summaryCadenceFor = (multiplier: 1 | 2): number | undefined => {
+    let sum = 0;
+    let weightSum = 0;
+    for (const m of parsedLapMeta) {
+      const cad = lapCadenceSpm(m, multiplier);
+      if (cad !== undefined && cad > 0) {
+        const weight = m.totalTimeSeconds && m.totalTimeSeconds > 0 ? m.totalTimeSeconds : 1;
+        sum += cad * weight;
+        weightSum += weight;
+      }
+    }
+    return weightSum > 0
+      ? Math.round(sum / weightSum)
       : deriveCadenceFromSteps(lapTotalSteps, lapTotalTimeSec);
+  };
 
   // Path A: Summary-only TCX (e.g. indoor / treadmill watch export with <Lap> metrics but no <Trackpoint>s)
   if (rawPoints.length === 0) {
@@ -285,6 +325,22 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     if (!hasLapMetrics) {
       throw new Error('TCX contains no valid trackpoints or lap summary data');
     }
+
+    const lapCadence = normalizeStreamCadence({
+      samples: parsedLapMeta.map((m) => ({
+        rawCadence: m.rawCadence,
+        speedMps:
+          m.distanceMeters !== undefined &&
+          m.totalTimeSeconds !== undefined &&
+          m.totalTimeSeconds > 0
+            ? m.distanceMeters / m.totalTimeSeconds
+            : undefined,
+      })),
+      sourceFormat: 'tcx',
+      brand,
+      normalizeHalfCadence,
+    });
+    const multiplier = lapCadence.multiplier;
 
     const startMs =
       parsedLapMeta.find((m) => m.startTimeMs !== undefined)?.startTimeMs ??
@@ -308,7 +364,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
         avgPaceSecPerKm: dist > 0 && sec > 0 ? Math.round((sec / dist) * 1000) : 0,
         avgHr: meta.avgHr,
         maxHr: meta.maxHr,
-        avgCadenceSpm: meta.avgCadenceSpm,
+        avgCadenceSpm: lapCadenceSpm(meta, multiplier),
       };
     });
 
@@ -331,9 +387,22 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
       elevationLossMeters: 0,
       avgHr: summaryAvgHr,
       maxHr: lapMaxHr,
-      avgCadenceSpm: summaryAvgCadence,
+      avgCadenceSpm: summaryCadenceFor(multiplier),
       laps,
       trackpoints: [],
+      deviceMeta: resolveDeviceMeta({
+        sourceFormat: 'tcx',
+        creator: creatorName,
+        productName: creatorName,
+        textHints: brandHints,
+        samplingMode: 'summary_only',
+        cadenceUnitInferred: lapCadence.inferred,
+      }),
+      distanceAudit: buildDistanceAudit({
+        sourceTotalMeters: distanceMeters > 0 ? distanceMeters : undefined,
+        skipLoopDetection: true,
+        notes: ['Summary-only TCX: lap totals are authoritative'],
+      }),
     };
   }
 
@@ -343,7 +412,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
   let lastLat: number | undefined;
   let lastLon: number | undefined;
 
-  const trackpoints: TrackPoint[] = rawPoints.map((pt, idx) => {
+  const initialTrackpoints: TrackPoint[] = rawPoints.map((pt, idx) => {
     if (pt.distanceM !== undefined && pt.distanceM >= cumDistanceM) {
       cumDistanceM = pt.distanceM;
     } else if (
@@ -368,29 +437,112 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
       elevationM: pt.elevationM,
       cumDistanceM: Math.round(cumDistanceM * 100) / 100,
       hrBpm: pt.hrBpm,
-      cadenceSpm: pt.cadenceSpm,
       stepIndex: lapBlocks.length > 1 ? pt.lapIndex : undefined,
     };
   });
 
-  const stats = computeTrackpointMetrics(trackpoints, elevationDeadbandM);
+  // Spike cap BEFORE reconciliation -> implicit stop gaps / dwell / warm-up drift -> stationary jitter removal
+  const hasWatchPointDistance =
+    rawPoints.filter((p) => p.distanceM !== undefined).length >= 0.5 * rawPoints.length;
+  const tcxMeta = resolveDeviceMeta({
+    sourceFormat: 'tcx',
+    creator: creatorName,
+    productName: creatorName,
+    textHints: brandHints,
+    hasElevation: true,
+  });
+  const recon = reconstructTrackpoints(initialTrackpoints, {
+    disableImplicitDetection: isTrackSparseVsSummary(initialTrackpoints, lapTotalDistM),
+    distanceFromGeometry: !hasWatchPointDistance,
+    elevationSource: tcxMeta.elevationSource === 'barometric' ? 'barometric' : 'gps',
+  });
 
-  // Prefer watch-calibrated <Lap><DistanceMeters> and <TotalTimeSeconds> when present (matches FIT session),
-  // falling back to trackpoint Haversine metrics when absent.
+  const speedSamples = recon.trackpoints.map((tp, i) => {
+    if (i === 0) return undefined;
+    const prev = recon.trackpoints[i - 1]!;
+    const dt = (tp.timestampMs - prev.timestampMs) / 1000;
+    return dt > 0 && dt <= 10 ? (tp.cumDistanceM - prev.cumDistanceM) / dt : undefined;
+  });
+  const cadence = normalizeStreamCadence({
+    samples: rawPoints.map((pt, i) => ({ rawCadence: pt.rawCadence, speedMps: speedSamples[i] })),
+    sourceFormat: 'tcx',
+    brand,
+    normalizeHalfCadence,
+  });
+  // Lap-level cadence follows the stream decision; with no cadence trackpoints, decide from lap summaries
+  const lapOnlyCadence =
+    cadence.medianRawCadence === undefined
+      ? normalizeStreamCadence({
+          samples: parsedLapMeta.map((m) => ({
+            rawCadence: m.rawCadence,
+            speedMps:
+              m.distanceMeters !== undefined && m.totalTimeSeconds && m.totalTimeSeconds > 0
+                ? m.distanceMeters / m.totalTimeSeconds
+                : undefined,
+          })),
+          sourceFormat: 'tcx',
+          brand,
+          normalizeHalfCadence,
+        })
+      : cadence;
+  const multiplier = lapOnlyCadence.multiplier;
+  const cadenceInferred =
+    cadence.medianRawCadence !== undefined ? cadence.inferred : lapOnlyCadence.inferred;
+
+  const trackpoints: TrackPoint[] = recon.trackpoints.map((tp, i) => ({
+    ...tp,
+    cadenceSpm: cadence.cadenceSpm[i],
+  }));
+
+  const stats = computeTrackpointMetrics(trackpoints, elevationDeadbandM);
+  const summaryAvgCadence = summaryCadenceFor(multiplier);
+
+  // Tier 1: watch-calibrated <Lap><DistanceMeters>; Tier 2: spike-cleaned track; Tier 3: loop audit
+  const distanceAudit = buildDistanceAudit({
+    // Watch per-point <DistanceMeters> are the device's own odometer: Tier 1 when no lap total exists
+    sourceTotalMeters:
+      lapTotalDistM > 0
+        ? lapTotalDistM
+        : hasWatchPointDistance && stats.distanceMeters > 0
+          ? stats.distanceMeters
+          : undefined,
+    rawTrackMeters: recon.rawTrackMeters,
+    reconstructedMeters: recon.reconstructedMeters,
+    trackMeters: stats.distanceMeters,
+    reconstructedByRts: recon.rtsReplaced,
+    reconstructionConfidence: recon.rtsQuality,
+    trackpoints,
+    trimmedPreRunPoints: recon.pause.trimmedPreRunPoints,
+    implicitPauseCount: recon.pause.implicitPauseCount,
+    implicitPauseSec: recon.pause.implicitPauseSec,
+    autoApplyLoopCalibration: options.autoApplyLoopCalibration,
+    notes:
+      recon.cappedSegmentCount > 0
+        ? [`Suppressed ${recon.cappedSegmentCount} multipath spike segment(s) before scaling`]
+        : undefined,
+  });
   const distanceMeters =
-    lapTotalDistM > 0
-      ? Math.round(lapTotalDistM * 100) / 100
+    distanceAudit.selectedDistanceMeters > 0
+      ? distanceAudit.selectedDistanceMeters
       : stats.distanceMeters;
+
   const elapsedSec =
-    stats.elapsedSec > 0 ? stats.elapsedSec : Math.round(lapTotalTimeSec);
-  const movingSec =
-    lapTotalTimeSec > 0 ? Math.round(lapTotalTimeSec) : stats.movingSec > 0 ? stats.movingSec : elapsedSec;
+    recon.pause.elapsedSec > 0 ? recon.pause.elapsedSec : Math.round(lapTotalTimeSec);
+  // Lap <TotalTimeSeconds> is clock time on most watches: subtract detected stops (water stop, warm-up drift)
+  const trackMovingSec = Math.max(0, recon.pause.elapsedSec - recon.pause.pausedSec);
+  const rawMovingSec =
+    lapTotalTimeSec > 0
+      ? Math.min(Math.round(lapTotalTimeSec), recon.pause.pausedSec > 0 ? trackMovingSec : Infinity)
+      : recon.pause.movingSec > 0
+        ? recon.pause.movingSec
+        : elapsedSec;
+  const movingSec = Math.max(0, Math.min(elapsedSec, rawMovingSec));
   const avgPaceSecPerKm =
     distanceMeters > 0 && movingSec > 0
       ? Math.round((movingSec / distanceMeters) * 1000)
       : stats.avgPaceSecPerKm;
 
-  const reconciledTrackpoints = reconcileTrackpointsToDistance(trackpoints, distanceMeters);
+  const reconciledTrackpoints = reconcileTrackpointsToDistance(trackpoints, distanceMeters, recon.rtsReplaced ? 0 : 0.005);
 
   // Use TCX <Lap> metadata when multiple laps are present; otherwise compute 1km splits
   let laps: LapSplit[];
@@ -399,9 +551,11 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
       const lapPts = reconciledTrackpoints.filter((tp) => tp.stepIndex === idx);
       const lapStats = computeTrackpointMetrics(lapPts, elevationDeadbandM);
       const dist = meta.distanceMeters ?? lapStats.distanceMeters;
-      const elapsed =
-        meta.totalTimeSeconds !== undefined ? Math.round(meta.totalTimeSeconds) : lapStats.elapsedSec;
-      const moving = lapStats.movingSec > 0 ? lapStats.movingSec : elapsed;
+      const elapsed = Math.max(
+        0,
+        meta.totalTimeSeconds !== undefined ? Math.round(meta.totalTimeSeconds) : lapStats.elapsedSec,
+      );
+      const moving = Math.max(0, Math.min(elapsed, lapStats.movingSec > 0 ? lapStats.movingSec : elapsed));
       return {
         lapIndex: idx,
         label: `Lap ${idx + 1}`,
@@ -412,7 +566,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
         avgPaceSecPerKm: dist > 0 ? Math.round((moving / dist) * 1000) : 0,
         avgHr: meta.avgHr !== undefined ? Math.round(meta.avgHr) : lapStats.avgHr,
         maxHr: meta.maxHr !== undefined ? Math.round(meta.maxHr) : lapStats.maxHr,
-        avgCadenceSpm: lapStats.avgCadenceSpm ?? meta.avgCadenceSpm,
+        avgCadenceSpm: lapStats.avgCadenceSpm ?? lapCadenceSpm(meta, multiplier),
       };
     });
   } else {
@@ -446,6 +600,16 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
     avgCadenceSpm: stats.avgCadenceSpm ?? summaryAvgCadence,
     laps,
     trackpoints: reconciledTrackpoints,
+    deviceMeta: resolveDeviceMeta({
+      sourceFormat: 'tcx',
+      creator: creatorName,
+      productName: creatorName,
+      textHints: brandHints,
+      samplingMode: detectSamplingMode(trackpoints),
+      hasElevation: trackpoints.some((tp) => tp.elevationM !== undefined),
+      cadenceUnitInferred: cadenceInferred,
+    }),
+    distanceAudit,
   };
 }
 
@@ -499,6 +663,17 @@ interface DecodedFitLap {
   avgHr?: number;
   maxHr?: number;
   avgCadence?: number;
+}
+
+function readFitString(buffer: Uint8Array, offset: number, size: number): string | undefined {
+  let end = offset;
+  const limit = Math.min(buffer.length, offset + size);
+  while (end < limit && buffer[end] !== 0) end++;
+  if (end <= offset) return undefined;
+  let text = '';
+  for (let i = offset; i < end; i++) text += String.fromCharCode(buffer[i]!);
+  const trimmed = text.trim();
+  return trimmed.length > 0 ? trimmed : undefined;
 }
 
 function readFitFieldValue(
@@ -659,6 +834,9 @@ export function parseFitActivity(
   const records: DecodedFitRecord[] = [];
   const sessions: DecodedFitSession[] = [];
   const fitLaps: DecodedFitLap[] = [];
+  let fileId: { manufacturer?: number; product?: number; productName?: string } | undefined;
+  const deviceInfos: Array<{ manufacturer: number; deviceIndex?: number; productName?: string }> = [];
+  const timerEvents: Array<{ timestampSec: number; eventType: number }> = [];
 
   let offset = headerSize;
   let lastTimestampSec = 0;
@@ -879,8 +1057,54 @@ export function parseFitActivity(
       }
       offset += def.devDataBytes;
       fitLaps.push(lap);
+    } else if (def.globalMesgNum === 0 || def.globalMesgNum === 21 || def.globalMesgNum === 23) {
+      // file_id (0), event (21), device_info (23)
+      const numeric = new Map<number, number>();
+      let productNameText: string | undefined;
+      for (const field of def.fields) {
+        if ((field.baseType & 0x1f) === 7) {
+          const text = readFitString(buffer, offset, field.size);
+          if (text && (field.fieldDefNum === 8 || field.fieldDefNum === 27)) {
+            productNameText = text;
+          }
+        } else {
+          const val = readFitFieldValue(view, offset, field.size, field.baseType, def.littleEndian);
+          if (val !== undefined) {
+            numeric.set(field.fieldDefNum, val);
+            if (field.fieldDefNum === 253) {
+              lastTimestampSec = val;
+            }
+          }
+        }
+        offset += field.size;
+      }
+      offset += def.devDataBytes;
+
+      if (def.globalMesgNum === 0) {
+        fileId = {
+          manufacturer: numeric.get(1),
+          product: numeric.get(2),
+          productName: productNameText,
+        };
+      } else if (def.globalMesgNum === 23) {
+        const manufacturer = numeric.get(2);
+        if (manufacturer !== undefined) {
+          deviceInfos.push({
+            manufacturer,
+            deviceIndex: numeric.get(0),
+            productName: productNameText,
+          });
+        }
+      } else {
+        const eventId = numeric.get(0);
+        const eventType = numeric.get(1);
+        const tsSec = numeric.get(253) ?? compressedTimestampSec;
+        if (eventId === 0 && eventType !== undefined && tsSec !== undefined) {
+          timerEvents.push({ timestampSec: tsSec, eventType });
+        }
+      }
     } else {
-      // Other message types (file_id, event, device_info, etc.): check field 253 for timestamp sync
+      // Other message types: check field 253 for timestamp sync
       for (const field of def.fields) {
         if (field.fieldDefNum === 253) {
           const val = readFitFieldValue(view, offset, field.size, field.baseType, def.littleEndian);
@@ -903,68 +1127,197 @@ export function parseFitActivity(
   let prevLat: number | undefined;
   let prevLon: number | undefined;
 
-  const trackpoints: TrackPoint[] = records
-    .filter((r) => r.timestampSec !== undefined)
-    .map((r, idx) => {
-      if (r.distanceM !== undefined && r.distanceM >= cumDistanceM) {
-        cumDistanceM = r.distanceM;
-      } else if (
-        r.latDeg !== undefined &&
-        r.lonDeg !== undefined &&
-        prevLat !== undefined &&
-        prevLon !== undefined
-      ) {
-        cumDistanceM += haversineMeters(prevLat, prevLon, r.latDeg, r.lonDeg);
+  const timedRecords = records.filter((r) => r.timestampSec !== undefined);
+  const initialTrackpoints: TrackPoint[] = timedRecords.map((r, idx) => {
+    if (r.distanceM !== undefined && r.distanceM >= cumDistanceM) {
+      cumDistanceM = r.distanceM;
+    } else if (
+      r.latDeg !== undefined &&
+      r.lonDeg !== undefined &&
+      prevLat !== undefined &&
+      prevLon !== undefined
+    ) {
+      cumDistanceM += haversineMeters(prevLat, prevLon, r.latDeg, r.lonDeg);
+    }
+
+    if (r.latDeg !== undefined && r.lonDeg !== undefined) {
+      prevLat = r.latDeg;
+      prevLon = r.lonDeg;
+    }
+
+    const elevationM = r.enhancedAltitudeM ?? r.altitudeM;
+    const smoothedPaceSecPerKm =
+      r.speedMps !== undefined && r.speedMps > 0.35 ? Math.round(1000 / r.speedMps) : undefined;
+
+    return {
+      seq: idx,
+      timestampMs: FIT_EPOCH_MS + r.timestampSec! * 1000,
+      lat: r.latDeg,
+      lon: r.lonDeg,
+      elevationM: elevationM !== undefined ? Math.round(elevationM * 10) / 10 : undefined,
+      cumDistanceM: Math.round(cumDistanceM * 100) / 100,
+      smoothedPaceSecPerKm,
+      hrBpm: r.heartRate !== undefined && r.heartRate > 0 ? Math.round(r.heartRate) : undefined,
+    };
+  });
+
+  // Explicit timer stop -> start intervals (event mesg 21, event 0 = timer): 0=start, 1/4/8/9 = stops.
+  // A trailing stop without a later start is the normal end of the activity, not a pause.
+  const explicitPauseIntervals: Array<{ startMs: number; endMs: number }> = [];
+  {
+    const STOP_TYPES = new Set([1, 4, 8, 9]);
+    const sorted = timerEvents.slice().sort((a, b) => a.timestampSec - b.timestampSec);
+    let stopSec: number | undefined;
+    for (const ev of sorted) {
+      if (STOP_TYPES.has(ev.eventType)) {
+        if (stopSec === undefined) stopSec = ev.timestampSec;
+      } else if (ev.eventType === 0 && stopSec !== undefined) {
+        if (ev.timestampSec > stopSec) {
+          explicitPauseIntervals.push({
+            startMs: FIT_EPOCH_MS + stopSec * 1000,
+            endMs: FIT_EPOCH_MS + ev.timestampSec * 1000,
+          });
+        }
+        stopSec = undefined;
       }
+    }
+  }
 
-      if (r.latDeg !== undefined && r.lonDeg !== undefined) {
-        prevLat = r.latDeg;
-        prevLon = r.lonDeg;
-      }
+  // Brand: official FIT manufacturer ids (creator device first); Stryd next to a watch is an accessory
+  const deviceIds = deviceInfos
+    .slice()
+    .sort((a, b) => (a.deviceIndex ?? 99) - (b.deviceIndex ?? 99))
+    .map((d) => d.manufacturer);
+  const productName =
+    fileId?.productName ?? deviceInfos.find((d) => d.productName !== undefined)?.productName;
+  const brand = resolveDeviceMeta({
+    sourceFormat: 'fit',
+    fitManufacturerId: fileId?.manufacturer,
+    fitDeviceManufacturerIds: deviceIds,
+    productName,
+    textHints: [options.title, options.fileName],
+  }).brand;
 
-      const elevationM = r.enhancedAltitudeM ?? r.altitudeM;
-      const rawCad =
-        r.cadence !== undefined ? r.cadence + (r.fractionalCadence ?? 0) : undefined;
-      const cadenceSpm =
-        rawCad !== undefined && rawCad > 0
-          ? normalizeCadenceToSpm(rawCad, normalizeHalfCadence)
-          : undefined;
-      const smoothedPaceSecPerKm =
-        r.speedMps !== undefined && r.speedMps > 0.35 ? Math.round(1000 / r.speedMps) : undefined;
+  // Spike cap BEFORE reconciliation -> pause engine (explicit timer stops + implicit gaps / dwell / drift)
+  const hasWatchPointDistance =
+    timedRecords.filter((r) => r.distanceM !== undefined).length >= 0.5 * timedRecords.length;
+  const fitMetaPrelim = resolveDeviceMeta({
+    sourceFormat: 'fit',
+    fitManufacturerId: fileId?.manufacturer,
+    fitDeviceManufacturerIds: deviceIds,
+    productName,
+    textHints: [options.title, options.fileName],
+    hasElevation: true,
+  });
+  const recon = reconstructTrackpoints(initialTrackpoints, {
+    explicitPauseIntervals,
+    disableImplicitDetection: isTrackSparseVsSummary(initialTrackpoints, session?.totalDistanceM),
+    distanceFromGeometry: !hasWatchPointDistance,
+    elevationSource: fitMetaPrelim.elevationSource === 'barometric' ? 'barometric' : 'gps',
+  });
 
-      return {
-        seq: idx,
-        timestampMs: FIT_EPOCH_MS + r.timestampSec! * 1000,
-        lat: r.latDeg,
-        lon: r.lonDeg,
-        elevationM: elevationM !== undefined ? Math.round(elevationM * 10) / 10 : undefined,
-        cumDistanceM: Math.round(cumDistanceM * 100) / 100,
-        smoothedPaceSecPerKm,
-        hrBpm: r.heartRate !== undefined && r.heartRate > 0 ? Math.round(r.heartRate) : undefined,
-        cadenceSpm,
-      };
-    });
+  const speedByRecord = timedRecords.map((r, i) => {
+    if (r.speedMps !== undefined && r.speedMps > 0) return r.speedMps;
+    if (i === 0) return undefined;
+    const prev = recon.trackpoints[i - 1]!;
+    const curr = recon.trackpoints[i]!;
+    const dt = (curr.timestampMs - prev.timestampMs) / 1000;
+    return dt > 0 && dt <= 10 ? (curr.cumDistanceM - prev.cumDistanceM) / dt : undefined;
+  });
+  // cadence (rpm) + fractional_cadence (field 53, already scaled once by / 128) as one raw stream value
+  const rawCadenceStream = timedRecords.map((r) =>
+    r.cadence !== undefined ? r.cadence + (r.fractionalCadence ?? 0) : undefined,
+  );
+  const cadence = normalizeStreamCadence({
+    samples: rawCadenceStream.map((rawCadence, i) => ({ rawCadence, speedMps: speedByRecord[i] })),
+    sourceFormat: 'fit',
+    brand,
+    normalizeHalfCadence,
+  });
+
+  // Session / lap summary cadence follows the stream decision (or decides alone when there is no cadence stream)
+  const sessionSpeed =
+    session?.totalDistanceM !== undefined && (session.totalTimerSec ?? session.totalElapsedSec)
+      ? session.totalDistanceM / (session.totalTimerSec ?? session.totalElapsedSec ?? 1)
+      : undefined;
+  const summaryCadence =
+    cadence.medianRawCadence !== undefined
+      ? cadence
+      : normalizeStreamCadence({
+          samples: [
+            { rawCadence: session?.avgCadence, speedMps: sessionSpeed },
+            ...fitLaps.map((fl) => ({
+              rawCadence: fl.avgCadence,
+              speedMps:
+                fl.totalDistanceM !== undefined && (fl.totalTimerSec ?? fl.totalElapsedSec)
+                  ? fl.totalDistanceM / (fl.totalTimerSec ?? fl.totalElapsedSec ?? 1)
+                  : undefined,
+            })),
+          ],
+          sourceFormat: 'fit',
+          brand,
+          normalizeHalfCadence,
+        });
+  const multiplier = summaryCadence.multiplier;
+  const cadenceInferred =
+    cadence.medianRawCadence !== undefined ? cadence.inferred : summaryCadence.inferred;
+
+  const trackpoints: TrackPoint[] = recon.trackpoints.map((tp, i) => ({
+    ...tp,
+    cadenceSpm: cadence.cadenceSpm[i],
+  }));
 
   const stats = computeTrackpointMetrics(trackpoints, elevationDeadbandM);
 
   const startMs =
     trackpoints[0]?.timestampMs ??
     (session?.startTimeSec !== undefined ? FIT_EPOCH_MS + session.startTimeSec * 1000 : Date.now());
-  const elapsedSec =
+  const elapsedSec = Math.max(
+    0,
     session?.totalElapsedSec !== undefined
       ? Math.round(session.totalElapsedSec)
-      : stats.elapsedSec;
-  const movingSec =
-    session?.totalTimerSec !== undefined ? Math.round(session.totalTimerSec) : stats.movingSec;
+      : recon.pause.elapsedSec > 0
+        ? recon.pause.elapsedSec
+        : stats.elapsedSec,
+  );
+  const rawMovingSec =
+    session?.totalTimerSec !== undefined
+      ? Math.round(session.totalTimerSec)
+      : trackpoints.length > 1
+        ? recon.pause.movingSec
+        : stats.movingSec;
+  const movingSec = Math.max(0, Math.min(elapsedSec, rawMovingSec));
   const endMs =
     trackpoints[trackpoints.length - 1]?.timestampMs ??
     (session?.timestampSec !== undefined
       ? FIT_EPOCH_MS + session.timestampSec * 1000
       : startMs + elapsedSec * 1000);
 
+  const distanceAudit = buildDistanceAudit({
+    sourceTotalMeters:
+      session?.totalDistanceM !== undefined && session.totalDistanceM > 0
+        ? session.totalDistanceM
+        : hasWatchPointDistance && stats.distanceMeters > 0
+          ? stats.distanceMeters
+          : undefined,
+    rawTrackMeters: recon.rawTrackMeters,
+    reconstructedMeters: recon.reconstructedMeters,
+    trackMeters: stats.distanceMeters,
+    reconstructedByRts: recon.rtsReplaced,
+    reconstructionConfidence: recon.rtsQuality,
+    trackpoints,
+    trimmedPreRunPoints: recon.pause.trimmedPreRunPoints,
+    implicitPauseCount: recon.pause.implicitPauseCount,
+    implicitPauseSec: recon.pause.implicitPauseSec,
+    autoApplyLoopCalibration: options.autoApplyLoopCalibration,
+    notes:
+      recon.cappedSegmentCount > 0
+        ? [`Suppressed ${recon.cappedSegmentCount} multipath spike segment(s) before scaling`]
+        : undefined,
+  });
   const distanceMeters =
-    session?.totalDistanceM !== undefined && session.totalDistanceM > 0
-      ? Math.round(session.totalDistanceM * 100) / 100
+    distanceAudit.selectedDistanceMeters > 0
+      ? distanceAudit.selectedDistanceMeters
       : stats.distanceMeters;
   const paceBaseSec = movingSec > 0 ? movingSec : elapsedSec;
   const avgPaceSecPerKm =
@@ -974,19 +1327,19 @@ export function parseFitActivity(
   const maxHr = session?.maxHr ?? stats.maxHr;
   const avgCadenceSpm =
     session?.avgCadence !== undefined && session.avgCadence > 0
-      ? normalizeCadenceToSpm(session.avgCadence, normalizeHalfCadence)
+      ? applyCadenceMultiplier(session.avgCadence, multiplier)
       : stats.avgCadenceSpm;
 
   const elevationGainMeters = session?.totalAscentM ?? stats.elevationGainMeters;
   const elevationLossMeters = session?.totalDescentM ?? stats.elevationLossMeters;
-  const reconciledTrackpoints = reconcileTrackpointsToDistance(trackpoints, distanceMeters);
+  const reconciledTrackpoints = reconcileTrackpointsToDistance(trackpoints, distanceMeters, recon.rtsReplaced ? 0 : 0.005);
 
   const laps: LapSplit[] =
     fitLaps.length > 0
       ? fitLaps.map((fl, idx) => {
           const dist = Math.round((fl.totalDistanceM ?? 0) * 100) / 100;
-          const lapElapsed = Math.round(fl.totalElapsedSec ?? 0);
-          const lapMoving = Math.round(fl.totalTimerSec ?? lapElapsed);
+          const lapElapsed = Math.max(0, Math.round(fl.totalElapsedSec ?? 0));
+          const lapMoving = Math.max(0, Math.min(lapElapsed, Math.round(fl.totalTimerSec ?? lapElapsed)));
           const lapPaceBase = lapMoving > 0 ? lapMoving : lapElapsed;
           return {
             lapIndex: idx,
@@ -999,7 +1352,7 @@ export function parseFitActivity(
             maxHr: fl.maxHr,
             avgCadenceSpm:
               fl.avgCadence !== undefined && fl.avgCadence > 0
-                ? normalizeCadenceToSpm(fl.avgCadence, normalizeHalfCadence)
+                ? applyCadenceMultiplier(fl.avgCadence, multiplier)
                 : undefined,
           };
         })
@@ -1009,6 +1362,17 @@ export function parseFitActivity(
   const endedAt = new Date(endMs).toISOString();
   const rawFitGap = computeActivityAverageGap(reconciledTrackpoints);
   const avgGapSecPerKm = rawFitGap !== null ? Math.round(rawFitGap) : undefined;
+
+  const deviceMeta = resolveDeviceMeta({
+    sourceFormat: 'fit',
+    fitManufacturerId: fileId?.manufacturer,
+    fitDeviceManufacturerIds: deviceIds,
+    productName,
+    textHints: [options.title, options.fileName],
+    samplingMode: detectSamplingMode(trackpoints),
+    hasElevation: trackpoints.some((tp) => tp.elevationM !== undefined),
+    cadenceUnitInferred: cadenceInferred,
+  });
 
   return {
     id: options.id ?? `fit_${startMs}`,
@@ -1030,5 +1394,7 @@ export function parseFitActivity(
     avgCadenceSpm,
     laps,
     trackpoints: reconciledTrackpoints,
+    deviceMeta,
+    distanceAudit,
   };
 }

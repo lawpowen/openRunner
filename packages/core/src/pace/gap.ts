@@ -61,19 +61,199 @@ export function calculateGapSecPerKm(paceSecPerKm: number, gradeDecimal: number)
   return paceSecPerKm / gradeCostRatio(gradeDecimal);
 }
 
+export interface SmoothElevationOptions {
+  /** Elevation sensor source. Barometric altimeters get a lighter (~12m FWHM) kernel. Default `'gps'` (~32m FWHM). */
+  elevationSource?: 'gps' | 'barometric';
+  /** Explicit Gaussian kernel full-width-at-half-maximum in meters (overrides the source default). */
+  bandwidthMeters?: number;
+  /** Time gap (seconds) that splits smoothing segments (default 15s). */
+  maxGapSec?: number;
+}
+
+const DEFAULT_GPS_ELEVATION_FWHM_M = 32;
+const DEFAULT_BARO_ELEVATION_FWHM_M = 12;
+const DEFAULT_ELEVATION_MAX_GAP_SEC = 15;
+const FWHM_TO_SIGMA = 2.355;
+const MIN_SMOOTH_SEGMENT_SPAN_M = 15;
+const MIN_SMOOTH_SEGMENT_POINTS = 4;
+const MIN_SMOOTH_ACTIVITY_SPAN_M = 20;
+
+function isFiniteNumber(value: number | undefined): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+/**
+ * Zero-phase distance-domain Gaussian elevation smoother.
+ *
+ * Uses kernel-weighted **local linear** regression over `cumDistanceM` (Gaussian kernel with
+ * `sigma = FWHM / 2.355`, FWHM defaults to 32m for GPS and 12m for barometric altitude). Local
+ * linear fitting reproduces constant grades exactly (including at segment boundaries, where the
+ * truncated kernel is renormalized), so true hills keep their grade while +/-1.2m GPS jitter on
+ * flat ground is suppressed to well under 2% grade noise.
+ *
+ * Smoothing never bleeds across discontinuities: segments split on `isPaused` points and
+ * on time gaps `> maxGapSec` (default 15s). Paused points and points without a finite elevation
+ * keep their original value. Segments that are too short to smooth meaningfully
+ * (`<= 3` points or `< 15m` span) return their original elevations unchanged.
+ */
+export function smoothElevationByDistance(
+  trackpoints: readonly TrackPoint[],
+  options?: SmoothElevationOptions,
+): Array<number | undefined> {
+  const n = trackpoints.length;
+  const out: Array<number | undefined> = new Array<number | undefined>(n);
+  for (let i = 0; i < n; i++) {
+    const ev = trackpoints[i]?.elevationM;
+    out[i] = isFiniteNumber(ev) ? ev : undefined;
+  }
+  if (n < 2) {
+    return out;
+  }
+
+  const fwhm =
+    options?.bandwidthMeters !== undefined &&
+    Number.isFinite(options.bandwidthMeters) &&
+    options.bandwidthMeters > 0
+      ? options.bandwidthMeters
+      : options?.elevationSource === 'barometric'
+        ? DEFAULT_BARO_ELEVATION_FWHM_M
+        : DEFAULT_GPS_ELEVATION_FWHM_M;
+  const sigma = fwhm / FWHM_TO_SIGMA;
+  const maxGapSec =
+    options?.maxGapSec !== undefined && Number.isFinite(options.maxGapSec) && options.maxGapSec > 0
+      ? options.maxGapSec
+      : DEFAULT_ELEVATION_MAX_GAP_SEC;
+
+  // Compact index buffer of the points (with finite elevation & distance) in the current segment.
+  const idx = new Int32Array(n);
+  let segLen = 0;
+
+  const flushSegment = (): void => {
+    if (segLen >= MIN_SMOOTH_SEGMENT_POINTS) {
+      smoothSegmentLocalLinear(trackpoints, idx, segLen, sigma, out);
+    }
+    segLen = 0;
+  };
+
+  let prevTs: number | undefined;
+  for (let i = 0; i < n; i++) {
+    const tp = trackpoints[i];
+    if (!tp || tp.isPaused) {
+      flushSegment();
+      prevTs = undefined;
+      continue;
+    }
+    if (prevTs !== undefined) {
+      const dtSec = (tp.timestampMs - prevTs) / 1000;
+      if (!Number.isFinite(dtSec) || dtSec > maxGapSec) {
+        flushSegment();
+      }
+    }
+    prevTs = tp.timestampMs;
+    if (isFiniteNumber(tp.elevationM) && isFiniteNumber(tp.cumDistanceM)) {
+      idx[segLen++] = i;
+    }
+  }
+  flushSegment();
+
+  return out;
+}
+
+function smoothSegmentLocalLinear(
+  trackpoints: readonly TrackPoint[],
+  idx: Int32Array,
+  len: number,
+  sigma: number,
+  out: Array<number | undefined>,
+): void {
+  const xs = new Float64Array(len);
+  const zs = new Float64Array(len);
+  let minX = Infinity;
+  let maxX = -Infinity;
+  for (let k = 0; k < len; k++) {
+    const tp = trackpoints[idx[k]!]!;
+    xs[k] = tp.cumDistanceM;
+    zs[k] = tp.elevationM as number;
+    if (xs[k]! < minX) minX = xs[k]!;
+    if (xs[k]! > maxX) maxX = xs[k]!;
+  }
+  if (!(maxX - minX >= MIN_SMOOTH_SEGMENT_SPAN_M)) {
+    return;
+  }
+
+  const reach = 3 * sigma;
+  const inv2s2 = 1 / (2 * sigma * sigma);
+  let lo = 0;
+  let hi = 0;
+  const monotonic = isNonDecreasing(xs);
+
+  for (let k = 0; k < len; k++) {
+    const x0 = xs[k]!;
+    let start = 0;
+    let end = len - 1;
+    if (monotonic) {
+      while (lo < k && xs[lo]! < x0 - reach) lo++;
+      if (hi < k) hi = k;
+      while (hi + 1 < len && xs[hi + 1]! <= x0 + reach) hi++;
+      start = lo;
+      end = hi;
+    }
+
+    let s0 = 0;
+    let s1 = 0;
+    let s2 = 0;
+    let t0 = 0;
+    let t1 = 0;
+    for (let j = start; j <= end; j++) {
+      const d = xs[j]! - x0;
+      if (d > reach || d < -reach) continue;
+      const w = Math.exp(-d * d * inv2s2);
+      const z = zs[j]!;
+      s0 += w;
+      s1 += w * d;
+      s2 += w * d * d;
+      t0 += w * z;
+      t1 += w * d * z;
+    }
+
+    const det = s0 * s2 - s1 * s1;
+    let est: number;
+    if (s0 > 0 && det > 1e-9 * s0 * s0 * sigma * sigma) {
+      est = (s2 * t0 - s1 * t1) / det;
+    } else {
+      est = s0 > 0 ? t0 / s0 : zs[k]!;
+    }
+    out[idx[k]!] = Number.isFinite(est) ? est : zs[k]!;
+  }
+}
+
+function isNonDecreasing(xs: Float64Array): boolean {
+  for (let k = 1; k < xs.length; k++) {
+    if (xs[k]! < xs[k - 1]!) return false;
+  }
+  return true;
+}
+
 /**
  * Compute the distance-weighted average Grade Adjusted Pace (`sec/km`) over an activity's
  * trackpoints.
  *
+ * - Elevations are first denoised with the zero-phase distance-domain smoother
+ *   ({@link smoothElevationByDistance}) when the activity spans at least 20m.
  * - Skips paused segments (`isPaused === true`) and physically impossible speed spikes (`> 11 m/s`).
- * - Accumulates segments to at least 10m before evaluating grade to damp 1Hz elevation jitter.
+ * - Accumulates segments to at least 10m before evaluating horizontal-distance grade.
  * - Falls back to flat grade (`0`) when elevation data is unavailable.
  * - Returns `null` if there is insufficient valid moving distance or time.
  */
-export function computeActivityAverageGap(trackpoints: readonly TrackPoint[]): number | null {
+export function computeActivityAverageGap(
+  trackpoints: readonly TrackPoint[],
+  options?: SmoothElevationOptions,
+): number | null {
   if (trackpoints.length < 2) {
     return null;
   }
+
+  const elevations = resolveGapElevations(trackpoints, options);
 
   let totalMovingTimeSec = 0;
   let totalEquivalentFlatDistanceM = 0;
@@ -131,16 +311,18 @@ export function computeActivityAverageGap(trackpoints: readonly TrackPoint[]): n
       continue;
     }
 
+    const prevElev = elevations[i - 1];
+    const currElev = elevations[i];
     if (bucketDistM === 0) {
-      bucketElevStart = prev.elevationM;
+      bucketElevStart = prevElev;
     }
     bucketDistM += ddM;
     bucketTimeSec += dtSec;
-    if (curr.elevationM !== undefined) {
+    if (currElev !== undefined) {
       if (bucketElevStart === undefined) {
-        bucketElevStart = prev.elevationM ?? curr.elevationM;
+        bucketElevStart = prevElev ?? currElev;
       }
-      bucketElevEnd = curr.elevationM;
+      bucketElevEnd = currElev;
     }
 
     if (bucketDistM >= MIN_GRADE_SEGMENT_METERS) {
@@ -155,4 +337,24 @@ export function computeActivityAverageGap(trackpoints: readonly TrackPoint[]): n
   }
 
   return (totalMovingTimeSec * 1000) / totalEquivalentFlatDistanceM;
+}
+
+function resolveGapElevations(
+  trackpoints: readonly TrackPoint[],
+  options?: SmoothElevationOptions,
+): Array<number | undefined> {
+  let hasElevation = false;
+  let minD = Infinity;
+  let maxD = -Infinity;
+  for (const tp of trackpoints) {
+    if (isFiniteNumber(tp.elevationM)) hasElevation = true;
+    if (isFiniteNumber(tp.cumDistanceM)) {
+      if (tp.cumDistanceM < minD) minD = tp.cumDistanceM;
+      if (tp.cumDistanceM > maxD) maxD = tp.cumDistanceM;
+    }
+  }
+  if (hasElevation && maxD - minD >= MIN_SMOOTH_ACTIVITY_SPAN_M) {
+    return smoothElevationByDistance(trackpoints, options);
+  }
+  return trackpoints.map((tp) => tp.elevationM);
 }

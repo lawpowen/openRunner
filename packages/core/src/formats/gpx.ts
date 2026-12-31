@@ -1,6 +1,14 @@
 import { computeActivityAverageGap } from '../pace/gap';
 import { computeElevationGainLoss, haversineMeters } from '../running/paceSmoother';
 import type { ActivityRecord, ActivitySource, LapSplit, TrackPoint } from '../types';
+import {
+  buildDistanceAudit,
+  detectSamplingMode,
+  isTrackSparseVsSummary,
+  normalizeStreamCadence,
+  reconstructTrackpoints,
+  resolveDeviceMeta,
+} from './watchAdapter';
 
 export interface ParseGpxOptions {
   /** Activity ID to assign; defaults to deterministic timestamp-based ID */
@@ -13,6 +21,10 @@ export interface ParseGpxOptions {
   normalizeHalfCadence?: boolean;
   /** Elevation deadband in meters (default: 2) */
   elevationDeadbandM?: number;
+  /** Apply a detected repeated-loop calibration as the selected distance (default: false, audit only) */
+  autoApplyLoopCalibration?: boolean;
+  /** Optional source file name used as a watch-brand hint */
+  fileName?: string;
 }
 
 export function escapeXml(value: string): string {
@@ -230,6 +242,9 @@ export function computeTrackpointMetrics(
 
 /**
  * Generates standard 1 km splits (plus final partial km) from a TrackPoint sequence.
+ * Split boundaries are located by sub-second linear interpolation inside the crossing interval
+ * (looping when a sparse Smart Recording interval spans several boundaries), so every full split is
+ * exactly `splitDistanceMeters` long and `0 <= movingSec <= elapsedSec` always holds.
  */
 export function buildKmSplitsFromTrackpoints(
   trackpoints: TrackPoint[],
@@ -239,88 +254,122 @@ export function buildKmSplitsFromTrackpoints(
     return [];
   }
 
+  interface SplitAccumulator {
+    distM: number;
+    elapsedMs: number;
+    movingSec: number;
+    hrSum: number;
+    hrCount: number;
+    maxHr: number;
+    cadSum: number;
+    cadCount: number;
+    pts: TrackPoint[];
+  }
+
+  const newAcc = (pts: TrackPoint[]): SplitAccumulator => ({
+    distM: 0,
+    elapsedMs: 0,
+    movingSec: 0,
+    hrSum: 0,
+    hrCount: 0,
+    maxHr: 0,
+    cadSum: 0,
+    cadCount: 0,
+    pts,
+  });
+
+  const addSample = (acc: SplitAccumulator, tp: TrackPoint): void => {
+    if (tp.hrBpm !== undefined && tp.hrBpm > 0) {
+      acc.hrSum += tp.hrBpm;
+      acc.hrCount++;
+      if (tp.hrBpm > acc.maxHr) {
+        acc.maxHr = tp.hrBpm;
+      }
+    }
+    if (tp.cadenceSpm !== undefined && tp.cadenceSpm > 0) {
+      acc.cadSum += tp.cadenceSpm;
+      acc.cadCount++;
+    }
+  };
+
   const laps: LapSplit[] = [];
-  let lapStartIndex = 0;
-  let nextBoundaryM = splitDistanceMeters;
 
-  const finalizeSlice = (startIdx: number, endIdx: number, label: string): LapSplit | null => {
-    const startTp = trackpoints[startIdx];
-    const endTp = trackpoints[endIdx];
-    if (!startTp || !endTp) {
+  const finalizeAcc = (acc: SplitAccumulator): LapSplit | null => {
+    const elapsed = acc.elapsedMs / 1000;
+    if (acc.distM <= 1 && elapsed <= 0) {
       return null;
     }
-
-    const dist = Math.max(0, endTp.cumDistanceM - startTp.cumDistanceM);
-    const elapsed = Math.max(0, (endTp.timestampMs - startTp.timestampMs) / 1000);
-    if (dist <= 1 && elapsed <= 0) {
-      return null;
-    }
-
-    let moving = 0;
-    let hrSum = 0;
-    let hrCount = 0;
-    let maxHr = 0;
-    let cadSum = 0;
-    let cadCount = 0;
-
-    for (let i = startIdx; i <= endIdx; i++) {
-      const tp = trackpoints[i]!;
-      if (i > startIdx) {
-        const prev = trackpoints[i - 1]!;
-        const dt = Math.max(0, (tp.timestampMs - prev.timestampMs) / 1000);
-        const dd = Math.max(0, tp.cumDistanceM - prev.cumDistanceM);
-        if (!tp.isPaused && (dt <= 0 || dd / dt >= 0.5 || dt < 3)) {
-          moving += dt;
-        }
-      }
-      if (tp.hrBpm !== undefined && tp.hrBpm > 0) {
-        hrSum += tp.hrBpm;
-        hrCount++;
-        if (tp.hrBpm > maxHr) {
-          maxHr = tp.hrBpm;
-        }
-      }
-      if (tp.cadenceSpm !== undefined && tp.cadenceSpm > 0) {
-        cadSum += tp.cadenceSpm;
-        cadCount++;
-      }
-    }
-
-    const movingSec = Math.round(moving);
-    const elapsedSec = Math.round(elapsed);
+    const elapsedSec = Math.max(0, Math.round(elapsed));
+    const movingSec = Math.max(0, Math.min(elapsedSec, Math.round(acc.movingSec)));
     const paceTime = movingSec > 0 ? movingSec : elapsedSec;
-    const rawLapGap = computeActivityAverageGap(trackpoints.slice(startIdx, endIdx + 1));
-
+    const rawLapGap = computeActivityAverageGap(acc.pts);
     return {
       lapIndex: laps.length,
-      label,
-      distanceMeters: Math.round(dist * 100) / 100,
+      label: `KM ${laps.length + 1}`,
+      distanceMeters: Math.round(acc.distM * 100) / 100,
       elapsedSec,
       movingSec,
-      avgPaceSecPerKm: dist > 0 ? Math.round((paceTime / dist) * 1000) : 0,
+      avgPaceSecPerKm: acc.distM > 0 ? Math.round((paceTime / acc.distM) * 1000) : 0,
       avgGapSecPerKm: rawLapGap !== null ? Math.round(rawLapGap) : undefined,
-      avgHr: hrCount > 0 ? Math.round(hrSum / hrCount) : undefined,
-      maxHr: hrCount > 0 ? Math.round(maxHr) : undefined,
-      avgCadenceSpm: cadCount > 0 ? Math.round(cadSum / cadCount) : undefined,
+      avgHr: acc.hrCount > 0 ? Math.round(acc.hrSum / acc.hrCount) : undefined,
+      maxHr: acc.hrCount > 0 ? Math.round(acc.maxHr) : undefined,
+      avgCadenceSpm: acc.cadCount > 0 ? Math.round(acc.cadSum / acc.cadCount) : undefined,
     };
   };
 
+  const first = trackpoints[0]!;
+  let acc = newAcc([first]);
+  addSample(acc, first);
+  let nextBoundaryM = first.cumDistanceM + splitDistanceMeters;
+
   for (let i = 1; i < trackpoints.length; i++) {
-    const tp = trackpoints[i]!;
-    if (tp.cumDistanceM >= nextBoundaryM) {
-      const lap = finalizeSlice(lapStartIndex, i, `KM ${laps.length + 1}`);
+    const prev = trackpoints[i - 1]!;
+    const curr = trackpoints[i]!;
+    const dtMs = Math.max(0, curr.timestampMs - prev.timestampMs);
+    const dt = dtMs / 1000;
+    const dd = Math.max(0, curr.cumDistanceM - prev.cumDistanceM);
+    const movingOk = !curr.isPaused && (dt <= 0 || dd / dt >= 0.5 || dt < 3);
+
+    let consumed = 0;
+    let crossed = false;
+    while (dd > 0 && curr.cumDistanceM >= nextBoundaryM - 1e-9) {
+      const frac = Math.min(1, Math.max(consumed, (nextBoundaryM - prev.cumDistanceM) / dd));
+      const portion = frac - consumed;
+      acc.distM += portion * dd;
+      acc.elapsedMs += portion * dtMs;
+      if (movingOk) {
+        acc.movingSec += portion * dt;
+      }
+      if (acc.pts[acc.pts.length - 1] !== curr) {
+        acc.pts.push(curr);
+      }
+      if (acc.hrCount === 0 && acc.cadCount === 0) {
+        addSample(acc, curr);
+      }
+      const lap = finalizeAcc(acc);
       if (lap) {
         laps.push(lap);
       }
-      lapStartIndex = i;
-      while (nextBoundaryM <= tp.cumDistanceM) {
-        nextBoundaryM += splitDistanceMeters;
-      }
+      acc = newAcc([prev, curr]);
+      crossed = true;
+      consumed = frac;
+      nextBoundaryM += splitDistanceMeters;
     }
+
+    const remaining = 1 - consumed;
+    acc.distM += remaining * dd;
+    acc.elapsedMs += remaining * dtMs;
+    if (movingOk) {
+      acc.movingSec += remaining * dt;
+    }
+    if (!crossed) {
+      acc.pts.push(curr);
+    }
+    addSample(acc, curr);
   }
 
-  if (lapStartIndex < trackpoints.length - 1) {
-    const finalLap = finalizeSlice(lapStartIndex, trackpoints.length - 1, `KM ${laps.length + 1}`);
+  if (acc.distM >= 5) {
+    const finalLap = finalizeAcc(acc);
     if (finalLap && finalLap.distanceMeters >= 5) {
       laps.push(finalLap);
     }
@@ -358,6 +407,7 @@ function extractAttrNumber(attrs: string, attrName: string): number | undefined 
 export function reconcileTrackpointsToDistance(
   trackpoints: readonly TrackPoint[],
   targetDistanceMeters: number,
+  toleranceFraction = 0.005,
 ): TrackPoint[] {
   if (
     trackpoints.length < 2 ||
@@ -371,7 +421,7 @@ export function reconcileTrackpointsToDistance(
   if (
     !Number.isFinite(rawMax) ||
     rawMax <= 0 ||
-    Math.abs(rawMax - targetDistanceMeters) / targetDistanceMeters <= 0.005
+    Math.abs(rawMax - targetDistanceMeters) / targetDistanceMeters <= toleranceFraction
   ) {
     return [...trackpoints];
   }
@@ -413,9 +463,40 @@ export function reconcileTrackpointsToDistance(
   });
 }
 
+function extractGpxHeaderAttr(xml: string, attrName: string): string | undefined {
+  const root = /<gpx\b([^>]*)>/i.exec(xml);
+  if (!root || root[1] === undefined) {
+    return undefined;
+  }
+  const re = new RegExp(`\\b${attrName}\\s*=\\s*(?:"([^"]*)"|'([^']*)')`, 'i');
+  const m = re.exec(root[1]);
+  const val = m?.[1] ?? m?.[2];
+  return val && val.trim().length > 0 ? unescapeXml(val.trim()) : undefined;
+}
+
+/** Brand-specific XML namespace URIs (the generic Garmin / topografix / w3 schemas are shared by every writer) */
+function collectBrandNamespaceHints(xml: string): string[] {
+  const rootMatch = /<(?:gpx|TrainingCenterDatabase)\b([^>]*)>/i.exec(xml);
+  const attrs = rootMatch?.[1] ?? '';
+  const hints: string[] = [];
+  const re = /xmlns(?::[\w-]+)?\s*=\s*(?:"([^"]*)"|'([^']*)')/gi;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(attrs)) !== null) {
+    const uri = m[1] ?? m[2] ?? '';
+    if (uri && !/garmin\.com|topografix\.com|w3\.org/i.test(uri)) {
+      hints.push(uri);
+    }
+  }
+  return hints;
+}
+
 /**
  * Pure TypeScript GPX 1.1 parser with zero DOM / Node dependencies.
  * Works identically across React Native (Hermes), Web, and Node.
+ *
+ * Normalizes Apple / Huawei / Garmin / Xiaomi-Zepp / Suunto / Polar / COROS / Stryd exports:
+ * multi-`<trkseg>` gaps become half-open pauses, implicit stops and warm-up drift are flagged
+ * non-destructively, cadence is normalized once per stream, and distance is arbitrated in 3 tiers.
  */
 export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}): ActivityRecord {
   const normalizeHalfCadence = options.normalizeHalfCadence ?? true;
@@ -441,7 +522,8 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
     elevationM?: number;
     timestampMs: number;
     hrBpm?: number;
-    cadenceSpm?: number;
+    rawCadence?: number;
+    segment: number;
   }> = [];
 
   let fallbackTimeMs = Date.now();
@@ -453,66 +535,80 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
     }
   }
 
-  let match: RegExpExecArray | null;
-  while ((match = trkptRegex.exec(gpxXml)) !== null) {
-    const attrs = match[1] ?? '';
-    const body = match[2] ?? '';
-
-    const lat = extractAttrNumber(attrs, 'lat');
-    const lon = extractAttrNumber(attrs, 'lon');
-    if (lat === undefined || lon === undefined) {
-      continue;
-    }
-
-    const eleText = extractFirstTagText(body, 'ele');
-    const eleNum = eleText !== undefined ? Number(eleText) : undefined;
-    const elevationM = eleNum !== undefined && Number.isFinite(eleNum) ? eleNum : undefined;
-
-    const timeText = extractFirstTagText(body, 'time');
-    let timestampMs: number;
-    if (timeText !== undefined) {
-      const parsed = Date.parse(timeText);
-      timestampMs = Number.isFinite(parsed)
-        ? parsed
-        : fallbackTimeMs + rawPoints.length * 1000;
-    } else {
-      timestampMs = fallbackTimeMs + rawPoints.length * 1000;
-    }
-
-    const hrText = extractFirstTagText(body, 'hr|heartrate');
-    const hrNum = hrText !== undefined ? Number(hrText) : undefined;
-    const hrBpm =
-      hrNum !== undefined && Number.isFinite(hrNum) && hrNum > 0 ? Math.round(hrNum) : undefined;
-
-    const cadText = extractFirstTagText(body, 'cad|cadence');
-    const cadNum = cadText !== undefined ? Number(cadText) : undefined;
-    const cadenceSpm =
-      cadNum !== undefined && Number.isFinite(cadNum) && cadNum > 0
-        ? normalizeCadenceToSpm(cadNum, normalizeHalfCadence)
-        : undefined;
-
-    rawPoints.push({ lat, lon, elevationM, timestampMs, hrBpm, cadenceSpm });
+  // Parse every <trkseg> separately so inter-segment gaps survive into the pause engine
+  const segBlocks: string[] = [];
+  const segRegex = /<trkseg\b[^>]*>([\s\S]*?)<\/trkseg>/gi;
+  let segMatch: RegExpExecArray | null;
+  while ((segMatch = segRegex.exec(gpxXml)) !== null) {
+    segBlocks.push(segMatch[1] ?? '');
   }
+  if (segBlocks.length === 0) {
+    segBlocks.push(gpxXml);
+  }
+
+  segBlocks.forEach((segXml, segment) => {
+    trkptRegex.lastIndex = 0;
+    let match: RegExpExecArray | null;
+    while ((match = trkptRegex.exec(segXml)) !== null) {
+      const attrs = match[1] ?? '';
+      const body = match[2] ?? '';
+
+      const lat = extractAttrNumber(attrs, 'lat');
+      const lon = extractAttrNumber(attrs, 'lon');
+      if (lat === undefined || lon === undefined) {
+        continue;
+      }
+
+      const eleText = extractFirstTagText(body, 'ele');
+      const eleNum = eleText !== undefined ? Number(eleText) : undefined;
+      const elevationM = eleNum !== undefined && Number.isFinite(eleNum) ? eleNum : undefined;
+
+      const timeText = extractFirstTagText(body, 'time');
+      let timestampMs: number;
+      if (timeText !== undefined) {
+        const parsed = Date.parse(timeText);
+        timestampMs = Number.isFinite(parsed)
+          ? parsed
+          : fallbackTimeMs + rawPoints.length * 1000;
+      } else {
+        timestampMs = fallbackTimeMs + rawPoints.length * 1000;
+      }
+
+      const hrText = extractFirstTagText(body, 'hr|heartrate|heart_rate|heartratebpm');
+      const hrNum = hrText !== undefined ? Number(hrText) : undefined;
+      const hrBpm =
+        hrNum !== undefined && Number.isFinite(hrNum) && hrNum > 0 ? Math.round(hrNum) : undefined;
+
+      const cadText = extractFirstTagText(body, 'cad|cadence|runcadence');
+      const cadNum = cadText !== undefined ? Number(cadText) : undefined;
+      const rawCadence = cadNum !== undefined && Number.isFinite(cadNum) && cadNum > 0 ? cadNum : undefined;
+
+      rawPoints.push({ lat, lon, elevationM, timestampMs, hrBpm, rawCadence, segment });
+    }
+  });
 
   if (rawPoints.length === 0) {
     throw new Error('GPX contains no valid trackpoints');
   }
 
-  // Ensure chronological order
+  // Ensure chronological order (stable, so segment order is preserved for equal timestamps)
   rawPoints.sort((a, b) => a.timestampMs - b.timestampMs);
 
-  let cumDistanceM = 0;
-  const trackpoints: TrackPoint[] = rawPoints.map((pt, idx) => {
-    if (idx > 0) {
-      const prev = rawPoints[idx - 1]!;
-      cumDistanceM += haversineMeters(prev.lat, prev.lon, pt.lat, pt.lon);
+  const segmentStartIndices: number[] = [];
+  for (let i = 1; i < rawPoints.length; i++) {
+    if (rawPoints[i]!.segment !== rawPoints[i - 1]!.segment) {
+      segmentStartIndices.push(i);
     }
+  }
 
+  let cumDistanceM = 0;
+  const initialTrackpoints: TrackPoint[] = rawPoints.map((pt, idx) => {
     let smoothedPaceSecPerKm: number | undefined;
     if (idx > 0) {
       const prev = rawPoints[idx - 1]!;
-      const dt = (pt.timestampMs - prev.timestampMs) / 1000;
       const dd = haversineMeters(prev.lat, prev.lon, pt.lat, pt.lon);
+      cumDistanceM += dd;
+      const dt = (pt.timestampMs - prev.timestampMs) / 1000;
       if (dt > 0 && dd / dt > 0.5 && dd / dt <= 11) {
         smoothedPaceSecPerKm = Math.round((dt / dd) * 1000);
       }
@@ -527,22 +623,68 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
       cumDistanceM: Math.round(cumDistanceM * 100) / 100,
       smoothedPaceSecPerKm,
       hrBpm: pt.hrBpm,
-      cadenceSpm: pt.cadenceSpm,
     };
   });
+
+  // Optional track-level calibrated extensions (e.g. <totalDistance>) from the header outside <trkseg>
+  const gpxHeaderOnly = gpxXml.replace(/<trkseg\b[\s\S]*?<\/trkseg>/gi, '');
+  const extDistRaw = extractFirstTagText(gpxHeaderOnly, 'totalDistance');
+  const extDistVal = extDistRaw !== undefined ? Number(extDistRaw) : Number.NaN;
+  const sourceTotalMeters =
+    Number.isFinite(extDistVal) && extDistVal > 0 ? Math.round(extDistVal * 100) / 100 : undefined;
+
+  // Spike cap -> unified pause slicing -> stationary jitter removal (non-destructive to points)
+  const prelimMeta = resolveDeviceMeta({
+    sourceFormat: 'gpx',
+    creator: extractGpxHeaderAttr(gpxXml, 'creator'),
+    textHints: [extractFirstTagText(gpxXml, 'src'), title, options.fileName, ...collectBrandNamespaceHints(gpxXml)],
+    hasElevation: true,
+  });
+  const recon = reconstructTrackpoints(initialTrackpoints, {
+    segmentStartIndices,
+    disableImplicitDetection: isTrackSparseVsSummary(initialTrackpoints, sourceTotalMeters),
+    distanceFromGeometry: true,
+    elevationSource: prelimMeta.elevationSource === 'barometric' ? 'barometric' : 'gps',
+  });
+
+  // Brand + stream-level cadence normalization (decided once for the whole stream)
+  const creator = extractGpxHeaderAttr(gpxXml, 'creator');
+  const srcText = extractFirstTagText(gpxXml, 'src');
+  const brandHints = [
+    srcText,
+    title,
+    options.fileName,
+    ...collectBrandNamespaceHints(gpxXml),
+  ];
+  const brand = resolveDeviceMeta({
+    sourceFormat: 'gpx',
+    creator,
+    textHints: brandHints,
+  }).brand;
+
+  const speedSamples = recon.trackpoints.map((tp, i) => {
+    if (i === 0) return undefined;
+    const prev = recon.trackpoints[i - 1]!;
+    const dt = (tp.timestampMs - prev.timestampMs) / 1000;
+    return dt > 0 && dt <= 10 ? (tp.cumDistanceM - prev.cumDistanceM) / dt : undefined;
+  });
+  const cadence = normalizeStreamCadence({
+    samples: rawPoints.map((pt, i) => ({ rawCadence: pt.rawCadence, speedMps: speedSamples[i] })),
+    sourceFormat: 'gpx',
+    brand,
+    normalizeHalfCadence,
+  });
+
+  const trackpoints: TrackPoint[] = recon.trackpoints.map((tp, i) => ({
+    ...tp,
+    cadenceSpm: cadence.cadenceSpm[i],
+  }));
 
   const stats = computeTrackpointMetrics(trackpoints, elevationDeadbandM);
   const startedAt = new Date(trackpoints[0]!.timestampMs).toISOString();
   const endedAt = new Date(trackpoints[trackpoints.length - 1]!.timestampMs).toISOString();
 
   // Read optional track-level calibrated extensions (e.g. <totalDistance>, <cumulativeClimb>, <cumulativeDecrease>)
-  const gpxHeaderOnly = gpxXml.replace(/<trkseg\b[\s\S]*?<\/trkseg>/gi, '');
-  const extDistRaw = extractFirstTagText(gpxHeaderOnly, 'totalDistance');
-  const extDistVal = extDistRaw !== undefined ? Number(extDistRaw) : Number.NaN;
-  const distanceMeters =
-    Number.isFinite(extDistVal) && extDistVal > 0
-      ? Math.round(extDistVal * 100) / 100
-      : stats.distanceMeters;
 
   const extClimbRaw = extractFirstTagText(gpxHeaderOnly, 'cumulativeClimb');
   const extClimbVal = extClimbRaw !== undefined ? Number(extClimbRaw) : Number.NaN;
@@ -558,16 +700,48 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
       ? Math.round(extDecreaseVal * 10) / 10
       : stats.elevationLossMeters;
 
-  const reconciledTrackpoints = reconcileTrackpointsToDistance(trackpoints, distanceMeters);
+  const distanceAudit = buildDistanceAudit({
+    sourceTotalMeters,
+    rawTrackMeters: recon.rawTrackMeters,
+    reconstructedMeters: recon.reconstructedMeters,
+    trackMeters: stats.distanceMeters,
+    reconstructedByRts: recon.rtsReplaced,
+    reconstructionConfidence: recon.rtsQuality,
+    trackpoints,
+    trimmedPreRunPoints: recon.pause.trimmedPreRunPoints,
+    implicitPauseCount: recon.pause.implicitPauseCount,
+    implicitPauseSec: recon.pause.implicitPauseSec,
+    autoApplyLoopCalibration: options.autoApplyLoopCalibration,
+    notes:
+      recon.cappedSegmentCount > 0
+        ? [`Suppressed ${recon.cappedSegmentCount} multipath spike segment(s) before scaling`]
+        : undefined,
+  });
+  const distanceMeters =
+    distanceAudit.selectedDistanceMeters > 0 ? distanceAudit.selectedDistanceMeters : stats.distanceMeters;
+
+  const elapsedSec = recon.pause.elapsedSec;
+  const movingSec = Math.max(0, Math.min(elapsedSec, recon.pause.movingSec));
+
+  const reconciledTrackpoints = reconcileTrackpointsToDistance(trackpoints, distanceMeters, recon.rtsReplaced ? 0 : 0.005);
   const laps = buildKmSplitsFromTrackpoints(reconciledTrackpoints);
 
-  const paceBaseSec = stats.movingSec > 0 ? stats.movingSec : stats.elapsedSec;
+  const paceBaseSec = movingSec > 0 ? movingSec : elapsedSec;
   const avgPaceSecPerKm =
     distanceMeters > 0 && paceBaseSec > 0
       ? Math.round((paceBaseSec / distanceMeters) * 1000)
       : stats.avgPaceSecPerKm;
   const rawAvgGap = computeActivityAverageGap(reconciledTrackpoints);
   const avgGapSecPerKm = rawAvgGap !== null ? Math.round(rawAvgGap) : undefined;
+
+  const deviceMeta = resolveDeviceMeta({
+    sourceFormat: 'gpx',
+    creator,
+    textHints: brandHints,
+    samplingMode: detectSamplingMode(trackpoints),
+    hasElevation: trackpoints.some((tp) => tp.elevationM !== undefined),
+    cadenceUnitInferred: cadence.inferred,
+  });
 
   return {
     id: options.id ?? `gpx_${reconciledTrackpoints[0]!.timestampMs}`,
@@ -577,8 +751,8 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
     notes,
     startedAt,
     endedAt,
-    elapsedSec: stats.elapsedSec,
-    movingSec: stats.movingSec,
+    elapsedSec,
+    movingSec,
     distanceMeters,
     avgPaceSecPerKm,
     avgGapSecPerKm,
@@ -589,5 +763,7 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
     avgCadenceSpm: stats.avgCadenceSpm,
     laps,
     trackpoints: reconciledTrackpoints,
+    deviceMeta,
+    distanceAudit,
   };
 }
