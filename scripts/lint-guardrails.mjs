@@ -449,6 +449,32 @@ function isTextExt(filePath) {
   );
 }
 
+// 15. activity-splits-and-laps-reconciled
+{
+  const detailSrc = readUtf8('apps/mobile/src/components/stats/ActivityDetailModal.tsx');
+  const summarySrc = readUtf8('apps/mobile/src/components/run/PostRunSummaryModal.tsx');
+  const issues = [];
+  if (!detailSrc.includes('reconcileTrackpointsToDistance(activity.trackpoints, activity.distanceMeters)')) {
+    issues.push('ActivityDetailModal must reconcile trackpoints to activity.distanceMeters before building km splits');
+  }
+  if (!/buildKmSplitsFromTrackpoints\(\s*reconciledTrackpoints/.test(detailSrc)) {
+    issues.push('ActivityDetailModal must pass reconciledTrackpoints to buildKmSplitsFromTrackpoints');
+  }
+  if (!detailSrc.includes('reconcileLapsWithActivity(')) {
+    issues.push('ActivityDetailModal must reconcile saved laps via reconcileLapsWithActivity');
+  }
+  if (!summarySrc.includes('reconcileLapsWithActivity(')) {
+    issues.push('PostRunSummaryModal must reconcile laps via reconcileLapsWithActivity before saving');
+  }
+  recordRule(
+    'activity-splits-and-laps-reconciled',
+    issues.length === 0,
+    issues.length === 0
+      ? 'km splits & saved laps reconciled to authoritative distance and trackpoints'
+      : issues.join('; '),
+  );
+}
+
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 console.log(`\nLint guardrails summary: ${passed}/${results.length} passed, ${failed} failed.`);

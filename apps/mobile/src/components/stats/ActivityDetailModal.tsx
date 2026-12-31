@@ -28,6 +28,7 @@ import {
   kmToMeters,
   METERS_PER_MILE,
   milesToMeters,
+  reconcileLapsWithActivity,
   reconcileTrackpointsToDistance,
   serializeActivityToGpx,
   type ActivityRecord,
@@ -194,7 +195,7 @@ export function ActivityDetailModal({
       (activity.laps.length === 0 || activity.laps.every((l) => /^KM\s+\d+/i.test(l.label)));
     const nextLaps = canRebuildKmLaps
       ? buildKmSplitsFromTrackpoints(nextTrackpoints!)
-      : activity.laps;
+      : reconcileLapsWithActivity(activity.laps, nextTrackpoints, nextMeters, nextMovingSec);
 
     const thresholdPace =
       profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot);
@@ -260,36 +261,61 @@ export function ActivityDetailModal({
     [prs, activity],
   );
 
+  const reconciledTrackpoints = useMemo(
+    () =>
+      activity?.trackpoints && activity.trackpoints.length >= 2 && activity.distanceMeters > 0
+        ? reconcileTrackpointsToDistance(activity.trackpoints, activity.distanceMeters)
+        : activity?.trackpoints,
+    [activity?.trackpoints, activity?.distanceMeters],
+  );
+  const reconciledLaps = useMemo(
+    () =>
+      activity
+        ? reconcileLapsWithActivity(
+            activity.laps,
+            reconciledTrackpoints,
+            activity.distanceMeters,
+            activity.movingSec || activity.elapsedSec,
+          )
+        : [],
+    [activity, reconciledTrackpoints],
+  );
+
   const splitUnitDistM = unitSystem === 'imperial' ? METERS_PER_MILE : 1000;
   const splitUnitPrefix = unitSystem === 'imperial' ? 'MI' : 'KM';
   const perUnitSplits = useMemo(
     () =>
-      activity?.trackpoints && activity.trackpoints.length >= 2
-        ? buildKmSplitsFromTrackpoints(activity.trackpoints, splitUnitDistM, splitUnitPrefix)
+      reconciledTrackpoints && reconciledTrackpoints.length >= 2
+        ? buildKmSplitsFromTrackpoints(reconciledTrackpoints, splitUnitDistM, splitUnitPrefix)
         : [],
-    [activity?.trackpoints, splitUnitDistM, splitUnitPrefix],
+    [reconciledTrackpoints, splitUnitDistM, splitUnitPrefix],
   );
   const hasDistinctLaps = useMemo(() => {
-    if (!activity || activity.laps.length === 0) return false;
+    if (!activity || reconciledLaps.length === 0) return false;
     if (perUnitSplits.length === 0) return true;
     return !(
-      activity.laps.length === perUnitSplits.length &&
-      activity.laps.every((l, i) => l.label === perUnitSplits[i]?.label)
+      reconciledLaps.length === perUnitSplits.length &&
+      reconciledLaps.every((l, i) => l.label === perUnitSplits[i]?.label)
     );
-  }, [activity, perUnitSplits]);
+  }, [activity, reconciledLaps, perUnitSplits]);
+  const isKmSplitMode = perUnitSplits.length > 0 && (splitView === 'km' || !hasDistinctLaps);
   const activeSplits = useMemo(() => {
     if (!activity) return [];
-    if (perUnitSplits.length > 0 && (splitView === 'km' || !hasDistinctLaps)) {
+    if (isKmSplitMode) {
       return perUnitSplits;
     }
-    return activity.laps;
-  }, [activity, perUnitSplits, splitView, hasDistinctLaps]);
+    return reconciledLaps;
+  }, [activity, isKmSplitMode, perUnitSplits, reconciledLaps]);
 
   const lapPaceBounds = useMemo(() => {
     if (activeSplits.length === 0) return { fastest: 240, slowest: 360 };
+    const fullSplits = isKmSplitMode
+      ? activeSplits.filter((l) => l.distanceMeters >= splitUnitDistM * 0.25)
+      : activeSplits;
+    const pool = fullSplits.length > 0 ? fullSplits : activeSplits;
     let fastest = Infinity;
     let slowest = 0;
-    for (const lap of activeSplits) {
+    for (const lap of pool) {
       if (lap.avgPaceSecPerKm > 0) {
         if (lap.avgPaceSecPerKm < fastest) fastest = lap.avgPaceSecPerKm;
         if (lap.avgPaceSecPerKm > slowest) slowest = lap.avgPaceSecPerKm;
@@ -299,7 +325,7 @@ export function ActivityDetailModal({
       fastest: Number.isFinite(fastest) ? fastest : 240,
       slowest: Math.max(slowest, (Number.isFinite(fastest) ? fastest : 240) + 15),
     };
-  }, [activeSplits]);
+  }, [activeSplits, isKmSplitMode, splitUnitDistM]);
 
   if (!activity) return null;
 
@@ -1027,7 +1053,7 @@ export function ActivityDetailModal({
                 </View>
               </View>
               <ElevationProfileSvg
-                trackpoints={activity.trackpoints}
+                trackpoints={reconciledTrackpoints ?? activity.trackpoints}
                 width={Math.max(240, mapWidth)}
                 height={114}
                 unitSystem={unitSystem}
@@ -1073,8 +1099,8 @@ export function ActivityDetailModal({
                         {
                           id: 'laps' as const,
                           label: isZh
-                            ? `课表分段 (${activity.laps.length})`
-                            : `Laps (${activity.laps.length})`,
+                            ? `课表分段 (${reconciledLaps.length})`
+                            : `Laps (${reconciledLaps.length})`,
                         },
                       ] as const
                     ).map((tab) => {
@@ -1132,11 +1158,9 @@ export function ActivityDetailModal({
                   1 - Math.max(0, Math.min(1, (lap.avgPaceSecPerKm - lapPaceBounds.fastest) / paceSpan));
                 const barWidthPct = Math.round(35 + speedRatio * 65);
                 const isFastest = lap.avgPaceSecPerKm <= lapPaceBounds.fastest + 1;
-                const isPartialKm =
-                  perUnitSplits.length > 0 &&
-                  (splitView === 'km' || !hasDistinctLaps) &&
+                const showDistSublabel =
                   lap.distanceMeters > 0 &&
-                  lap.distanceMeters < splitUnitDistM * 0.96;
+                  (!isKmSplitMode || lap.distanceMeters < splitUnitDistM * 0.96);
 
                 return (
                   <View
@@ -1159,7 +1183,7 @@ export function ActivityDetailModal({
                       >
                         {lap.label}
                       </Text>
-                      {isPartialKm && (
+                      {showDistSublabel && (
                         <Text style={[typography.micro, { color: colors.textMuted }]}>
                           {formatDistance(lap.distanceMeters, unitSystem, 2)}
                         </Text>

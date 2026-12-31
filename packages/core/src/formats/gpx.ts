@@ -369,9 +369,11 @@ export function buildKmSplitsFromTrackpoints(
     addSample(acc, curr);
   }
 
-  if (acc.distM >= 5) {
+  const minTrailingDistM =
+    laps.length === 0 ? 5 : Math.max(50, Math.round(splitDistanceMeters * 0.05));
+  if (acc.distM >= minTrailingDistM) {
     const finalLap = finalizeAcc(acc);
-    if (finalLap && finalLap.distanceMeters >= 5) {
+    if (finalLap && finalLap.distanceMeters >= minTrailingDistM) {
       laps.push(finalLap);
     }
   }
@@ -460,6 +462,222 @@ export function reconcileTrackpointsToDistance(
       cumDistanceM,
       ...(smoothedPaceSecPerKm !== undefined ? { smoothedPaceSecPerKm } : {}),
       ...(gapSecPerKm !== undefined ? { gapSecPerKm } : {}),
+    };
+  });
+}
+
+function interpolateTrackpointCumDist(
+  trackpoints: readonly TrackPoint[],
+  targetMs: number,
+): number {
+  if (trackpoints.length === 0) return 0;
+  if (targetMs <= trackpoints[0]!.timestampMs) return trackpoints[0]!.cumDistanceM;
+  const last = trackpoints[trackpoints.length - 1]!;
+  if (targetMs >= last.timestampMs) return last.cumDistanceM;
+  let lo = 0;
+  let hi = trackpoints.length - 1;
+  while (lo + 1 < hi) {
+    const mid = (lo + hi) >> 1;
+    if (trackpoints[mid]!.timestampMs <= targetMs) lo = mid;
+    else hi = mid;
+  }
+  const a = trackpoints[lo]!;
+  const b = trackpoints[hi]!;
+  const span = b.timestampMs - a.timestampMs;
+  if (span <= 0) return b.cumDistanceM;
+  const frac = Math.min(1, Math.max(0, (targetMs - a.timestampMs) / span));
+  return a.cumDistanceM + frac * (b.cumDistanceM - a.cumDistanceM);
+}
+
+function sliceTrackpointsForLap(
+  trackpoints: readonly TrackPoint[],
+  startMs: number,
+  endMs: number,
+  template: LapSplit,
+): LapSplit {
+  const startDist = interpolateTrackpointCumDist(trackpoints, startMs);
+  const endDist = interpolateTrackpointCumDist(trackpoints, endMs);
+  const distanceMeters = Math.max(0, Math.round((endDist - startDist) * 100) / 100);
+  const elapsedSec = Math.max(0, Math.round((endMs - startMs) / 1000));
+
+  let movingRaw = 0;
+  let hrSum = 0;
+  let hrCount = 0;
+  let maxHr = 0;
+  let cadSum = 0;
+  let cadCount = 0;
+  const slicePts: TrackPoint[] = [];
+
+  for (let i = 0; i < trackpoints.length; i++) {
+    const tp = trackpoints[i]!;
+    if (tp.timestampMs >= startMs && tp.timestampMs <= endMs) {
+      slicePts.push(tp);
+      if (tp.hrBpm !== undefined && tp.hrBpm > 0) {
+        hrSum += tp.hrBpm;
+        hrCount++;
+        if (tp.hrBpm > maxHr) maxHr = tp.hrBpm;
+      }
+      if (tp.cadenceSpm !== undefined && tp.cadenceSpm > 0) {
+        cadSum += tp.cadenceSpm;
+        cadCount++;
+      }
+    }
+    if (i === 0) continue;
+    const prev = trackpoints[i - 1]!;
+    const segStart = Math.max(startMs, prev.timestampMs);
+    const segEnd = Math.min(endMs, tp.timestampMs);
+    if (segEnd <= segStart) continue;
+    const segDt = (segEnd - segStart) / 1000;
+    const fullDt = (tp.timestampMs - prev.timestampMs) / 1000;
+    const dd = Math.max(0, tp.cumDistanceM - prev.cumDistanceM);
+    const movingOk = !tp.isPaused && (fullDt <= 0 || dd / fullDt >= 0.5 || fullDt < 3);
+    if (movingOk) {
+      movingRaw += segDt;
+    }
+  }
+
+  const movingSec = Math.max(0, Math.min(elapsedSec, Math.round(movingRaw)));
+  const paceTime = movingSec > 0 ? movingSec : elapsedSec;
+  const avgPaceSecPerKm =
+    distanceMeters > 0 && paceTime > 0 ? Math.round((paceTime / distanceMeters) * 1000) : 0;
+  const rawGap = slicePts.length >= 2 ? computeActivityAverageGap(slicePts) : null;
+  const avgGapSecPerKm = rawGap !== null ? Math.round(rawGap) : undefined;
+
+  return {
+    lapIndex: template.lapIndex,
+    label: template.label,
+    ...(template.stepIndex !== undefined ? { stepIndex: template.stepIndex } : {}),
+    startedAtMs: Math.round(startMs),
+    endedAtMs: Math.round(endMs),
+    distanceMeters,
+    elapsedSec,
+    movingSec,
+    avgPaceSecPerKm,
+    avgGapSecPerKm,
+    avgHr: hrCount > 0 ? Math.round(hrSum / hrCount) : template.avgHr,
+    maxHr: hrCount > 0 ? Math.round(maxHr) : template.maxHr,
+    avgCadenceSpm: cadCount > 0 ? Math.round(cadSum / cadCount) : template.avgCadenceSpm,
+  };
+}
+
+/**
+ * Reconciles saved `laps` against authoritative activity distance, moving time, and trackpoints.
+ * Fixes stale pre-RTS workout splits, missing per-lap HR, and manual/treadmill calibration drift.
+ */
+export function reconcileLapsWithActivity(
+  laps: readonly LapSplit[],
+  trackpoints: readonly TrackPoint[] | undefined,
+  targetDistanceMeters: number,
+  targetMovingSec?: number,
+): LapSplit[] {
+  if (laps.length === 0) return [];
+
+  const lapDistSum = laps.reduce((s, l) => s + Math.max(0, l.distanceMeters), 0);
+  const lapElSum = laps.reduce((s, l) => s + Math.max(0, l.elapsedSec || l.movingSec), 0);
+  const lapMovSum = laps.reduce((s, l) => s + Math.max(0, l.movingSec || l.elapsedSec), 0);
+  const distDrift =
+    targetDistanceMeters > 0 ? Math.abs(lapDistSum - targetDistanceMeters) / targetDistanceMeters : 0;
+  const paceDrift = laps.some((l) => {
+    const t = l.movingSec || l.elapsedSec;
+    return l.distanceMeters > 0 && t > 0 && Math.abs(l.avgPaceSecPerKm - Math.round((t / l.distanceMeters) * 1000)) > 2;
+  });
+
+  if (trackpoints && trackpoints.length >= 2 && targetDistanceMeters > 0) {
+    const rec = reconcileTrackpointsToDistance(trackpoints, targetDistanceMeters);
+    const hasTrackHr = rec.some((tp) => tp.hrBpm !== undefined && tp.hrBpm > 0);
+    const missingHr = hasTrackHr && laps.some((l) => !l.avgHr || l.avgHr <= 0);
+    const needsTimeScale =
+      targetMovingSec !== undefined && targetMovingSec > 0 && lapMovSum > 0 && Math.abs(lapMovSum - targetMovingSec) > 2;
+
+    if (distDrift <= 0.01 && !missingHr && !paceDrift && !needsTimeScale) {
+      return [...laps];
+    }
+
+    // Case A: explicit timestamps on every lap
+    const allHaveTimestamps = laps.every(
+      (l) =>
+        l.startedAtMs !== undefined &&
+        l.endedAtMs !== undefined &&
+        Number.isFinite(l.startedAtMs) &&
+        Number.isFinite(l.endedAtMs) &&
+        l.endedAtMs > l.startedAtMs,
+    );
+    if (allHaveTimestamps) {
+      return laps.map((lap) => sliceTrackpointsForLap(rec, lap.startedAtMs!, lap.endedAtMs!, lap));
+    }
+
+    // Case B: legacy laps without timestamps partitioned proportionally over [t0, tEnd]
+    const t0 = rec[0]!.timestampMs;
+    const tEnd = rec[rec.length - 1]!.timestampMs;
+    const tpSpanSec = (tEnd - t0) / 1000;
+    if (tpSpanSec > 0 && (lapElSum > 0 || lapMovSum > 0)) {
+      const useMov =
+        lapMovSum > 0 && Math.abs(lapMovSum - tpSpanSec) <= Math.abs(lapElSum - tpSpanSec);
+      const weights = laps.map((l) =>
+        Math.max(0, useMov ? l.movingSec || l.elapsedSec : l.elapsedSec || l.movingSec),
+      );
+      const weightSum = weights.reduce((a, b) => a + b, 0);
+      if (weightSum > 0) {
+        let curMs = t0;
+        const sliced = laps.map((lap, idx) => {
+          const endMs =
+            idx === laps.length - 1
+              ? tEnd
+              : curMs + (weights[idx]! / weightSum) * (tEnd - t0);
+          const out = sliceTrackpointsForLap(rec, curMs, Math.max(curMs, endMs), lap);
+          curMs = Math.max(curMs, endMs);
+          return out;
+        });
+        const slicedDistSum = sliced.reduce((s, l) => s + l.distanceMeters, 0);
+        if (Math.abs(slicedDistSum - targetDistanceMeters) / targetDistanceMeters <= 0.02) {
+          return sliced;
+        }
+      }
+    }
+  }
+
+  // Case C: no trackpoints (manual/treadmill) or fallback proportional scaling
+  const shouldScaleDist =
+    lapDistSum > 0 && targetDistanceMeters > 0 && Math.abs(lapDistSum - targetDistanceMeters) / targetDistanceMeters > 0.005;
+  const shouldScaleTime =
+    targetMovingSec !== undefined && targetMovingSec > 0 && lapMovSum > 0 && Math.abs(lapMovSum - targetMovingSec) > 2;
+
+  if (!shouldScaleDist && !shouldScaleTime && !paceDrift) {
+    return [...laps];
+  }
+
+  const distScale = shouldScaleDist ? targetDistanceMeters / lapDistSum : 1;
+  const timeScale = shouldScaleTime ? targetMovingSec! / lapMovSum : 1;
+  const roundedTargetDist = Math.round(targetDistanceMeters * 100) / 100;
+  let accDist = 0;
+
+  return laps.map((lap, idx) => {
+    const isLast = idx === laps.length - 1;
+    const distanceMeters = shouldScaleDist
+      ? isLast
+        ? Math.max(0, Math.round((roundedTargetDist - accDist) * 100) / 100)
+        : Math.round(lap.distanceMeters * distScale * 100) / 100
+      : lap.distanceMeters;
+    accDist += distanceMeters;
+
+    const movingSec = shouldScaleTime
+      ? Math.max(0, Math.round((lap.movingSec || lap.elapsedSec) * timeScale))
+      : lap.movingSec;
+    const elapsedSec = shouldScaleTime
+      ? Math.max(movingSec, Math.round((lap.elapsedSec || lap.movingSec) * timeScale))
+      : Math.max(movingSec, lap.elapsedSec);
+    const paceTime = movingSec > 0 ? movingSec : elapsedSec;
+    const avgPaceSecPerKm =
+      distanceMeters > 0 && paceTime > 0
+        ? Math.round((paceTime / distanceMeters) * 1000)
+        : lap.avgPaceSecPerKm;
+
+    return {
+      ...lap,
+      distanceMeters,
+      movingSec,
+      elapsedSec,
+      avgPaceSecPerKm,
     };
   });
 }

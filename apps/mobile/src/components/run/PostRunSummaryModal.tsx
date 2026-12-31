@@ -25,6 +25,7 @@ import {
   metersToKm,
   metersToMiles,
   milesToMeters,
+  reconcileLapsWithActivity,
   type ActivityDistanceAudit,
   type ActivityRecord,
   type BestEffortCandidate,
@@ -214,6 +215,16 @@ export function PostRunSummaryModal({
     return Math.round(computeRtss(draft.movingSec, paceForLoad, thresholdPaceSecPerKm) * 10) / 10;
   }, [draft, effectiveAvgPaceSecPerKm, thresholdPaceSecPerKm]);
 
+  const previewLaps = useMemo(() => {
+    if (!draft) return [];
+    return reconcileLapsWithActivity(
+      draft.laps,
+      isTreadmill ? undefined : draft.trackpoints,
+      Math.round(effectiveDistanceMeters),
+      Math.round(draft.movingSec),
+    );
+  }, [draft, isTreadmill, effectiveDistanceMeters]);
+
   const handleUpdateAnchor = async () => {
     if (!draft?.prEvaluation.suggestedVdot) return;
     setIsUpdatingAnchor(true);
@@ -304,7 +315,7 @@ export function PostRunSummaryModal({
         rpe,
         computedRtss,
         computedTrimp: resolvedTrimp && resolvedTrimp > 0 ? resolvedTrimp : undefined,
-        laps: draft.laps,
+        laps: previewLaps,
         trackpoints: !isTreadmill && draft.trackpoints.length > 0 ? draft.trackpoints : undefined,
         notes: notes.trim() || undefined,
         distanceAudit: !isTreadmill ? draft.distanceAudit : undefined,
@@ -953,14 +964,14 @@ export function PostRunSummaryModal({
           </View>
 
           {/* COLLAPSIBLE LAPS / SPLITS */}
-          {draft.laps.length > 0 && (
+          {previewLaps.length > 0 && (
             <View style={[surface.cardStyle, styles.cardBody, { padding: spacing.md }]}>
               <Pressable
                 onPress={() => setShowLaps((prev) => !prev)}
                 style={styles.lapsHeaderBtn}
               >
                 <Text style={[typography.h3, { color: colors.textPrimary }]}>
-                  {t('run.splits')} ({draft.laps.length})
+                  {t('run.splits')} ({previewLaps.length})
                 </Text>
                 <Ionicons
                   name={showLaps ? 'chevron-up' : 'chevron-down'}
@@ -971,7 +982,7 @@ export function PostRunSummaryModal({
 
               {showLaps && (
                 <View style={styles.lapsList}>
-                  {draft.laps.map((lap) => (
+                  {previewLaps.map((lap) => (
                     <View
                       key={`${lap.lapIndex}-${lap.label}`}
                       style={[

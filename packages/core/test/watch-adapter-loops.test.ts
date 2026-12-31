@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { consolidateCompanionActivities, mergeIntoExistingActivity } from '../src/formats/batchImport';
-import { buildKmSplitsFromTrackpoints, parseGpxActivity } from '../src/formats/gpx';
+import {
+  buildKmSplitsFromTrackpoints,
+  parseGpxActivity,
+  reconcileLapsWithActivity,
+  reconcileTrackpointsToDistance,
+} from '../src/formats/gpx';
 import { detectAndCalibrateRepeatedLoops } from '../src/formats/loopCalibrator';
 import { FIT_EPOCH_MS, computeFitCrc, parseFitActivity, parseTcxActivity } from '../src/formats/tcxFit';
 import {
@@ -702,5 +707,134 @@ describe('RTS integration in the watch import pipeline', () => {
     expect(act.distanceAudit?.rawTrackMeters).toBeGreaterThan(5500);
     // RTS curve distance recorded for audit is close to the true 4950 m
     expect(Math.abs(act.distanceAudit!.reconstructedMeters! - 4950) / 4950).toBeLessThan(0.08);
+  });
+});
+
+describe('v1.0.3 split & lap reconciliation ("分段与记圈的配速不对")', () => {
+  it('reconciles trackpoints to authoritative distance and suppresses tiny trailing stop-button slivers', () => {
+    const t0 = 1_796_752_920_000;
+    const rawPts: TrackPoint[] = [];
+    // 4840 m track over 2073 s (~7:08/km raw) vs authoritative 5012 m (~6:54/km)
+    for (let s = 0; s <= 2073; s += 1) {
+      rawPts.push({
+        seq: s,
+        timestampMs: t0 + s * 1000,
+        cumDistanceM: (s / 2073) * 4840,
+      });
+    }
+    const rawSplits = buildKmSplitsFromTrackpoints(rawPts, 1000, 'KM');
+    const rawAvg =
+      rawSplits.reduce((sum, l) => sum + l.movingSec, 0) /
+      (rawSplits.reduce((sum, l) => sum + l.distanceMeters, 0) / 1000);
+    expect(Math.round(rawAvg)).toBe(428);
+
+    const rec = reconcileTrackpointsToDistance(rawPts, 5012);
+    const fixedSplits = buildKmSplitsFromTrackpoints(rec, 1000, 'KM');
+    expect(fixedSplits).toHaveLength(5); // drops 12 m (< 50 m) trailing stop-button sliver
+    const fixedAvg =
+      fixedSplits.reduce((sum, l) => sum + l.movingSec, 0) /
+      (fixedSplits.reduce((sum, l) => sum + l.distanceMeters, 0) / 1000);
+    expect(Math.abs(Math.round(fixedAvg) - Math.round((2073 / 5012) * 1000))).toBeLessThanOrEqual(1);
+
+    // Single short run (>= 5 m) still emits 1 split
+    const shortPts: TrackPoint[] = [
+      { seq: 0, timestampMs: t0, cumDistanceM: 0 },
+      { seq: 1, timestampMs: t0 + 10_000, cumDistanceM: 30 },
+    ];
+    const shortSplits = buildKmSplitsFromTrackpoints(shortPts, 1000, 'KM');
+    expect(shortSplits).toHaveLength(1);
+    expect(shortSplits[0]!.distanceMeters).toBe(30);
+  });
+
+  it('reconciles legacy named workout laps without timestamps and fills missing per-lap HR', () => {
+    const t0 = 1_798_710_804_000;
+    const tps: TrackPoint[] = [];
+    // Total 2265 s, 6865 m (~5:30/km): first 781 s warmup (2000 m, HR 143), next 1484 s threshold (4865 m, HR 169)
+    for (let s = 0; s <= 2265; s += 1) {
+      const cumDistanceM = s <= 781 ? (s / 781) * 2000 : 2000 + ((s - 781) / 1484) * 4865;
+      const hrBpm = s <= 781 ? 143 : 169;
+      tps.push({ seq: s, timestampMs: t0 + s * 1000, cumDistanceM, hrBpm });
+    }
+    const staleLaps = [
+      {
+        lapIndex: 0,
+        label: '2 km 慢跑热身',
+        distanceMeters: 2000,
+        elapsedSec: 781,
+        movingSec: 781,
+        avgPaceSecPerKm: 391,
+      },
+      {
+        lapIndex: 1,
+        label: '连续 5 km 乳酸阈节奏跑',
+        distanceMeters: 4523,
+        elapsedSec: 1571,
+        movingSec: 1484,
+        avgPaceSecPerKm: 328,
+      },
+    ];
+    const reconciled = reconcileLapsWithActivity(staleLaps, tps, 6865, 2265);
+    expect(reconciled).toHaveLength(2);
+    const totalDist = reconciled.reduce((sum, l) => sum + l.distanceMeters, 0);
+    expect(Math.abs(totalDist - 6865)).toBeLessThanOrEqual(5);
+    const weightedPace =
+      reconciled.reduce((sum, l) => sum + l.movingSec, 0) / (totalDist / 1000);
+    expect(Math.abs(weightedPace - (2265 / 6865) * 1000)).toBeLessThanOrEqual(1);
+    expect(reconciled[0]!.avgHr).toBe(143);
+    expect(reconciled[1]!.avgHr).toBe(169);
+    expect(reconciled[1]!.label).toBe('连续 5 km 乳酸阈节奏跑');
+  });
+
+  it('slices explicit lap timestamps and proportionally scales no-trackpoint treadmill/manual laps', () => {
+    const t0 = 1_798_800_000_000;
+    const tps: TrackPoint[] = [];
+    for (let s = 0; s <= 1000; s += 1) {
+      tps.push({
+        seq: s,
+        timestampMs: t0 + s * 1000,
+        cumDistanceM: s <= 400 ? s * 2.5 : 1000 + (s - 400) * 3.5, // total 3100 m
+        hrBpm: s <= 400 ? 138 : 172,
+      });
+    }
+    const tsLaps = [
+      {
+        lapIndex: 0,
+        label: 'Warmup',
+        startedAtMs: t0,
+        endedAtMs: t0 + 400_000,
+        distanceMeters: 900, // stale pre-RTS
+        elapsedSec: 400,
+        movingSec: 400,
+        avgPaceSecPerKm: 444,
+      },
+      {
+        lapIndex: 1,
+        label: 'Tempo',
+        startedAtMs: t0 + 400_000,
+        endedAtMs: t0 + 1_000_000,
+        distanceMeters: 1950, // stale pre-RTS
+        elapsedSec: 600,
+        movingSec: 600,
+        avgPaceSecPerKm: 308,
+      },
+    ];
+    const sliced = reconcileLapsWithActivity(tsLaps, tps, 3100, 1000);
+    expect(sliced[0]!.distanceMeters).toBeCloseTo(1000, 1);
+    expect(sliced[0]!.avgPaceSecPerKm).toBe(400);
+    expect(sliced[0]!.avgHr).toBe(138);
+    expect(sliced[1]!.distanceMeters).toBeCloseTo(2100, 1);
+    expect(sliced[1]!.avgPaceSecPerKm).toBe(286);
+    expect(sliced[1]!.avgHr).toBe(172);
+
+    // No trackpoints (treadmill edit from 5.0 km -> 6.0 km)
+    const manualLaps = [
+      { lapIndex: 0, label: 'Warmup', distanceMeters: 1000, elapsedSec: 400, movingSec: 400, avgPaceSecPerKm: 400 },
+      { lapIndex: 1, label: 'Main', distanceMeters: 4000, elapsedSec: 1400, movingSec: 1400, avgPaceSecPerKm: 350 },
+    ];
+    const scaled = reconcileLapsWithActivity(manualLaps, undefined, 6000, 1800);
+    expect(scaled[0]!.distanceMeters).toBe(1200);
+    expect(scaled[1]!.distanceMeters).toBe(4800);
+    expect(scaled[0]!.avgPaceSecPerKm).toBe(Math.round((400 / 1200) * 1000));
+    expect(scaled[1]!.avgPaceSecPerKm).toBe(Math.round((1400 / 4800) * 1000));
   });
 });

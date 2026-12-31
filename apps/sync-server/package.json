@@ -1,6 +1,6 @@
 {
   "name": "@openrunner/sync-server",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "private": true,
   "type": "module",
   "description": "Lightweight self-hosted Docker Hub for openRunner (SQLite Sync/Backup API, OpenAI-compatible Local LLM Proxy, Static Web App & APK Downloads)",

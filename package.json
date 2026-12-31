@@ -1,7 +1,7 @@
 {
   "name": "openrunner-monorepo",
   "private": true,
-  "version": "1.0.2",
+  "version": "1.0.3",
   "license": "AGPL-3.0-only",
   "description": "openRunner — Local-first open-source running training, BYO AI coaching & GPS pacing platform",
   "workspaces": [
