@@ -159,6 +159,8 @@ export interface GpsSample {
   baroRelativeAltM?: number;
   /** Device carry-mode classification from the IMU kinematics processor */
   carryModeHint?: 'pelvis_pocket' | 'arm_or_hand' | 'unknown';
+  /** True while phone handling transient (pulling out / re-inserting) or initial settling gate is active */
+  isHandlingTransient?: boolean;
 }
 
 /** Gen-2 IMU kinematics window fields that can be merged into a {@link GpsSample}. */
@@ -171,6 +173,7 @@ export interface GpsSampleImuHints {
   verticalOscillationRmsG?: number;
   baroRelativeAltM?: number;
   carryModeHint?: 'pelvis_pocket' | 'arm_or_hand' | 'unknown';
+  isHandlingTransient?: boolean;
 }
 
 /**
@@ -189,6 +192,7 @@ export function mergeImuHintsIntoGpsSample(sample: GpsSample, hints: GpsSampleIm
     'verticalOscillationRmsG',
     'baroRelativeAltM',
     'carryModeHint',
+    'isHandlingTransient',
   ];
   for (const key of keys) {
     const value = hints[key];
@@ -217,7 +221,8 @@ function hasGen2Signals(sample: GpsSample): boolean {
     sample.top4AvgCn0DbHz !== undefined ||
     sample.l5UsedCount !== undefined ||
     sample.baroRelativeAltM !== undefined ||
-    sample.carryModeHint !== undefined
+    sample.carryModeHint !== undefined ||
+    sample.isHandlingTransient !== undefined
   );
 }
 
@@ -968,29 +973,42 @@ export class GpsPaceSmoother {
 
     // Gen-2 hint parsing (all optional; inert when omitted)
     const gen2 = hasGen2Signals(sample);
-    const gyroConf = isFiniteNum(sample.gyroConfidence) ? clampNum(sample.gyroConfidence, 0, 1) : 0.6;
-    const deltaHeading = isFiniteNum(sample.deltaHeadingRad)
-      ? clampNum(sample.deltaHeadingRad, -Math.PI, Math.PI)
-      : undefined;
-    const yawRate = isFiniteNum(sample.yawRateRadPerSec)
-      ? sample.yawRateRadPerSec
-      : deltaHeading !== undefined
-        ? deltaHeading / gpsDtSec
+    const handlingTransient = sample.isHandlingTransient === true;
+    const gyroConf =
+      !handlingTransient && isFiniteNum(sample.gyroConfidence)
+        ? clampNum(sample.gyroConfidence, 0, 1)
+        : handlingTransient
+          ? 0
+          : 0.6;
+    const deltaHeading =
+      !handlingTransient && isFiniteNum(sample.deltaHeadingRad)
+        ? clampNum(sample.deltaHeadingRad, -Math.PI, Math.PI)
         : undefined;
+    const yawRate =
+      !handlingTransient && isFiniteNum(sample.yawRateRadPerSec)
+        ? sample.yawRateRadPerSec
+        : deltaHeading !== undefined
+          ? deltaHeading / gpsDtSec
+          : undefined;
     const top4Cn0 = isFiniteNum(sample.top4AvgCn0DbHz) ? sample.top4AvgCn0DbHz : undefined;
     const impactG =
       isFiniteNum(sample.verticalOscillationRmsG) && sample.verticalOscillationRmsG > 0
         ? sample.verticalOscillationRmsG
         : undefined;
-    // Impact term is unreliable when the phone swings in a hand/arm band
-    const strideImpactG = impactG !== undefined && sample.carryModeHint !== 'arm_or_hand' ? impactG : undefined;
-    if (impactG !== undefined) {
+    // Impact term is unreliable when the phone swings in a hand/arm band or during handling transients
+    const strideImpactG =
+      !handlingTransient && impactG !== undefined && sample.carryModeHint !== 'arm_or_hand'
+        ? impactG
+        : undefined;
+    if (impactG !== undefined && !handlingTransient) {
       this.lastImpactG = strideImpactG;
     }
 
     // Sustained same-sign turn streak (gates chord-to-arc compensation)
     const turnSign =
-      yawRate !== undefined && Math.abs(yawRate) >= 0.05 && gyroConf >= 0.4 ? Math.sign(yawRate) : 0;
+      !handlingTransient && yawRate !== undefined && Math.abs(yawRate) >= 0.05 && gyroConf >= 0.4
+        ? Math.sign(yawRate)
+        : 0;
     if (turnSign !== 0 && turnSign === this.turnStreakSign) {
       this.turnStreakCount++;
     } else {
@@ -999,7 +1017,7 @@ export class GpsPaceSmoother {
     }
 
     // Rolling 3s signed heading change -> genuine hairpin / U-turn satellite-switch damping
-    if (deltaHeading !== undefined && gyroConf >= 0.35) {
+    if (!handlingTransient && deltaHeading !== undefined && gyroConf >= 0.35) {
       this.headingHistory.push({ t: sample.timestampMs, d: deltaHeading });
     }
     while (this.headingHistory.length > 0 && this.headingHistory[0]!.t < sample.timestampMs - 3000) {
@@ -1009,7 +1027,7 @@ export class GpsPaceSmoother {
     for (const h of this.headingHistory) {
       sumDeltaHeading += h.d;
     }
-    if (!this.uTurnLatched && Math.abs(sumDeltaHeading) > 1.8) {
+    if (!handlingTransient && !this.uTurnLatched && Math.abs(sumDeltaHeading) > 1.8) {
       this.uTurnLatched = true;
       this.uTurnDampUntilMs = sample.timestampMs + 4000;
       this.uTurnLowInnovStreak = 0;
@@ -1242,10 +1260,11 @@ export class GpsPaceSmoother {
       gnssSpeedMps <= this.maxSpeedMps &&
       (!hasTrustedDoppler || Math.abs(enuUpdate.kalmanPosSpeedMps - rawDoppler!) <= 0.75);
 
-    // Gen-2: train ONLY on clean straight open-sky segments, never on PDR/bridge output or U-turns
+    // Gen-2: train ONLY on clean straight open-sky segments, never on PDR/bridge output, U-turns, or handling transients
     const gen2TrainOk =
       !gen2 ||
-      (((top4Cn0 ?? 35) >= 32 || (sample.accuracyM ?? 6) <= 8) &&
+      (!handlingTransient &&
+        ((top4Cn0 ?? 35) >= 32 || (sample.accuracyM ?? 6) <= 8) &&
         Math.abs(yawRate ?? 0) < 0.08 &&
         !returningFromTunnelBridge &&
         !uTurnDampActive);

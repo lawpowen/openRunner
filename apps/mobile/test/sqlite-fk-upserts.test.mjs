@@ -304,7 +304,7 @@ test('v0.1.32 live 1 Hz GPS/HUD pipeline, native GNSS event stream, resilient IM
     'RunScreen 1 Hz heartbeat must call advanceLiveBridgeTick for smooth live distance updates',
   );
   assert.ok(
-    runSrc.includes('hasTrustedMovingGnss'),
+    runSrc.includes('resolveImuSteppingDecision'),
     'RunScreen must guard IMU stationary lock against trusted GNSS motion',
   );
   assert.ok(
@@ -382,11 +382,7 @@ test('v0.1.33 Gen-2 native fusion bridge, RTS post-run reconstruction, and 8-bra
 
 test('v0.1.34 walking-while-holding-phone false auto-pause guard and IMU bandpass/handoff contract', () => {
   const runSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/RunScreen.tsx'), 'utf8');
-  assert.ok(runSrc.includes('hasTrustedMovingGnss'), 'RunScreen.tsx must define hasTrustedMovingGnss');
-  assert.ok(
-    runSrc.includes('effectiveSpeedMps >= 0.75'),
-    'RunScreen.tsx must protect walking GNSS speeds (>= 0.75 m/s) from IMU stationary veto',
-  );
+  assert.ok(runSrc.includes('resolveImuSteppingDecision'), 'RunScreen.tsx must call resolveImuSteppingDecision');
   assert.ok(
     runSrc.includes('bleCadFresh && (bleDataNow.cadenceSpm as number) >= 75'),
     'RunScreen.tsx must treat BLE walking cadence >= 75 spm as stepping',
@@ -405,14 +401,16 @@ test('v0.1.34 walking-while-holding-phone false auto-pause guard and IMU bandpas
     'utf8',
   );
   for (const token of [
-    'BP_LOW_HZ = 1.3',
-    'BP_HIGH_HZ = 3.8',
+    'STEP_HP_HZ = 1.25',
+    'STEP_LP_HZ = 4.3',
     'PEAK_MIN_THRESHOLD_MPS2 = 0.55',
     'HW_STEP_QUIET_MS = 1500L',
     'msSinceLastStep <= 3200L',
     'dt in 240L..1200L',
     'pkArmed',
     'resolveSensorEventElapsedMs(event.timestamp, nowElapsed)',
+    'isHandlingTransient',
+    'verticalImpactRmsG',
   ]) {
     assert.ok(ktSrc.includes(token), `OpenRunnerTelemetryManager.kt must include ${token}`);
   }
@@ -431,4 +429,21 @@ test('v0.1.34 walking-while-holding-phone false auto-pause guard and IMU bandpas
   const postRunSrc = readFileSync(resolve(import.meta.dirname, '../src/components/run/PostRunSummaryModal.tsx'), 'utf8');
   assert.ok(postRunSrc.includes('c >= 60 && c <= 240'), 'PostRunSummaryModal.tsx must include walking cadence (60-240 spm)');
   assert.ok(postRunSrc.includes('draft.avgCadenceSpm'), 'PostRunSummaryModal.tsx must prefer draft.avgCadenceSpm when present');
+});
+
+test('v0.1.35 CarryModePreference UI/settings/AI wiring and native setter contract', () => {
+  const ctxSrc = readFileSync(resolve(import.meta.dirname, '../src/store/AppContext.tsx'), 'utf8');
+  assert.ok(ctxSrc.includes('carryMode: CarryModePreference;') && ctxSrc.includes("carryMode: 'auto'"));
+
+  const settingsSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/SettingsScreen.tsx'), 'utf8');
+  for (const mode of ["'auto'", "'rear_pocket'", "'armband'", "'handheld'"]) {
+    assert.ok(settingsSrc.includes(mode), `SettingsScreen must expose carryMode option ${mode}`);
+  }
+
+  const runSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/RunScreen.tsx'), 'utf8');
+  assert.ok(runSrc.includes('setNativeCarryModePreference'), 'RunScreen must sync live carryMode preference to Kotlin');
+  assert.ok(runSrc.includes('lastHandlingEndMsRef'), 'RunScreen must track trailing grace window after handling transient');
+
+  const aiSrc = readFileSync(resolve(import.meta.dirname, '../src/services/aiAgentTools.ts'), 'utf8');
+  assert.ok(aiSrc.includes('coachPatch.carryMode = carry;'), 'update_app_settings must handle carryMode');
 });

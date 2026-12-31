@@ -1352,6 +1352,15 @@ export async function executeAgentTool(
         if (smoothing === 'steady' || smoothing === 'balanced' || smoothing === 'responsive') {
           coachPatch.paceSmoothingProfile = smoothing;
         }
+        const carry = asStr(args.carryMode);
+        if (
+          carry === 'auto' ||
+          carry === 'rear_pocket' ||
+          carry === 'armband' ||
+          carry === 'handheld'
+        ) {
+          coachPatch.carryMode = carry;
+        }
         const step = asNum(args.paceDisplayRoundingSec);
         if (step === 1 || step === 5) coachPatch.paceDisplayRoundingSec = step;
         const ooz = asNum(args.outOfZoneDurationSec);

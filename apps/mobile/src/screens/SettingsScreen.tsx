@@ -32,7 +32,7 @@ import {
   type BackgroundRunReadiness,
 } from '../services/runKeepAlive';
 import { requestGpsPermissions } from '../services/gpsTracker';
-import type { Locale, PaceSmoothingProfile } from '@openrunner/core';
+import type { CarryModePreference, Locale, PaceSmoothingProfile } from '@openrunner/core';
 
 const HYSTERESIS_OPTIONS = [8, 12, 15, 20] as const;
 const COOLDOWN_OPTIONS = [30, 45, 60, 90] as const;
@@ -840,7 +840,70 @@ export function SettingsScreen(): React.ReactElement {
               </Text>
             </Pressable>
 
-            {/* Row 6c: Keep Screen On during runs */}
+            {/* Row 6c: Carry Mode (4-option segmented selector) */}
+            <View
+              style={{
+                paddingVertical: 12,
+                paddingHorizontal: 16,
+                gap: 8,
+                borderTopWidth: StyleSheet.hairlineWidth,
+                borderTopColor: hairlineColor,
+              }}
+            >
+              <Text style={[styles.prefLabel, { color: colors.textPrimary }]}>
+                {isZh ? '手机携带位置' : 'Phone Carry Mode'}
+              </Text>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  padding: 4,
+                  gap: 4,
+                  borderRadius: isZine || isChrono ? 8 : 10,
+                  backgroundColor: colors.surfaceMuted,
+                }}
+              >
+                {(
+                  [
+                    { id: 'auto' as CarryModePreference, label: isZh ? '自动' : 'Auto' },
+                    { id: 'rear_pocket' as CarryModePreference, label: isZh ? '后腰袋' : 'Waist' },
+                    { id: 'armband' as CarryModePreference, label: isZh ? '臂包' : 'Arm' },
+                    { id: 'handheld' as CarryModePreference, label: isZh ? '手持' : 'Hand' },
+                  ] as const
+                ).map((opt) => {
+                  const active = (coachingSettings.carryMode ?? 'auto') === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => updateCoachingSettings({ carryMode: opt.id })}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      style={{
+                        flex: 1,
+                        height: 36,
+                        borderRadius: isZine || isChrono ? 4 : 6,
+                        backgroundColor: active ? colors.accent : 'transparent',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 12,
+                          lineHeight: 16,
+                          fontWeight: active ? '700' : '500',
+                          color: active ? colors.accentText : colors.textPrimary,
+                        }}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+
+            {/* Row 6d: Keep Screen On during runs */}
             <Pressable
               onPress={() =>
                 updateCoachingSettings({ keepScreenOn: !coachingSettings.keepScreenOn })

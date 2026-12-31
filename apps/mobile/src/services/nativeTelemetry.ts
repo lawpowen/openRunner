@@ -2,6 +2,7 @@ import { PermissionsAndroid, Platform } from 'react-native';
 import { requireOptionalNativeModule, type EventSubscription } from 'expo-modules-core';
 
 export type NativeCarryModeHint = 'pelvis_pocket' | 'arm_or_hand' | 'unknown';
+export type NativeCarryModePreference = 'auto' | 'rear_pocket' | 'armband' | 'handheld';
 
 /** Optional native IMU / GNSS fusion extensions (absent on older APK binaries). */
 export interface NativeFusionExtensions {
@@ -12,7 +13,11 @@ export interface NativeFusionExtensions {
   yawRateRadPerSec?: number | null;
   gyroConfidence?: number | null;
   verticalOscillationRmsG?: number | null;
+  /** Broadband 0.8-12 Hz vertical dynamic impact RMS in g (1.5 s window). */
+  verticalImpactRmsG?: number | null;
   carryModeHint?: NativeCarryModeHint;
+  /** True while phone handling transient (tilt/reposition) or initial settling gate is active. */
+  isHandlingTransient?: boolean;
   top4AvgCn0DbHz?: number | null;
   l5UsedCount?: number | null;
   baroRelativeAltM?: number | null;
@@ -51,7 +56,9 @@ export interface NativeFusionFrame {
   isStepping: boolean;
   sessionSteps: number;
   verticalOscillationRmsG: number;
+  verticalImpactRmsG?: number;
   carryModeHint: NativeCarryModeHint;
+  isHandlingTransient?: boolean;
   top4AvgCn0DbHz: number | null;
   l5UsedCount: number;
   satellitesUsed: number;
@@ -88,7 +95,12 @@ export interface NativeTelemetrySnapshot extends NativeFusionExtensions {
 
 interface NativeTelemetryModule {
   hasActivityRecognitionPermissionAsync?(): Promise<boolean>;
-  startTelemetrySensorsAsync?(enableGnss: boolean, enableImu: boolean): Promise<boolean>;
+  startTelemetrySensorsAsync?(
+    enableGnss: boolean,
+    enableImu: boolean,
+    carryMode?: string | null,
+  ): Promise<boolean>;
+  setCarryModePreferenceAsync?(carryMode: string): Promise<boolean>;
   stopTelemetrySensorsAsync?(): Promise<boolean>;
   getTelemetrySnapshotAsync?(): Promise<Record<string, unknown>>;
   readBufferedFramesAfterAsync?(lastSeq: number): Promise<unknown>;
@@ -119,7 +131,11 @@ function parseFusionExtensions(raw: Record<string, unknown>): NativeFusionExtens
   if ('verticalOscillationRmsG' in raw) {
     ext.verticalOscillationRmsG = numOrNullValue(raw.verticalOscillationRmsG);
   }
+  if ('verticalImpactRmsG' in raw) {
+    ext.verticalImpactRmsG = numOrNullValue(raw.verticalImpactRmsG);
+  }
   if ('carryModeHint' in raw) ext.carryModeHint = parseCarryMode(raw.carryModeHint);
+  if ('isHandlingTransient' in raw) ext.isHandlingTransient = Boolean(raw.isHandlingTransient);
   if ('top4AvgCn0DbHz' in raw) ext.top4AvgCn0DbHz = numOrNullValue(raw.top4AvgCn0DbHz);
   if ('l5UsedCount' in raw) ext.l5UsedCount = numOrNullValue(raw.l5UsedCount);
   if ('baroRelativeAltM' in raw) ext.baroRelativeAltM = numOrNullValue(raw.baroRelativeAltM);
@@ -153,7 +169,9 @@ function parseFusionFrame(raw: unknown): NativeFusionFrame | null {
     isStepping: Boolean(r.isStepping),
     sessionSteps: Math.round(numOrZeroValue(r.sessionSteps)),
     verticalOscillationRmsG: numOrZeroValue(r.verticalOscillationRmsG),
+    verticalImpactRmsG: numOrNullValue(r.verticalImpactRmsG) ?? numOrZeroValue(r.verticalOscillationRmsG),
     carryModeHint: parseCarryMode(r.carryModeHint),
+    isHandlingTransient: Boolean(r.isHandlingTransient),
     top4AvgCn0DbHz: numOrNullValue(r.top4AvgCn0DbHz),
     l5UsedCount: Math.round(numOrZeroValue(r.l5UsedCount)),
     satellitesUsed: Math.round(numOrZeroValue(r.satellitesUsed)),
@@ -230,6 +248,7 @@ export async function startNativeTelemetrySensors(options: {
   enableGnss: boolean;
   enableImu: boolean;
   requestStepPermission?: boolean;
+  carryMode?: NativeCarryModePreference;
 }): Promise<boolean> {
   if (!isNativeTelemetrySupported() || !nativeModule?.startTelemetrySensorsAsync) {
     return false;
@@ -239,9 +258,24 @@ export async function startNativeTelemetrySensors(options: {
     await requestActivityRecognitionPermission().catch(() => false);
   }
   try {
-    return await nativeModule.startTelemetrySensorsAsync(options.enableGnss, options.enableImu);
+    return await nativeModule.startTelemetrySensorsAsync(
+      options.enableGnss,
+      options.enableImu,
+      options.carryMode ?? 'auto',
+    );
   } catch {
     return false;
+  }
+}
+
+export async function setNativeCarryModePreference(
+  carryMode: NativeCarryModePreference,
+): Promise<void> {
+  if (!nativeModule?.setCarryModePreferenceAsync) return;
+  try {
+    await nativeModule.setCarryModePreferenceAsync(carryMode);
+  } catch {
+    // Ignore on older APK binaries without live setter
   }
 }
 

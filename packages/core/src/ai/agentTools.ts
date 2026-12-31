@@ -353,7 +353,7 @@ export const OPENRUNNER_AGENT_TOOLS: readonly AgentToolDefinition[] = [
     name: 'update_app_settings',
     category: 'control',
     description:
-      'Updates any user-accessible app preference: language, units, visual skin (10 skins), app icon (r6/r5/t4/t4d), auto-pause, GAP alerts, voice coaching, haptics, keep screen on, pace smoothing, rounding step, alert timing, voice rate/pitch, and cloud auto-sync.',
+      'Updates any user-accessible app preference: language, units, visual skin (10 skins), app icon (r6/r5/t4/t4d), carry mode (auto/rear_pocket/armband/handheld), auto-pause, GAP alerts, voice coaching, haptics, keep screen on, pace smoothing, rounding step, alert timing, voice rate/pitch, and cloud auto-sync.',
     parameters: {
       type: 'object',
       properties: {
@@ -367,6 +367,7 @@ export const OPENRUNNER_AGENT_TOOLS: readonly AgentToolDefinition[] = [
         hapticsEnabled: { type: 'boolean' },
         keepScreenOn: { type: 'boolean' },
         paceSmoothingProfile: { type: 'string', enum: ['steady', 'balanced', 'responsive'] },
+        carryMode: { type: 'string', enum: ['auto', 'rear_pocket', 'armband', 'handheld'] },
         paceDisplayRoundingSec: { type: 'integer', enum: ['1', '5'] },
         outOfZoneDurationSec: { type: 'integer' },
         alertCooldownSec: { type: 'integer' },

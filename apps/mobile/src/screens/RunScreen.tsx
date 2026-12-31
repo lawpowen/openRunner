@@ -33,11 +33,14 @@ import {
   METERS_PER_MILE,
   PaceAlertPolicy,
   reconstructTrajectoryRts,
+  resolveEffectiveCarryMode,
+  resolveImuSteppingDecision,
   resolvePlanPaceZones,
   resolveShoeIdByName,
   WorkoutRunnerEngine,
   type ActivityDistanceAudit,
   type BestEffortCandidate,
+  type CarryModePreference,
   type DistanceCategory,
   type ExpandedStep,
   type ExpandedWorkout,
@@ -67,6 +70,7 @@ import {
   getNativeTelemetrySnapshot,
   isNativeTelemetrySupported,
   readBufferedNativeFramesAfter,
+  setNativeCarryModePreference,
   startNativeTelemetrySensors,
   stopNativeTelemetrySensors,
   subscribeNativeFusionFrames,
@@ -750,6 +754,7 @@ export function RunScreen({
   const latestFusionFrameRef = useRef<NativeFusionFrame | null>(null);
   const lastNativeFixMonoRef = useRef<number>(0);
   const pendingDeltaHeadingRef = useRef<number>(0);
+  const lastHandlingEndMsRef = useRef<number>(0);
   const baroSeenRef = useRef<boolean>(false);
   const fusionReplayRef = useRef<(() => Promise<void>) | null>(null);
   const lastAcceptedGpsWallMsRef = useRef<number>(0);
@@ -790,6 +795,9 @@ export function RunScreen({
     smootherRef.current?.setSmoothingProfile(coachingSettings.paceSmoothingProfile ?? 'balanced');
     smootherRef.current?.setDisplayRoundingSec(coachingSettings.paceDisplayRoundingSec ?? 1);
     alertPolicyRef.current?.setUseGapWhenAvailable(coachingSettings.useGapAlerts);
+    if (Platform.OS === 'android') {
+      void setNativeCarryModePreference(coachingSettings.carryMode ?? 'auto');
+    }
   }, [coachingSettings]);
 
   useEffect(() => {
@@ -1646,6 +1654,7 @@ export function RunScreen({
     latestFusionFrameRef.current = null;
     lastNativeFixMonoRef.current = 0;
     pendingDeltaHeadingRef.current = 0;
+    lastHandlingEndMsRef.current = 0;
     baroSeenRef.current = false;
     setTelemetryStripMode(0);
     runStartedAtIsoRef.current = new Date(startWallMs).toISOString();
@@ -1925,37 +1934,53 @@ export function RunScreen({
         (hwImuActive || latestFrameFresh) && imuIsStepping && imuCadenceRaw >= 60
           ? imuCadenceRaw
           : undefined;
-      const hasTrustedMovingGnss =
-        effectiveSpeedMps !== null &&
-        ((effectiveSpeedMps >= 0.75 &&
-          sample.accuracyM <= 16 &&
-          (effectiveSpeedAccMps === null || effectiveSpeedAccMps <= 1.2)) ||
-          (effectiveSpeedMps >= 1.15 &&
-            sample.accuracyM <= 20 &&
-            (effectiveSpeedAccMps === null || effectiveSpeedAccMps <= 1.5)) ||
-          (effectiveSpeedMps >= 1.8 &&
-            sample.accuracyM <= 25 &&
-            (effectiveSpeedAccMps === null || effectiveSpeedAccMps <= 1.8)));
+      const sampleIsHandling =
+        !sample.simulated &&
+        (latestFrameFresh
+          ? Boolean(latestFrameNow.isHandlingTransient)
+          : Boolean(sample.isHandlingTransient ?? hwSnap?.isHandlingTransient));
+      if (sampleIsHandling) {
+        lastHandlingEndMsRef.current = nowWallForBle;
+      }
+      const recentHandlingGrace =
+        !sampleIsHandling &&
+        lastHandlingEndMsRef.current > 0 &&
+        nowWallForBle - lastHandlingEndMsRef.current <= 1500;
+      const optFinite = (val: number | null | undefined): number | undefined =>
+        !sample.simulated && typeof val === 'number' && Number.isFinite(val) ? val : undefined;
+      const fusionImpactG =
+        optFinite(latestFrameFresh ? latestFrameNow.verticalImpactRmsG : undefined) ??
+        optFinite(sample.verticalImpactRmsG) ??
+        optFinite(hwSnap?.verticalImpactRmsG) ??
+        optFinite(sample.verticalOscillationRmsG);
       const imuHasProvenSteps =
         hwImuActive &&
         (hwSnap.sessionSteps >= 4 || (latestFrameFresh && latestFrameNow.sessionSteps >= 4));
-      const hwIsStepping: boolean | undefined = !hwImuActive
-        ? bleSaysStepping
-          ? true
-          : undefined
-        : imuIsStepping || bleSaysStepping
-          ? true
-          : imuHasProvenSteps && !hasTrustedMovingGnss
-            ? false
-            : undefined;
+      const carryPref: CarryModePreference = coachingRef.current.carryMode ?? 'auto';
+      const detectedCarry = latestFrameFresh
+        ? latestFrameNow.carryModeHint
+        : sample.carryModeHint ?? hwSnap?.carryModeHint;
+      const steppingDecision = resolveImuSteppingDecision({
+        hwImuActive,
+        imuIsStepping,
+        imuHasProvenSteps,
+        bleSaysStepping,
+        carryModePreference: carryPref,
+        detectedCarryMode: detectedCarry,
+        isHandlingTransient: sampleIsHandling,
+        recentHandlingGrace,
+        verticalImpactRmsG: fusionImpactG,
+        effectiveSpeedMps,
+        accuracyM: sample.accuracyM,
+        effectiveSpeedAccMps,
+      });
+      const hwIsStepping: boolean | undefined = steppingDecision.isStepping;
       const fusedCadenceInput = bleCadFresh ? (bleDataNow.cadenceSpm as number) : hwCadenceSpm;
 
       // Gen-2 native fusion hints (undefined on simulator / older APKs => v0.1.32 arithmetic)
-      const optFinite = (val: number | null | undefined): number | undefined =>
-        !sample.simulated && typeof val === 'number' && Number.isFinite(val) ? val : undefined;
-      const fusionDeltaHeadingRad = hasFusionHeading ? pendingDeltaHeadingRef.current : undefined;
+      const fusionDeltaHeadingRad =
+        hasFusionHeading && !sampleIsHandling ? pendingDeltaHeadingRef.current : undefined;
       pendingDeltaHeadingRef.current = 0;
-      const fusionVertOscG = optFinite(sample.verticalOscillationRmsG);
       const fusionBaroAltM = optFinite(sample.baroRelativeAltM);
       if (fusionBaroAltM !== undefined) {
         baroSeenRef.current = true;
@@ -1975,14 +2000,17 @@ export function RunScreen({
         stepIndex: preStepIdx,
         monotonicMs: optFinite(sample.monotonicMs),
         deltaHeadingRad: fusionDeltaHeadingRad,
-        yawRateRadPerSec: hasFusionHeading ? optFinite(sample.yawRateRadPerSec) : undefined,
-        gyroConfidence: hasFusionHeading ? optFinite(sample.gyroConfidence) : undefined,
+        yawRateRadPerSec:
+          hasFusionHeading && !sampleIsHandling ? optFinite(sample.yawRateRadPerSec) : undefined,
+        gyroConfidence:
+          hasFusionHeading && !sampleIsHandling ? optFinite(sample.gyroConfidence) : undefined,
         verticalOscillationRmsG:
-          fusionVertOscG !== undefined && fusionVertOscG > 0 ? fusionVertOscG : undefined,
+          fusionImpactG !== undefined && fusionImpactG > 0 ? fusionImpactG : undefined,
         top4AvgCn0DbHz: optFinite(sample.top4AvgCn0DbHz),
         l5UsedCount: optFinite(sample.l5UsedCount),
         baroRelativeAltM: fusionBaroAltM,
-        carryModeHint: !sample.simulated ? sample.carryModeHint : undefined,
+        carryModeHint: !sample.simulated ? steppingDecision.effectiveCarryMode : undefined,
+        isHandlingTransient: sampleIsHandling ? true : undefined,
       });
 
       if (update.accepted) {
@@ -2178,6 +2206,7 @@ export function RunScreen({
           enableGnss: true,
           enableImu: true,
           requestStepPermission: true,
+          carryMode: coachingRef.current.carryMode ?? 'auto',
         });
         nativeLocUnsubRef.current = subscribeNativeLocationFixes((fix) => {
           if (isFinishingRef.current) return;
@@ -2202,7 +2231,9 @@ export function RunScreen({
             yawRateRadPerSec: fix.yawRateRadPerSec,
             gyroConfidence: fix.gyroConfidence,
             verticalOscillationRmsG: fix.verticalOscillationRmsG,
+            verticalImpactRmsG: fix.verticalImpactRmsG,
             carryModeHint: fix.carryModeHint,
+            isHandlingTransient: fix.isHandlingTransient,
             top4AvgCn0DbHz: fix.top4AvgCn0DbHz,
             l5UsedCount: fix.l5UsedCount,
             baroRelativeAltM: fix.baroRelativeAltM,
@@ -2272,7 +2303,9 @@ export function RunScreen({
               yawRateRadPerSec: frame.yawRateRadPerSec,
               gyroConfidence: frame.gyroConfidence,
               verticalOscillationRmsG: frame.verticalOscillationRmsG,
+              verticalImpactRmsG: frame.verticalImpactRmsG,
               carryModeHint: frame.carryModeHint,
+              isHandlingTransient: frame.isHandlingTransient,
               top4AvgCn0DbHz: frame.top4AvgCn0DbHz,
               l5UsedCount: frame.l5UsedCount,
               baroRelativeAltM: frame.baroRelativeAltM,
@@ -4683,6 +4716,91 @@ export function RunScreen({
 
         {/* 4. Clean Minimal Hairline-Divided Toggles & Shoe Card */}
         <View style={[surface.cardStyle, styles.togglesCard]}>
+          {modeCategory === 'gps' ? (
+            <View
+              style={{
+                paddingVertical: 12,
+                paddingHorizontal: 14,
+                gap: 8,
+                borderBottomWidth: dividerWidth,
+                borderBottomColor: subtleLineColor,
+              }}
+            >
+              <View style={{ flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }}>
+                <Text style={[styles.settingLabel, { color: colors.textPrimary }]}>
+                  {locale === 'zh-CN' ? '手机携带位置' : 'Carry Mode'}
+                </Text>
+                {(coachingSettings.carryMode ?? 'auto') === 'auto' &&
+                latestFusionFrameRef.current?.carryModeHint &&
+                latestFusionFrameRef.current.carryModeHint !== 'unknown' ? (
+                  <Text style={{ fontSize: 11, color: colors.textMuted, fontWeight: '600' }}>
+                    {resolveEffectiveCarryMode('auto', latestFusionFrameRef.current.carryModeHint) ===
+                    'pelvis_pocket'
+                      ? locale === 'zh-CN'
+                        ? '已识别：腰袋'
+                        : 'Detected: Waist'
+                      : locale === 'zh-CN'
+                        ? '已识别：手持/臂包'
+                        : 'Detected: Hand/Arm'}
+                  </Text>
+                ) : null}
+              </View>
+              <View
+                style={{
+                  flexDirection: 'row',
+                  padding: 4,
+                  gap: 4,
+                  borderRadius: isZine || isChrono ? 8 : 10,
+                  backgroundColor: colors.surfaceMuted,
+                }}
+              >
+                {(
+                  [
+                    { id: 'auto' as CarryModePreference, label: locale === 'zh-CN' ? '自动' : 'Auto' },
+                    {
+                      id: 'rear_pocket' as CarryModePreference,
+                      label: locale === 'zh-CN' ? '后腰袋' : 'Waist',
+                    },
+                    { id: 'armband' as CarryModePreference, label: locale === 'zh-CN' ? '臂包' : 'Arm' },
+                    {
+                      id: 'handheld' as CarryModePreference,
+                      label: locale === 'zh-CN' ? '手持' : 'Hand',
+                    },
+                  ] as const
+                ).map((opt) => {
+                  const active = (coachingSettings.carryMode ?? 'auto') === opt.id;
+                  return (
+                    <Pressable
+                      key={opt.id}
+                      onPress={() => updateCoachingSettings({ carryMode: opt.id })}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected: active }}
+                      style={{
+                        flex: 1,
+                        height: 36,
+                        borderRadius: isZine || isChrono ? 4 : 6,
+                        backgroundColor: active ? colors.accent : 'transparent',
+                        alignItems: 'center',
+                        justifyContent: 'center',
+                      }}
+                    >
+                      <Text
+                        numberOfLines={1}
+                        style={{
+                          fontSize: 12,
+                          lineHeight: 16,
+                          fontWeight: active ? '700' : '500',
+                          color: active ? colors.accentText : colors.textPrimary,
+                        }}
+                      >
+                        {opt.label}
+                      </Text>
+                    </Pressable>
+                  );
+                })}
+              </View>
+            </View>
+          ) : null}
           <Pressable
             onPress={() => updateCoachingSettings({ autoPause: !coachingSettings.autoPause })}
             accessibilityRole="switch"

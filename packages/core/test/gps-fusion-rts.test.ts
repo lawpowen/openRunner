@@ -9,6 +9,7 @@ import {
   type ImuKinematicsWindow,
   type ImuRawSample,
   OrientationInvariantImuProcessor,
+  resolveImuSteppingDecision,
   STANDARD_GRAVITY_MPS2,
 } from '../src/running/imuKinematics';
 import { guardedHermiteArcLength, reconstructTrajectoryRts } from '../src/running/trajectoryReconstructor';
@@ -809,5 +810,288 @@ describe('v0.1.34 walking while holding phone does not falsely auto-pause', () =
     expect(snap.movingSec).toBe(20);
     expect(snap.cumDistanceM).toBeGreaterThanOrEqual(20);
     expect(snap.cumDistanceM).toBeLessThanOrEqual(26);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 9. v0.1.35 incremental DSP hardening & explicit CarryMode
+// ---------------------------------------------------------------------------
+describe('v0.1.35 ZUPT anti-leak, handling transient gate, broadband impact & single-arm cadence', () => {
+  it('rear_pocket blocks red-light 0.8-1.7 m/s multipath drift from bypassing ZUPT lock', () => {
+    const explicitWaist = resolveImuSteppingDecision({
+      hwImuActive: true,
+      imuIsStepping: false,
+      imuHasProvenSteps: true,
+      bleSaysStepping: false,
+      carryModePreference: 'rear_pocket',
+      detectedCarryMode: 'unknown',
+      verticalImpactRmsG: 0.01,
+      effectiveSpeedMps: 1.4,
+      accuracyM: 9,
+      effectiveSpeedAccMps: 0.7,
+    });
+    expect(explicitWaist.effectiveCarryMode).toBe('pelvis_pocket');
+    expect(explicitWaist.allowWalkingExemption).toBe(false);
+    expect(explicitWaist.isStepping).toBe(false);
+
+    const autoWaist = resolveImuSteppingDecision({
+      hwImuActive: true,
+      imuIsStepping: false,
+      imuHasProvenSteps: true,
+      bleSaysStepping: false,
+      carryModePreference: 'auto',
+      detectedCarryMode: 'pelvis_pocket',
+      verticalImpactRmsG: 0.04,
+      effectiveSpeedMps: 1.25,
+      accuracyM: 8,
+      effectiveSpeedAccMps: 0.5,
+    });
+    expect(autoWaist.allowWalkingExemption).toBe(false);
+    expect(autoWaist.isStepping).toBe(false);
+
+    // Feed that locked decision into GpsPaceSmoother -> zero drift and clean auto-pause
+    const sm = new GpsPaceSmoother({
+      autoPauseEnabled: true,
+      autoPauseSpeedThresholdMps: 0.7,
+      autoPauseSustainedSec: 3,
+    });
+    for (let s = 0; s <= 5; s++) {
+      const { lat, lon } = toLatLon(0, s * 1.4);
+      const up = sm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        accuracyM: 9,
+        speedMps: 1.4,
+        speedAccuracyMps: 0.7,
+        isStepping: explicitWaist.isStepping,
+      });
+      if (s > 0) expect(up.deltaDistanceM).toBe(0);
+    }
+    expect(sm.getState().isPaused).toBe(true);
+    expect(sm.getState().cumDistanceM).toBe(0);
+  });
+
+  it('handheld and post-extraction auto modes allow genuine walking while blocking handling spikes', () => {
+    const handheld = resolveImuSteppingDecision({
+      hwImuActive: true,
+      imuIsStepping: false,
+      imuHasProvenSteps: true,
+      bleSaysStepping: false,
+      carryModePreference: 'handheld',
+      detectedCarryMode: 'pelvis_pocket',
+      verticalImpactRmsG: 0.01,
+      effectiveSpeedMps: 1.05,
+      accuracyM: 8,
+      effectiveSpeedAccMps: 0.9,
+    });
+    expect(handheld.effectiveCarryMode).toBe('arm_or_hand');
+    expect(handheld.allowWalkingExemption).toBe(true);
+    expect(handheld.isStepping).toBeUndefined();
+
+    const autoAfterExtract = resolveImuSteppingDecision({
+      hwImuActive: true,
+      imuIsStepping: false,
+      imuHasProvenSteps: true,
+      bleSaysStepping: false,
+      carryModePreference: 'auto',
+      detectedCarryMode: 'unknown',
+      isHandlingTransient: false,
+      recentHandlingGrace: false,
+      verticalImpactRmsG: 0.04,
+      effectiveSpeedMps: 1.0,
+      accuracyM: 8,
+      effectiveSpeedAccMps: 1.0,
+    });
+    expect(autoAfterExtract.allowWalkingExemption).toBe(true);
+    expect(autoAfterExtract.isStepping).toBeUndefined();
+
+    const duringHandling = resolveImuSteppingDecision({
+      hwImuActive: true,
+      imuIsStepping: false,
+      imuHasProvenSteps: true,
+      bleSaysStepping: false,
+      carryModePreference: 'auto',
+      detectedCarryMode: 'unknown',
+      isHandlingTransient: true,
+      verticalImpactRmsG: 0.45,
+      effectiveSpeedMps: 1.0,
+      accuracyM: 10,
+      effectiveSpeedAccMps: 1.1,
+    });
+    expect(duringHandling.allowWalkingExemption).toBe(false);
+    expect(duringHandling.isStepping).toBe(false);
+  });
+
+  it('handling transient gate suppresses 60 deg pocket extraction without breaking pure-yaw 180 deg turn', () => {
+    const hz = 100;
+    const proc = new OrientationInvariantImuProcessor({ carryModePreference: 'auto' });
+    const fs = 172 / 60;
+    let sawHandling = false;
+    let rawAfterExtract: string = 'pelvis_pocket';
+    for (let i = 0; i < 16 * hz; i++) {
+      const t = i / hz;
+      // Straight rear-waistband run, then tilted 60 deg over t=8..8.8 s (extracting phone)
+      const tiltRad = t < 8 ? 0 : t < 8.8 ? ((t - 8) / 0.8) * 60 * DEG : 60 * DEG;
+      const m = rotAxis([1, 0, 0], tiltRad);
+      const q = matToQuat(m);
+      const aw: Vec3 = [0.6 * Math.sin(2 * Math.PI * (fs / 2) * t), 0.9 * Math.sin(2 * Math.PI * fs * t), STANDARD_GRAVITY_MPS2 + 3.4 * Math.sin(2 * Math.PI * fs * t)];
+      const gw: Vec3 = [t >= 8 && t < 8.8 ? (60 * DEG) / 0.8 : 0, 0, 0];
+      const ab = matVec(m, aw);
+      const gb = matVec(m, gw);
+      proc.addSample({ timestampMs: T0 + i * 10, ax: ab[0], ay: ab[1], az: ab[2], gx: gb[0], gy: gb[1], gz: gb[2], qx: q.x, qy: q.y, qz: q.z, qw: q.w });
+      if ((i + 1) % hz === 0) {
+        const w = proc.flushWindow(T0 + (i + 1) * 10);
+        if (Math.round(t) >= 8 && Math.round(t) <= 10) {
+          if (w.isHandlingTransient) {
+            sawHandling = true;
+            expect(w.deltaHeadingRad).toBe(0);
+            expect(w.gyroConfidence).toBe(0);
+            rawAfterExtract = w.rawCarryModeHint;
+          }
+        }
+      }
+    }
+    expect(sawHandling).toBe(true);
+    expect(rawAfterExtract).toBe('unknown');
+
+    // Pure-yaw 180 deg turn in 0.65 s (4.83 rad/s around upHat, zero tilt) must NOT trigger handling gate
+    const yawProc = new OrientationInvariantImuProcessor({ carryModePreference: 'rear_pocket' });
+    let yawTriggered = false;
+    for (let i = 0; i < 6 * hz; i++) {
+      const t = i / hz;
+      const wz = t >= 2 && t < 2.65 ? Math.PI / 0.65 : 0;
+      yawProc.addSample({
+        timestampMs: T0 + i * 10,
+        ax: 0,
+        ay: 0,
+        az: STANDARD_GRAVITY_MPS2 + 3.2 * Math.sin(2 * Math.PI * fs * t),
+        gx: 0,
+        gy: 0,
+        gz: wz,
+        qx: 0,
+        qy: 0,
+        qz: 0,
+        qw: 1,
+      });
+      if ((i + 1) % hz === 0) {
+        const w = yawProc.flushWindow(T0 + (i + 1) * 10);
+        if (w.isHandlingTransient) yawTriggered = true;
+      }
+    }
+    expect(yawTriggered).toBe(false);
+
+    // GpsPaceSmoother accumulates straight distance normally while skipping false U-turn damping
+    const sm = new GpsPaceSmoother({ smoothingProfile: 'responsive' });
+    for (let s = 0; s <= 15; s++) {
+      const { lat, lon } = toLatLon(0, s * 3.0);
+      sm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        accuracyM: 4,
+        deltaHeadingRad: s >= 8 && s <= 10 ? 1.5 : 0,
+        gyroConfidence: 0.9,
+        isHandlingTransient: s >= 8 && s <= 10,
+      });
+    }
+    expect(sm.getState().cumDistanceM).toBeGreaterThan(41);
+    expect(sm.getState().cumDistanceM).toBeLessThan(49);
+  });
+
+  it('initial 6500 ms pocket-insertion settling gates rear_pocket/auto but not handheld', () => {
+    const hz = 50;
+    const pocket = new OrientationInvariantImuProcessor({ carryModePreference: 'rear_pocket', initialSettlingMs: 6500 });
+    const hand = new OrientationInvariantImuProcessor({ carryModePreference: 'handheld', initialSettlingMs: 6500 });
+    for (let i = 0; i < 8 * hz; i++) {
+      const s: ImuRawSample = { timestampMs: T0 + i * 20, ax: 0, ay: 0, az: STANDARD_GRAVITY_MPS2, qx: 0, qy: 0, qz: 0, qw: 1 };
+      pocket.addSample(s);
+      hand.addSample(s);
+    }
+    expect(pocket.getSnapshot(T0 + 3000).isHandlingTransient).toBe(true);
+    expect(pocket.getSnapshot(T0 + 7000).isHandlingTransient).toBe(false);
+    expect(hand.getSnapshot(T0 + 3000).isHandlingTransient).toBe(false);
+  });
+
+  it('204 spm sprint preserves broadband verticalImpactRmsG and detects high cadence cleanly', () => {
+    const hz = 100;
+    const proc = new OrientationInvariantImuProcessor({ carryModePreference: 'rear_pocket' });
+    const fs = 204 / 60; // 3.4 Hz
+    let lastWin: ImuKinematicsWindow | null = null;
+    for (let i = 0; i < 8 * hz; i++) {
+      const t = i / hz;
+      const aV = 3.2 * Math.sin(2 * Math.PI * fs * t) + 3.0 * Math.sin(2 * Math.PI * (fs * 2) * t);
+      proc.addSample({
+        timestampMs: T0 + i * 10,
+        ax: 0,
+        ay: 0,
+        az: STANDARD_GRAVITY_MPS2 + aV,
+        qx: 0,
+        qy: 0,
+        qz: 0,
+        qw: 1,
+      });
+      if ((i + 1) % hz === 0) lastWin = proc.flushWindow(T0 + (i + 1) * 10);
+    }
+    expect(lastWin).not.toBeNull();
+    expect(lastWin!.isStepping).toBe(true);
+    expect(Math.abs(lastWin!.cadenceSpm - 204)).toBeLessThan(2);
+    // Theoretical broadband RMS of 3.2 m/s^2 (3.4 Hz) + 3.0 m/s^2 (6.8 Hz) is 0.316 g.
+    // First-order 0.8-12 Hz filter retains ~0.285 g (~90%), vs narrowband 3.8 Hz losing the 6.8 Hz harmonic.
+    expect(lastWin!.verticalImpactRmsG).toBeGreaterThan(0.27);
+    expect(lastWin!.verticalImpactRmsG).toBeLessThan(0.35);
+  });
+
+  it('single-arm swing doubles 85 rpm run to ~170 spm without doubling 110 spm brisk walk', () => {
+    const hz = 100;
+    // Single-arm 170 spm run dominated by 1.417 Hz arm swing (85 rpm) + vertical impact harmonics
+    const armRun = new OrientationInvariantImuProcessor({ carryModePreference: 'handheld' });
+    let runWin: ImuKinematicsWindow | null = null;
+    for (let i = 0; i < 10 * hz; i++) {
+      const t = i / hz;
+      const fArm = 85 / 60;
+      armRun.addSample({
+        timestampMs: T0 + i * 10,
+        ax: 8.5 * Math.sin(2 * Math.PI * fArm * t),
+        ay: 6.5 * Math.cos(2 * Math.PI * fArm * t),
+        az: STANDARD_GRAVITY_MPS2 + 3.8 * Math.sin(2 * Math.PI * fArm * t) + 1.1 * Math.sin(2 * Math.PI * (fArm * 2) * t + 0.4),
+        gx: 3.1 * Math.sin(2 * Math.PI * fArm * t),
+        gy: 2.0 * Math.cos(2 * Math.PI * fArm * t),
+        gz: 0,
+        qx: 0,
+        qy: 0,
+        qz: 0,
+        qw: 1,
+      });
+      if ((i + 1) % hz === 0) runWin = armRun.flushWindow(T0 + (i + 1) * 10);
+    }
+    expect(runWin).not.toBeNull();
+    expect(runWin!.isStepping).toBe(true);
+    expect(Math.abs(runWin!.cadenceSpm - 170)).toBeLessThan(3);
+
+    // Brisk swinging walk at 110 spm with low vertical impact must NOT double to 220 spm
+    const armWalk = new OrientationInvariantImuProcessor({ carryModePreference: 'handheld' });
+    let walkWin: ImuKinematicsWindow | null = null;
+    for (let i = 0; i < 10 * hz; i++) {
+      const t = i / hz;
+      const fWalk = 110 / 60;
+      armWalk.addSample({
+        timestampMs: T0 + i * 10,
+        ax: 4.0 * Math.sin(2 * Math.PI * (fWalk / 2) * t),
+        ay: 3.0 * Math.cos(2 * Math.PI * (fWalk / 2) * t),
+        az: STANDARD_GRAVITY_MPS2 + 1.1 * Math.sin(2 * Math.PI * fWalk * t),
+        gx: 1.8 * Math.sin(2 * Math.PI * (fWalk / 2) * t),
+        gy: 0,
+        gz: 0,
+        qx: 0,
+        qy: 0,
+        qz: 0,
+        qw: 1,
+      });
+      if ((i + 1) % hz === 0) walkWin = armWalk.flushWindow(T0 + (i + 1) * 10);
+    }
+    expect(walkWin).not.toBeNull();
+    expect(walkWin!.isStepping).toBe(true);
+    expect(Math.abs(walkWin!.cadenceSpm - 110)).toBeLessThan(2);
   });
 });

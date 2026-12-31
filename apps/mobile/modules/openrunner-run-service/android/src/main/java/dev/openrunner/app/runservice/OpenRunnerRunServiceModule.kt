@@ -138,10 +138,19 @@ class OpenRunnerRunServiceModule : Module() {
       ) == PackageManager.PERMISSION_GRANTED
     }
 
-    AsyncFunction("startTelemetrySensorsAsync") { enableGnss: Boolean, enableImu: Boolean ->
+    AsyncFunction("startTelemetrySensorsAsync") { enableGnss: Boolean, enableImu: Boolean, carryMode: String? ->
       val mgr = getOrCreateTelemetryManager() ?: return@AsyncFunction false
       return@AsyncFunction try {
-        mgr.start(enableGnss, enableImu)
+        mgr.start(enableGnss, enableImu, carryMode)
+      } catch (_: Throwable) {
+        false
+      }
+    }
+
+    AsyncFunction("setCarryModePreferenceAsync") { carryMode: String ->
+      return@AsyncFunction try {
+        telemetryManager?.setCarryModePreference(carryMode)
+        true
       } catch (_: Throwable) {
         false
       }

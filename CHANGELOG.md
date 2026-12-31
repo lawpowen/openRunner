@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.35] - 2026-12-31
+
+### Added
+
+- **Explicit `CarryModePreference` (`auto | rear_pocket | armband | handheld`)**
+  - Added `carryMode` (default `'auto'`, backward-compatible with existing backups & cloud sync) to `CoachingSettings` (`AppContext.tsx`), `SettingsScreen`, `RunScreen` pre-run card (with subtle auto-detected waist/hand-arm label when locked), Android native `OpenRunnerTelemetryManager.start(..., carryMode)` + live `setCarryModePreferenceAsync`, and AI Coach `update_app_settings` tool (`agentTools.ts` / `aiAgentTools.ts`).
+- **Handling Transient Gate & Broadband Impact RMS (`@openrunner/core` & Android Native)**
+  - Added `isHandlingTransient` (3.5 s gate triggered by `0.8 Hz` smoothed gravity-axis tilt `> 35°` or sustained non-yaw perpendicular gyro `> 4.5 rad/s` for `>= 150 ms` outside arm/armband carry, plus 6.5 s initial pocket-insertion settling window on native for `rear_pocket`/`auto`). Invalidates stale `pelvis_pocket` carry lock in `'auto'` mode, clears gyro accumulators on exit, and suppresses turn rotation / U-turn damping / stride training in `paceSmoother.ts` while continuing normal GNSS distance accumulation.
+  - Added broadband `0.8–12 Hz` unconditionally stable 1st-order exponential `verticalImpactRmsG` (1.5 s window), preserving `204 spm` sprint harmonic energy (~90% theoretical RMS).
+
+### Fixed
+
+- **Rear-Pocket Red-Light ZUPT Anti-Leak (`resolveImuSteppingDecision`)**
+  - Separated high-speed GNSS override (`>= 1.8 m/s`) from walking GNSS exemption: in `pelvis_pocket` mode, red-light `0.8–1.7 m/s` multipath drift no longer bypasses ZUPT lock; `handheld` and unlocked `'auto'` (with clean non-handling impact or high-confidence speed) still allow genuine walking without false auto-pause.
+- **Cascaded Butterworth Step Filter & Single-Arm Half-Cadence Doubling Guard**
+  - Upgraded both `imuKinematics.ts` and `OpenRunnerTelemetryManager.kt` to a rate-aware 2nd-order Butterworth HP (`1.25 Hz`) + 4th-order Butterworth LP (`4.3 Hz`) step cascade while keeping `v0.1.34`'s `resolveSensorEventElapsedMs` and `liveTelemetryOwnedByRunRef` intact.
+  - Added explicitly parenthesized single-arm swing half-cadence doubling guard (`[70, 102] spm` with impact/high-band confirmation) so `170 spm` single-arm running (`85 rpm`) doubles cleanly without doubling `110 spm` brisk walking.
+
 ## [0.1.34] - 2026-12-31
 
 ### Added

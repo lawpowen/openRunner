@@ -69,8 +69,29 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     private const val MAX_DT_S = 0.080
     private const val GAP_RESET_NS = 250_000_000L
 
-    private const val BP_LOW_HZ = 1.3
-    private const val BP_HIGH_HZ = 3.8
+    // Step cascade: 2nd-order Butterworth HP (1.25 Hz) + 4th-order Butterworth LP (4.3 Hz)
+    private const val STEP_HP_HZ = 1.25
+    private const val STEP_LP_HZ = 4.3
+    private const val BUTTER_Q2 = 0.70710678
+    private const val BUTTER_Q4_A = 0.54119610
+    private const val BUTTER_Q4_B = 1.30656296
+
+    // Broadband impact filter (unconditionally stable 1st-order exponential 0.8-12 Hz)
+    private const val IMPACT_HP_HZ = 0.8
+    private const val IMPACT_LP_HZ = 12.0
+    private const val HIGH_BAND_HP_HZ = 2.3
+
+    // Handling transient gate
+    private const val UP_SLOW_LPF_HZ = 0.8
+    private const val UP_REF_CAPACITY = 32
+    private const val UP_REF_MIN_AGE_MS = 200L
+    private const val UP_REF_MAX_AGE_MS = 1200L
+    private const val HANDLING_TILT_COS = 0.81915204 // cos(35 deg)
+    private const val HANDLING_PERP_GYRO_RAD_S = 4.5
+    private const val HANDLING_PERP_GYRO_MS = 150L
+    private const val HANDLING_GATE_MS = 3500L
+    private const val INITIAL_SETTLING_MS = 6500L
+
     private const val ACCEL_UP_LPF_HZ = 0.25
     private const val TURNING_YAW_RATE = 0.12
     private const val YAW_LPF_HZ = 0.9
@@ -90,6 +111,11 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     private const val CARRY_UNKNOWN = "unknown"
     private const val CARRY_PELVIS = "pelvis_pocket"
     private const val CARRY_ARM = "arm_or_hand"
+
+    private const val PREF_AUTO = "auto"
+    private const val PREF_REAR_POCKET = "rear_pocket"
+    private const val PREF_ARMBAND = "armband"
+    private const val PREF_HANDHELD = "handheld"
   }
 
   private val lock = Any()
@@ -179,30 +205,80 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private var upUz = 1.0
   private var upSource = UP_SRC_NONE
 
-  // Vertical acceleration biquad bandpass + peak detector
+  // Step cascade: 2nd-order Butterworth HP (1.25 Hz) + 4th-order Butterworth LP (4.3 Hz)
   private var accelLastTsNs = 0L
   private var bpCoefDt = -1.0
-  private var bpB0 = 0.0
-  private var bpB2 = 0.0
-  private var bpA1 = 0.0
-  private var bpA2 = 0.0
-  private var bpX1 = 0.0
-  private var bpX2 = 0.0
-  private var bpY1 = 0.0
-  private var bpY2 = 0.0
+  private var hpB0 = 0.0; private var hpB1 = 0.0; private var hpB2 = 0.0; private var hpA1 = 0.0; private var hpA2 = 0.0
+  private var lp1B0 = 0.0; private var lp1B1 = 0.0; private var lp1B2 = 0.0; private var lp1A1 = 0.0; private var lp1A2 = 0.0
+  private var lp2B0 = 0.0; private var lp2B1 = 0.0; private var lp2B2 = 0.0; private var lp2A1 = 0.0; private var lp2A2 = 0.0
+  private var hpX1 = 0.0; private var hpX2 = 0.0; private var hpY1 = 0.0; private var hpY2 = 0.0
+  private var lp1X1 = 0.0; private var lp1X2 = 0.0; private var lp1Y1 = 0.0; private var lp1Y2 = 0.0
+  private var lp2X1 = 0.0; private var lp2X2 = 0.0; private var lp2Y1 = 0.0; private var lp2Y2 = 0.0
   private var bpWarmup = 0
   private var pkPrev1 = 0.0
   private var pkPrev2 = 0.0
   private var pkArmed = true
   private var lastPeakEventMs = 0L
 
-  // Rolling 1.5 s RMS of filtered vertical acceleration
+  // Broadband impact (0.8-12 Hz exponential HP + LP) & high-band harmonic (2.3 Hz HP)
+  private var impactFilterInit = false
+  private var impactHpBaseline = 0.0
+  private var impactLpState = 0.0
+  private var highBandInit = false
+  private var highBandLpState = 0.0
+
+  // Rolling 1.5 s RMS rings (all primitive, zero allocation)
   private val rmsSq = DoubleArray(RMS_RING_CAPACITY)
   private val rmsTs = LongArray(RMS_RING_CAPACITY)
   private var rmsHead = 0
   private var rmsCount = 0
   private var rmsSum = 0.0
   private var verticalRmsMps2 = 0.0
+
+  private val impactSq = DoubleArray(RMS_RING_CAPACITY)
+  private val impactTs = LongArray(RMS_RING_CAPACITY)
+  private var impactHead = 0
+  private var impactCount = 0
+  private var impactSum = 0.0
+  private var impactRmsMps2 = 0.0
+
+  private val highBandSq = DoubleArray(RMS_RING_CAPACITY)
+  private val highBandTs = LongArray(RMS_RING_CAPACITY)
+  private var highBandHead = 0
+  private var highBandCount = 0
+  private var highBandSum = 0.0
+  private var highBandRmsMps2 = 0.0
+
+  private val horizSq = DoubleArray(RMS_RING_CAPACITY)
+  private val horizTs = LongArray(RMS_RING_CAPACITY)
+  private var horizHead = 0
+  private var horizCount = 0
+  private var horizSum = 0.0
+  private var horizRmsG = 0.0
+  private var horizLpfInit = false
+  private var horizLpfX = 0.0; private var horizLpfY = 0.0; private var horizLpfZ = 0.0
+
+  private val gyroMagSq = DoubleArray(RMS_RING_CAPACITY)
+  private val gyroMagTs = LongArray(RMS_RING_CAPACITY)
+  private var gyroMagHead = 0
+  private var gyroMagCount = 0
+  private var gyroMagSum = 0.0
+  private var gyroMagRms = 0.0
+
+  // Handling transient gate & carry mode preference
+  private var carryModePreference = PREF_AUTO
+  private var sessionStartElapsedMs = 0L
+  private var handlingGateUntilMs = 0L
+  private var highPerpGyroMs = 0.0
+  private var lastCarryInvalidatedElapsedMs = 0L
+  private var upSlowInit = false
+  private var upSlowX = 0.0; private var upSlowY = 0.0; private var upSlowZ = 1.0
+  private val upRefTs = LongArray(UP_REF_CAPACITY)
+  private val upRefX = DoubleArray(UP_REF_CAPACITY)
+  private val upRefY = DoubleArray(UP_REF_CAPACITY)
+  private val upRefZ = DoubleArray(UP_REF_CAPACITY)
+  private var upRefHead = 0
+  private var upRefCount = 0
 
   // Step-interval alternating symmetry -> carry mode
   private val symIntervals = DoubleArray(SYMMETRY_RING_CAPACITY)
@@ -237,12 +313,45 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private var frameCount = 0
   private var drainCursorSeq = 0L
 
-  fun start(enableGnss: Boolean, enableImu: Boolean): Boolean {
+  private fun normalizeCarryPref(raw: String?): String {
+    return when (raw) {
+      PREF_REAR_POCKET, PREF_ARMBAND, PREF_HANDHELD -> raw
+      else -> PREF_AUTO
+    }
+  }
+
+  private fun effectiveCarryModeLocked(): String {
+    return when (carryModePreference) {
+      PREF_REAR_POCKET -> CARRY_PELVIS
+      PREF_ARMBAND, PREF_HANDHELD -> CARRY_ARM
+      else -> carryModeHint
+    }
+  }
+
+  private fun isHandlingActiveLocked(nowElapsedMs: Long): Boolean {
+    if (nowElapsedMs <= handlingGateUntilMs) return true
+    if (carryModePreference != PREF_HANDHELD && sessionStartElapsedMs > 0L) {
+      if (nowElapsedMs - sessionStartElapsedMs < INITIAL_SETTLING_MS) return true
+    }
+    return false
+  }
+
+  fun setCarryModePreference(rawMode: String?) {
+    synchronized(lock) {
+      carryModePreference = normalizeCarryPref(rawMode)
+    }
+  }
+
+  fun start(enableGnss: Boolean, enableImu: Boolean, carryMode: String? = null): Boolean {
     synchronized(lock) {
       stopLocked()
       started = true
       generation++
+      if (carryMode != null) {
+        carryModePreference = normalizeCarryPref(carryMode)
+      }
       resetSessionMetricsLocked()
+      sessionStartElapsedMs = SystemClock.elapsedRealtime()
 
       val thread = HandlerThread("openrunner-imu")
       thread.start()
@@ -309,11 +418,13 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
         "imuAvailable" to (stepListener != null || fusionListener != null),
         // Fusion extensions (optional on the JS side)
         "monotonicMs" to nowElapsed.toDouble(),
-        "deltaHeadingRad" to windowDeltaHeadingRad,
-        "yawRateRadPerSec" to yawRateRadPerSec,
-        "gyroConfidence" to computeGyroConfidenceLocked(nowElapsed),
-        "verticalOscillationRmsG" to verticalRmsMps2 / GRAVITY_MPS2,
-        "carryModeHint" to carryModeHint,
+        "deltaHeadingRad" to if (isHandlingActiveLocked(nowElapsed)) 0.0 else windowDeltaHeadingRad,
+        "yawRateRadPerSec" to if (isHandlingActiveLocked(nowElapsed)) 0.0 else yawRateRadPerSec,
+        "gyroConfidence" to if (isHandlingActiveLocked(nowElapsed)) 0.0 else computeGyroConfidenceLocked(nowElapsed),
+        "verticalOscillationRmsG" to impactRmsMps2 / GRAVITY_MPS2,
+        "verticalImpactRmsG" to impactRmsMps2 / GRAVITY_MPS2,
+        "carryModeHint" to effectiveCarryModeLocked(),
+        "isHandlingTransient" to isHandlingActiveLocked(nowElapsed),
         "top4AvgCn0DbHz" to if (gnssFresh && top4Valid) round1(top4AvgCn0DbHz) else null,
         "l5UsedCount" to if (gnssFresh) l5UsedCount else 0,
         "baroRelativeAltM" to currentBaroAltLocked(nowElapsed),
@@ -416,6 +527,18 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     rmsCount = 0
     rmsSum = 0.0
     verticalRmsMps2 = 0.0
+    impactHead = 0; impactCount = 0; impactSum = 0.0; impactRmsMps2 = 0.0
+    highBandHead = 0; highBandCount = 0; highBandSum = 0.0; highBandRmsMps2 = 0.0
+    horizHead = 0; horizCount = 0; horizSum = 0.0; horizRmsG = 0.0
+    horizLpfInit = false; horizLpfX = 0.0; horizLpfY = 0.0; horizLpfZ = 0.0
+    gyroMagHead = 0; gyroMagCount = 0; gyroMagSum = 0.0; gyroMagRms = 0.0
+
+    sessionStartElapsedMs = 0L
+    handlingGateUntilMs = 0L
+    highPerpGyroMs = 0.0
+    lastCarryInvalidatedElapsedMs = 0L
+    upSlowInit = false; upSlowX = 0.0; upSlowY = 0.0; upSlowZ = 1.0
+    upRefHead = 0; upRefCount = 0
 
     symPushCount = 0
     carryModeHint = CARRY_UNKNOWN
@@ -446,14 +569,32 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   }
 
   private fun resetBandpassLocked() {
-    bpX1 = 0.0
-    bpX2 = 0.0
-    bpY1 = 0.0
-    bpY2 = 0.0
+    hpX1 = 0.0; hpX2 = 0.0; hpY1 = 0.0; hpY2 = 0.0
+    lp1X1 = 0.0; lp1X2 = 0.0; lp1Y1 = 0.0; lp1Y2 = 0.0
+    lp2X1 = 0.0; lp2X2 = 0.0; lp2Y1 = 0.0; lp2Y2 = 0.0
+    impactFilterInit = false; impactHpBaseline = 0.0; impactLpState = 0.0
+    highBandInit = false; highBandLpState = 0.0
     bpWarmup = 0
     pkPrev1 = 0.0
     pkPrev2 = 0.0
     pkArmed = true
+  }
+
+  private fun clearYawLocked() {
+    yawRateRadPerSec = 0.0
+    windowDeltaHeadingRad = 0.0
+    windowGyroCoveredS = 0.0
+    fixDeltaHeadingRad = 0.0
+  }
+
+  private fun triggerHandlingGateLocked(nowMs: Long) {
+    handlingGateUntilMs = max(handlingGateUntilMs, nowMs + HANDLING_GATE_MS)
+    clearYawLocked()
+    if (carryModePreference == PREF_AUTO) {
+      carryModeHint = CARRY_UNKNOWN
+      symPushCount = 0
+      lastCarryInvalidatedElapsedMs = nowMs
+    }
   }
 
   private fun hasFineLocationPermission(): Boolean {
@@ -650,15 +791,108 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
 
     resolveUpLocked(nowMs)
     if (upSource == UP_SRC_NONE) return
-    val aV = (ax * upUx + ay * upUy + az * upUz) - GRAVITY_MPS2
+
+    // Update smoothed gravity-axis reference history continuously (cancels periodic arm swing)
+    if (!upSlowInit || gap) {
+      upSlowX = upUx; upSlowY = upUy; upSlowZ = upUz
+      upSlowInit = true
+      upRefHead = 0; upRefCount = 0
+      upRefTs[0] = nowMs; upRefX[0] = upSlowX; upRefY[0] = upSlowY; upRefZ[0] = upSlowZ
+      upRefHead = 1; upRefCount = 1
+    } else {
+      val upAlpha = 1.0 - exp(-TWO_PI * UP_SLOW_LPF_HZ * dt)
+      val sx = upSlowX + upAlpha * (upUx - upSlowX)
+      val sy = upSlowY + upAlpha * (upUy - upSlowY)
+      val sz = upSlowZ + upAlpha * (upUz - upSlowZ)
+      val sn = sqrt(sx * sx + sy * sy + sz * sz)
+      if (sn > 1e-6) {
+        upSlowX = sx / sn; upSlowY = sy / sn; upSlowZ = sz / sn
+      }
+      val newestIdx = (upRefHead - 1 + UP_REF_CAPACITY) % UP_REF_CAPACITY
+      if (upRefCount == 0 || nowMs - upRefTs[newestIdx] >= 50L) {
+        upRefTs[upRefHead] = nowMs
+        upRefX[upRefHead] = upSlowX
+        upRefY[upRefHead] = upSlowY
+        upRefZ[upRefHead] = upSlowZ
+        upRefHead = (upRefHead + 1) % UP_REF_CAPACITY
+        if (upRefCount < UP_REF_CAPACITY) upRefCount++
+      }
+      while (upRefCount > 1) {
+        val oldest = (upRefHead - upRefCount + UP_REF_CAPACITY) % UP_REF_CAPACITY
+        if (nowMs - upRefTs[oldest] <= UP_REF_MAX_AGE_MS) break
+        upRefCount--
+      }
+      if (upRefCount > 0) {
+        val oldest = (upRefHead - upRefCount + UP_REF_CAPACITY) % UP_REF_CAPACITY
+        if (nowMs - upRefTs[oldest] >= UP_REF_MIN_AGE_MS) {
+          val dot = upSlowX * upRefX[oldest] + upSlowY * upRefY[oldest] + upSlowZ * upRefZ[oldest]
+          if (dot < HANDLING_TILT_COS) {
+            triggerHandlingGateLocked(nowMs)
+            upRefHead = 1; upRefCount = 1
+            upRefTs[0] = nowMs; upRefX[0] = upSlowX; upRefY[0] = upSlowY; upRefZ[0] = upSlowZ
+          }
+        }
+      }
+    }
+
+    val aVertical = ax * upUx + ay * upUy + az * upUz
+    val aV = aVertical - GRAVITY_MPS2
 
     if (gap) resetBandpassLocked()
+
+    // Broadband 0.8-12 Hz vertical dynamic impact (unconditionally stable 1st-order exponential)
+    if (!impactFilterInit) {
+      impactHpBaseline = aV
+      impactLpState = 0.0
+      impactFilterInit = true
+    } else {
+      val hpAlpha = 1.0 - exp(-TWO_PI * IMPACT_HP_HZ * dt)
+      impactHpBaseline += hpAlpha * (aV - impactHpBaseline)
+      val hpOut = aV - impactHpBaseline
+      val safeLpHz = min(IMPACT_LP_HZ, 0.42 / dt)
+      val lpAlpha = 1.0 - exp(-TWO_PI * safeLpHz * dt)
+      impactLpState += lpAlpha * (hpOut - impactLpState)
+    }
+    pushImpactRmsLocked(impactLpState * impactLpState, eventMs)
+
+    // Horizontal dynamic swing (gravity-removed, slow-mean-removed)
+    val hx = ax - aVertical * upUx
+    val hy = ay - aVertical * upUy
+    val hz = az - aVertical * upUz
+    if (!horizLpfInit || gap) {
+      horizLpfX = hx; horizLpfY = hy; horizLpfZ = hz
+      horizLpfInit = true
+    } else {
+      val ah = 1.0 - exp(-TWO_PI * ACCEL_UP_LPF_HZ * dt)
+      horizLpfX += ah * (hx - horizLpfX)
+      horizLpfY += ah * (hy - horizLpfY)
+      horizLpfZ += ah * (hz - horizLpfZ)
+    }
+    val dx = hx - horizLpfX
+    val dy = hy - horizLpfY
+    val dz = hz - horizLpfZ
+    val hDynG2 = (dx * dx + dy * dy + dz * dz) / (GRAVITY_MPS2 * GRAVITY_MPS2)
+    pushHorizRmsLocked(hDynG2, eventMs)
+
+    // Step cascade: 2nd-order Butterworth HP (1.25 Hz) + 4th-order Butterworth LP (4.3 Hz)
     if (abs(dt - bpCoefDt) > 0.0005) computeBandpassCoefsLocked(dt)
-    val y = bpB0 * aV + bpB2 * bpX2 - bpA1 * bpY1 - bpA2 * bpY2
-    bpX2 = bpX1
-    bpX1 = aV
-    bpY2 = bpY1
-    bpY1 = y
+    val hpOutStep = hpB0 * aV + hpB1 * hpX1 + hpB2 * hpX2 - hpA1 * hpY1 - hpA2 * hpY2
+    hpX2 = hpX1; hpX1 = aV; hpY2 = hpY1; hpY1 = hpOutStep
+    val lp1Out = lp1B0 * hpOutStep + lp1B1 * lp1X1 + lp1B2 * lp1X2 - lp1A1 * lp1Y1 - lp1A2 * lp1Y2
+    lp1X2 = lp1X1; lp1X1 = hpOutStep; lp1Y2 = lp1Y1; lp1Y1 = lp1Out
+    val y = lp2B0 * lp1Out + lp2B1 * lp2X1 + lp2B2 * lp2X2 - lp2A1 * lp2Y1 - lp2A2 * lp2Y2
+    lp2X2 = lp2X1; lp2X1 = lp1Out; lp2Y2 = lp2Y1; lp2Y1 = y
+
+    if (!highBandInit) {
+      highBandLpState = y
+      highBandInit = true
+    } else {
+      val hbAlpha = 1.0 - exp(-TWO_PI * HIGH_BAND_HP_HZ * dt)
+      highBandLpState += hbAlpha * (y - highBandLpState)
+    }
+    val hb = y - highBandLpState
+    pushHighBandRmsLocked(hb * hb, eventMs)
+
     if (bpWarmup < BP_WARMUP_SAMPLES) {
       bpWarmup++
       pkPrev2 = pkPrev1
@@ -693,18 +927,107 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     pkPrev1 = y
   }
 
-  /** RBJ constant-0dB-peak biquad bandpass centred at sqrt(1.3*3.8) Hz spanning 1.3-3.8 Hz. */
+  /** Rate-aware 2nd-order Butterworth HP (1.25 Hz) + 4th-order Butterworth LP (4.3 Hz). */
   private fun computeBandpassCoefsLocked(dt: Double) {
-    val f0 = sqrt(BP_LOW_HZ * BP_HIGH_HZ)
-    val q = f0 / (BP_HIGH_HZ - BP_LOW_HZ)
-    val w0 = min(TWO_PI * f0 * dt, PI * 0.95)
-    val alpha = sin(w0) / (2.0 * q)
-    val a0 = 1.0 + alpha
-    bpB0 = alpha / a0
-    bpB2 = -alpha / a0
-    bpA1 = (-2.0 * cos(w0)) / a0
-    bpA2 = (1.0 - alpha) / a0
+    val hpFc = min(STEP_HP_HZ, 0.42 / dt)
+    val hpW0 = TWO_PI * hpFc * dt
+    val hpCw = cos(hpW0)
+    val hpAlpha = sin(hpW0) / (2.0 * BUTTER_Q2)
+    val hpA0 = 1.0 + hpAlpha
+    hpB0 = (1.0 + hpCw) * 0.5 / hpA0
+    hpB1 = -(1.0 + hpCw) / hpA0
+    hpB2 = hpB0
+    hpA1 = (-2.0 * hpCw) / hpA0
+    hpA2 = (1.0 - hpAlpha) / hpA0
+
+    val lpFc = min(STEP_LP_HZ, 0.42 / dt)
+    val lpW0 = TWO_PI * lpFc * dt
+    val lpCw = cos(lpW0)
+    val lpAlpha1 = sin(lpW0) / (2.0 * BUTTER_Q4_A)
+    val lpA01 = 1.0 + lpAlpha1
+    lp1B0 = (1.0 - lpCw) * 0.5 / lpA01
+    lp1B1 = (1.0 - lpCw) / lpA01
+    lp1B2 = lp1B0
+    lp1A1 = (-2.0 * lpCw) / lpA01
+    lp1A2 = (1.0 - lpAlpha1) / lpA01
+
+    val lpAlpha2 = sin(lpW0) / (2.0 * BUTTER_Q4_B)
+    val lpA02 = 1.0 + lpAlpha2
+    lp2B0 = (1.0 - lpCw) * 0.5 / lpA02
+    lp2B1 = (1.0 - lpCw) / lpA02
+    lp2B2 = lp2B0
+    lp2A1 = (-2.0 * lpCw) / lpA02
+    lp2A2 = (1.0 - lpAlpha2) / lpA02
+
     bpCoefDt = dt
+  }
+
+  private fun pushImpactRmsLocked(sq: Double, eventMs: Long) {
+    if (impactCount == RMS_RING_CAPACITY) {
+      val oldest = (impactHead - impactCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      impactSum -= impactSq[oldest]; impactCount--
+    }
+    impactSq[impactHead] = sq; impactTs[impactHead] = eventMs
+    impactHead = (impactHead + 1) % RMS_RING_CAPACITY; impactCount++; impactSum += sq
+    val cutoff = eventMs - RMS_WINDOW_MS
+    while (impactCount > 1) {
+      val oldest = (impactHead - impactCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      if (impactTs[oldest] >= cutoff) break
+      impactSum -= impactSq[oldest]; impactCount--
+    }
+    if (impactSum < 0.0) impactSum = 0.0
+    impactRmsMps2 = if (impactCount > 0) sqrt(impactSum / impactCount) else 0.0
+  }
+
+  private fun pushHighBandRmsLocked(sq: Double, eventMs: Long) {
+    if (highBandCount == RMS_RING_CAPACITY) {
+      val oldest = (highBandHead - highBandCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      highBandSum -= highBandSq[oldest]; highBandCount--
+    }
+    highBandSq[highBandHead] = sq; highBandTs[highBandHead] = eventMs
+    highBandHead = (highBandHead + 1) % RMS_RING_CAPACITY; highBandCount++; highBandSum += sq
+    val cutoff = eventMs - RMS_WINDOW_MS
+    while (highBandCount > 1) {
+      val oldest = (highBandHead - highBandCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      if (highBandTs[oldest] >= cutoff) break
+      highBandSum -= highBandSq[oldest]; highBandCount--
+    }
+    if (highBandSum < 0.0) highBandSum = 0.0
+    highBandRmsMps2 = if (highBandCount > 0) sqrt(highBandSum / highBandCount) else 0.0
+  }
+
+  private fun pushHorizRmsLocked(sq: Double, eventMs: Long) {
+    if (horizCount == RMS_RING_CAPACITY) {
+      val oldest = (horizHead - horizCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      horizSum -= horizSq[oldest]; horizCount--
+    }
+    horizSq[horizHead] = sq; horizTs[horizHead] = eventMs
+    horizHead = (horizHead + 1) % RMS_RING_CAPACITY; horizCount++; horizSum += sq
+    val cutoff = eventMs - RMS_WINDOW_MS
+    while (horizCount > 1) {
+      val oldest = (horizHead - horizCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      if (horizTs[oldest] >= cutoff) break
+      horizSum -= horizSq[oldest]; horizCount--
+    }
+    if (horizSum < 0.0) horizSum = 0.0
+    horizRmsG = if (horizCount > 0) sqrt(horizSum / horizCount) else 0.0
+  }
+
+  private fun pushGyroMagRmsLocked(sq: Double, eventMs: Long) {
+    if (gyroMagCount == RMS_RING_CAPACITY) {
+      val oldest = (gyroMagHead - gyroMagCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      gyroMagSum -= gyroMagSq[oldest]; gyroMagCount--
+    }
+    gyroMagSq[gyroMagHead] = sq; gyroMagTs[gyroMagHead] = eventMs
+    gyroMagHead = (gyroMagHead + 1) % RMS_RING_CAPACITY; gyroMagCount++; gyroMagSum += sq
+    val cutoff = eventMs - RMS_WINDOW_MS
+    while (gyroMagCount > 1) {
+      val oldest = (gyroMagHead - gyroMagCount + RMS_RING_CAPACITY) % RMS_RING_CAPACITY
+      if (gyroMagTs[oldest] >= cutoff) break
+      gyroMagSum -= gyroMagSq[oldest]; gyroMagCount--
+    }
+    if (gyroMagSum < 0.0) gyroMagSum = 0.0
+    gyroMagRms = if (gyroMagCount > 0) sqrt(gyroMagSum / gyroMagCount) else 0.0
   }
 
   private fun pushRmsLocked(sq: Double, eventMs: Long) {
@@ -761,9 +1084,31 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
       gyroUpQuality = 0.0
       return
     }
+    val gMagSq = gx * gx + gy * gy + gz * gz
+    pushGyroMagRmsLocked(gMagSq, tsNs / 1_000_000L)
+    val omegaYaw = gx * upUx + gy * upUy + gz * upUz
+    // Non-yaw perpendicular angular velocity check for handling transient (outside arm/armband carry)
+    val px = gx - omegaYaw * upUx
+    val py = gy - omegaYaw * upUy
+    val pz = gz - omegaYaw * upUz
+    val omegaPerp = sqrt(px * px + py * py + pz * pz)
+    val effCarry = effectiveCarryModeLocked()
+    if (effCarry != CARRY_ARM && carryModePreference != PREF_ARMBAND && omegaPerp > HANDLING_PERP_GYRO_RAD_S) {
+      highPerpGyroMs += min(dt * 1000.0, 100.0)
+      if (highPerpGyroMs >= HANDLING_PERP_GYRO_MS) {
+        triggerHandlingGateLocked(nowMs)
+        highPerpGyroMs = 0.0
+      }
+    } else {
+      highPerpGyroMs = max(0.0, highPerpGyroMs - dt * 500.0)
+    }
+
+    if (isHandlingActiveLocked(nowMs)) {
+      clearYawLocked()
+      return
+    }
     gyroUpQuality = if (upSource == UP_SRC_ACCEL_LPF) 0.6 else 1.0
     // CCW ENU yaw rate: positive = counter-clockwise viewed from above
-    val omegaYaw = gx * upUx + gy * upUy + gz * upUz
     val alpha = 1.0 - exp(-TWO_PI * YAW_LPF_HZ * dt)
     yawRateRadPerSec += alpha * (omegaYaw - yawRateRadPerSec)
     val dTheta = yawRateRadPerSec * dt
@@ -858,14 +1203,16 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
         "speedMps" to nativeSpeedMps,
         "speedAccuracyMps" to nativeSpeedAccuracyMps,
         "headingDeg" to nativeBearingDeg,
-        "deltaHeadingRad" to windowDeltaHeadingRad,
-        "yawRateRadPerSec" to yawRateRadPerSec,
-        "gyroConfidence" to computeGyroConfidenceLocked(nowMs),
+        "deltaHeadingRad" to if (isHandlingActiveLocked(nowMs)) 0.0 else windowDeltaHeadingRad,
+        "yawRateRadPerSec" to if (isHandlingActiveLocked(nowMs)) 0.0 else yawRateRadPerSec,
+        "gyroConfidence" to if (isHandlingActiveLocked(nowMs)) 0.0 else computeGyroConfidenceLocked(nowMs),
         "cadenceSpm" to round1(outCadenceSpm),
         "isStepping" to outIsStepping,
         "sessionSteps" to sessionSteps,
-        "verticalOscillationRmsG" to verticalRmsMps2 / GRAVITY_MPS2,
-        "carryModeHint" to carryModeHint,
+        "verticalOscillationRmsG" to impactRmsMps2 / GRAVITY_MPS2,
+        "verticalImpactRmsG" to impactRmsMps2 / GRAVITY_MPS2,
+        "carryModeHint" to effectiveCarryModeLocked(),
+        "isHandlingTransient" to isHandlingActiveLocked(nowMs),
         "top4AvgCn0DbHz" to if (gnssStatusFresh && top4Valid) round1(top4AvgCn0DbHz) else null,
         "l5UsedCount" to if (gnssStatusFresh) l5UsedCount else 0,
         "satellitesUsed" to if (gnssStatusFresh) satellitesUsed else 0,
@@ -1012,11 +1359,13 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
             "headingDeg" to nativeBearingDeg,
             // Optional fusion extensions
             "monotonicMs" to nativeFixElapsedMs.toDouble(),
-            "deltaHeadingRad" to fixDelta,
-            "yawRateRadPerSec" to yawRateRadPerSec,
-            "gyroConfidence" to computeGyroConfidenceLocked(nowElapsed),
-            "verticalOscillationRmsG" to verticalRmsMps2 / GRAVITY_MPS2,
-            "carryModeHint" to carryModeHint,
+            "deltaHeadingRad" to if (isHandlingActiveLocked(nowElapsed)) 0.0 else fixDelta,
+            "yawRateRadPerSec" to if (isHandlingActiveLocked(nowElapsed)) 0.0 else yawRateRadPerSec,
+            "gyroConfidence" to if (isHandlingActiveLocked(nowElapsed)) 0.0 else computeGyroConfidenceLocked(nowElapsed),
+            "verticalOscillationRmsG" to impactRmsMps2 / GRAVITY_MPS2,
+            "verticalImpactRmsG" to impactRmsMps2 / GRAVITY_MPS2,
+            "carryModeHint" to effectiveCarryModeLocked(),
+            "isHandlingTransient" to isHandlingActiveLocked(nowElapsed),
             "top4AvgCn0DbHz" to if (gnssStatusFresh && top4Valid) round1(top4AvgCn0DbHz) else null,
             "l5UsedCount" to if (gnssStatusFresh) l5UsedCount else 0,
             "baroRelativeAltM" to currentBaroAltLocked(nowElapsed),
@@ -1151,7 +1500,24 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
       if (nowElapsed - stepAt(i) <= 4500L) recentStepCount++
     }
     outIsStepping = msSinceLastStep <= 3200L && recentStepCount >= 2
-    outCadenceSpm = if (outIsStepping) computeMedianCadenceLocked(nowElapsed) else 0.0
+    if (!outIsStepping) {
+      outCadenceSpm = 0.0
+      return
+    }
+    var rawCadence = computeMedianCadenceLocked(nowElapsed)
+    // Single-arm natural swing half-cadence doubling guard (explicitly parenthesized)
+    val effCarry = effectiveCarryModeLocked()
+    val isArmCarry = effCarry == CARRY_ARM
+    val isArmSwing = isArmCarry && (horizRmsG >= 0.45 || gyroMagRms >= 2.0)
+    val impactG = impactRmsMps2 / GRAVITY_MPS2
+    val highBandG = highBandRmsMps2 / GRAVITY_MPS2
+    val stepBandG = verticalRmsMps2 / GRAVITY_MPS2
+    val hasHarmonicOrImpact =
+      impactG >= 0.25 || (highBandG >= 0.22 && highBandG / max(0.1, stepBandG) >= 0.28)
+    if (rawCadence in 70.0..102.0 && isArmSwing && hasHarmonicOrImpact) {
+      rawCadence = (rawCadence * 2.0).coerceIn(140.0, 216.0)
+    }
+    outCadenceSpm = rawCadence
   }
 
   private fun computeMedianCadenceLocked(nowElapsedMs: Long): Double {
@@ -1161,7 +1527,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     var recentCount = 0
     for (i in 0 until stepCount) {
       val t = stepAt(i)
-      if (t < windowCutoff) continue
+      if (t < windowCutoff || t < lastCarryInvalidatedElapsedMs) continue
       recentCount++
       if (prev >= 0L) {
         val dt = t - prev

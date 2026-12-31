@@ -317,10 +317,14 @@ function isTextExt(filePath) {
 {
   const runSrc = readUtf8('apps/mobile/src/screens/RunScreen.tsx');
   const postRunSrc = readUtf8('apps/mobile/src/components/run/PostRunSummaryModal.tsx');
+  const ktSrc = readUtf8(
+    'apps/mobile/modules/openrunner-run-service/android/src/main/java/dev/openrunner/app/runservice/OpenRunnerTelemetryManager.kt',
+  );
+  const imuSrc = readUtf8('packages/core/src/running/imuKinematics.ts');
   const issues = [];
-  if (!runSrc.includes('hasTrustedMovingGnss')) issues.push('RunScreen missing hasTrustedMovingGnss');
+  if (!runSrc.includes('resolveImuSteppingDecision')) issues.push('RunScreen missing resolveImuSteppingDecision');
   if (runSrc.includes('hasTrustedHighSpeedGnss')) issues.push('RunScreen still references hasTrustedHighSpeedGnss');
-  if (!runSrc.includes('effectiveSpeedMps >= 0.75')) issues.push('RunScreen missing walking threshold >= 0.75');
+  if (!imuSrc.includes('spd >= 0.75')) issues.push('imuKinematics missing walking threshold >= 0.75');
   if (!/bleCadFresh\s*&&\s*\(bleDataNow\.cadenceSpm as number\)\s*>=\s*75/.test(runSrc)) {
     issues.push('RunScreen missing BLE walking threshold >= 75');
   }
@@ -329,10 +333,16 @@ function isTextExt(filePath) {
   }
   if (!postRunSrc.includes('c >= 60 && c <= 240')) issues.push('PostRunSummaryModal missing c >= 60 && c <= 240');
   if (/c\s*>=\s*90/.test(postRunSrc)) issues.push('PostRunSummaryModal still filters c >= 90');
+  if (!ktSrc.includes('STEP_HP_HZ = 1.25') || !ktSrc.includes('STEP_LP_HZ = 4.3')) {
+    issues.push('OpenRunnerTelemetryManager missing Butterworth 1.25/4.3 Hz step cascade');
+  }
+  if (!ktSrc.includes('isHandlingTransient') || !ktSrc.includes('verticalImpactRmsG')) {
+    issues.push('OpenRunnerTelemetryManager missing isHandlingTransient or verticalImpactRmsG');
+  }
   recordRule(
     'android-walking-cadence-guards',
     issues.length === 0,
-    issues.length === 0 ? 'walking GNSS & 60-240 spm cadence guards intact' : issues.join('; '),
+    issues.length === 0 ? 'ZUPT anti-leak, handling gate, Butterworth & 60-240 spm guards intact' : issues.join('; '),
   );
 }
 

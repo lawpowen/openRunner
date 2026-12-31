@@ -21,6 +21,7 @@ import {
   type AiProposal,
   type AiProviderConfig,
   type AthleteProfile,
+  type CarryModePreference,
   type CoachMemory,
   type DailyFitnessMetric,
   type DistanceCategory,
@@ -105,6 +106,8 @@ export interface CoachingSettings {
   keepScreenOn: boolean;
   /** Real-time GPS+IMU pace smoothing responsiveness ('steady' | 'balanced' | 'responsive') */
   paceSmoothingProfile: PaceSmoothingProfile;
+  /** Phone carry position preference for IMU/GNSS fusion ('auto' | 'rear_pocket' | 'armband' | 'handheld') */
+  carryMode: CarryModePreference;
   /** Hero pace display step: 1s exact or 5s sports-watch hysteresis rounding */
   paceDisplayRoundingSec: 1 | 5;
   outOfZoneDurationSec: number;
@@ -136,6 +139,7 @@ const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
   hapticsEnabled: true,
   keepScreenOn: false,
   paceSmoothingProfile: 'balanced',
+  carryMode: 'auto',
   paceDisplayRoundingSec: 1,
   outOfZoneDurationSec: 12,
   alertCooldownSec: 45,
