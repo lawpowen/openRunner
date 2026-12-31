@@ -113,11 +113,13 @@ git clone https://github.com/lawpowen/openRunner.git
 cd openRunner
 npm install
 
-# Run all @openrunner/core unit tests
-npm run test
+# Run static guardrails, typecheck & all workspace test suites
+npm run check
 
-# Typecheck both @openrunner/core and @openrunner/mobile
-npm run typecheck
+# Or run individual commands:
+npm run lint         # Zero-dependency static guardrail checks
+npm run test         # core + mobile + sync-server tests
+npm run typecheck    # TypeScript checks for core & mobile
 
 # Launch the Web preview in your browser (includes GPS Simulator & Offline Demo Coach)
 npm run mobile:web
@@ -135,14 +137,27 @@ npm run android:release
 
 ---
 
+To self-host the optional sync hub (`apps/sync-server`) with Docker:
+
+```bash
+cd apps/sync-server
+cp .env.example .env
+docker compose up -d --build
+```
+
+See [apps/sync-server/README.md](apps/sync-server/README.md) for environment variables and reverse proxy setup.
+
+---
+
 ## Monorepo Structure
 
 ```text
 openRunner/
-├── packages/core/     # @openrunner/core — Pure TS schemas, VDOT, GAP, PRs, CTL/ATL/TSB, GPS engine, GPX/TCX/FIT/Strava
-├── apps/mobile/       # @openrunner/mobile — React Native (Expo SDK 58) Android, iOS & Web app + CNG config plugins
-├── docs/              # Architecture design, JSON Schema v1.0.0 specs, Android release guide, sample plans
-├── scripts/           # Local keystore & Android release build helper scripts
+├── packages/core/     # @openrunner/core — Pure TS schemas, VDOT, GAP, PRs, CTL/ATL/TSB, GPS/RTS engine, 8-brand watch parsers
+├── apps/mobile/       # @openrunner/mobile — React Native (Expo SDK 58) app, native Android modules & CNG config plugins
+├── apps/sync-server/  # @openrunner/sync-server — Lightweight self-hosted Docker Hub (SQLite sync, LLM proxy, web/APK hosting)
+├── docs/              # Architecture design, JSON Schema v1.0.0 specs, watch/GPS engine docs, Android release guide
+├── scripts/           # Static guardrail linter, keystore init, Android release builder & verification scripts
 └── .github/           # CI workflows, Android Release APK automation, issue/PR templates, funding config
 ```
 
@@ -152,6 +167,7 @@ openRunner/
 - [JSON Schema v1.0.0 & Prompt Specification](docs/json_schema_v1.md)
 - [Android Signed APK & Release Guide](docs/ANDROID_RELEASE.md)
 - [Watch Compatibility & Gen-2 GPS Fusion Engine](docs/WATCH_COMPATIBILITY_AND_GPS_ENGINE.md)
+- [Self-Hosted Sync Hub Guide](apps/sync-server/README.md)
 - [OpenRunnerPlanV1 Schema](docs/schemas/plan.v1.json) & [OpenRunnerPatchV1 Schema](docs/schemas/patch.v1.json)
 - [Sample Half Marathon Plan (Sub-1:35)](docs/examples/hm_sub135_sample.json)
 

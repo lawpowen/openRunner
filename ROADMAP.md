@@ -27,7 +27,7 @@ Goal: A complete, self-contained, local-first running trainer that runs entirely
 
 Goal: Multi-device ownership on your own server and native OS AI invocation without compromising local-first privacy.
 
-- [ ] `apps/sync-server`: Lightweight self-hostable Docker sync API (Hono + SQLite delta sync) with `docker compose up` quickstart
+- [x] `apps/sync-server`: Lightweight self-hostable Docker sync & LLM proxy hub (`node:sqlite`, `docker compose up`)
 - [ ] `modules/openrunner-appfunctions`: Native Kotlin `androidx.appfunctions` module for Android 16+ (API 36+) Gemini invocation over shared SQLite WAL
 - [ ] Android `ACTION_SEND` Share Sheet handler for `.json`, `.gpx`, `.tcx`, and `.fit` files
 
@@ -37,8 +37,9 @@ Goal: Multi-device ownership on your own server and native OS AI invocation with
 
 Goal: Seamless heart-rate & cadence workflows for Xiaomi Watch (Mi Fitness), Garmin, Coros, Polar, Apple Watch, and chest straps.
 
-- [ ] Android **Health Connect** & Apple **HealthKit** bidirectional sync (including automatic Xiaomi Mi Fitness HR/Cadence backfill into phone GPS runs)
-- [ ] Live **BLE Heart Rate Service (`0x180D`)** streaming from chest straps and broadcasting watches
+- [x] Android **Health Connect** native module (`modules/openrunner-health-connect`) for watch HR/activity import & backfill *(Apple HealthKit planned)*
+- [x] Live **BLE Heart Rate Service (`0x180D`)** native module (`modules/openrunner-ble-sensors`) for chest straps and broadcasting watches
+- [x] Multi-brand watch import engine (`Garmin`, `COROS`, `Apple Watch`, `Huawei`, `Xiaomi / Zepp`, `Suunto`, `Polar`, `Stryd`)
 - [ ] Optional BYO read-only Strava single-activity stream pull for Mi Fitness -> Strava users
 - [ ] Heart-rate zone & RPE live voice coaching modes
 
