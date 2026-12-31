@@ -452,7 +452,39 @@ async function upsertShoeSqlite(db: SQLite.SQLiteDatabase, shoe: ShoeRecord): Pr
   );
 }
 
-async function upsertActivitySqlite(db: SQLite.SQLiteDatabase, activity: ActivityRecord): Promise<void> {
+function areTrackpointsUnchanged(
+  prev?: readonly TrackPoint[],
+  next?: readonly TrackPoint[],
+): boolean {
+  if (prev === next) return true;
+  if (!prev || !next || prev.length !== next.length) return false;
+  for (let i = 0; i < prev.length; i++) {
+    const a = prev[i]!;
+    const b = next[i]!;
+    if (
+      a.seq !== b.seq ||
+      a.timestampMs !== b.timestampMs ||
+      a.cumDistanceM !== b.cumDistanceM ||
+      a.elevationM !== b.elevationM ||
+      a.hrBpm !== b.hrBpm ||
+      a.cadenceSpm !== b.cadenceSpm ||
+      a.lat !== b.lat ||
+      a.lon !== b.lon ||
+      Boolean(a.isPaused) !== Boolean(b.isPaused)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+const TRACKPOINT_BATCH_SIZE = 60; // 60 * 14 = 840 params (< 999 SQLITE_MAX_VARIABLE_NUMBER)
+
+async function upsertActivitySqlite(
+  db: SQLite.SQLiteDatabase,
+  activity: ActivityRecord,
+  options?: { skipTrackpoints?: boolean },
+): Promise<void> {
   await db.runAsync(
     `INSERT INTO activities (
       id, planned_workout_id, shoe_id, source, hr_source, external_id, title,
@@ -515,29 +547,38 @@ async function upsertActivitySqlite(db: SQLite.SQLiteDatabase, activity: Activit
     activity.startedAt,
   );
 
-  if (activity.trackpoints) {
+  if (activity.trackpoints && !options?.skipTrackpoints) {
     await db.runAsync('DELETE FROM activity_trackpoints WHERE activity_id = ?', activity.id);
-    for (const pt of activity.trackpoints) {
+    const pts = activity.trackpoints;
+    for (let start = 0; start < pts.length; start += TRACKPOINT_BATCH_SIZE) {
+      const slice = pts.slice(start, start + TRACKPOINT_BATCH_SIZE);
+      const placeholders = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
+      const params: Array<string | number | null> = [];
+      for (const pt of slice) {
+        params.push(
+          activity.id,
+          pt.seq,
+          pt.timestampMs,
+          pt.lat ?? null,
+          pt.lon ?? null,
+          pt.elevationM ?? null,
+          pt.accuracyM ?? null,
+          pt.cumDistanceM,
+          pt.isPaused ? 1 : 0,
+          pt.smoothedPaceSecPerKm ?? null,
+          pt.gapSecPerKm ?? null,
+          pt.hrBpm ?? null,
+          pt.cadenceSpm ?? null,
+          pt.stepIndex ?? null,
+        );
+      }
       await db.runAsync(
         `INSERT INTO activity_trackpoints (
           activity_id, seq, timestamp_ms, lat, lon, elevation_m, accuracy_m,
           cum_distance_m, is_paused, smoothed_pace_sec_per_km, gap_sec_per_km,
           hr_bpm, cadence_spm, step_index
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        activity.id,
-        pt.seq,
-        pt.timestampMs,
-        pt.lat ?? null,
-        pt.lon ?? null,
-        pt.elevationM ?? null,
-        pt.accuracyM ?? null,
-        pt.cumDistanceM,
-        pt.isPaused ? 1 : 0,
-        pt.smoothedPaceSecPerKm ?? null,
-        pt.gapSecPerKm ?? null,
-        pt.hrBpm ?? null,
-        pt.cadenceSpm ?? null,
-        pt.stepIndex ?? null,
+        ) VALUES ${placeholders}`,
+        ...params,
       );
     }
   }
@@ -1461,14 +1502,21 @@ export async function updateWorkoutStatus(
   return updated;
 }
 
-export async function saveActivity(activity: ActivityRecord): Promise<ActivityRecord> {
+export async function saveActivityWithState(
+  activity: ActivityRecord,
+): Promise<{ activity: ActivityRecord; state: AppStateSnapshot }> {
   await initDb();
   const state = await loadAppState();
+  const existingActivity = state.activities.find((a) => a.id === activity.id);
   const stampedActivity: ActivityRecord = {
     ...activity,
     updatedAt: activity.updatedAt ?? new Date().toISOString(),
   };
   const enrichedActivity = enrichActivityDerivedMetrics(stampedActivity, state.profile);
+  const skipTrackpoints =
+    existingActivity !== undefined &&
+    areTrackpointsUnchanged(existingActivity.trackpoints, enrichedActivity.trackpoints);
+
   const idx = state.activities.findIndex((a) => a.id === enrichedActivity.id);
   if (idx >= 0) {
     state.activities[idx] = enrichedActivity;
@@ -1482,19 +1530,27 @@ export async function saveActivity(activity: ActivityRecord): Promise<ActivityRe
   if (isWeb) {
     writeWebStore(recomputed);
     if (enrichedActivity.plannedWorkoutId) {
-      const owningPlan = recomputed.plans.find((p) =>
+      const owningIdx = recomputed.plans.findIndex((p) =>
         p.plan.weeks.some((w) => w.workouts.some((wo) => wo.id === enrichedActivity.plannedWorkoutId)),
       );
-      if (owningPlan) {
-        await updateWorkoutStatus(owningPlan.id, enrichedActivity.plannedWorkoutId, 'completed', enrichedActivity.id);
+      if (owningIdx >= 0) {
+        const updatedPlan = await updateWorkoutStatus(
+          recomputed.plans[owningIdx]!.id,
+          enrichedActivity.plannedWorkoutId,
+          'completed',
+          enrichedActivity.id,
+        );
+        if (updatedPlan) {
+          recomputed.plans[owningIdx] = updatedPlan;
+        }
       }
     }
-    return enrichedActivity;
+    return { activity: enrichedActivity, state: recomputed };
   }
 
   const db = await getNativeDb();
   await db.withTransactionAsync(async () => {
-    await upsertActivitySqlite(db, enrichedActivity);
+    await upsertActivitySqlite(db, enrichedActivity, { skipTrackpoints });
     for (const shoe of recomputed.shoes) {
       await upsertShoeSqlite(db, shoe);
     }
@@ -1506,14 +1562,27 @@ export async function saveActivity(activity: ActivityRecord): Promise<ActivityRe
   });
 
   if (enrichedActivity.plannedWorkoutId) {
-    const owningPlan = recomputed.plans.find((p) =>
+    const owningIdx = recomputed.plans.findIndex((p) =>
       p.plan.weeks.some((w) => w.workouts.some((wo) => wo.id === enrichedActivity.plannedWorkoutId)),
     );
-    if (owningPlan) {
-      await updateWorkoutStatus(owningPlan.id, enrichedActivity.plannedWorkoutId, 'completed', enrichedActivity.id);
+    if (owningIdx >= 0) {
+      const updatedPlan = await updateWorkoutStatus(
+        recomputed.plans[owningIdx]!.id,
+        enrichedActivity.plannedWorkoutId,
+        'completed',
+        enrichedActivity.id,
+      );
+      if (updatedPlan) {
+        recomputed.plans[owningIdx] = updatedPlan;
+      }
     }
   }
-  return enrichedActivity;
+  return { activity: enrichedActivity, state: recomputed };
+}
+
+export async function saveActivity(activity: ActivityRecord): Promise<ActivityRecord> {
+  const { activity: saved } = await saveActivityWithState(activity);
+  return saved;
 }
 
 export async function mergeActivitySensors(

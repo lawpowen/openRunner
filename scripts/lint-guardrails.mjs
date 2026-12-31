@@ -498,6 +498,29 @@ function isTextExt(filePath) {
   );
 }
 
+// 17. sqlite-trackpoints-batched-upsert
+{
+  const repoSrc = readUtf8('apps/mobile/src/db/repository.ts');
+  const ctxSrc = readUtf8('apps/mobile/src/store/AppContext.tsx');
+  const issues = [];
+  if (/for\s*\(\s*const\s+pt\s+of\s+activity\.trackpoints\s*\)/.test(repoSrc)) {
+    issues.push('upsertActivitySqlite must not run per-row INSERT INTO activity_trackpoints loops');
+  }
+  if (!repoSrc.includes('skipTrackpoints') || !repoSrc.includes('TRACKPOINT_BATCH_SIZE')) {
+    issues.push('repository.ts must batch trackpoint inserts and skip unchanged trackpoints on save');
+  }
+  if (!ctxSrc.includes('repoSaveActivityWithState')) {
+    issues.push('AppContext.saveActivity must use saveActivityWithState to avoid redundant reload');
+  }
+  recordRule(
+    'sqlite-trackpoints-batched-upsert',
+    issues.length === 0,
+    issues.length === 0
+      ? 'batched trackpoint INSERTs, skipTrackpoints & single-pass saveActivityWithState enforced'
+      : issues.join('; '),
+  );
+}
+
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 console.log(`\nLint guardrails summary: ${passed}/${results.length} passed, ${failed} failed.`);

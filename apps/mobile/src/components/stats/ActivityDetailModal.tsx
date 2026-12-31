@@ -182,20 +182,28 @@ export function ActivityDetailModal({
           : activity.avgCadenceSpm;
 
     const hasTracks = Boolean(activity.trackpoints && activity.trackpoints.length >= 2);
-    const nextTrackpoints = hasTracks
-      ? reconcileTrackpointsToDistance(activity.trackpoints!, nextMeters)
-      : activity.trackpoints;
+    const distanceChanged = nextMeters !== activity.distanceMeters;
+    const durationChanged = nextMovingSec !== (activity.movingSec || activity.elapsedSec);
+    const nextTrackpoints =
+      hasTracks && distanceChanged
+        ? reconcileTrackpointsToDistance(activity.trackpoints!, nextMeters)
+        : activity.trackpoints;
     const nextGapRaw =
-      hasTracks && nextTrackpoints ? computeActivityAverageGap(nextTrackpoints) : null;
+      hasTracks && distanceChanged && nextTrackpoints
+        ? computeActivityAverageGap(nextTrackpoints)
+        : null;
     const nextAvgGapSecPerKm =
       nextGapRaw !== null ? Math.round(nextGapRaw) : activity.avgGapSecPerKm;
     const canRebuildKmLaps =
       hasTracks &&
       nextTrackpoints &&
       (activity.laps.length === 0 || activity.laps.every((l) => /^KM\s+\d+/i.test(l.label)));
-    const nextLaps = canRebuildKmLaps
-      ? buildKmSplitsFromTrackpoints(nextTrackpoints!)
-      : reconcileLapsWithActivity(activity.laps, nextTrackpoints, nextMeters, nextMovingSec);
+    const nextLaps =
+      !distanceChanged && !durationChanged
+        ? activity.laps
+        : canRebuildKmLaps
+          ? buildKmSplitsFromTrackpoints(nextTrackpoints!)
+          : reconcileLapsWithActivity(activity.laps, nextTrackpoints, nextMeters, nextMovingSec);
 
     const thresholdPace =
       profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot);
@@ -965,7 +973,13 @@ export function ActivityDetailModal({
                   }}
                 >
                   <Text style={[typography.captionStrong, { color: colors.accentText }]}>
-                    {isZh ? '保存校准' : 'Save Calibration'}
+                    {savingCal
+                      ? isZh
+                        ? '保存中...'
+                        : 'Saving...'
+                      : isZh
+                        ? '保存校准'
+                        : 'Save Calibration'}
                   </Text>
                 </Pressable>
               </View>

@@ -49,6 +49,7 @@ import {
   resolveProposal as repoResolveProposal,
   retireShoe as repoRetireShoe,
   saveActivity as repoSaveActivity,
+  saveActivityWithState as repoSaveActivityWithState,
   saveAiProvider as repoSaveAiProvider,
   savePlan as repoSavePlan,
   savePreSyncRollbackBackup,
@@ -1290,9 +1291,8 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const saveActivity = useCallback(
     async (activity: ActivityRecord) => {
-      const saved = await repoSaveActivity(activity);
-      const reloaded = await loadAppState();
-      setSnapshot(reloaded);
+      const { activity: saved, state: nextState } = await repoSaveActivityWithState(activity);
+      setSnapshot(nextState);
       markLocalDirtyAndScheduleSync();
       return saved;
     },

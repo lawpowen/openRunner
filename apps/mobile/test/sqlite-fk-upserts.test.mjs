@@ -487,3 +487,18 @@ test('v1.0.2 display-only oval, strict RouteSvg sampling, serial TTS queue, and 
   const audioSrc = readFileSync(resolve(import.meta.dirname, '../src/services/audioCoach.ts'), 'utf8');
   assert.ok(audioSrc.includes('speechQueue') && audioSrc.includes('pumpSpeechQueue'), 'AudioCoach must serialize queued non-interrupting cues');
 });
+
+test('v1.0.5 calibration save performance: batched trackpoints, skip unchanged, no double reload', () => {
+  const repoSrc = readFileSync(resolve(import.meta.dirname, '../src/db/repository.ts'), 'utf8');
+  assert.equal(
+    /for\s*\(\s*const\s+pt\s+of\s+activity\.trackpoints\s*\)/.test(repoSrc),
+    false,
+    'upsertActivitySqlite must batch trackpoint INSERTs instead of looping one row per runAsync',
+  );
+  assert.ok(repoSrc.includes('TRACKPOINT_BATCH_SIZE'), 'repository must define TRACKPOINT_BATCH_SIZE');
+  assert.ok(repoSrc.includes('skipTrackpoints'), 'saveActivityWithState must skip rewriting unchanged trackpoints');
+  assert.ok(repoSrc.includes('export async function saveActivityWithState'), 'repository must export saveActivityWithState');
+
+  const ctxSrc = readFileSync(resolve(import.meta.dirname, '../src/store/AppContext.tsx'), 'utf8');
+  assert.ok(ctxSrc.includes('repoSaveActivityWithState'), 'AppContext.saveActivity must avoid redundant second loadAppState()');
+});

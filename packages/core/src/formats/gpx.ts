@@ -719,29 +719,51 @@ export function sanitizeActivityElevation(activity: ActivityRecord): ElevationSa
     return { changed: false, stepJumps: 0, isTrackOval: false, activity };
   }
 
-  const isTrackOval = alignTrackOvalTrajectory(basePts).applied;
   const rawSpread = despiked.maxEle - despiked.minEle;
-  const despikedPts = basePts.map((tp, i) =>
-    despiked.elevations[i] !== undefined ? { ...tp, elevationM: despiked.elevations[i] } : tp,
-  );
-  const smoothedEles = smoothElevationByDistance(despikedPts, { elevationSource: 'gps' });
-  const { gainMeters: smGain, lossMeters: smLoss } = computeElevationGainLoss(smoothedEles, 4);
+  const isTrackOval =
+    activity.elevationGainMeters > 5 || activity.elevationLossMeters > 5 || rawSpread > 4
+      ? alignTrackOvalTrajectory(basePts).applied
+      : false;
+
+  // Fast exit when neither flat-oval flattening nor jump despiking nor noisy gain applies
+  if (!isTrackOval && despiked.stepJumps < 3) {
+    const maybeNoisyPhoneGps =
+      activity.source === 'phone_gps' &&
+      activity.deviceMeta?.elevationSource !== 'barometric' &&
+      activity.elevationGainMeters >= 25;
+    if (!maybeNoisyPhoneGps) {
+      return { changed: false, stepJumps: despiked.stepJumps, isTrackOval: false, activity };
+    }
+  }
 
   let reason: ElevationSanitizationResult['reason'];
+  let smoothedEles: Array<number | undefined> = [];
+  let smGain = activity.elevationGainMeters;
+  let smLoss = activity.elevationLossMeters;
+
   if (
     isTrackOval &&
     (activity.elevationGainMeters > 5 || activity.elevationLossMeters > 5 || rawSpread > 4)
   ) {
     reason = 'track_oval_flat';
-  } else if (despiked.stepJumps >= 3) {
-    reason = 'datum_step_jumps';
-  } else if (
-    activity.source === 'phone_gps' &&
-    activity.deviceMeta?.elevationSource !== 'barometric' &&
-    activity.elevationGainMeters >= 25 &&
-    activity.elevationGainMeters > Math.max(15, smGain * 2.5)
-  ) {
-    reason = 'gps_noise_gain';
+  } else {
+    const despikedPts = basePts.map((tp, i) =>
+      despiked.elevations[i] !== undefined ? { ...tp, elevationM: despiked.elevations[i] } : tp,
+    );
+    smoothedEles = smoothElevationByDistance(despikedPts, { elevationSource: 'gps' });
+    const gl = computeElevationGainLoss(smoothedEles, 4);
+    smGain = gl.gainMeters;
+    smLoss = gl.lossMeters;
+    if (despiked.stepJumps >= 3) {
+      reason = 'datum_step_jumps';
+    } else if (
+      activity.source === 'phone_gps' &&
+      activity.deviceMeta?.elevationSource !== 'barometric' &&
+      activity.elevationGainMeters >= 25 &&
+      activity.elevationGainMeters > Math.max(15, smGain * 2.5)
+    ) {
+      reason = 'gps_noise_gain';
+    }
   }
 
   if (!reason) {
