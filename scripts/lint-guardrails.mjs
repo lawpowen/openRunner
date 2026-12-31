@@ -169,64 +169,78 @@ function isTextExt(filePath) {
     'ACTIVITY_RECOGNITION',
   ];
   const mainPath = 'apps/mobile/android/app/src/main/AndroidManifest.xml';
-  const mainXml = readUtf8(mainPath);
-  const missing = requiredPerms.filter(
-    (p) => !new RegExp(`android:name="android\\.permission\\.${p}"`).test(mainXml),
-  );
-  const removed = [];
-  const relManifestPath = path.join(repoRoot, 'apps/mobile/android/app/src/release/AndroidManifest.xml');
-  if (fs.existsSync(relManifestPath)) {
-    const relXml = fs.readFileSync(relManifestPath, 'utf8');
-    for (const p of requiredPerms) {
-      const re = new RegExp(
-        `<uses-permission[^>]*android:name="android\\.permission\\.${p}"[^>]*tools:node="remove"`,
-        'i',
-      );
-      const reRev = new RegExp(
-        `<uses-permission[^>]*tools:node="remove"[^>]*android:name="android\\.permission\\.${p}"`,
-        'i',
-      );
-      if (re.test(relXml) || reRev.test(relXml)) {
-        removed.push(p);
+  const mainFullPath = path.join(repoRoot, mainPath);
+  if (!fs.existsSync(mainFullPath)) {
+    recordRule(
+      'android-manifest-guard',
+      true,
+      'skipped (apps/mobile/android not generated yet — run expo prebuild to check)',
+    );
+  } else {
+    const mainXml = readUtf8(mainPath);
+    const missing = requiredPerms.filter(
+      (p) => !new RegExp(`android:name="android\\.permission\\.${p}"`).test(mainXml),
+    );
+    const removed = [];
+    const relManifestPath = path.join(repoRoot, 'apps/mobile/android/app/src/release/AndroidManifest.xml');
+    if (fs.existsSync(relManifestPath)) {
+      const relXml = fs.readFileSync(relManifestPath, 'utf8');
+      for (const p of requiredPerms) {
+        const re = new RegExp(
+          `<uses-permission[^>]*android:name="android\\.permission\\.${p}"[^>]*tools:node="remove"`,
+          'i',
+        );
+        const reRev = new RegExp(
+          `<uses-permission[^>]*tools:node="remove"[^>]*android:name="android\\.permission\\.${p}"`,
+          'i',
+        );
+        if (re.test(relXml) || reRev.test(relXml)) {
+          removed.push(p);
+        }
       }
     }
+    const ok = missing.length === 0 && removed.length === 0;
+    const parts = [];
+    if (missing.length) parts.push(`missing in main: ${missing.join(', ')}`);
+    if (removed.length) parts.push(`removed in release: ${removed.join(', ')}`);
+    recordRule(
+      'android-manifest-guard',
+      ok,
+      ok ? `${requiredPerms.length} required permissions present` : parts.join('; '),
+    );
   }
-  const ok = missing.length === 0 && removed.length === 0;
-  const parts = [];
-  if (missing.length) parts.push(`missing in main: ${missing.join(', ')}`);
-  if (removed.length) parts.push(`removed in release: ${removed.join(', ')}`);
-  recordRule(
-    'android-manifest-guard',
-    ok,
-    ok ? `${requiredPerms.length} required permissions present` : parts.join('; '),
-  );
 }
 
 // 6. android-version-sync
 {
   const appJson = JSON.parse(readUtf8('apps/mobile/app.json'));
   const mobilePkg = JSON.parse(readUtf8('apps/mobile/package.json'));
-  const gradle = readUtf8('apps/mobile/android/app/build.gradle');
-  const vcMatch = gradle.match(/^\s*versionCode\s+(\d+)\b/m);
-  const vnMatch = gradle.match(/^\s*versionName\s+"([^"]+)"/m);
+  const gradlePath = path.join(repoRoot, 'apps/mobile/android/app/build.gradle');
+  const hasGradle = fs.existsSync(gradlePath);
 
   const appVer = appJson.expo?.version;
   const appCode = appJson.expo?.android?.versionCode;
   const pkgVer = mobilePkg.version;
-  const gradleVer = vnMatch?.[1];
-  const gradleCode = vcMatch ? Number(vcMatch[1]) : undefined;
+
+  let gradleVer;
+  let gradleCode;
+  if (hasGradle) {
+    const gradle = fs.readFileSync(gradlePath, 'utf8');
+    const vcMatch = gradle.match(/^\s*versionCode\s+(\d+)\b/m);
+    const vnMatch = gradle.match(/^\s*versionName\s+"([^"]+)"/m);
+    gradleVer = vnMatch?.[1];
+    gradleCode = vcMatch ? Number(vcMatch[1]) : undefined;
+  }
 
   const ok =
     Boolean(appVer) &&
     appVer === pkgVer &&
-    appVer === gradleVer &&
     Number.isInteger(appCode) &&
-    appCode === gradleCode;
-  recordRule(
-    'android-version-sync',
-    ok,
-    `app.json=${appVer}(${appCode}), mobile/package.json=${pkgVer}, build.gradle=${gradleVer}(${gradleCode})`,
-  );
+    (!hasGradle || (appVer === gradleVer && appCode === gradleCode));
+  const detail = hasGradle
+    ? `app.json=${appVer}(${appCode}), mobile/package.json=${pkgVer}, build.gradle=${gradleVer}(${gradleCode})`
+    : `app.json=${appVer}(${appCode}), mobile/package.json=${pkgVer} (build.gradle not generated yet)`;
+  recordRule('android-version-sync', ok, detail);
 }
 
 // 7. android-sensor-batch-timestamp
