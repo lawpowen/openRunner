@@ -11,6 +11,7 @@ import type {
 } from '../types';
 import type { MacroOutline } from '../schema/plan.schema';
 import { sanitizeCoachMemoryForPrompt } from './harness/memoryFirewall';
+import { toLocalIsoDate } from '../utils/localDate';
 import type { RoutedKnowledgeResult } from './harness/knowledgeRouter';
 import {
   formatPmcDiagnosticsForPrompt,
@@ -626,6 +627,112 @@ export interface CoachChatSystemPromptExtras {
   pmcDiagnostics?: PmcDiagnosticsSnapshot;
   routedKnowledge?: RoutedKnowledgeResult;
   weekLoadSimulation?: WeekLoadSimulationResult;
+  /** Local reference date (YYYY-MM-DD). Defaults to the device-local today. */
+  referenceDate?: string;
+  /**
+   * Minutes east of UTC used to bucket activity timestamps (and default
+   * "today") into local calendar days. Defaults to the host's local zone.
+   */
+  tzOffsetMinutes?: number;
+}
+
+const WEEKDAY_NAMES = [
+  'Sunday',
+  'Monday',
+  'Tuesday',
+  'Wednesday',
+  'Thursday',
+  'Friday',
+  'Saturday',
+] as const;
+
+export const COACH_NO_FUTURE_DATE_RULE =
+  '严禁询问未来日期（date > today）的课表是否已在今天执行或被打断；若今日对应课表已处于 completed，直接基于已录入的实跑数据复盘，无需再次索要录入。';
+
+/** Device-local YYYY-MM-DD (never UTC `toISOString().slice(0, 10)`). */
+function formatLocalYmd(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+
+function weekdayOfYmd(ymd: string): string {
+  const [y, m, d] = ymd.split('-').map((p) => Number(p));
+  if (!y || !m || !d) {
+    return 'Unknown';
+  }
+  return WEEKDAY_NAMES[new Date(Date.UTC(y, m - 1, d)).getUTCDay()] ?? 'Unknown';
+}
+
+/**
+ * Builds the explicit "today" anchor line binding the local date to the
+ * matching active-plan slot and any runs already logged on that date.
+ */
+export function buildTodayPlanAnchorLine(
+  context: AthleteContextSnapshot,
+  activePlanSummary: ActivePlanSummary | null,
+  referenceDate?: string,
+  tzOffsetMinutes?: number,
+): string {
+  const refRaw = referenceDate?.trim();
+  const fromRef = refRaw ? toLocalIsoDate(refRaw, tzOffsetMinutes) : '';
+  const today =
+    fromRef ||
+    (tzOffsetMinutes !== undefined
+      ? toLocalIsoDate(Date.now(), tzOffsetMinutes)
+      : formatLocalYmd(new Date()));
+  const unit = context.profile.unitSystem;
+  const header = `Today's Local Date: ${today} (${weekdayOfYmd(today)})`;
+
+  // Bucket by LOCAL calendar day: a 07:30 run in UTC+8 is stored as the
+  // previous day's 23:30Z, so a raw `.slice(0, 10)` would miss it.
+  const todaysRuns = context.recentActivitiesSummary.filter(
+    (act) =>
+      typeof act.date === 'string' &&
+      toLocalIsoDate(act.date, tzOffsetMinutes) === today,
+  );
+  const loggedMeters = todaysRuns.reduce(
+    (sum, act) => sum + (Number.isFinite(act.distanceMeters) ? act.distanceMeters : 0),
+    0,
+  );
+  const loggedLabel =
+    todaysRuns.length > 0 ? formatDistance(loggedMeters, unit) : undefined;
+
+  if (!activePlanSummary) {
+    return `${header} -> No active training plan${loggedLabel ? ` (logged ${loggedLabel} today)` : ''}`;
+  }
+
+  const slot = activePlanSummary.weeks
+    .flatMap((w) => w.workouts)
+    .find((wo) => typeof wo.date === 'string' && wo.date.slice(0, 10) === today);
+
+  if (!slot) {
+    return `${header} -> Active Plan Slot: none (no workout scheduled today${loggedLabel ? `; logged ${loggedLabel}` : ''})`;
+  }
+
+  const status = slot.status ?? 'planned';
+  const plannedLabel =
+    slot.estimatedDistanceMeters !== undefined
+      ? formatDistance(slot.estimatedDistanceMeters, unit)
+      : undefined;
+  const isRest = slot.type.toLowerCase() === 'rest';
+  let detail: string;
+  if (loggedLabel) {
+    detail = plannedLabel
+      ? `logged ${loggedLabel} vs planned ${plannedLabel}`
+      : `logged ${loggedLabel}`;
+  } else if (isRest) {
+    detail = 'rest day';
+  } else if (status === 'completed') {
+    // Marked completed but the run is not in the recent summary: never claim
+    // "not yet logged" (self-contradictory) — fetch details via tools instead.
+    detail = plannedLabel
+      ? `planned ${plannedLabel}; logged run not in recent summary`
+      : 'logged run not in recent summary';
+  } else {
+    detail = plannedLabel
+      ? `not yet logged, planned ${plannedLabel}`
+      : 'not yet logged';
+  }
+  return `${header} -> Active Plan Slot: D${slot.dayOfWeek} (status: ${status}, ${detail})`;
 }
 
 /**
@@ -648,6 +755,17 @@ export function buildCoachChatSystemPrompt(
     `You are openRunner AI Coach, an evidence-based endurance running coach.`,
     `Respond clearly in ${isZh ? 'Simplified Chinese' : 'English'} using clean standard Markdown (headings, bullet lists, bold, compact tables when helpful).`,
     'Do NOT output HTML tags such as `<br>` and do NOT output raw JSON unless the user explicitly asks for JSON.',
+    '',
+    '## Today Anchor (CRITICAL)',
+    buildTodayPlanAnchorLine(
+      context,
+      activePlanSummary,
+      extras?.referenceDate ??
+        (context as AthleteContextSnapshot & { referenceDate?: string })
+          .referenceDate,
+      extras?.tzOffsetMinutes,
+    ),
+    COACH_NO_FUTURE_DATE_RULE,
     '',
     '## Coaching Rules & Metric Definitions (CRITICAL)',
     '1. Rely ONLY on the athlete metrics provided below (or fetched via tools). Do NOT invent missing workouts, distances, or physiological values.',

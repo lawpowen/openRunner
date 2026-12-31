@@ -11,6 +11,7 @@ import type {
   PersonalRecord,
   PlannedWorkout,
   ShoeRecord,
+  TrackPoint,
 } from '../types';
 import { reconcileShoesWithActivities } from '../stats/shoeMileage';
 import { reconcileTrackpointsToDistance } from './gpx';
@@ -428,6 +429,195 @@ function mergePlans(
   return { plans, addedPlans, resolvedConflicts };
 }
 
+/**
+ * Per-field-group edit clocks for same-id activity conflicts. Without a common
+ * ancestor, whole-record `updatedAt` cannot tell an orthogonal edit (Device A
+ * changes the shoe, Device B merges watch HR) from a stale replica, so each
+ * edit path stamps the group it touched. A group's value is taken from the side
+ * with the strictly newer stamp; when neither side carries a stamp, the
+ * whole-record newest-wins semantics apply unchanged (incl. explicit clears).
+ */
+export type ActivityFieldGroup = 'meta' | 'hr';
+export type ActivityFieldClocks = Partial<Record<ActivityFieldGroup, string>>;
+export type ActivityWithFieldClocks = ActivityRecord & { fieldUpdatedAt?: ActivityFieldClocks };
+
+/** Gear / journal fields (group `meta`). */
+const META_FIELDS = ['shoeId', 'rpe', 'notes'] as const;
+/**
+ * HR fields whose change counts as an HR edit (group `hr`, which also carries
+ * derived `computedTrimp` and per-point `hrBpm`; trimp alone is recomputed on calibration).
+ */
+const HR_STAMP_FIELDS = ['avgHr', 'maxHr', 'hrSource'] as const;
+
+export function readActivityFieldClocks(act: ActivityRecord): ActivityFieldClocks | undefined {
+  const raw = (act as ActivityWithFieldClocks).fieldUpdatedAt;
+  if (!raw || typeof raw !== 'object') return undefined;
+  const out: ActivityFieldClocks = {};
+  if (typeof raw.meta === 'string' && parseTimestampMs(raw.meta) > 0) out.meta = raw.meta;
+  if (typeof raw.hr === 'string' && parseTimestampMs(raw.hr) > 0) out.hr = raw.hr;
+  return out.meta || out.hr ? out : undefined;
+}
+
+function didPointHrChange(
+  previous: TrackPoint[] | undefined,
+  next: TrackPoint[] | undefined,
+): boolean {
+  const prevHr = new Map<number, number>();
+  if (previous) {
+    for (const p of previous) {
+      if (typeof p.hrBpm === 'number' && p.hrBpm > 0) {
+        prevHr.set(p.timestampMs, p.hrBpm);
+      }
+    }
+  }
+  let nextCount = 0;
+  if (next) {
+    for (const p of next) {
+      if (typeof p.hrBpm === 'number' && p.hrBpm > 0) {
+        nextCount += 1;
+        if (prevHr.get(p.timestampMs) !== p.hrBpm) return true;
+      }
+    }
+  }
+  return nextCount !== prevHr.size;
+}
+
+/**
+ * Stamps the field groups that differ between `previous` (the stored record) and
+ * `next` (the record about to be saved) with a monotonic timestamp guaranteed to
+ * be strictly later than every stamp previously seen on either record (protecting
+ * against wall-clock skew between offline devices). Bumps `updatedAt` whenever a
+ * group stamp changes so callers cannot accidentally save with a stale `updatedAt`.
+ *
+ * Known limitation (#5): mixed-version clients that do not emit `fieldUpdatedAt`
+ * fall back to whole-record newest-wins semantics until upgraded.
+ */
+function canonicalMetaKey(act: ActivityRecord): string {
+  return JSON.stringify([act.shoeId ?? null, act.rpe ?? null, act.notes ?? null]);
+}
+
+function canonicalHrKey(act: ActivityRecord): string {
+  const hrPts: Array<[number, number]> = [];
+  if (act.trackpoints) {
+    for (const p of act.trackpoints) {
+      if (typeof p.hrBpm === 'number' && p.hrBpm > 0) hrPts.push([p.timestampMs, p.hrBpm]);
+    }
+    hrPts.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+  }
+  return JSON.stringify([
+    act.avgHr ?? null,
+    act.maxHr ?? null,
+    act.hrSource ?? null,
+    hrPts,
+  ]);
+}
+
+function stripPointHr(tps: TrackPoint[] | undefined): TrackPoint[] | undefined {
+  if (!tps || tps.length === 0) return tps;
+  let changed = false;
+  const next = tps.map((p) => {
+    if (p.hrBpm === undefined) return p;
+    changed = true;
+    const { hrBpm: _removed, ...rest } = p;
+    return rest;
+  });
+  return changed ? next : tps;
+}
+
+export function stampActivityFieldClocks(
+  previous: ActivityRecord | undefined,
+  next: ActivityRecord,
+  nowIso: string,
+): ActivityWithFieldClocks {
+  const prevClocks = previous ? readActivityFieldClocks(previous) : undefined;
+  const nextClocks = readActivityFieldClocks(next);
+  const clocks: ActivityFieldClocks = {};
+  const mergedMeta = maxClock(prevClocks?.meta, nextClocks?.meta);
+  const mergedHr = maxClock(prevClocks?.hr, nextClocks?.hr);
+  if (mergedMeta) clocks.meta = mergedMeta;
+  if (mergedHr) clocks.hr = mergedHr;
+  let changed = false;
+  if (previous) {
+    const metaChanged = META_FIELDS.some((f) => previous[f] !== next[f]);
+    const hrChanged =
+      HR_STAMP_FIELDS.some((f) => previous[f] !== next[f]) ||
+      didPointHrChange(previous.trackpoints, next.trackpoints);
+    if (metaChanged || hrChanged) {
+      const nowMs = parseTimestampMs(nowIso);
+      const maxSeenMs = Math.max(
+        parseTimestampMs(previous.updatedAt),
+        parseTimestampMs(next.updatedAt),
+        parseTimestampMs(clocks.meta),
+        parseTimestampMs(clocks.hr),
+      );
+      const nextStampMs = Math.max(nowMs, maxSeenMs > 0 ? maxSeenMs + 1 : 0);
+      const nextStampIso = new Date(nextStampMs).toISOString();
+      if (metaChanged) clocks.meta = nextStampIso;
+      if (hrChanged) clocks.hr = nextStampIso;
+      changed = true;
+    }
+  }
+  const { fieldUpdatedAt: _drop, ...rest } = next as ActivityWithFieldClocks;
+  const nextUpdatedAt = changed
+    ? new Date(
+        Math.max(
+          parseTimestampMs(next.updatedAt),
+          parseTimestampMs(clocks.meta),
+          parseTimestampMs(clocks.hr),
+        ),
+      ).toISOString()
+    : rest.updatedAt;
+  return clocks.meta || clocks.hr
+    ? { ...rest, updatedAt: nextUpdatedAt, fieldUpdatedAt: clocks }
+    : rest;
+}
+
+function maxClock(a?: string, b?: string): string | undefined {
+  if (!a) return b;
+  if (!b) return a;
+  return parseTimestampMs(b) > parseTimestampMs(a) ? b : a;
+}
+
+/**
+ * Copies per-point `hrBpm` from `source` onto `target` points matched by timestamp.
+ * When `override` is true (`source` owns the strictly newer `hr` clock), `source`
+ * is authoritative: existing `target` values are replaced and cleared samples are
+ * removed instead of resurrected.
+ */
+function carryPointHr(
+  target: TrackPoint[] | undefined,
+  source: TrackPoint[] | undefined,
+  override = false,
+): TrackPoint[] | undefined {
+  if (!target || target.length === 0) return target;
+  const hrByTs = new Map<number, number>();
+  if (source) {
+    for (const p of source) {
+      if (typeof p.hrBpm === 'number' && p.hrBpm > 0) hrByTs.set(p.timestampMs, p.hrBpm);
+    }
+  }
+  if (!override && hrByTs.size === 0) return target;
+  let changed = false;
+  const next = target.map((p) => {
+    if (override) {
+      const hr = hrByTs.get(p.timestampMs);
+      if (hr === p.hrBpm) return p;
+      changed = true;
+      if (hr === undefined) {
+        const { hrBpm: _removed, ...rest } = p;
+        return rest;
+      }
+      return { ...p, hrBpm: hr };
+    }
+    if (typeof p.hrBpm === 'number' && p.hrBpm > 0) return p;
+    const hr = hrByTs.get(p.timestampMs);
+    if (hr === undefined || hr === p.hrBpm) return p;
+    changed = true;
+    return { ...p, hrBpm: hr };
+  });
+  return changed ? next : target;
+}
+
 function trackDriftRatio(act: ActivityRecord): number | null {
   const tps = act.trackpoints;
   if (!tps || tps.length < 2 || act.distanceMeters <= 0) return null;
@@ -454,37 +644,112 @@ function mergeActivities(
       const localUpdatedMs = parseTimestampMs(localAct.updatedAt);
       const remoteUpdatedMs = parseTimestampMs(remoteAct.updatedAt);
 
-      if (localUpdatedMs !== remoteUpdatedMs && Math.max(localUpdatedMs, remoteUpdatedMs) > 0) {
+      const localClocks = readActivityFieldClocks(localAct);
+      const remoteClocks = readActivityFieldClocks(remoteAct);
+      const hasAnyFieldClocks = Boolean(localClocks || remoteClocks);
+
+      if (
+        (localUpdatedMs !== remoteUpdatedMs && Math.max(localUpdatedMs, remoteUpdatedMs) > 0) ||
+        hasAnyFieldClocks
+      ) {
         const newer = remoteUpdatedMs > localUpdatedMs ? remoteAct : localAct;
         const older = newer === remoteAct ? localAct : remoteAct;
+        const newerClocks = newer === remoteAct ? remoteClocks : localClocks;
+        const olderClocks = newer === remoteAct ? localClocks : remoteClocks;
+        const newerHrMs = parseTimestampMs(newerClocks?.hr);
+        const olderHrMs = parseTimestampMs(olderClocks?.hr);
+        const newerMetaMs = parseTimestampMs(newerClocks?.meta);
+        const olderMetaMs = parseTimestampMs(olderClocks?.meta);
+        // A group stamped strictly later on the older record was edited there after
+        // the newer record's own edit of that group (or the newer never touched it).
+        // On equal non-zero clocks, break ties deterministically on canonical content
+        // so merge(A, B) and merge(B, A) always choose the same winner.
+        const equalUpdatedAt = localUpdatedMs === remoteUpdatedMs;
+        const olderOwnsMeta =
+          olderMetaMs > newerMetaMs ||
+          (equalUpdatedAt &&
+            olderMetaMs > 0 &&
+            olderMetaMs === newerMetaMs &&
+            canonicalMetaKey(older) > canonicalMetaKey(newer));
+        const olderOwnsHr =
+          olderHrMs > newerHrMs ||
+          (equalUpdatedAt &&
+            olderHrMs > 0 &&
+            olderHrMs === newerHrMs &&
+            canonicalHrKey(older) > canonicalHrKey(newer));
+        const newerHasAuthoritativeHr = newerHrMs > 0 && !olderOwnsHr;
         const carryTrack = (newer.trackpoints?.length ?? 0) === 0 && (older.trackpoints?.length ?? 0) > 0;
-        const carryHr = !(newer.avgHr && newer.avgHr > 0) && Boolean(older.avgHr && older.avgHr > 0);
+        const carryHr =
+          olderOwnsHr ||
+          (!newerHasAuthoritativeHr &&
+            !(newer.avgHr && newer.avgHr > 0) &&
+            Boolean(older.avgHr && older.avgHr > 0));
         const carryCadence =
           !(newer.avgCadenceSpm && newer.avgCadenceSpm > 0) &&
           Boolean(older.avgCadenceSpm && older.avgCadenceSpm > 0);
 
-        const nextTrackpoints = carryTrack
+        const carriedTrack = carryTrack
           ? newer.distanceMeters > 0
             ? reconcileTrackpointsToDistance(older.trackpoints!, newer.distanceMeters)
             : older.trackpoints
-          : newer.trackpoints;
+          : undefined;
+        const nextTrackpoints = carryTrack
+          ? newerHasAuthoritativeHr
+            ? stripPointHr(carriedTrack)
+            : carriedTrack
+          : carryHr
+            ? carryPointHr(newer.trackpoints, older.trackpoints, olderOwnsHr)
+            : newer.trackpoints;
 
-        const mergedAct: ActivityRecord = {
+        const metaCarried =
+          olderOwnsMeta && META_FIELDS.some((field) => older[field] !== newer[field]);
+        const mergedClocks: ActivityFieldClocks = {
+          meta: maxClock(newerClocks?.meta, olderClocks?.meta),
+          hr: maxClock(newerClocks?.hr, olderClocks?.hr),
+        };
+
+        const mergedAct: ActivityWithFieldClocks = {
           ...newer,
           trackpoints: nextTrackpoints,
-          ...(carryHr
+          ...(olderOwnsHr
             ? {
                 avgHr: older.avgHr,
                 maxHr: older.maxHr,
-                hrSource: newer.hrSource ?? older.hrSource,
-                computedTrimp: newer.computedTrimp ?? older.computedTrimp,
+                hrSource: older.hrSource,
+                computedTrimp: older.computedTrimp,
+              }
+            : carryHr
+              ? {
+                  avgHr: older.avgHr,
+                  maxHr: older.maxHr,
+                  hrSource: newer.hrSource ?? older.hrSource,
+                  computedTrimp: newer.computedTrimp ?? older.computedTrimp,
+                }
+              : {}),
+          ...(carryCadence ? { avgCadenceSpm: older.avgCadenceSpm } : {}),
+          ...(metaCarried
+            ? { shoeId: older.shoeId, rpe: older.rpe, notes: older.notes }
+            : {}),
+          ...(mergedClocks.meta || mergedClocks.hr
+            ? {
+                fieldUpdatedAt: {
+                  ...(mergedClocks.meta ? { meta: mergedClocks.meta } : {}),
+                  ...(mergedClocks.hr ? { hr: mergedClocks.hr } : {}),
+                },
               }
             : {}),
-          ...(carryCadence ? { avgCadenceSpm: older.avgCadenceSpm } : {}),
         };
 
         result[existingIdx] = mergedAct;
-        if (newer === remoteAct || carryTrack || carryHr || carryCadence) {
+        if (
+          newer === remoteAct ||
+          carryTrack ||
+          carryHr ||
+          carryCadence ||
+          metaCarried ||
+          mergedClocks.meta !== localClocks?.meta ||
+          mergedClocks.hr !== localClocks?.hr
+        ) {
           mergedActivities += 1;
         }
         continue;

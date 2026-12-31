@@ -1,4 +1,5 @@
 import type { DailyFitnessMetric } from '../types';
+import { toActivityDayKey } from '../utils/localDate';
 
 export const DEFAULT_CTL_DAYS = 42;
 export const DEFAULT_ATL_DAYS = 7;
@@ -6,7 +7,7 @@ export const DEFAULT_ATL_DAYS = 7;
 export interface FitnessActivityInput {
   /** Calendar date `YYYY-MM-DD` (takes precedence if provided). */
   date?: string;
-  /** ISO-8601 timestamp (e.g. from `ActivityRecord.startedAt`); date prefix is used. */
+  /** ISO-8601 timestamp (e.g. from `ActivityRecord.startedAt`); bucketed by local calendar day. */
   startedAt?: string;
   distanceMeters?: number;
   /** Direct daily load override; otherwise prefers `computedTrimp` then `computedRtss`. */
@@ -16,6 +17,8 @@ export interface FitnessActivityInput {
 }
 
 export interface FitnessCurveOptions {
+  /** Minutes east of UTC used to bucket `startedAt` into days (defaults to host local time zone). */
+  tzOffsetMinutes?: number;
   ctlDays?: number;
   atlDays?: number;
   initialCtl?: number;
@@ -88,7 +91,7 @@ export function computeFitnessCurve(
     if (!rawDate || rawDate.length < 10) {
       continue;
     }
-    const dayKey = rawDate.slice(0, 10);
+    const dayKey = toActivityDayKey(rawDate, options.tzOffsetMinutes);
     let itemUtc: number;
     try {
       itemUtc = parseIsoDateUtc(dayKey);

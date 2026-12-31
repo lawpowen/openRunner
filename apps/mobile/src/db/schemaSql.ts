@@ -99,6 +99,10 @@ CREATE TABLE IF NOT EXISTS activities (
   computed_trimp REAL,
   laps_json TEXT,
   notes TEXT,
+  field_updated_at_json TEXT,
+  route_preview_json TEXT,
+  trackpoint_count INTEGER,
+  analysis_version INTEGER,
   updated_at TEXT,
   created_at TEXT NOT NULL,
   FOREIGN KEY (shoe_id) REFERENCES shoes(id) ON DELETE SET NULL
@@ -262,6 +266,12 @@ CREATE INDEX IF NOT EXISTS idx_planned_workouts_plan_date
 
 CREATE INDEX IF NOT EXISTS idx_activities_started_at
   ON activities (started_at DESC);
+
+CREATE INDEX IF NOT EXISTS idx_activities_shoe_id
+  ON activities (shoe_id);
+
+CREATE INDEX IF NOT EXISTS idx_tp_activity_seq
+  ON activity_trackpoints (activity_id, seq);
 
 CREATE INDEX IF NOT EXISTS idx_personal_records_category
   ON personal_records (distance_category, is_all_time_best);

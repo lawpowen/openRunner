@@ -3,8 +3,10 @@ import crypto from 'node:crypto';
 import {
   countSnapshotEntities,
   mergeSyncSnapshots,
+  readActivityFieldClocks,
   sanitizeAiProvidersForSync,
   sha256Hex,
+  stampActivityFieldClocks,
   type SyncableAppState,
 } from '../src/formats/syncMerge';
 import type { ActivityRecord, OpenRunnerPlanV1 } from '../src/types';
@@ -440,5 +442,356 @@ describe('syncMerge & data-safety helpers', () => {
     expect(out.laps).toHaveLength(11);
     expect(out.trackpoints?.at(-1)?.cumDistanceM).toBe(10641);
     expect(stats.mergedActivities).toBe(1);
+  });
+
+  describe('field-level merge of independent offline activity edits (fieldUpdatedAt clocks)', () => {
+    const baseTps = [
+      { seq: 0, timestampMs: Date.parse('2026-12-28T07:00:00.000Z'), lat: 31.23, lon: 121.47, cumDistanceM: 0 },
+      { seq: 1, timestampMs: Date.parse('2026-12-28T07:15:00.000Z'), lat: 31.235, lon: 121.475, cumDistanceM: 2500 },
+      { seq: 2, timestampMs: Date.parse('2026-12-28T07:30:00.000Z'), lat: 31.24, lon: 121.48, cumDistanceM: 5000 },
+    ];
+    const base = makeActivity({
+      id: 'act-orth',
+      shoeId: 'shoe-old',
+      notes: 'base note',
+      rpe: 4,
+      trackpoints: baseTps,
+      updatedAt: '2026-12-29T08:00:00.000Z',
+    });
+    const hrMerge = (rec: ActivityRecord): ActivityRecord => ({
+      ...rec,
+      avgHr: 152,
+      maxHr: 171,
+      hrSource: 'health_connect_merge',
+      computedTrimp: 61.5,
+      trackpoints: baseTps.map((p, i) => ({ ...p, hrBpm: 140 + i * 10 })),
+    });
+    const mergeBothWays = (a: ActivityRecord, b: ActivityRecord): ActivityRecord[] =>
+      [
+        [a, b],
+        [b, a],
+      ].map(([l, r]) => {
+        const { merged } = mergeSyncSnapshots(
+          makeState({ activities: [l!] }),
+          makeState({ activities: [r!] }),
+        );
+        expect(merged.activities).toHaveLength(1);
+        return merged.activities[0]!;
+      });
+
+    it('stampActivityFieldClocks stamps only the touched groups and carries prior clocks', () => {
+      const t1 = '2026-12-29T09:00:00.000Z';
+      const shoeEdit = stampActivityFieldClocks(base, { ...base, shoeId: 'shoe-new' }, t1);
+      expect(readActivityFieldClocks(shoeEdit)).toEqual({ meta: t1 });
+      const t2 = '2026-12-29T10:00:00.000Z';
+      const hrEdit = stampActivityFieldClocks(shoeEdit, hrMerge(shoeEdit), t2);
+      expect(readActivityFieldClocks(hrEdit)).toEqual({ meta: t1, hr: t2 });
+      // Derived-only trimp recompute (e.g. distance calibration) is not an HR edit
+      const trimpOnly = stampActivityFieldClocks(base, { ...base, computedTrimp: 70 }, t2);
+      expect(readActivityFieldClocks(trimpOnly)).toBeUndefined();
+      // New records carry no clocks
+      expect(readActivityFieldClocks(stampActivityFieldClocks(undefined, base, t1))).toBeUndefined();
+    });
+
+    it('Device A shoe edit + newer Device B watch-HR merge keeps both (either sync direction)', () => {
+      const deviceA = {
+        ...stampActivityFieldClocks(base, { ...base, shoeId: 'shoe-new' }, '2026-12-29T09:00:00.000Z'),
+        updatedAt: '2026-12-29T09:00:00.000Z',
+      };
+      const deviceB = {
+        ...stampActivityFieldClocks(base, hrMerge(base), '2026-12-29T11:00:00.000Z'),
+        updatedAt: '2026-12-29T11:00:00.000Z',
+      };
+      for (const out of mergeBothWays(deviceA, deviceB)) {
+        expect(out.shoeId).toBe('shoe-new');
+        expect(out.notes).toBe('base note');
+        expect(out.avgHr).toBe(152);
+        expect(out.maxHr).toBe(171);
+        expect(out.hrSource).toBe('health_connect_merge');
+        expect(out.computedTrimp).toBe(61.5);
+        expect(out.trackpoints?.map((p) => p.hrBpm)).toEqual([140, 150, 160]);
+        expect(out.updatedAt).toBe('2026-12-29T11:00:00.000Z');
+        expect(readActivityFieldClocks(out)).toEqual({
+          meta: '2026-12-29T09:00:00.000Z',
+          hr: '2026-12-29T11:00:00.000Z',
+        });
+      }
+    });
+
+    it('Device A shoe CLEAR (older) + Device B HR merge (newer) keeps the explicit clear', () => {
+      const deviceA = {
+        ...stampActivityFieldClocks(base, { ...base, shoeId: undefined }, '2026-12-29T09:00:00.000Z'),
+        updatedAt: '2026-12-29T09:00:00.000Z',
+      };
+      const deviceB = {
+        ...stampActivityFieldClocks(base, hrMerge(base), '2026-12-29T11:00:00.000Z'),
+        updatedAt: '2026-12-29T11:00:00.000Z',
+      };
+      for (const out of mergeBothWays(deviceA, deviceB)) {
+        expect(out.shoeId).toBeUndefined();
+        expect(out.avgHr).toBe(152);
+      }
+    });
+
+    it('untouched stale replica never overrides newer HR merge + later meta edits/clears (Astra P0)', () => {
+      const staleA = { ...base }; // never edited offline, no clocks
+      const bHr = stampActivityFieldClocks(base, hrMerge(base), '2026-12-29T10:00:00.000Z');
+      const bEdited = {
+        ...stampActivityFieldClocks(
+          bHr,
+          { ...bHr, shoeId: 'shoe-b', notes: undefined, rpe: 7 },
+          '2026-12-29T11:00:00.000Z',
+        ),
+        updatedAt: '2026-12-29T11:00:00.000Z',
+      };
+      for (const out of mergeBothWays(staleA, bEdited)) {
+        expect(out.shoeId).toBe('shoe-b');
+        expect(out.notes).toBeUndefined();
+        expect(out.rpe).toBe(7);
+        expect(out.avgHr).toBe(152);
+        expect(out.trackpoints?.map((p) => p.hrBpm)).toEqual([140, 150, 160]);
+      }
+    });
+
+    it('without clocks on either side, newer-wins (legacy) still decides differing shoe', () => {
+      const olderShoe = makeActivity({ id: 'act-legacy', shoeId: 'shoe-a', updatedAt: '2026-12-29T09:00:00.000Z' });
+      const newerHr = makeActivity({
+        id: 'act-legacy',
+        shoeId: 'shoe-b',
+        avgHr: 150,
+        updatedAt: '2026-12-29T11:00:00.000Z',
+      });
+      for (const out of mergeBothWays(olderShoe, newerHr)) {
+        expect(out.shoeId).toBe('shoe-b');
+        expect(out.avgHr).toBe(150);
+      }
+    });
+
+    it('newer shoe edit keeps older per-point watch HR (legacy carry onto newer trackpoints)', () => {
+      const tps = [
+        { seq: 0, timestampMs: 1000, lat: 31.23, lon: 121.47, cumDistanceM: 0 },
+        { seq: 1, timestampMs: 901000, lat: 31.24, lon: 121.48, cumDistanceM: 5000 },
+      ];
+      const olderHr = makeActivity({
+        id: 'act-orth-2',
+        shoeId: 'shoe-old',
+        avgHr: 148,
+        maxHr: 165,
+        trackpoints: tps.map((p) => ({ ...p, hrBpm: 148 })),
+        updatedAt: '2026-12-29T09:00:00.000Z',
+      });
+      const newerShoe = makeActivity({
+        id: 'act-orth-2',
+        shoeId: 'shoe-new',
+        trackpoints: tps,
+        updatedAt: '2026-12-29T11:00:00.000Z',
+      });
+      for (const out of mergeBothWays(olderHr, newerShoe)) {
+        expect(out.shoeId).toBe('shoe-new');
+        expect(out.avgHr).toBe(148);
+        expect(out.trackpoints?.map((p) => p.hrBpm)).toEqual([148, 148]);
+      }
+    });
+
+    it('stampActivityFieldClocks is monotonic under backward wall-clock skew and bumps updatedAt (Astra round 2 #1)', () => {
+      const aEdited = stampActivityFieldClocks(
+        base,
+        { ...base, shoeId: 'shoe-a' },
+        '2026-12-29T11:00:00.000Z',
+      );
+      expect(readActivityFieldClocks(aEdited)?.meta).toBe('2026-12-29T11:00:00.000Z');
+      // Device B's wall clock is 1 hour behind A's stamp when it edits shoeId -> shoe-b
+      const bEdited = stampActivityFieldClocks(
+        aEdited,
+        { ...aEdited, shoeId: 'shoe-b' },
+        '2026-12-29T10:00:00.000Z',
+      );
+      expect(readActivityFieldClocks(bEdited)?.meta).toBe('2026-12-29T11:00:00.001Z');
+      expect(bEdited.updatedAt).toBe('2026-12-29T11:00:00.001Z');
+      for (const out of mergeBothWays(aEdited, bEdited)) {
+        expect(out.shoeId).toBe('shoe-b');
+        expect(readActivityFieldClocks(out)?.meta).toBe('2026-12-29T11:00:00.001Z');
+      }
+    });
+
+    it('reconciles field groups even when updatedAt is equal and converges across repeated merges (Astra round 2 #2)', () => {
+      const sameUpdatedAt = '2026-12-29T11:00:00.000Z';
+      const devA = {
+        ...hrMerge(base),
+        shoeId: 'shoe-a',
+        fieldUpdatedAt: { meta: '2026-12-29T10:30:00.000Z', hr: '2026-12-29T10:00:00.000Z' },
+        updatedAt: sameUpdatedAt,
+      };
+      const devB = {
+        ...base,
+        shoeId: 'shoe-old',
+        avgHr: 160,
+        maxHr: 178,
+        hrSource: 'health_connect_merge' as const,
+        computedTrimp: 72,
+        trackpoints: baseTps.map((p, i) => ({ ...p, hrBpm: 150 + i * 10 })),
+        fieldUpdatedAt: { meta: '2026-12-29T10:00:00.000Z', hr: '2026-12-29T10:45:00.000Z' },
+        updatedAt: sameUpdatedAt,
+      };
+
+      const [ab, ba] = mergeBothWays(devA, devB);
+      for (const out of [ab!, ba!]) {
+        expect(out.shoeId).toBe('shoe-a');
+        expect(out.avgHr).toBe(160);
+        expect(out.maxHr).toBe(178);
+        expect(out.trackpoints?.map((p) => p.hrBpm)).toEqual([150, 160, 170]);
+        expect(readActivityFieldClocks(out)).toEqual({
+          meta: '2026-12-29T10:30:00.000Z',
+          hr: '2026-12-29T10:45:00.000Z',
+        });
+      }
+      // Second round merge with both original snapshots converges identically
+      const abThenA = mergeBothWays(ab!, devA)[0]!;
+      const baThenB = mergeBothWays(ba!, devB)[0]!;
+      expect(abThenA.shoeId).toBe('shoe-a');
+      expect(abThenA.avgHr).toBe(160);
+      expect(baThenB.shoeId).toBe('shoe-a');
+      expect(baThenB.avgHr).toBe(160);
+    });
+
+    it('explicit HR clear with newer hr clock is never resurrected by older HR (Astra round 2 #3)', () => {
+      const olderHr = {
+        ...stampActivityFieldClocks(base, hrMerge(base), '2026-12-29T11:00:00.000Z'),
+        updatedAt: '2026-12-29T11:00:00.000Z',
+      };
+      const clearedHr = stampActivityFieldClocks(
+        olderHr,
+        {
+          ...olderHr,
+          avgHr: undefined,
+          maxHr: undefined,
+          hrSource: undefined,
+          computedTrimp: undefined,
+          trackpoints: baseTps,
+        },
+        '2026-12-29T12:00:00.000Z',
+      );
+      for (const out of mergeBothWays(olderHr, clearedHr)) {
+        expect(out.avgHr).toBeUndefined();
+        expect(out.maxHr).toBeUndefined();
+        expect(out.hrSource).toBeUndefined();
+        expect(out.computedTrimp).toBeUndefined();
+        expect(out.trackpoints?.every((p) => p.hrBpm === undefined)).toBe(true);
+      }
+    });
+
+    it('stampActivityFieldClocks detects per-point hrBpm corrections/reorders with same count and avg (Astra round 2 #4)', () => {
+      const hrA = stampActivityFieldClocks(base, hrMerge(base), '2026-12-29T10:00:00.000Z');
+      // Same count (3), same avg/max/hrSource, only swapped per-point hrBpm between t0 and t2
+      const correctedTps = baseTps.map((p, i) => ({
+        ...p,
+        hrBpm: i === 0 ? 160 : i === 1 ? 150 : 140,
+      }));
+      const hrB = stampActivityFieldClocks(
+        hrA,
+        { ...hrA, trackpoints: correctedTps },
+        '2026-12-29T11:00:00.000Z',
+      );
+      expect(readActivityFieldClocks(hrB)?.hr).toBe('2026-12-29T11:00:00.000Z');
+      for (const out of mergeBothWays(hrA, hrB)) {
+        expect(out.trackpoints?.map((p) => p.hrBpm)).toEqual([160, 150, 140]);
+      }
+    });
+
+    it('stampActivityFieldClocks never regresses untouched group clock from a stale caller snapshot (Astra round 3 #1)', () => {
+      const stored = {
+        ...base,
+        shoeId: 'shoe-new',
+        fieldUpdatedAt: { meta: '2026-12-29T11:00:00.000Z', hr: '2026-12-29T09:00:00.000Z' },
+        updatedAt: '2026-12-29T11:00:00.000Z',
+      };
+      // Caller holds stale snapshot with older meta=09:00 and performs an HR-only save
+      const staleCallerHrSave = {
+        ...hrMerge(stored),
+        fieldUpdatedAt: { meta: '2026-12-29T09:00:00.000Z', hr: '2026-12-29T09:00:00.000Z' },
+      };
+      const out = stampActivityFieldClocks(stored, staleCallerHrSave, '2026-12-29T12:00:00.000Z');
+      expect(readActivityFieldClocks(out)).toEqual({
+        meta: '2026-12-29T11:00:00.000Z',
+        hr: '2026-12-29T12:00:00.000Z',
+      });
+    });
+
+    it('equal updatedAt and equal field clocks are commutative across both merge directions (Astra round 3 #2)', () => {
+      const sharedUpdated = '2026-12-29T11:00:00.001Z';
+      const sharedClock = { meta: '2026-12-29T11:00:00.001Z', hr: '2026-12-29T11:00:00.001Z' };
+      const devA = {
+        ...base,
+        shoeId: 'shoe-alpha',
+        avgHr: 148,
+        maxHr: 168,
+        trackpoints: baseTps.map((p) => ({ ...p, hrBpm: 148 })),
+        fieldUpdatedAt: sharedClock,
+        updatedAt: sharedUpdated,
+      };
+      const devB = {
+        ...base,
+        shoeId: 'shoe-zeta',
+        avgHr: 162,
+        maxHr: 180,
+        trackpoints: baseTps.map((p) => ({ ...p, hrBpm: 162 })),
+        fieldUpdatedAt: sharedClock,
+        updatedAt: sharedUpdated,
+      };
+      const [ab, ba] = mergeBothWays(devA, devB);
+      expect(ab!.shoeId).toBe(ba!.shoeId);
+      expect(ab!.avgHr).toBe(ba!.avgHr);
+      expect(ab!.maxHr).toBe(ba!.maxHr);
+      expect(ab!.trackpoints?.map((p) => p.hrBpm)).toEqual(ba!.trackpoints?.map((p) => p.hrBpm));
+    });
+
+    it('carryTrack strips stale per-point hrBpm when newer authoritatively cleared HR (Astra round 3 #3)', () => {
+      const olderWithTrackHr = {
+        ...hrMerge(base),
+        fieldUpdatedAt: { hr: '2026-12-29T10:00:00.000Z' },
+        updatedAt: '2026-12-29T10:00:00.000Z',
+      };
+      const newerClearedNoTrack = {
+        ...base,
+        avgHr: undefined,
+        maxHr: undefined,
+        hrSource: undefined,
+        computedTrimp: undefined,
+        trackpoints: [],
+        fieldUpdatedAt: { hr: '2026-12-29T12:00:00.000Z' },
+        updatedAt: '2026-12-29T12:00:00.000Z',
+      };
+      for (const out of mergeBothWays(olderWithTrackHr, newerClearedNoTrack)) {
+        expect(out.avgHr).toBeUndefined();
+        expect(out.maxHr).toBeUndefined();
+        expect(out.trackpoints).toHaveLength(baseTps.length);
+        expect(out.trackpoints?.every((p) => p.hrBpm === undefined)).toBe(true);
+      }
+    });
+
+    it('equal HR clocks never discard newer recalculated computedTrimp (Astra round 4)', () => {
+      const hrClock = { hr: '2026-12-29T10:00:00.000Z' };
+      const olderStaleTrimp = {
+        ...hrMerge(base),
+        computedTrimp: 72,
+        fieldUpdatedAt: hrClock,
+        updatedAt: '2026-12-29T10:00:00.000Z',
+      };
+      const newerRecalcTrimp = {
+        ...hrMerge(base),
+        computedTrimp: 61.5,
+        fieldUpdatedAt: hrClock,
+        updatedAt: '2026-12-29T12:00:00.000Z',
+      };
+      for (const out of mergeBothWays(olderStaleTrimp, newerRecalcTrimp)) {
+        expect(out.computedTrimp).toBe(61.5);
+        expect(out.updatedAt).toBe('2026-12-29T12:00:00.000Z');
+      }
+      // Also covers older undefined computedTrimp vs newer 61.5
+      const olderUndefinedTrimp = { ...olderStaleTrimp, computedTrimp: undefined };
+      for (const out of mergeBothWays(olderUndefinedTrimp, newerRecalcTrimp)) {
+        expect(out.computedTrimp).toBe(61.5);
+      }
+    });
   });
 });

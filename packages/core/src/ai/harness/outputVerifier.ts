@@ -38,7 +38,12 @@ const SYSTEM_META_RE =
   /(?:来自我的固化知识|固化知识|模型权重|系统提示词|防幻觉护栏|只读知识卡|system\s+prompt|knowledge\s+card|guardrails?|model\s+weights|frozen\s+knowledge|internal\s+memory\s+id)/i;
 
 const NEGATION_GUARD_ZH_EN_RE =
-  /(?:不是|并非|而非|而不是|切忌|不要把|误区|错把|误认为|不能把|绝不是|不属于|不等于|not\s+(?:a|an|the)?|never|rather\s+than|instead\s+of|myth|misconception|mistakenly|incorrectly)/i;
+  /(?:不是|并非|而非|而不是|不代表|不意味着|切忌|不要把|误区|错把|误认为|不能把|绝不是|不属于|不等于|not\s+(?:a|an|the)?|never|rather\s+than|instead\s+of|myth|misconception|mistakenly|incorrectly)/i;
+
+const CONTRAST_RESET_RE = /(?:却|但是?|而是|反倒是?|反而是?|\bbut\b|\byet\b|\bhowever\b)/gi;
+
+/** "非日常涨体能区" — 非 directly modifying the zone claim (not "非常规训练时是…"). */
+const ADJACENT_NON_ROUTINE_RE = /非(?:日常|平时)的?$/;
 
 const EXEMPTION_GUARD_RE =
   /(?:豁免|不以\s*acwr|无需因\s*acwr|不必因\s*acwr|不建议(?:仅凭|因)\s*acwr|不适用|分母过小|分母偏小|参考价值低|exempt|do\s+not\s+cut|don't\s+cut|not\s+valid\s+for\s+cutting|ignore\s+acwr)/i;
@@ -191,14 +196,65 @@ export function verifyCoachOutput(params: {
   const wrongZoneClaimRe =
     /(?:最佳(?:涨体能|进步|训练|适应)|涨体能(?:区|进步区)|功能性过度训练|optimal\s+(?:build|progress|growth)|functional\s+overreach)/i;
 
+  // "正向的涨体能区间" / "正向进步区": positive-direction TSB framed as build zone.
+  // Only applies when 正向 is tied to the TSB subject (no negative-TSB qualifier
+  // in between, and not "正向反馈/激励").
+  const positiveDirectionBuildRe =
+    /\bTSB\b(?:(?![负<\-])[^。，,\n]){0,8}正向(?!反馈|激励)[^。\n]{0,10}?(?:涨体能|进步区)/gi;
+  const wrongZoneClaimGlobalRe = new RegExp(wrongZoneClaimRe.source, 'gi');
+
+  // A claim is negated only by a guard in its own local window, which never
+  // reaches back past the previous claim; contrast markers (却/但/而是/反倒是/
+  // 反而是/but/yet/however) reset the window so a negation before them cannot
+  // mask an affirmative claim after them.
+  const isClaimNegated = (
+    clause: string,
+    windowStart: number,
+    claimIdx: number,
+    prevClaimEnd = 0,
+  ): boolean => {
+    let windowText = clause.slice(
+      Math.max(prevClaimEnd, windowStart - 18, 0),
+      claimIdx,
+    );
+    const contrastMatches = [...windowText.matchAll(CONTRAST_RESET_RE)];
+    const lastContrast = contrastMatches[contrastMatches.length - 1];
+    if (lastContrast?.index !== undefined) {
+      windowText = windowText.slice(lastContrast.index + lastContrast[0].length);
+    }
+    return (
+      NEGATION_GUARD_ZH_EN_RE.test(windowText) ||
+      ADJACENT_NON_ROUTINE_RE.test(windowText)
+    );
+  };
+
   for (const clause of clauses) {
-    if (positiveTsbRe.test(clause) && wrongZoneClaimRe.test(clause)) {
-      // Split around the wrong claim to guard against negation specifically covering that clause
-      const claimIdx = clause.search(wrongZoneClaimRe);
-      const localPrefix = clause.slice(Math.max(0, claimIdx - 18), claimIdx);
-      if (NEGATION_GUARD_ZH_EN_RE.test(localPrefix)) {
-        continue;
+    let inversion = false;
+    if (positiveTsbRe.test(clause)) {
+      let prevEnd = 0;
+      for (const m of clause.matchAll(wrongZoneClaimGlobalRe)) {
+        const idx = m.index ?? 0;
+        if (!isClaimNegated(clause, idx, idx, prevEnd)) {
+          inversion = true;
+          break;
+        }
+        prevEnd = idx + m[0].length;
       }
+    }
+    if (!inversion) {
+      let prevEnd = 0;
+      for (const m of clause.matchAll(positiveDirectionBuildRe)) {
+        const start = m.index ?? 0;
+        const claimIdx = start + m[0].search(/涨体能|进步区/);
+        if (!isClaimNegated(clause, start, claimIdx, prevEnd)) {
+          inversion = true;
+          break;
+        }
+        prevEnd = start + m[0].length;
+      }
+    }
+    if (inversion) {
+      // Negation guards are applied locally before each claim above.
       pushViolation(
         'tsb_sign_inversion',
         clause,

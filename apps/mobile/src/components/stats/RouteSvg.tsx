@@ -9,7 +9,7 @@ import Svg, {
   Polyline,
   Stop,
 } from 'react-native-svg';
-import type { TrackPoint, UnitSystem } from '@openrunner/core';
+import type { RoutePreviewPoint, TrackPoint, UnitSystem } from '@openrunner/core';
 import { formatDistance } from '@openrunner/core';
 import { useTheme } from '../../store/AppContext';
 import { formatElevation } from './statsHelpers';
@@ -182,6 +182,8 @@ function getElevationSegmentColor(
 
 export interface RouteSvgProps {
   trackpoints?: readonly TrackPoint[];
+  /** Compact L0 route preview (<= 64 lat/lon points) used when full trackpoints are not hydrated. */
+  routePreview?: readonly RoutePreviewPoint[];
   width?: number;
   height?: number;
   padding?: number;
@@ -194,8 +196,78 @@ export interface RouteSvgProps {
   maxPoints?: number;
 }
 
+function projectRoutePreviewToSvg(
+  routePreview: readonly RoutePreviewPoint[] | undefined,
+  width: number,
+  height: number,
+  padding = 12,
+): ProjectedRouteResult | null {
+  if (!routePreview || routePreview.length < 2) {
+    return null;
+  }
+  const geoPoints = routePreview.filter(
+    (pt): pt is RoutePreviewPoint =>
+      Number.isFinite(pt.lat) && Number.isFinite(pt.lon),
+  );
+  if (geoPoints.length < 2) {
+    return null;
+  }
+
+  let minLat = Infinity;
+  let maxLat = -Infinity;
+  let minLon = Infinity;
+  let maxLon = -Infinity;
+
+  for (const pt of geoPoints) {
+    if (pt.lat < minLat) minLat = pt.lat;
+    if (pt.lat > maxLat) maxLat = pt.lat;
+    if (pt.lon < minLon) minLon = pt.lon;
+    if (pt.lon > maxLon) maxLon = pt.lon;
+  }
+
+  const midLatRad = (((minLat + maxLat) / 2) * Math.PI) / 180;
+  const lonCos = Math.max(0.2, Math.cos(midLatRad));
+  const spanLon = Math.max(1e-6, (maxLon - minLon) * lonCos);
+  const spanLat = Math.max(1e-6, maxLat - minLat);
+
+  const innerW = Math.max(8, width - padding * 2);
+  const innerH = Math.max(8, height - padding * 2);
+  const scale = Math.min(innerW / spanLon, innerH / spanLat);
+
+  const drawnW = spanLon * scale;
+  const drawnH = spanLat * scale;
+  const offsetX = padding + (innerW - drawnW) / 2;
+  const offsetY = padding + (innerH - drawnH) / 2;
+
+  const points: ProjectedRoutePoint[] = geoPoints.map((pt) => {
+    const x = offsetX + (pt.lon - minLon) * lonCos * scale;
+    const y = offsetY + (maxLat - pt.lat) * scale;
+    return {
+      x: Math.round(x * 10) / 10,
+      y: Math.round(y * 10) / 10,
+      cumDistanceM: 0,
+    };
+  });
+
+  const polylinePoints = points.map((p) => `${p.x},${p.y}`).join(' ');
+  const pathD = points
+    .map((p, idx) => `${idx === 0 ? 'M' : 'L'}${p.x} ${p.y}`)
+    .join(' ');
+
+  return {
+    points,
+    pathD,
+    polylinePoints,
+    minPace: 240,
+    maxPace: 360,
+    minEle: 0,
+    maxEle: 50,
+  };
+}
+
 export function RouteSvg({
   trackpoints,
+  routePreview,
   width = 72,
   height = 54,
   padding = 8,
@@ -221,17 +293,30 @@ export function RouteSvg({
   );
 
   const resolvedMaxPoints = maxPoints ?? (colorMode === 'solid' ? 900 : 360);
-  const projected = useMemo(
+  const hasFullTrackpoints = Boolean(trackpoints && trackpoints.length >= 2);
+  const projectedFromTrackpoints = useMemo(
     () =>
-      projectTrackpointsToSvg(
-        trackpoints,
-        width,
-        height,
-        padding,
-        resolvedMaxPoints,
-      ),
-    [trackpoints, width, height, padding, resolvedMaxPoints],
+      hasFullTrackpoints
+        ? projectTrackpointsToSvg(
+            trackpoints,
+            width,
+            height,
+            padding,
+            resolvedMaxPoints,
+          )
+        : null,
+    [hasFullTrackpoints, trackpoints, width, height, padding, resolvedMaxPoints],
   );
+  const usingPreview = !projectedFromTrackpoints && Boolean(routePreview && routePreview.length >= 2);
+  const projectedFromPreview = useMemo(
+    () =>
+      usingPreview
+        ? projectRoutePreviewToSvg(routePreview, width, height, padding)
+        : null,
+    [usingPreview, routePreview, width, height, padding],
+  );
+  const projected = projectedFromTrackpoints ?? projectedFromPreview;
+  const effectiveColorMode: RouteColorMode = projectedFromTrackpoints ? colorMode : 'solid';
 
   if (!projected) {
     return (
@@ -322,7 +407,7 @@ export function RouteSvg({
         strokeLinejoin="round"
       />
 
-      {colorMode === 'solid' ? (
+      {effectiveColorMode === 'solid' ? (
         <Polyline
           points={projected.polylinePoints}
           fill="none"
@@ -336,7 +421,7 @@ export function RouteSvg({
           const prev = projected.points[idx];
           if (!prev) return null;
           const segColor =
-            colorMode === 'pace'
+            effectiveColorMode === 'pace'
               ? getPaceSegmentColor(
                   pt.pace ?? prev.pace ?? projected.minPace,
                   projected.minPace,

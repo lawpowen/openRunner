@@ -518,9 +518,11 @@ export function WorkoutCard({
               ) : null}
             </View>
 
-            {(linkedActivity.trackpoints?.length ?? 0) >= 2 ? (
+            {(linkedActivity.trackpoints?.length ?? 0) >= 2 ||
+            (linkedActivity.routePreview?.length ?? 0) >= 2 ? (
               <RouteSvg
                 trackpoints={linkedActivity.trackpoints}
+                routePreview={linkedActivity.routePreview}
                 width={96}
                 height={68}
                 padding={6}

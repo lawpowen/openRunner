@@ -76,7 +76,20 @@ export function StatsScreen({
   initialActivityId?: string | null;
   onClearInitialActivity?: () => void;
 }): React.ReactElement {
-  const { activities, prs, shoes, activePlan, profile, unitSystem, locale, theme, t, saveActivity, deleteActivity } = useApp();
+  const {
+    activities,
+    prs,
+    shoes,
+    activePlan,
+    profile,
+    unitSystem,
+    locale,
+    theme,
+    t,
+    saveActivity,
+    deleteActivity,
+    loadActivitiesTrackpointsMap,
+  } = useApp();
   const { colors, surface, typography } = theme;
   const isZine = theme.skinId === 'zine';
   const isChrono = theme.skinId === 'chrono';
@@ -132,8 +145,29 @@ export function StatsScreen({
     setMergingDuplicates(true);
     try {
       let mergedCount = 0;
+      const missingIds: string[] = [];
       for (const { primary, duplicate } of likelyDuplicates) {
-        const merged = mergeDuplicatePair(primary, duplicate);
+        if ((!primary.trackpoints || primary.trackpoints.length === 0) && (primary.trackpointCount ?? 0) > 0) {
+          missingIds.push(primary.id);
+        }
+        if ((!duplicate.trackpoints || duplicate.trackpoints.length === 0) && (duplicate.trackpointCount ?? 0) > 0) {
+          missingIds.push(duplicate.id);
+        }
+      }
+      const tpMap =
+        missingIds.length > 0
+          ? await loadActivitiesTrackpointsMap(missingIds)
+          : new Map();
+      for (const { primary, duplicate } of likelyDuplicates) {
+        const hydratedPrimary: ActivityRecord =
+          primary.trackpoints && primary.trackpoints.length > 0
+            ? primary
+            : { ...primary, trackpoints: tpMap.get(primary.id) ?? primary.trackpoints };
+        const hydratedDuplicate: ActivityRecord =
+          duplicate.trackpoints && duplicate.trackpoints.length > 0
+            ? duplicate
+            : { ...duplicate, trackpoints: tpMap.get(duplicate.id) ?? duplicate.trackpoints };
+        const merged = mergeDuplicatePair(hydratedPrimary, hydratedDuplicate);
         await saveActivity(merged);
         await deleteActivity(duplicate.id);
         mergedCount++;
@@ -147,7 +181,7 @@ export function StatsScreen({
     } finally {
       setMergingDuplicates(false);
     }
-  }, [deleteActivity, likelyDuplicates, locale, mergingDuplicates, saveActivity]);
+  }, [deleteActivity, likelyDuplicates, loadActivitiesTrackpointsMap, locale, mergingDuplicates, saveActivity]);
 
   const handleOpenRecap = useCallback((period: RecapPeriodType) => {
     setRecapInitialPeriod(period);
@@ -585,6 +619,7 @@ export function StatsScreen({
                       <View style={styles.runRightVisual}>
                         <RouteSvg
                           trackpoints={act.trackpoints}
+                          routePreview={act.routePreview}
                           width={40}
                           height={26}
                           padding={3}

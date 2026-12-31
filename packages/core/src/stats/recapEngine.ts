@@ -1,5 +1,6 @@
 import { computeFitnessCurve } from '../load/fitnessCurve';
 import { formatDistance, formatDuration } from '../pace/units';
+import { toActivityDayKey } from '../utils/localDate';
 import type {
   ActivityRecord,
   AthleteProfile,
@@ -732,7 +733,7 @@ function buildRhythmBars(
     const totals = Array.from({ length: 7 }, () => ({ meters: 0, count: 0 }));
     const startMs = parseYmdUtcMs(startDate);
     for (const act of periodActivities) {
-      const dayIdx = Math.round((parseYmdUtcMs(act.startedAt.slice(0, 10)) - startMs) / MS_PER_DAY);
+      const dayIdx = Math.round((parseYmdUtcMs(toActivityDayKey(act.startedAt)) - startMs) / MS_PER_DAY);
       if (dayIdx >= 0 && dayIdx < 7) {
         totals[dayIdx]!.meters += Math.max(0, act.distanceMeters);
         totals[dayIdx]!.count += 1;
@@ -789,7 +790,7 @@ function buildRhythmBars(
     const weekCount = Math.max(1, Math.ceil(spanDays / 7));
     const totals = Array.from({ length: weekCount }, () => ({ meters: 0, count: 0 }));
     for (const act of periodActivities) {
-      const dayOff = Math.max(0, Math.round((parseYmdUtcMs(act.startedAt.slice(0, 10)) - startMs) / MS_PER_DAY));
+      const dayOff = Math.max(0, Math.round((parseYmdUtcMs(toActivityDayKey(act.startedAt)) - startMs) / MS_PER_DAY));
       const idx = Math.min(weekCount - 1, Math.floor(dayOff / 7));
       totals[idx]!.meters += Math.max(0, act.distanceMeters);
       totals[idx]!.count += 1;
@@ -883,17 +884,17 @@ function resolveRefDateYmd(
   activities: ReadonlyArray<ActivityRecord>,
 ): string {
   if (referenceDateIso && /^\d{4}-\d{2}-\d{2}/.test(referenceDateIso)) {
-    return referenceDateIso.slice(0, 10);
+    return toActivityDayKey(referenceDateIso);
   }
   if (activities.length > 0) {
     const latest = activities
-      .map((a) => a.startedAt.slice(0, 10))
+      .map((a) => toActivityDayKey(a.startedAt))
       .filter((s) => /^\d{4}-\d{2}-\d{2}$/.test(s))
       .sort()
       .pop();
     if (latest) return latest;
   }
-  return new Date().toISOString().slice(0, 10);
+  return toActivityDayKey(new Date());
 }
 
 function computeLongestWeekStreak(activityDates: ReadonlyArray<string>): number {
@@ -1064,7 +1065,7 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
     title = isZh ? '近4周周期' : '4-WEEK BLOCK';
     subtitle = isZh ? '周期总结' : 'BLOCK SUMMARY';
   } else {
-    const dates = activities.map((a) => a.startedAt.slice(0, 10)).sort();
+    const dates = activities.map((a) => toActivityDayKey(a.startedAt)).sort();
     startDate = dates[0] ?? refYmd;
     endDate = params.referenceDateIso ? refYmd : (dates[dates.length - 1] ?? refYmd);
     const allDist = activities.reduce((acc, a) => acc + Math.max(0, a.distanceMeters), 0);
@@ -1074,7 +1075,7 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
   }
 
   const periodActivities = activities.filter((act) => {
-    const d = act.startedAt.slice(0, 10);
+    const d = toActivityDayKey(act.startedAt);
     return d >= startDate && d <= endDate;
   });
 
@@ -1104,7 +1105,7 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
         fastestPaceSecPerKm = pace;
       }
     }
-    activeDaySet.add(act.startedAt.slice(0, 10));
+    activeDaySet.add(toActivityDayKey(act.startedAt));
     if (act.shoeId) {
       shoeDistance.set(act.shoeId, (shoeDistance.get(act.shoeId) ?? 0) + dist);
     }
@@ -1128,7 +1129,7 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
 
   const prHighlights: RecapPrHighlight[] = prs
     .filter((pr) => {
-      const d = pr.achievedAt.slice(0, 10);
+      const d = toActivityDayKey(pr.achievedAt);
       return d >= startDate && d <= endDate;
     })
     .sort((a, b) => b.achievedAt.localeCompare(a.achievedAt))
@@ -1218,7 +1219,7 @@ export function buildRecapSummary(params: BuildRecapSummaryParams): RecapSummary
     isZh,
   );
 
-  const streakWeeks = computeLongestWeekStreak(periodActivities.map((a) => a.startedAt.slice(0, 10)));
+  const streakWeeks = computeLongestWeekStreak(periodActivities.map((a) => toActivityDayKey(a.startedAt)));
   const periodRangeLabel = buildPeriodRangeLabel(
     period,
     startDate,
@@ -1364,7 +1365,7 @@ export function detectReadyRecaps(params: DetectReadyRecapsParams): SmartRecapTr
   // 3. New PR within trailing 14 days
   const recentPrs = prs
     .filter((pr) => {
-      const prMs = parseYmdUtcMs(pr.achievedAt.slice(0, 10));
+      const prMs = parseYmdUtcMs(toActivityDayKey(pr.achievedAt));
       const ageDays = (refUtcMs - prMs) / MS_PER_DAY;
       return ageDays >= 0 && ageDays <= 14;
     })
@@ -1463,11 +1464,11 @@ export function detectReadyRecaps(params: DetectReadyRecapsParams): SmartRecapTr
   const isWeeklyWindow = refDow === 1 || refDow === 2;
 
   const prevWeekRuns = activities.filter((a) => {
-    const d = a.startedAt.slice(0, 10);
+    const d = toActivityDayKey(a.startedAt);
     return d >= prevWeekStart && d <= prevWeekEnd;
   });
   const curWeekRuns = activities.filter((a) => {
-    const d = a.startedAt.slice(0, 10);
+    const d = toActivityDayKey(a.startedAt);
     return d >= curWeekStart && d <= refYmd;
   });
 

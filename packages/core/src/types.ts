@@ -241,6 +241,15 @@ export interface BestEffortCandidate {
   endTimestampMs: number;
 }
 
+/**
+ * Compact coordinate point strictly for L0 thumbnail route rendering (feed cards, calendar, etc.).
+ * NEVER use for distance, PR, split, lap, elevation, or GAP math.
+ */
+export interface RoutePreviewPoint {
+  lat: number;
+  lon: number;
+}
+
 export interface TrackPoint {
   seq: number;
   timestampMs: number;
@@ -376,6 +385,12 @@ export interface ActivityRecord {
   computedTrimp?: number;
   laps: LapSplit[];
   trackpoints?: TrackPoint[];
+  /** Compact simplified route preview strictly for L0 thumbnail rendering (<= 64 pts) */
+  routePreview?: RoutePreviewPoint[];
+  /** Persisted count of full-resolution trackpoints (enables lazy hydration without scanning trackpoints table) */
+  trackpointCount?: number;
+  /** Pipeline version of the precomputed canonical activity analysis */
+  analysisVersion?: number;
   /** Watch brand / sampling / cadence-unit provenance (optional; absent on legacy records) */
   deviceMeta?: ActivityDeviceMeta;
   /** 3-tier distance arbitration provenance (optional; absent on legacy records) */

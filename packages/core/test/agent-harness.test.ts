@@ -3,6 +3,7 @@ import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   buildCoachChatSystemPrompt,
+  buildTodayPlanAnchorLine,
   classifyTsbZone,
   diagnosePmcState,
   filterMemoryUpsertBatch,
@@ -16,6 +17,7 @@ import {
   simulateWeekLoadOutcome,
   stripInlineMemoryIds,
   verifyCoachOutput,
+  type ActivePlanSummary,
   type ActivityRecord,
   type AthleteContextSnapshot,
   type AthleteProfile,
@@ -600,5 +602,163 @@ describe('Memory Firewall, syncMerge Compatibility & Silent Rewrite Flow', () =>
     expect(fbRes.usedFallback).toBe(true);
     expect(fbRes.finalText).not.toContain('mem-999999-0');
     expect(fbRes.finalText).toContain('Ted Simola');
+  });
+});
+
+describe('Stage 1: positive-direction TSB inversion & local date anchor', () => {
+  const diag = diagnosePmcState({
+    activities: [makeRun('s1', '2026-12-16', 6000, 2200, { computedTrimp: 50 })],
+    dailyFitness: [{ date: '2026-12-30', totalDistanceMeters: 0, dailyLoad: 0, ctl: 13.8, atl: 24.4, tsb: -14.0 }],
+    referenceDateIso: '2026-12-30',
+  });
+
+  it('flags "正向的涨体能区间" / "正向进步区" while keeping negated phrasing clean', () => {
+    for (const bad of ['TSB 在正向的涨体能区间', '目前 TSB 处于正向进步区，可以继续加量。']) {
+      const res = verifyCoachOutput({ text: bad, diagnostics: diag, locale: 'zh-CN' });
+      expect(res.needsSilentRewrite, `Should flag: ${bad}`).toBe(true);
+      expect(res.violations.some((v) => v.code === 'tsb_sign_inversion')).toBe(true);
+    }
+    for (const good of [
+      '把 TSB 调进正值巅峰区，而不是正向涨体能区间',
+      '赛前两周减量的目的是把 TSB 调进 +5 ~ +15 的新鲜巅峰区来兑现比赛成绩，而不是平时涨体能的进步区。',
+      'TSB +8 属于赛前新鲜区，非日常涨体能区。',
+    ]) {
+      const res = verifyCoachOutput({ text: good, diagnostics: diag, locale: 'zh-CN' });
+      expect(res.needsSilentRewrite, `Should not flag: ${good}`).toBe(false);
+    }
+  });
+
+  const ctx: AthleteContextSnapshot = {
+    profile: makeProfile(),
+    paceZones: {
+      vdot: 42,
+      thresholdPaceSecPerKm: 295,
+      zones: { RECOVERY: [390, 420], E: [345, 385], M: [315, 325], T: [290, 300], I: [268, 275], R: [248, 256] },
+    },
+    allTimePrs: {},
+    recentActivitiesSummary: [
+      { date: '2026-12-31', title: '轻松跑', distanceMeters: 6870, avgPaceSecPerKm: 360 },
+      { date: '2026-12-29', title: '间歇', distanceMeters: 9000, avgPaceSecPerKm: 300 },
+    ],
+  };
+  const plan: ActivePlanSummary = {
+    planId: 'plan-1',
+    title: '半马 16 周',
+    currentWeekNumber: 1,
+    weeks: [
+      {
+        weekNumber: 1,
+        workouts: [
+          { id: 'w3', date: '2026-12-30', dayOfWeek: 3, type: 'rest', title: '休息', status: 'completed' },
+          { id: 'w4', date: '2026-12-31', dayOfWeek: 4, type: 'easy', title: '轻松跑 8K', status: 'completed', estimatedDistanceMeters: 8000 },
+          { id: 'w5', date: '2027-01-01', dayOfWeek: 5, type: 'tempo', title: '节奏跑', status: 'planned', estimatedDistanceMeters: 10000 },
+        ],
+      },
+    ],
+  };
+
+  it('injects the local-date / active-plan-slot anchor and strict no-future-date rule before Athlete Profile', () => {
+    const prompt = buildCoachChatSystemPrompt(ctx, plan, 'zh-CN', { referenceDate: '2026-12-31' });
+    const anchor =
+      "Today's Local Date: 2026-12-31 (Thursday) -> Active Plan Slot: D4 (status: completed, logged 6.87 km vs planned 8.00 km)";
+    expect(prompt).toContain(anchor);
+    expect(prompt).toContain(
+      '严禁询问未来日期（date > today）的课表是否已在今天执行或被打断；若今日对应课表已处于 completed，直接基于已录入的实跑数据复盘，无需再次索要录入。',
+    );
+    expect(prompt.indexOf(anchor)).toBeLessThan(prompt.indexOf('## Athlete Profile'));
+  });
+
+  it('handles pending, rest/unscheduled, and no-plan anchors', () => {
+    const pending = buildTodayPlanAnchorLine(ctx, plan, '2027-01-01');
+    expect(pending).toBe(
+      "Today's Local Date: 2027-01-01 (Friday) -> Active Plan Slot: D5 (status: planned, not yet logged, planned 10.00 km)",
+    );
+    expect(buildTodayPlanAnchorLine(ctx, plan, '2026-12-30')).toBe(
+      "Today's Local Date: 2026-12-30 (Wednesday) -> Active Plan Slot: D3 (status: completed, rest day)",
+    );
+    expect(buildTodayPlanAnchorLine(ctx, plan, '2027-01-05')).toContain('Active Plan Slot: none');
+    expect(buildTodayPlanAnchorLine(ctx, null, '2026-12-31')).toBe(
+      "Today's Local Date: 2026-12-31 (Thursday) -> No active training plan (logged 6.87 km today)",
+    );
+    // Without a reference date, falls back to device-local (not UTC) today
+    const now = new Date();
+    const localYmd = `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, '0')}-${String(now.getDate()).padStart(2, '0')}`;
+    expect(buildTodayPlanAnchorLine(ctx, null)).toContain(`Today's Local Date: ${localYmd}`);
+  });
+});
+
+describe('Stage 1 review regressions (Astra #184)', () => {
+  const diag = diagnosePmcState({
+    activities: [makeRun('r1', '2026-12-16', 6000, 2200, { computedTrimp: 50 })],
+    dailyFitness: [{ date: '2026-12-30', totalDistanceMeters: 0, dailyLoad: 0, ctl: 13.8, atl: 24.4, tsb: -14.0 }],
+    referenceDateIso: '2026-12-30',
+  });
+  const verify = (text: string) => verifyCoachOutput({ text, diagnostics: diag, locale: 'zh-CN' });
+
+  it('positive-direction detector requires TSB context and honours negation between 正向 and the claim', () => {
+    expect(verify('TSB 正向并不等于涨体能区').needsSilentRewrite).toBe(false);
+    expect(verify('TSB 正向不代表涨体能').needsSilentRewrite).toBe(false);
+    expect(verify('TSB 正向并不意味着涨体能').needsSilentRewrite).toBe(false);
+    expect(verify('TSB 为负时正向反馈能帮助涨体能').needsSilentRewrite).toBe(false);
+    expect(verify('正向反馈帮助你涨体能').needsSilentRewrite).toBe(false);
+    expect(verify('TSB 在正向的涨体能区间').needsSilentRewrite).toBe(true);
+  });
+
+  it('checks every wrong-zone claim and resets negation at contrast markers', () => {
+    const r = verify('TSB +8 不是最佳训练区却是最佳进步区');
+    expect(r.needsSilentRewrite).toBe(true);
+    expect(r.violations.some((v) => v.code === 'tsb_sign_inversion')).toBe(true);
+    expect(verify('TSB +8 不是最佳训练区反倒是最佳进步区').needsSilentRewrite).toBe(true);
+    expect(verify('TSB +8 不是最佳训练区反而是最佳进步区').needsSilentRewrite).toBe(true);
+    expect(verify('TSB +8 不是最佳训练区，而是最佳进步区').needsSilentRewrite).toBe(true);
+    expect(verify('TSB +8 不是最佳训练区，也不是最佳进步区').needsSilentRewrite).toBe(false);
+  });
+
+  it('非常规 does not mask an affirmative claim, while 非日常涨体能区 stays a true negative', () => {
+    expect(verify('TSB +8 非常规训练时是最佳进步区').needsSilentRewrite).toBe(true);
+    expect(verify('TSB +8 属于赛前新鲜区，非日常涨体能区。').needsSilentRewrite).toBe(false);
+  });
+
+  const baseCtx = (recent: AthleteContextSnapshot['recentActivitiesSummary']): AthleteContextSnapshot => ({
+    profile: makeProfile(),
+    paceZones: {
+      vdot: 42,
+      thresholdPaceSecPerKm: 295,
+      zones: { RECOVERY: [390, 420], E: [345, 385], M: [315, 325], T: [290, 300], I: [268, 275], R: [248, 256] },
+    },
+    allTimePrs: {},
+    recentActivitiesSummary: recent,
+  });
+  const plan: ActivePlanSummary = {
+    planId: 'plan-1',
+    title: '半马',
+    weeks: [
+      {
+        weekNumber: 1,
+        workouts: [
+          { id: 'w4', date: '2026-12-31', dayOfWeek: 4, type: 'easy', title: '轻松跑 8K', status: 'completed', estimatedDistanceMeters: 8000 },
+        ],
+      },
+    ],
+  };
+
+  it('buckets UTC ISO activity timestamps into the local day (07:30 UTC+8 = 23:30Z previous day)', () => {
+    const ctx = baseCtx([
+      { date: '2026-12-30T23:30:00.000Z', title: '晨跑', distanceMeters: 6870, avgPaceSecPerKm: 360 },
+      { date: '2026-12-30T10:00:00.000Z', title: '昨天', distanceMeters: 5000, avgPaceSecPerKm: 360 },
+    ]);
+    expect(buildTodayPlanAnchorLine(ctx, plan, '2026-12-31', 480)).toBe(
+      "Today's Local Date: 2026-12-31 (Thursday) -> Active Plan Slot: D4 (status: completed, logged 6.87 km vs planned 8.00 km)",
+    );
+    const prompt = buildCoachChatSystemPrompt(ctx, plan, 'zh-CN', { referenceDate: '2026-12-31', tzOffsetMinutes: 480 });
+    expect(prompt).toContain('logged 6.87 km vs planned 8.00 km');
+  });
+
+  it('never emits "not yet logged" for a completed slot without a matching activity', () => {
+    const line = buildTodayPlanAnchorLine(baseCtx([]), plan, '2026-12-31', 480);
+    expect(line).not.toContain('not yet logged');
+    expect(line).toBe(
+      "Today's Local Date: 2026-12-31 (Thursday) -> Active Plan Slot: D4 (status: completed, planned 8.00 km; logged run not in recent summary)",
+    );
   });
 });

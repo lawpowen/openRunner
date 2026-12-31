@@ -1,4 +1,5 @@
 import type { ActivityRecord, ShoeRecord } from '../types';
+import { toActivityDayKey } from '../utils/localDate';
 
 export interface ShoeMileageStats {
   baselineMeters: number;
@@ -22,7 +23,7 @@ export interface LockShoeMileageParams {
 
 function normalizeDateKey(iso?: string): string | undefined {
   if (!iso) return undefined;
-  const trimmed = iso.trim().slice(0, 10);
+  const trimmed = toActivityDayKey(iso);
   return /^\d{4}-\d{2}-\d{2}$/.test(trimmed) ? trimmed : undefined;
 }
 
@@ -110,7 +111,7 @@ export function lockShoeMileageCheckpoint(
   shoe: ShoeRecord,
   params: LockShoeMileageParams,
 ): ShoeRecord {
-  const baselineDate = params.baselineDate.trim().slice(0, 10);
+  const baselineDate = toActivityDayKey(params.baselineDate) || params.baselineDate.trim().slice(0, 10);
   const totalDistanceMeters = Math.max(0, Math.round(params.totalDistanceMeters));
   const baselineRuns =
     params.baselineRuns !== undefined

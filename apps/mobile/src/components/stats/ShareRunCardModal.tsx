@@ -316,7 +316,7 @@ export function ShareRunCardModal({
   initialVariant = 'card',
   onClose,
 }: ShareRunCardModalProps): React.ReactElement | null {
-  const { prs, shoes, unitSystem, locale, theme, t } = useApp();
+  const { prs, shoes, unitSystem, locale, theme, t, loadActivityTrackpoints } = useApp();
   const { colors, surface, typography, skinId, mode } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
@@ -330,7 +330,9 @@ export function ShareRunCardModal({
   const [inkPalette, setInkPalette] = useState<InkPalette>('white_orange');
   const [metrics, setMetrics] = useState<MetricFlags>({ hr: true, gap: true, elev: true });
   const [statusFeedback, setStatusFeedback] = useState<string | null>(null);
+  const [statusIsError, setStatusIsError] = useState<boolean>(false);
   const [isExportingPng, setIsExportingPng] = useState<boolean>(false);
+  const [isExportingGpx, setIsExportingGpx] = useState<boolean>(false);
   const cardCaptureRef = useRef<PosterCaptureViewNode>(null);
   const canNativePngExport = isNativePosterPngExportSupported();
 
@@ -340,13 +342,63 @@ export function ShareRunCardModal({
     }
   }, [visible, initialVariant]);
 
-  const displayTrackpoints = useMemo(() => {
-    const raw = activity?.trackpoints ?? [];
-    if (activity?.distanceAudit?.notes?.includes('track_oval_aligned')) {
-      return raw;
+  const [hydratedTrackpoints, setHydratedTrackpoints] = useState<{
+    activityId: string;
+    updatedAt?: string;
+    points: TrackPoint[];
+  } | null>(null);
+
+  const hasInlineTrackpoints = Boolean(activity?.trackpoints && activity.trackpoints.length > 0);
+  const needsLazyHydration =
+    visible &&
+    Boolean(activity) &&
+    !hasInlineTrackpoints &&
+    (activity?.trackpointCount ?? 0) > 0;
+
+  useEffect(() => {
+    if (!needsLazyHydration || !activity) return;
+    let cancelled = false;
+    const targetId = activity.id;
+    const targetUpdatedAt = activity.updatedAt;
+    void loadActivityTrackpoints(targetId)
+      .then((pts) => {
+        if (!cancelled) {
+          setHydratedTrackpoints({
+            activityId: targetId,
+            updatedAt: targetUpdatedAt,
+            points: pts,
+          });
+        }
+      })
+      .catch(() => {
+        // Keep modal usable with L0 routePreview if lazy trackpoint fetch fails
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsLazyHydration, activity?.id, activity?.updatedAt, loadActivityTrackpoints]);
+
+  const resolvedTrackpoints = useMemo<TrackPoint[]>(() => {
+    if (!activity) return [];
+    if (activity.trackpoints && activity.trackpoints.length > 0) {
+      return activity.trackpoints;
     }
-    return alignTrackOvalTrajectory(raw).trackpoints;
-  }, [activity?.id, activity?.trackpoints, activity?.distanceAudit?.notes]);
+    if (
+      hydratedTrackpoints &&
+      hydratedTrackpoints.activityId === activity.id &&
+      hydratedTrackpoints.updatedAt === activity.updatedAt
+    ) {
+      return hydratedTrackpoints.points;
+    }
+    return [];
+  }, [activity, hydratedTrackpoints]);
+
+  const displayTrackpoints = useMemo(() => {
+    if (activity?.distanceAudit?.notes?.includes('track_oval_aligned')) {
+      return resolvedTrackpoints;
+    }
+    return alignTrackOvalTrajectory(resolvedTrackpoints).trackpoints;
+  }, [activity?.id, resolvedTrackpoints, activity?.distanceAudit?.notes]);
   const matchedPr = useMemo(
     () => (activity ? prs.find((p) => p.activityId === activity.id) : undefined),
     [prs, activity],
@@ -362,9 +414,10 @@ export function ShareRunCardModal({
     activity.title || 'run',
   )}`;
 
-  const showNotice = (msg: string) => {
+  const showNotice = (msg: string, isError = false) => {
+    setStatusIsError(isError);
     setStatusFeedback(msg);
-    setTimeout(() => setStatusFeedback(null), 2800);
+    setTimeout(() => setStatusFeedback(null), isError ? 3500 : 2800);
   };
 
   const handleSaveCard = async () => {
@@ -509,24 +562,41 @@ export function ShareRunCardModal({
   };
 
   const handleExportGpx = async () => {
-    const gpx = serializeActivityToGpx(activity);
-    const res = await exportOrShareTextFile({
-      filename: `openrunner-${baseName}.gpx`,
-      content: gpx,
-      mimeType: 'application/gpx+xml',
-      dialogTitle: t('stats.exportGpx'),
-    });
-    showNotice(
-      res.method === 'download'
-        ? isZh
-          ? `已下载 ${res.filename}`
-          : `Downloaded ${res.filename}`
-        : res.method === 'share'
+    if (isExportingGpx) return;
+    setIsExportingGpx(true);
+    try {
+      const exportTrackpoints =
+        resolvedTrackpoints.length > 0
+          ? resolvedTrackpoints
+          : (activity.trackpointCount ?? 0) > 0
+            ? await loadActivityTrackpoints(activity.id)
+            : resolvedTrackpoints;
+      const gpx = serializeActivityToGpx(
+        exportTrackpoints.length > 0 ? { ...activity, trackpoints: exportTrackpoints } : activity,
+      );
+      const res = await exportOrShareTextFile({
+        filename: `openrunner-${baseName}.gpx`,
+        content: gpx,
+        mimeType: 'application/gpx+xml',
+        dialogTitle: t('stats.exportGpx'),
+      });
+      showNotice(
+        res.method === 'download'
           ? isZh
-            ? '已打开分享面板'
-            : 'Shared GPX'
-          : t('common.copied'),
-    );
+            ? `已下载 ${res.filename}`
+            : `Downloaded ${res.filename}`
+          : res.method === 'share'
+            ? isZh
+              ? '已打开分享面板'
+              : 'Shared GPX'
+            : t('common.copied'),
+      );
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      showNotice(isZh ? `导出 GPX 失败：${msg}` : `GPX export failed: ${msg}`, true);
+    } finally {
+      setIsExportingGpx(false);
+    }
   };
 
   const handleCopySummary = async () => {
@@ -722,6 +792,7 @@ export function ShareRunCardModal({
                 <View style={styles.darkRouteCanvas}>
                   <RouteSvg
                     trackpoints={displayTrackpoints}
+                    routePreview={activity.routePreview}
                     width={290}
                     height={146}
                     padding={14}
@@ -778,6 +849,7 @@ export function ShareRunCardModal({
                 <View ref={cardCaptureRef} collapsable={false} style={styles.overlayContent}>
                   <RouteSvg
                     trackpoints={displayTrackpoints}
+                    routePreview={activity.routePreview}
                     width={256}
                     height={128}
                     padding={12}
@@ -911,11 +983,23 @@ export function ShareRunCardModal({
               <View
                 style={[
                   styles.feedbackRow,
-                  { backgroundColor: colors.emeraldSoft, borderRadius: controlRadius },
+                  {
+                    backgroundColor: statusIsError ? colors.dangerSoft : colors.emeraldSoft,
+                    borderRadius: controlRadius,
+                  },
                 ]}
               >
-                <Ionicons name="checkmark-circle" size={16} color={colors.emerald} />
-                <Text style={[typography.captionStrong, { color: colors.emerald }]}>
+                <Ionicons
+                  name={statusIsError ? 'alert-circle' : 'checkmark-circle'}
+                  size={16}
+                  color={statusIsError ? colors.danger : colors.emerald}
+                />
+                <Text
+                  style={[
+                    typography.captionStrong,
+                    { color: statusIsError ? colors.danger : colors.emerald },
+                  ]}
+                >
                   {statusFeedback}
                 </Text>
               </View>
@@ -980,13 +1064,14 @@ export function ShareRunCardModal({
                 ) : null}
 
                 <Pressable
+                  disabled={isExportingGpx}
                   onPress={() => void handleExportGpx()}
                   style={({ pressed }) => [
                     styles.secondaryBtn,
                     {
                       backgroundColor: colors.surfaceMuted,
                       borderRadius: controlRadius,
-                      opacity: pressed ? 0.72 : 1,
+                      opacity: isExportingGpx ? 0.56 : pressed ? 0.72 : 1,
                     },
                   ]}
                 >
@@ -995,7 +1080,15 @@ export function ShareRunCardModal({
                     numberOfLines={1}
                     style={[styles.secondaryBtnText, { color: colors.textPrimary }]}
                   >
-                    {isZh ? '导出 GPX' : canNativePngExport ? 'GPX' : 'Export GPX'}
+                    {isExportingGpx
+                      ? isZh
+                        ? '导出中...'
+                        : 'Exporting...'
+                      : isZh
+                        ? '导出 GPX'
+                        : canNativePngExport
+                          ? 'GPX'
+                          : 'Export GPX'}
                   </Text>
                 </Pressable>
 

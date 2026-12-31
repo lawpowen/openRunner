@@ -14,11 +14,13 @@ export * from './ai/harness';
 
 // Pace, VDOT, GAP, Plan Expansion, PRs & Training Load / Fitness Curve
 export * from './pace/units';
+export * from './utils/localDate';
 export * from './pace/vdot';
 export * from './pace/racePredictor';
 export * from './pace/gap';
 export * from './pace/expander';
 export * from './pr/bestEfforts';
+export * from './pr/calibrationRescan';
 export * from './pr/progression';
 export * from './load/trainingLoad';
 export * from './load/fitnessCurve';
@@ -30,6 +32,7 @@ export * from './running/alertPolicy';
 export * from './running/imuKinematics';
 export * from './running/trajectoryReconstructor';
 export * from './running/trackOvalAligner';
+export * from './running/routePreview';
 export * from './formats/gpx';
 export * from './formats/tcxFit';
 export * from './formats/sensorMerge';

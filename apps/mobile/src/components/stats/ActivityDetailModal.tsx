@@ -32,6 +32,7 @@ import {
   reconcileTrackpointsToDistance,
   serializeActivityToGpx,
   type ActivityRecord,
+  type TrackPoint,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
 import {
@@ -66,7 +67,18 @@ export function ActivityDetailModal({
   onOpenShareCard,
   onDeleted,
 }: ActivityDetailModalProps): React.ReactElement | null {
-  const { profile, shoes, prs, unitSystem, locale, theme, t, saveActivity, deleteActivity } = useApp();
+  const {
+    profile,
+    shoes,
+    prs,
+    unitSystem,
+    locale,
+    theme,
+    t,
+    saveActivity,
+    deleteActivity,
+    loadActivityTrackpoints,
+  } = useApp();
   const { colors, surface, typography } = theme;
   const insets = useSafeAreaInsets();
   const topSafePad =
@@ -75,14 +87,65 @@ export function ActivityDetailModal({
       : insets.top;
   const isZh = locale === 'zh-CN';
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
+
+  const [hydratedTrackpoints, setHydratedTrackpoints] = useState<{
+    activityId: string;
+    updatedAt?: string;
+    points: TrackPoint[];
+  } | null>(null);
+
+  const hasInlineTrackpoints = Boolean(activity?.trackpoints && activity.trackpoints.length > 0);
+  const needsLazyHydration =
+    visible &&
+    Boolean(activity) &&
+    !hasInlineTrackpoints &&
+    (activity?.trackpointCount ?? 0) > 0;
+
+  useEffect(() => {
+    if (!needsLazyHydration || !activity) return;
+    let cancelled = false;
+    const targetId = activity.id;
+    const targetUpdatedAt = activity.updatedAt;
+    void loadActivityTrackpoints(targetId)
+      .then((pts) => {
+        if (!cancelled) {
+          setHydratedTrackpoints({
+            activityId: targetId,
+            updatedAt: targetUpdatedAt,
+            points: pts,
+          });
+        }
+      })
+      .catch(() => {
+        // Keep modal usable with summary metadata if lazy hydration fails
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [needsLazyHydration, activity?.id, activity?.updatedAt, loadActivityTrackpoints]);
+
+  const resolvedTrackpoints = useMemo<TrackPoint[]>(() => {
+    if (!activity) return [];
+    if (activity.trackpoints && activity.trackpoints.length > 0) {
+      return activity.trackpoints;
+    }
+    if (
+      hydratedTrackpoints &&
+      hydratedTrackpoints.activityId === activity.id &&
+      hydratedTrackpoints.updatedAt === activity.updatedAt
+    ) {
+      return hydratedTrackpoints.points;
+    }
+    return [];
+  }, [activity, hydratedTrackpoints]);
+
   const displayTrackpoints = useMemo(() => {
-    const raw = activity?.trackpoints ?? [];
     // Skip re-aligning activities already aligned at save time (v1.0.1 legacy)
     if (activity?.distanceAudit?.notes?.includes('track_oval_aligned')) {
-      return raw;
+      return resolvedTrackpoints;
     }
-    return alignTrackOvalTrajectory(raw).trackpoints;
-  }, [activity?.id, activity?.trackpoints, activity?.distanceAudit?.notes]);
+    return alignTrackOvalTrajectory(resolvedTrackpoints).trackpoints;
+  }, [activity?.id, resolvedTrackpoints, activity?.distanceAudit?.notes]);
   const selectableShoes = useMemo(() => {
     const currentRetired = activity?.shoeId
       ? shoes.find((s) => s.id === activity.shoeId && s.isRetired)
@@ -94,6 +157,8 @@ export function ActivityDetailModal({
   const [splitView, setSplitView] = useState<'km' | 'laps'>('km');
   const [mapWidth, setMapWidth] = useState(320);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
+  const [exportNoticeIsError, setExportNoticeIsError] = useState(false);
+  const [exportingGpx, setExportingGpx] = useState(false);
   const [editingCalibration, setEditingCalibration] = useState(false);
   const [calTitle, setCalTitle] = useState('');
   const [calDist, setCalDist] = useState('');
@@ -181,13 +246,23 @@ export function ActivityDetailModal({
           ? Math.round(cadNum)
           : activity.avgCadenceSpm;
 
-    const hasTracks = Boolean(activity.trackpoints && activity.trackpoints.length >= 2);
     const distanceChanged = nextMeters !== activity.distanceMeters;
     const durationChanged = nextMovingSec !== (activity.movingSec || activity.elapsedSec);
+    let sourceTrackpoints = resolvedTrackpoints;
+    if (
+      sourceTrackpoints.length === 0 &&
+      (activity.trackpointCount ?? 0) > 0 &&
+      (distanceChanged || durationChanged)
+    ) {
+      sourceTrackpoints = await loadActivityTrackpoints(activity.id);
+    }
+    const hasTracks = sourceTrackpoints.length >= 2;
     const nextTrackpoints =
       hasTracks && distanceChanged
-        ? reconcileTrackpointsToDistance(activity.trackpoints!, nextMeters)
-        : activity.trackpoints;
+        ? reconcileTrackpointsToDistance(sourceTrackpoints, nextMeters)
+        : sourceTrackpoints.length > 0
+          ? sourceTrackpoints
+          : activity.trackpoints;
     const nextGapRaw =
       hasTracks && distanceChanged && nextTrackpoints
         ? computeActivityAverageGap(nextTrackpoints)
@@ -250,6 +325,7 @@ export function ActivityDetailModal({
         updatedAt: new Date().toISOString(),
       });
       setEditingCalibration(false);
+      setExportNoticeIsError(false);
       setExportNotice(isZh ? '已校准距离与配速' : 'Calibrated distance & pace');
       setTimeout(() => setExportNotice(null), 2400);
     } catch (err) {
@@ -271,10 +347,10 @@ export function ActivityDetailModal({
 
   const reconciledTrackpoints = useMemo(
     () =>
-      activity?.trackpoints && activity.trackpoints.length >= 2 && activity.distanceMeters > 0
-        ? reconcileTrackpointsToDistance(activity.trackpoints, activity.distanceMeters)
-        : activity?.trackpoints,
-    [activity?.trackpoints, activity?.distanceMeters],
+      resolvedTrackpoints.length >= 2 && activity && activity.distanceMeters > 0
+        ? reconcileTrackpointsToDistance(resolvedTrackpoints, activity.distanceMeters)
+        : resolvedTrackpoints,
+    [resolvedTrackpoints, activity?.distanceMeters],
   );
   const reconciledLaps = useMemo(
     () =>
@@ -339,7 +415,7 @@ export function ActivityDetailModal({
 
   const hasHr = activity.avgHr !== undefined && activity.avgHr > 0;
   const hasPerSecondHr = Boolean(
-    activity.trackpoints?.some((tp) => tp.hrBpm !== undefined && tp.hrBpm > 0),
+    resolvedTrackpoints.some((tp) => tp.hrBpm !== undefined && tp.hrBpm > 0),
   );
   const primaryLoadLabel =
     activity.computedTrimp !== undefined
@@ -356,24 +432,44 @@ export function ActivityDetailModal({
   };
 
   const handleExportGpx = async () => {
-    const gpx = serializeActivityToGpx(activity);
-    const filename = `openrunner-${activity.startedAt.slice(0, 10)}-${sanitizeFilenameSegment(
-      activity.title || 'run',
-    )}.gpx`;
-    const res = await exportOrShareTextFile({
-      filename,
-      content: gpx,
-      mimeType: 'application/gpx+xml',
-      dialogTitle: t('stats.exportGpx'),
-    });
-    setExportNotice(
-      res.method === 'download'
-        ? `Downloaded ${res.filename}`
-        : res.method === 'share'
-          ? 'Shared GPX 1.1'
-          : t('common.copied'),
-    );
-    setTimeout(() => setExportNotice(null), 2600);
+    if (exportingGpx) return;
+    setExportingGpx(true);
+    try {
+      const exportTrackpoints =
+        resolvedTrackpoints.length > 0
+          ? resolvedTrackpoints
+          : (activity.trackpointCount ?? 0) > 0
+            ? await loadActivityTrackpoints(activity.id)
+            : resolvedTrackpoints;
+      const gpx = serializeActivityToGpx(
+        exportTrackpoints.length > 0 ? { ...activity, trackpoints: exportTrackpoints } : activity,
+      );
+      const filename = `openrunner-${activity.startedAt.slice(0, 10)}-${sanitizeFilenameSegment(
+        activity.title || 'run',
+      )}.gpx`;
+      const res = await exportOrShareTextFile({
+        filename,
+        content: gpx,
+        mimeType: 'application/gpx+xml',
+        dialogTitle: t('stats.exportGpx'),
+      });
+      setExportNoticeIsError(false);
+      setExportNotice(
+        res.method === 'download'
+          ? `Downloaded ${res.filename}`
+          : res.method === 'share'
+            ? 'Shared GPX 1.1'
+            : t('common.copied'),
+      );
+      setTimeout(() => setExportNotice(null), 2600);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      setExportNoticeIsError(true);
+      setExportNotice(isZh ? `导出 GPX 失败：${msg}` : `GPX export failed: ${msg}`);
+      setTimeout(() => setExportNotice(null), 3500);
+    } finally {
+      setExportingGpx(false);
+    }
   };
 
   const telemetryRows: Array<
@@ -579,6 +675,7 @@ export function ActivityDetailModal({
             >
               <RouteSvg
                 trackpoints={displayTrackpoints}
+                routePreview={activity.routePreview}
                 width={mapWidth}
                 height={208}
                 padding={18}
@@ -1042,7 +1139,7 @@ export function ActivityDetailModal({
           </View>
 
           {/* Elevation Profile (+ optional HR curve) */}
-          {activity.trackpoints && activity.trackpoints.length > 2 && (
+          {resolvedTrackpoints.length > 2 && (
             <View style={[surface.cardStyle, styles.sectionCard]}>
               <View style={styles.eleHeaderRow}>
                 <Text style={[typography.h3, { color: colors.textPrimary }]}>
@@ -1067,7 +1164,7 @@ export function ActivityDetailModal({
                 </View>
               </View>
               <ElevationProfileSvg
-                trackpoints={reconciledTrackpoints ?? activity.trackpoints}
+                trackpoints={reconciledTrackpoints.length > 0 ? reconciledTrackpoints : resolvedTrackpoints}
                 width={Math.max(240, mapWidth)}
                 height={114}
                 unitSystem={unitSystem}
@@ -1275,12 +1372,17 @@ export function ActivityDetailModal({
               style={[
                 styles.noticePill,
                 {
-                  backgroundColor: colors.emeraldSoft,
+                  backgroundColor: exportNoticeIsError ? colors.dangerSoft : colors.emeraldSoft,
                   borderRadius: surface.buttonRadius,
                 },
               ]}
             >
-              <Text style={[typography.captionStrong, { color: colors.emerald }]}>
+              <Text
+                style={[
+                  typography.captionStrong,
+                  { color: exportNoticeIsError ? colors.danger : colors.emerald },
+                ]}
+              >
                 {exportNotice}
               </Text>
             </View>
@@ -1305,19 +1407,24 @@ export function ActivityDetailModal({
             </Pressable>
 
             <Pressable
+              disabled={exportingGpx}
               onPress={() => void handleExportGpx()}
               style={({ pressed }) => [
                 surface.cardStyle,
                 styles.secondaryActionBtn,
                 {
                   borderRadius: surface.buttonRadius,
-                  opacity: pressed ? 0.8 : 1,
+                  opacity: exportingGpx ? 0.56 : pressed ? 0.8 : 1,
                 },
               ]}
             >
               <Ionicons name="download-outline" size={18} color={colors.sky} />
               <Text style={[typography.bodyStrong, { color: colors.textPrimary }]}>
-                {t('stats.exportGpx')}
+                {exportingGpx
+                  ? isZh
+                    ? '导出中...'
+                    : 'Exporting...'
+                  : t('stats.exportGpx')}
               </Text>
             </Pressable>
           </View>

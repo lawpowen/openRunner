@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -24,6 +24,7 @@ import {
   type ActivityRecord,
   type HrMergeSource,
   type SensorMergeResult,
+  type TrackPoint,
   type WatchSensorSample,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
@@ -45,6 +46,8 @@ export interface WatchHrMergeModalProps {
 }
 
 interface PreviewBundle {
+  activityId: string;
+  activityUpdatedAt?: string;
   sourceLabel: string;
   hrSource: HrMergeSource;
   mergeResult: SensorMergeResult;
@@ -57,7 +60,7 @@ export function WatchHrMergeModal({
   onClose,
   onMerged,
 }: WatchHrMergeModalProps): React.ReactElement | null {
-  const { profile, unitSystem, locale, theme, t, mergeActivitySensors } = useApp();
+  const { profile, unitSystem, locale, theme, t, mergeActivitySensors, loadActivityTrackpoints } = useApp();
   const { colors, surface, typography } = theme;
 
   const [preview, setPreview] = useState<PreviewBundle | null>(null);
@@ -66,30 +69,139 @@ export function WatchHrMergeModal({
   const [isCommitting, setIsCommitting] = useState(false);
   const [showPasteBox, setShowPasteBox] = useState(false);
   const [pastedXml, setPastedXml] = useState('');
+  const [hydratedTrackpoints, setHydratedTrackpoints] = useState<{
+    activityId: string;
+    updatedAt?: string;
+    points: TrackPoint[];
+  } | null>(null);
+  const sessionRef = useRef(0);
+  const latestIdentityRef = useRef<{ activityId?: string; updatedAt?: string }>({
+    activityId: activity?.id,
+    updatedAt: activity?.updatedAt,
+  });
+  latestIdentityRef.current = {
+    activityId: activity?.id,
+    updatedAt: activity?.updatedAt,
+  };
   const showHealthConnectBtn = Platform.OS === 'android' && isHealthConnectNativeSupported();
 
+  const isSessionCurrent = (token: number, targetId: string, targetUpdatedAt?: string): boolean =>
+    sessionRef.current === token &&
+    latestIdentityRef.current.activityId === targetId &&
+    latestIdentityRef.current.updatedAt === targetUpdatedAt;
+
+  const hasInlineTrackpoints = Boolean(activity?.trackpoints && activity.trackpoints.length > 0);
+  const needsLazyHydration =
+    visible &&
+    Boolean(activity) &&
+    !hasInlineTrackpoints &&
+    (activity?.trackpointCount ?? 0) > 0;
+
   useEffect(() => {
+    sessionRef.current += 1;
+    const token = sessionRef.current;
+    setPreview(null);
+    setErrorMsg(null);
+    setIsProcessing(false);
+    setIsCommitting(false);
+    setHydratedTrackpoints(null);
     if (!visible) {
-      setPreview(null);
-      setErrorMsg(null);
-      setIsProcessing(false);
-      setIsCommitting(false);
       setShowPasteBox(false);
       setPastedXml('');
+      return;
     }
-  }, [visible, activity?.id]);
+    if (!needsLazyHydration || !activity) return;
+    const targetId = activity.id;
+    const targetUpdatedAt = activity.updatedAt;
+    void loadActivityTrackpoints(targetId)
+      .then((pts) => {
+        if (isSessionCurrent(token, targetId, targetUpdatedAt)) {
+          setHydratedTrackpoints({
+            activityId: targetId,
+            updatedAt: targetUpdatedAt,
+            points: pts,
+          });
+        }
+      })
+      .catch(() => {
+        // Keep modal usable if lazy trackpoint hydration fails
+      });
+    return () => {
+      if (sessionRef.current === token) {
+        sessionRef.current += 1;
+      }
+    };
+  }, [visible, needsLazyHydration, activity?.id, activity?.updatedAt, loadActivityTrackpoints]);
+
+  const resolvedTrackpoints = useMemo<TrackPoint[]>(() => {
+    if (!activity) return [];
+    if (activity.trackpoints && activity.trackpoints.length > 0) {
+      return activity.trackpoints;
+    }
+    if (
+      hydratedTrackpoints &&
+      hydratedTrackpoints.activityId === activity.id &&
+      hydratedTrackpoints.updatedAt === activity.updatedAt
+    ) {
+      return hydratedTrackpoints.points;
+    }
+    return [];
+  }, [activity, hydratedTrackpoints]);
+
+  const hydratedActivity = useMemo<ActivityRecord | null>(() => {
+    if (!activity) return null;
+    if (activity.trackpoints && activity.trackpoints.length > 0) return activity;
+    if (resolvedTrackpoints.length > 0) {
+      return { ...activity, trackpoints: resolvedTrackpoints };
+    }
+    return activity;
+  }, [activity, resolvedTrackpoints]);
 
   if (!activity) return null;
 
   const restingHr = profile.restingHr ?? 50;
   const maxHr = profile.maxHr ?? 190;
 
+  const ensureHydratedActivity = async (
+    token: number,
+    targetActivity: ActivityRecord,
+  ): Promise<ActivityRecord | null> => {
+    if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      return null;
+    }
+    if (
+      hydratedActivity &&
+      hydratedActivity.id === targetActivity.id &&
+      hydratedActivity.updatedAt === targetActivity.updatedAt &&
+      hydratedActivity.trackpoints &&
+      hydratedActivity.trackpoints.length > 0
+    ) {
+      return hydratedActivity;
+    }
+    if ((targetActivity.trackpointCount ?? 0) > 0) {
+      const pts = await loadActivityTrackpoints(targetActivity.id);
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return null;
+      }
+      if (pts.length > 0) {
+        setHydratedTrackpoints({
+          activityId: targetActivity.id,
+          updatedAt: targetActivity.updatedAt,
+          points: pts,
+        });
+        return { ...targetActivity, trackpoints: pts };
+      }
+    }
+    return targetActivity;
+  };
+
   const buildPreviewFromInput = (
     sensorInput: ActivityRecord | ReadonlyArray<WatchSensorSample>,
     sourceLabel: string,
     hrSource: HrMergeSource,
+    targetActivity: ActivityRecord = hydratedActivity ?? activity,
   ) => {
-    const mergeResult = mergeWatchSensorsIntoActivity(activity, sensorInput, {
+    const mergeResult = mergeWatchSensorsIntoActivity(targetActivity, sensorInput, {
       source: hrSource,
       autoDetectOffset: true,
       maxOffsetSearchSec: 60,
@@ -119,11 +231,20 @@ export function WatchHrMergeModal({
     const avgHr = mergeResult.activity.avgHr ?? 0;
     const trimp =
       avgHr > 0
-        ? Math.round(computeTrimp(activity.movingSec || activity.elapsedSec, avgHr, restingHr, maxHr) * 10) / 10
+        ? Math.round(
+            computeTrimp(
+              targetActivity.movingSec || targetActivity.elapsedSec,
+              avgHr,
+              restingHr,
+              maxHr,
+            ) * 10,
+          ) / 10
         : 0;
 
     setErrorMsg(null);
     setPreview({
+      activityId: targetActivity.id,
+      activityUpdatedAt: targetActivity.updatedAt,
       sourceLabel,
       hrSource,
       mergeResult,
@@ -132,6 +253,8 @@ export function WatchHrMergeModal({
   };
 
   const handlePickSensorFile = async () => {
+    const token = sessionRef.current;
+    const targetActivity = activity;
     setIsProcessing(true);
     setErrorMsg(null);
     try {
@@ -141,14 +264,16 @@ export function WatchHrMergeModal({
         multiple: true,
       });
 
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
+
       if (picked.canceled || !picked.assets || picked.assets.length === 0) {
-        setIsProcessing(false);
         return;
       }
 
       const assets = picked.assets.filter(Boolean);
       if (assets.length === 0) {
-        setIsProcessing(false);
         return;
       }
 
@@ -165,8 +290,14 @@ export function WatchHrMergeModal({
             isZh: locale === 'zh-CN',
             ignoreFitCrc: true,
           });
+          if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+            return;
+          }
           parsedList.push(parsed);
         } catch (err) {
+          if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+            return;
+          }
           if (!firstError) {
             firstError = err instanceof Error ? err.message : String(err);
           }
@@ -182,9 +313,14 @@ export function WatchHrMergeModal({
         );
       }
 
+      const targetAct = await ensureHydratedActivity(token, targetActivity);
+      if (!targetAct || !isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
+
       if (parsedList.length === 1) {
         const first = parsedList[0]!;
-        buildPreviewFromInput(first.activity, first.fileName, first.hrMergeSource);
+        buildPreviewFromInput(first.activity, first.fileName, first.hrMergeSource, targetAct);
         return;
       }
 
@@ -212,12 +348,12 @@ export function WatchHrMergeModal({
 
       if (combinedSamples.length > 0) {
         combinedSamples.sort((a, b) => a.timestampMs - b.timestampMs);
-        buildPreviewFromInput(combinedSamples, sourceLabel, parsedList[0]!.hrMergeSource);
+        buildPreviewFromInput(combinedSamples, sourceLabel, parsedList[0]!.hrMergeSource, targetAct);
         return;
       }
 
       // Fallback when all selected files are summary-only (e.g. treadmill/flat-HR TCX)
-      const targetStartMs = Date.parse(activity.startedAt);
+      const targetStartMs = Date.parse(targetAct.startedAt);
       const bestSummary = parsedList
         .slice()
         .sort((a, b) => {
@@ -229,8 +365,11 @@ export function WatchHrMergeModal({
           return (Number.isFinite(aDiff) ? aDiff : 1e15) - (Number.isFinite(bDiff) ? bDiff : 1e15);
         })[0]!;
 
-      buildPreviewFromInput(bestSummary.activity, sourceLabel, bestSummary.hrMergeSource);
+      buildPreviewFromInput(bestSummary.activity, sourceLabel, bestSummary.hrMergeSource, targetAct);
     } catch (err) {
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       setErrorMsg(
         err instanceof Error
           ? err.message
@@ -239,39 +378,58 @@ export function WatchHrMergeModal({
             : 'Failed to parse file. Please select a valid .gpx, .fit, or .tcx sensor export.',
       );
     } finally {
-      setIsProcessing(false);
+      if (isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        setIsProcessing(false);
+      }
     }
   };
 
-  const handleParsePastedXml = () => {
+  const handleParsePastedXml = async () => {
     const raw = pastedXml.trim();
     if (!raw) {
       setErrorMsg(locale === 'zh-CN' ? '请先粘贴 .gpx 或 .tcx 内容' : 'Paste .gpx or .tcx XML first.');
       return;
     }
+    const token = sessionRef.current;
+    const targetActivity = activity;
     setIsProcessing(true);
     setErrorMsg(null);
     try {
       const isTcx = /<TrainingCenterDatabase\b|<Trackpoint\b/i.test(raw);
       const parsed = isTcx ? parseTcxActivity(raw) : parseGpxActivity(raw);
+      const targetAct = await ensureHydratedActivity(token, targetActivity);
+      if (!targetAct || !isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       buildPreviewFromInput(
         parsed,
         isTcx ? 'Pasted .tcx Sensor XML' : 'Pasted .gpx Sensor XML',
         isTcx ? 'tcx_merge' : 'gpx_merge',
+        targetAct,
       );
     } catch (err) {
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setIsProcessing(false);
+      if (isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        setIsProcessing(false);
+      }
     }
   };
 
   const handleSyncFromHealthConnect = async () => {
+    const token = sessionRef.current;
+    const targetActivity = activity;
     setIsProcessing(true);
     setErrorMsg(null);
     setPreview(null);
     try {
       const avail = await getHealthConnectAvailability();
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       if (!avail.available) {
         setErrorMsg(
           locale === 'zh-CN'
@@ -286,8 +444,14 @@ export function WatchHrMergeModal({
       }
 
       let perms = await getHealthConnectGrantedPermissions();
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       if (!perms.allGranted && perms.granted.length === 0) {
         perms = await requestHealthConnectPermissions();
+        if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+          return;
+        }
       }
       if (!perms.allGranted && perms.granted.length === 0) {
         setErrorMsg(
@@ -298,11 +462,18 @@ export function WatchHrMergeModal({
         return;
       }
 
+      const targetAct = await ensureHydratedActivity(token, targetActivity);
+      if (!targetAct || !isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       const result = await backfillSingleActivityFromHealthConnect(
-        activity,
+        targetAct,
         profile,
         locale,
       );
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
 
       if (result.matchedHrPoints === 0 && !result.merged.avgHr) {
         setErrorMsg(
@@ -315,7 +486,7 @@ export function WatchHrMergeModal({
 
       const mergedAct = result.merged;
       setIsCommitting(true);
-      const updated = await mergeActivitySensors(activity.id, {
+      const updated = await mergeActivitySensors(targetAct.id, {
         hrSource: 'health_connect_merge',
         avgHr: mergedAct.avgHr,
         maxHr: mergedAct.maxHr,
@@ -324,11 +495,17 @@ export function WatchHrMergeModal({
         trackpoints: mergedAct.trackpoints,
         laps: mergedAct.laps,
       });
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       if (updated) {
         onMerged?.(updated);
       }
       onClose();
     } catch (err) {
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       setErrorMsg(
         err instanceof Error
           ? err.message
@@ -337,17 +514,30 @@ export function WatchHrMergeModal({
             : 'Failed to sync heart rate from Health Connect.',
       );
     } finally {
-      setIsCommitting(false);
-      setIsProcessing(false);
+      if (isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        setIsCommitting(false);
+        setIsProcessing(false);
+      }
     }
   };
 
   const handleCommitMerge = async () => {
     if (!preview) return;
+    if (preview.activityId !== activity.id || preview.activityUpdatedAt !== activity.updatedAt) {
+      setPreview(null);
+      setErrorMsg(
+        locale === 'zh-CN'
+          ? '活动已变更，请重新导入传感器文件后再确认写入。'
+          : 'This activity changed since preview was generated. Please re-import the sensor file.',
+      );
+      return;
+    }
+    const token = sessionRef.current;
+    const targetActivity = activity;
     setIsCommitting(true);
     try {
       const mergedAct = preview.mergeResult.activity;
-      const updated = await mergeActivitySensors(activity.id, {
+      const updated = await mergeActivitySensors(targetActivity.id, {
         hrSource: preview.hrSource,
         avgHr: mergedAct.avgHr,
         maxHr: mergedAct.maxHr,
@@ -356,14 +546,22 @@ export function WatchHrMergeModal({
         trackpoints: mergedAct.trackpoints,
         laps: mergedAct.laps,
       });
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       if (updated) {
         onMerged?.(updated);
       }
       onClose();
     } catch (err) {
+      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        return;
+      }
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      setIsCommitting(false);
+      if (isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        setIsCommitting(false);
+      }
     }
   };
 
@@ -506,7 +704,7 @@ export function WatchHrMergeModal({
                   ]}
                 />
                 <Pressable
-                  onPress={handleParsePastedXml}
+                  onPress={() => void handleParsePastedXml()}
                   style={[
                     styles.parseBtn,
                     {

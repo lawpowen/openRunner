@@ -8,7 +8,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useApp } from '../../store/AppContext';
+import { useApp, useSyncStatus } from '../../store/AppContext';
 import { InfoTipButton } from '../common/InfoTipButton';
 import { ToggleSwitch } from '../common/ToggleSwitch';
 import { savePreSyncRollbackBackup } from '../../db/repository';
@@ -53,13 +53,15 @@ export function SelfHostedSyncSection({
   const {
     exportFullJsonBackup,
     importFullJsonBackup,
+    theme,
+    locale,
+  } = useApp();
+  const {
     syncState,
     triggerSyncNow,
     setAutoSyncEnabled,
     refreshSyncConfig,
-    theme,
-    locale,
-  } = useApp();
+  } = useSyncStatus();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

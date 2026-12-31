@@ -454,8 +454,11 @@ function isTextExt(filePath) {
   const detailSrc = readUtf8('apps/mobile/src/components/stats/ActivityDetailModal.tsx');
   const summarySrc = readUtf8('apps/mobile/src/components/run/PostRunSummaryModal.tsx');
   const issues = [];
-  if (!detailSrc.includes('reconcileTrackpointsToDistance(activity.trackpoints, activity.distanceMeters)')) {
-    issues.push('ActivityDetailModal must reconcile trackpoints to activity.distanceMeters before building km splits');
+  if (
+    !detailSrc.includes('reconcileTrackpointsToDistance(resolvedTrackpoints, activity.distanceMeters)') &&
+    !detailSrc.includes('reconcileTrackpointsToDistance(activity.trackpoints, activity.distanceMeters)')
+  ) {
+    issues.push('ActivityDetailModal must reconcile resolvedTrackpoints to activity.distanceMeters before building km splits');
   }
   if (!/buildKmSplitsFromTrackpoints\(\s*reconciledTrackpoints/.test(detailSrc)) {
     issues.push('ActivityDetailModal must pass reconciledTrackpoints to buildKmSplitsFromTrackpoints');
@@ -517,6 +520,64 @@ function isTextExt(filePath) {
     issues.length === 0,
     issues.length === 0
       ? 'batched trackpoint INSERTs, skipTrackpoints & single-pass saveActivityWithState enforced'
+      : issues.join('; '),
+  );
+}
+
+// 18. summary-only-lazy-trackpoints
+{
+  const repoSrc = readUtf8('apps/mobile/src/db/repository.ts');
+  const ctxSrc = readUtf8('apps/mobile/src/store/AppContext.tsx');
+  const routeSvgSrc = readUtf8('apps/mobile/src/components/stats/RouteSvg.tsx');
+  const issues = [];
+  if (!/export\s+async\s+function\s+getActivityTrackpoints\b/.test(repoSrc)) {
+    issues.push('repository.ts must export getActivityTrackpoints');
+  }
+  if (!/if\s*\(\s*includeTrackpoints\s*\)\s*\{[\s\S]{0,240}SELECT\s+\*\s+FROM\s+activity_trackpoints\s+ORDER\s+BY/.test(repoSrc)) {
+    issues.push('repository.ts must gate SELECT * FROM activity_trackpoints behind includeTrackpoints');
+  }
+  if (!ctxSrc.includes('loadActivityTrackpoints')) {
+    issues.push('AppContext.tsx must expose loadActivityTrackpoints');
+  }
+  if (!routeSvgSrc.includes('routePreview')) {
+    issues.push('RouteSvg.tsx must support L0 routePreview rendering');
+  }
+  recordRule(
+    'summary-only-lazy-trackpoints',
+    issues.length === 0,
+    issues.length === 0
+      ? 'summary-only loadAppState, lazy getActivityTrackpoints/loadActivityTrackpoints & RouteSvg routePreview enforced'
+      : issues.join('; '),
+  );
+}
+
+// 19. web-idb-and-sync-efficiency
+{
+  const issues = [];
+  const webStorePath = path.join(repoRoot, 'apps/mobile/src/db/webTrackpointStore.ts');
+  if (!fs.existsSync(webStorePath)) {
+    issues.push('missing apps/mobile/src/db/webTrackpointStore.ts');
+  }
+  const repoSrc = readUtf8('apps/mobile/src/db/repository.ts');
+  if (!repoSrc.includes('putWebTrackpoints')) {
+    issues.push('repository.ts must wire putWebTrackpoints from webTrackpointStore.ts');
+  }
+  if (!repoSrc.includes('getWebTrackpoints')) {
+    issues.push('repository.ts must wire getWebTrackpoints from webTrackpointStore.ts');
+  }
+  const ctxSrc = readUtf8('apps/mobile/src/store/AppContext.tsx');
+  if (!/export\s+function\s+useSyncStatus\b/.test(ctxSrc)) {
+    issues.push('AppContext.tsx must export useSyncStatus');
+  }
+  const exportBackupCalls = (ctxSrc.match(/\brepoExportFullJsonBackup\s*\(/g) || []).length;
+  if (exportBackupCalls > 3) {
+    issues.push(`AppContext.tsx calls repoExportFullJsonBackup() ${exportBackupCalls} times (max 3)`);
+  }
+  recordRule(
+    'web-idb-and-sync-efficiency',
+    issues.length === 0,
+    issues.length === 0
+      ? `webTrackpointStore wired, useSyncStatus exported, repoExportFullJsonBackup calls=${exportBackupCalls} (<=3)`
       : issues.join('; '),
   );
 }

@@ -4,6 +4,7 @@ import {
 } from '../pace/racePredictor';
 import { calculatePaceZonesFromVdot } from '../pace/vdot';
 import { computeShoeMileageStats } from '../stats/shoeMileage';
+import { toActivityDayKey } from '../utils/localDate';
 import {
   diagnosePmcState,
   type PmcDiagnosticsSnapshot,
@@ -183,7 +184,7 @@ export function buildFullAthleteDigest(params: {
   referenceDateIso?: string;
 }): FullAthleteDigest {
   const { profile, prs, activities, dailyFitness, shoes } = params;
-  const refIso = (params.referenceDateIso ?? new Date().toISOString()).slice(0, 10);
+  const refIso = toActivityDayKey(params.referenceDateIso ?? new Date());
   const refMs = Date.parse(`${refIso}T23:59:59.999Z`);
   const safeVdot =
     Number.isFinite(profile.fitnessVdot) && profile.fitnessVdot >= 20
@@ -244,7 +245,7 @@ export function buildFullAthleteDigest(params: {
       staleMetricsRuns += 1;
     }
 
-    const wkKey = getIsoMondayUtc(act.startedAt.slice(0, 10));
+    const wkKey = getIsoMondayUtc(toActivityDayKey(act.startedAt));
     const wb = weekBuckets.get(wkKey) ?? {
       runs: 0,
       meters: 0,
@@ -352,7 +353,7 @@ export function buildFullAthleteDigest(params: {
       .sort((a, b) => a.achievedAt.localeCompare(b.achievedAt))
       .map((p) => ({
         id: p.id,
-        date: p.achievedAt.slice(0, 10),
+        date: toActivityDayKey(p.achievedAt),
         durationSec: p.durationSec,
         estimatedVdot: round1(p.estimatedVdot),
         source: p.source,
@@ -429,13 +430,16 @@ export function buildFullAthleteDigest(params: {
     profile,
   });
 
+  const firstAct = sortedActs[0];
+  const lastAct = sortedActs[sortedActs.length - 1];
+
   return {
     referenceDate: refIso,
     totalActivities: sortedActs.length,
     totalDistanceKm: round1(totalMeters / 1000),
     totalMovingHours: round1(totalMovingSec / 3600),
-    firstRunDate: sortedActs[0]?.startedAt.slice(0, 10) ?? null,
-    lastRunDate: sortedActs[sortedActs.length - 1]?.startedAt.slice(0, 10) ?? null,
+    firstRunDate: firstAct ? toActivityDayKey(firstAct.startedAt) : null,
+    lastRunDate: lastAct ? toActivityDayKey(lastAct.startedAt) : null,
     weeklyVolumeTrend,
     monthlyVolumeTrend,
     paceZoneDistribution,
