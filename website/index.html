@@ -1,0 +1,183 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>openRunner — Free, Open-Source Running Tracker &amp; GPS Voice Coach</title>
+  <meta name="description" content="Your runs. Your paces. Your data. Free, open-source, local-first running training plans, GPS voice pacing, watch HR merge, and BYO AI coaching. AGPL-3.0." />
+  <meta name="theme-color" content="#08090B" />
+  <meta property="og:title" content="openRunner — Your runs. Your paces. Your data." />
+  <meta property="og:description" content="Free, open-source, local-first running training & GPS voice coaching app. No ads, no forced account, no telemetry." />
+  <meta property="og:type" content="website" />
+  <link rel="icon" type="image/png" href="img/icon.png" />
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="nav-wrap">
+    <nav class="container nav">
+      <a class="brand" href="#">
+        <img src="img/icon.png" alt="openRunner" width="28" height="28" />
+        <span>open<strong>Runner</strong></span>
+      </a>
+      <div class="nav-links">
+        <a href="#features">Features</a>
+        <a href="#screens">Screenshots</a>
+        <a href="#watches">Watches</a>
+        <a href="#selfhost">Self-Host</a>
+        <a href="demo/" class="nav-demo">Live Demo</a>
+        <a href="https://github.com/lawpowen/openRunner" class="nav-gh">GitHub</a>
+      </div>
+    </nav>
+  </header>
+
+  <main>
+    <!-- Hero -->
+    <section class="hero container">
+      <div class="hero-copy">
+        <p class="eyebrow">v1.0.0 &middot; AGPL-3.0 &middot; Local-First</p>
+        <h1>Your runs.<br />Your paces.<br /><span class="accent">Your data.</span></h1>
+        <p class="lead">
+          A free, open-source running training and GPS voice coaching app.
+          Periodized Open JSON plans, VDOT &amp; GAP pacing, 8-brand watch import,
+          and Bring-Your-Own AI &mdash; with zero ads, zero telemetry, and no forced cloud.
+        </p>
+        <div class="cta-row">
+          <a class="btn btn-primary" href="https://github.com/lawpowen/openRunner/releases/latest">
+            Download Android APK
+          </a>
+          <a class="btn btn-secondary" href="demo/">
+            Try Live Demo &rarr;
+          </a>
+        </div>
+        <p class="meta-note">
+          Android 7.0+ signed APK with SHA-256 verification &middot;
+          <a href="https://github.com/lawpowen/openRunner">Source on GitHub</a>
+        </p>
+      </div>
+      <div class="hero-phones" aria-label="openRunner app preview">
+        <div class="phone phone-main">
+          <img src="img/plan-volt.png" alt="openRunner periodized training plan screen" loading="eager" />
+        </div>
+        <div class="phone phone-side">
+          <img src="img/run-volt.png" alt="openRunner live GPS run HUD with GAP pacing" loading="eager" />
+        </div>
+      </div>
+    </section>
+
+    <!-- Features -->
+    <section id="features" class="section container">
+      <div class="section-head">
+        <h2>Built for the road, track, and trail.</h2>
+        <p>Every tool stays on your phone in local SQLite. Export everything anytime as open JSON or GPX.</p>
+      </div>
+      <div class="grid">
+        <article class="card">
+          <h3>Periodized Open JSON Plans</h3>
+          <p>Base, Build, Peak, and Taper phases with weekly mileage/TSS caps, Plan A/B fallbacks, and arbitrarily nested interval steps.</p>
+        </article>
+        <article class="card">
+          <h3>VDOT &amp; GAP Pacing</h3>
+          <p>Automatic Jack Daniels E/M/T/I/R zone expansion, per-step pace overrides, and Minetti Grade Adjusted Pace for hilly routes.</p>
+        </article>
+        <article class="card">
+          <h3>Live GPS &amp; Anti-Spam Voice</h3>
+          <p>1D Kalman + 12s rolling velocity smoothing, Auto-Pause, 3-2-1 step countdowns, hysteresis alerts, and Indoor Treadmill mode.</p>
+        </article>
+        <article class="card">
+          <h3>PR Wall &amp; Fitness Curve</h3>
+          <p>Strict elapsed-time 5K/10K/HM/FM best efforts, local Banister CTL/ATL/TSB load curve, and running shoe mileage tracking.</p>
+        </article>
+        <article class="card">
+          <h3>BYO AI &amp; Local LLM</h3>
+          <p>Use OpenAI-compatible APIs, Anthropic, Gemini, LAN Ollama, or zero-config prompt copy/paste. Visual diff proposals keep you in control.</p>
+        </article>
+        <article class="card">
+          <h3>Offline Share Cards &amp; Themes</h3>
+          <p>Generate run summary posters and transparent route stickers completely offline, across 10 athletic light and dark UI skins.</p>
+        </article>
+      </div>
+    </section>
+
+    <!-- Screenshots -->
+    <section id="screens" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2>Five focused screens. Zero clutter.</h2>
+          <p>Swipe through the real app in the dark <strong>Volt</strong> theme, or launch the <a href="demo/">interactive browser demo</a> with a built-in GPS simulator.</p>
+        </div>
+        <div class="shot-row">
+          <figure class="shot">
+            <img src="img/plan-volt.png" alt="Training Plan" loading="lazy" />
+            <figcaption>Plan &amp; A/B Workouts</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="img/run-volt.png" alt="Live Run HUD" loading="lazy" />
+            <figcaption>Live GPS &amp; GAP HUD</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="img/ai-volt.png" alt="AI Coach Proposals" loading="lazy" />
+            <figcaption>AI Coach Proposals</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="img/recap-volt.png" alt="Shareable Recap Poster Studio" loading="lazy" />
+            <figcaption>Offline Recap Studio</figcaption>
+          </figure>
+          <figure class="shot">
+            <img src="img/settings-volt.png" alt="Settings, Import and Export" loading="lazy" />
+            <figcaption>Sensors &amp; Data Export</figcaption>
+          </figure>
+        </div>
+      </div>
+    </section>
+
+    <!-- Watch Compatibility -->
+    <section id="watches" class="section container">
+      <div class="section-head">
+        <h2>Works with the watch on your wrist.</h2>
+        <p>Import <code>.gpx</code>, <code>.tcx</code>, binary <code>.fit</code>, or your full Strava archive <code>.zip</code>, and backfill heart rate &amp; cadence into phone GPS runs.</p>
+      </div>
+      <div class="brand-list">
+        <span>Garmin</span>
+        <span>COROS</span>
+        <span>Apple Watch</span>
+        <span>Huawei</span>
+        <span>Xiaomi / Zepp</span>
+        <span>Suunto</span>
+        <span>Polar</span>
+        <span>Stryd</span>
+      </div>
+    </section>
+
+    <!-- Self-Host & Sustainability -->
+    <section id="selfhost" class="section section-alt">
+      <div class="container split">
+        <div>
+          <h2>Own your sync server too.</h2>
+          <p>
+            Run <strong>openRunner</strong> strictly on your phone, or self-host the lightweight
+            <code>node:sqlite</code> sync hub with Docker Compose &mdash; free forever under AGPL-3.0.
+          </p>
+          <p class="small-muted">
+            To keep development sustainable without locking core features, we may offer an optional
+            hosted cloud sync subscription in the future. Self-hosting retains full feature parity.
+          </p>
+        </div>
+        <pre class="code-box"><code>git clone https://github.com/lawpowen/openRunner.git
+cd openRunner/apps/sync-server
+cp .env.example .env
+docker compose up -d --build</code></pre>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer container">
+    <p>openRunner &middot; AGPL-3.0 &middot; No ads, no telemetry, no lock-in.</p>
+    <div class="footer-links">
+      <a href="demo/">Live Demo</a>
+      <a href="https://github.com/lawpowen/openRunner">GitHub</a>
+      <a href="https://github.com/lawpowen/openRunner/releases">Releases</a>
+      <a href="https://github.com/sponsors/lawpowen">Sponsor</a>
+    </div>
+  </footer>
+</body>
+</html>

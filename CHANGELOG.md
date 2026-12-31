@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-31
+
+First stable public-ready release of **openRunner**, unifying all workspace packages at `v1.0.0` (Android `versionCode 10000`).
+
+### Added
+
+- **Product Website & Interactive Web Demo (`website/`, `.github/workflows/pages.yml`)**: Static landing page showcasing features, 8-brand watch compatibility, self-hosting quickstart, and an automated GitHub Pages build bundling the live Expo Web Demo under `/demo/`.
+- **README Visual Showcase (`assets/readme/`)**: Added five real app screenshots across Plan, Live GPS HUD, AI Coach Proposals, Offline Recap Studio, and Sensors/Export Settings.
+- **Unified `v1.0.0` Version Alignment**: Aligned `package.json`, `@openrunner/core`, `@openrunner/mobile`, `@openrunner/sync-server`, and `apps/mobile/app.json` (`versionCode: 10000`) for clean in-place upgrades over all `0.1.x` builds.
+
 ## [0.1.35] - 2026-12-31
 
 ### Added

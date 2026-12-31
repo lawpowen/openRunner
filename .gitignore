@@ -25,3 +25,4 @@ HOMELAB_LOCAL.md
 keystore.properties
 release-artifacts/
 .cxx/
+_site/

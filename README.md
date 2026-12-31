@@ -18,20 +18,24 @@
 
 <p>
   <a href="https://github.com/lawpowen/openRunner/releases/latest"><img src="https://img.shields.io/badge/Download-Android%20APK-16a34a?style=for-the-badge&logo=android&logoColor=white" alt="Download Android APK"></a>
+  <a href="https://lawpowen.github.io/openRunner/demo/"><img src="https://img.shields.io/badge/Try-Live%20Demo-c8f135?style=for-the-badge&logoColor=08090b" alt="Try Live Demo"></a>
   <a href="https://github.com/sponsors/lawpowen"><img src="https://img.shields.io/badge/Sponsor-GitHub-ea4aaa?style=for-the-badge&logo=githubsponsors&logoColor=white" alt="Sponsor on GitHub"></a>
   <!-- Uncomment once Ko-fi is configured:
   <a href="https://ko-fi.com/your-kofi-handle"><img src="https://img.shields.io/badge/Support-Ko--fi-ff5e5b?style=for-the-badge&logo=ko-fi&logoColor=white" alt="Support on Ko-fi"></a>
   -->
 </p>
 
-[Features](#features) · [Install APK](#install-on-android) · [Quick Start](#quick-start) · [Architecture](docs/architecture_design.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
+[Website](https://lawpowen.github.io/openRunner/) · [Live Demo](https://lawpowen.github.io/openRunner/demo/) · [Features](#features) · [Install APK](#install-on-android) · [Quick Start](#quick-start) · [Architecture](docs/architecture_design.md) · [Roadmap](ROADMAP.md) · [Changelog](CHANGELOG.md)
 
 </div>
 
-<!--
-  Tip: When v1.0 screenshots and the public website/demo are ready, place your
-  hero banner (light/dark <picture>) and Live Demo link directly here.
--->
+<p align="center">
+  <img src="assets/readme/plan-volt.png" alt="Training Plan" width="18%" />
+  <img src="assets/readme/run-volt.png" alt="Live GPS Run HUD" width="18%" />
+  <img src="assets/readme/ai-volt.png" alt="AI Coach Proposals" width="18%" />
+  <img src="assets/readme/recap-volt.png" alt="Offline Recap Studio" width="18%" />
+  <img src="assets/readme/settings-volt.png" alt="Sensors and Export Settings" width="18%" />
+</p>
 
 ---
 
