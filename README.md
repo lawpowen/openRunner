@@ -38,6 +38,20 @@
   <img src="assets/readme/settings-volt.png" alt="10 Skins & Sensors (Volt)" width="18%" />
 </p>
 
+## Video Walkthrough
+
+<p align="center">
+  <a href="https://lawpowen.github.io/openRunner/#video">
+    <img src="assets/readme/video-poster-en.png" alt="Watch openRunner 42s Product Walkthrough" width="84%" />
+  </a>
+</p>
+
+<p align="center">
+  <a href="https://lawpowen.github.io/openRunner/media/overview-en.mp4">Watch English Video (MP4)</a> ·
+  <a href="https://lawpowen.github.io/openRunner/media/overview-zh.mp4">观看中文演示视频 (MP4)</a> ·
+  <a href="https://lawpowen.github.io/openRunner/#video">Open on Website</a>
+</p>
+
 ---
 
 ## Why openRunner

@@ -20,6 +20,7 @@
         <span>open<strong>Runner</strong></span>
       </a>
       <div class="nav-links">
+        <a href="#video" data-i18n="nav.video">Video</a>
         <a href="#features" data-i18n="nav.features">Features</a>
         <a href="#screens" data-i18n="nav.screens">Screenshots</a>
         <a href="#watches" data-i18n="nav.watches">Watches</a>
@@ -68,6 +69,26 @@
         <div class="phone phone-side">
           <img id="hero-img-run" src="img/run-en.png" alt="openRunner live GPS run HUD with GAP pacing" loading="eager" />
         </div>
+      </div>
+    </section>
+
+    <!-- Video Walkthrough -->
+    <section id="video" class="section section-alt">
+      <div class="container">
+        <div class="section-head">
+          <h2 data-i18n="video.title">See openRunner in action.</h2>
+          <p data-i18n="video.sub">A 42-second walkthrough recorded straight from the live app — periodized plans, GAP live HUD, PR analytics, AI diffs, and 10 skins.</p>
+        </div>
+        <div class="video-shell">
+          <video id="overview-video" class="video-player" controls muted playsinline preload="metadata" poster="media/poster-en.png">
+            <source id="overview-video-src" src="media/overview-en.mp4" type="video/mp4" />
+          </video>
+        </div>
+        <p class="video-links">
+          <a href="media/overview-en.mp4" target="_blank" rel="noopener">English MP4 (1280&times;720)</a>
+          &middot;
+          <a href="media/overview-zh.mp4" target="_blank" rel="noopener">中文 MP4 (1280&times;720)</a>
+        </p>
       </div>
     </section>
 
@@ -195,7 +216,10 @@ docker compose up -d --build</code></pre>
   <script>
     const COPY = {
       en: {
+        'nav.video': 'Video',
         'nav.features': 'Features',
+        'video.title': 'See openRunner in action.',
+        'video.sub': 'A 42-second walkthrough recorded straight from the live app — periodized plans, GAP live HUD, PR analytics, AI diffs, and 10 skins.',
         'nav.screens': 'Screenshots',
         'nav.watches': 'Watches',
         'nav.selfhost': 'Self-Host',
@@ -235,7 +259,10 @@ docker compose up -d --build</code></pre>
         'footer.sponsor': 'Sponsor',
       },
       zh: {
+        'nav.video': '视频演示',
         'nav.features': '核心功能',
+        'video.title': '42 秒看懂 openRunner。',
+        'video.sub': '真实应用实录演示：周期课表与 A/B 备选、GAP 实跑语音 HUD、PR 墙与离线海报、AI Diff 提案及 10 套皮肤切换。',
         'nav.screens': '应用截图',
         'nav.watches': '手表兼容',
         'nav.selfhost': '自托管',
@@ -300,6 +327,17 @@ docker compose up -d --build</code></pre>
       document.querySelectorAll('[data-shot]').forEach((img) => {
         img.src = `img/${img.getAttribute('data-shot')}-${l}.png`;
       });
+      const vid = document.getElementById('overview-video');
+      const vidSrc = document.getElementById('overview-video-src');
+      if (vid && vidSrc) {
+        const nextSrc = `media/overview-${l}.mp4`;
+        const nextPoster = `media/poster-${l}.png`;
+        if (vidSrc.getAttribute('src') !== nextSrc) {
+          vidSrc.setAttribute('src', nextSrc);
+          vid.setAttribute('poster', nextPoster);
+          vid.load();
+        }
+      }
       try { localStorage.setItem('openrunner-site-lang', l); } catch {}
     }
 
