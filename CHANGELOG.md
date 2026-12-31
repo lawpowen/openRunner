@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Bilingual Website & Localized Live Demo Content (`website/`, `apps/mobile/src/db/seedDataZh.ts`)**: Added an `EN | 中文` switcher to the landing page, Web URL launch parameters (`?demo=1&lang=en|zh-CN&skin=volt`), full Chinese localization for seeded demo training plans/workouts/activities/AI proposals, and refreshed 2x Retina `Volt` screenshots across all 5 tabs in both English and Chinese.
+
 ## [1.0.0] - 2026-12-31
 
 First stable public-ready release of **openRunner**, unifying all workspace packages at `v1.0.0` (Android `versionCode 10000`).

@@ -4,7 +4,7 @@ This roadmap tracks planned milestones for **openRunner**, aligned with [docs/ar
 
 ---
 
-## Phase 1 — Core Local-First MVP & v1.0 Public Launch *(In Progress)*
+## Phase 1 — Core Local-First MVP & v1.0 Public Launch *(Complete — Ready to Go Public)*
 
 Goal: A complete, self-contained, local-first running trainer that runs entirely on your phone with zero cloud lock-in and zero telemetry.
 
@@ -18,8 +18,9 @@ Goal: A complete, self-contained, local-first running trainer that runs entirely
 - [x] Bilingual UI (English & Simplified Chinese) + 10 live themes + shareable run cards & transparent route stickers
 - [x] Open-source governance (AGPL-3.0), GitHub Actions CI, and signed Android Release APK pipeline
 - [ ] Outdoor Android real-device regression pass (locked-screen GPS, foreground service notification, audio ducking with music/podcasts, battery optimization checks)
-- [ ] Public landing page + in-browser Expo Web Live Demo (seeded history + GPS Simulator + Offline Demo Coach)
-- [ ] First stable `v1.0.0` GitHub Release with signed Android APK & SHA-256 checksums
+- [x] Bilingual landing page (`website/` EN/中文) + in-browser Expo Web Live Demo (`?demo=1&lang=en|zh-CN&skin=volt`) + GitHub Pages workflow
+- [x] First stable `v1.0.0` GitHub Release with signed Android APK (`versionCode 10000`) & `SHA256SUMS.txt`
+- [ ] Switch GitHub repository from Private to Public & enable GitHub Pages (`Settings -> Pages -> GitHub Actions`)
 
 ---
 
