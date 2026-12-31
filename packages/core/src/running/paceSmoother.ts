@@ -146,6 +146,8 @@ export interface PaceSmootherConfig {
   paceDisplayRoundingSec?: 1 | 5;
   /** Reject GPS samples with horizontal accuracy worse than this (meters). Default: 25 */
   maxAccuracyM?: number;
+  /** Accuracy threshold above which fixes are damped more strongly by ENU Kalman & Doppler. Default: min(20, maxAccuracyM) */
+  softAccuracyM?: number;
   /** Reject/clamp instantaneous speed spikes above this threshold (m/s). Default: 7.2 (~2:19/km) */
   maxSpeedMps?: number;
   /** Rolling velocity window duration in seconds. Default: profile preset (10s for balanced) */
@@ -351,6 +353,7 @@ class StrideCalibrator {
  */
 export class GpsPaceSmoother {
   private readonly maxAccuracyM: number;
+  private readonly softAccuracyM: number;
   private readonly maxSpeedMps: number;
   private readonly maxAccelMps2: number;
   private readonly minDeltaSec: number;
@@ -396,9 +399,13 @@ export class GpsPaceSmoother {
   private lowSpeedAccumSec = 0;
   private reanchorOnNextFix = false;
   private imuBridgeActiveSec = 0;
+  private coastedDistM = 0;
+  private coastActiveSec = 0;
+  private distanceDebtM = 0;
 
   // GNSS Doppler & IMU cadence fusion state
   private hasSeenPositiveDoppler = false;
+  private coherentHighSpeedStreak = 0;
   private strideCalibrator = new StrideCalibrator();
   private lastCadenceSpm: number | undefined = undefined;
   private paceConfidence: PaceConfidence = 'warming';
@@ -432,6 +439,7 @@ export class GpsPaceSmoother {
     const preset = SMOOTHING_PROFILES[this.smoothingProfile];
 
     this.maxAccuracyM = config.maxAccuracyM ?? 25;
+    this.softAccuracyM = config.softAccuracyM ?? Math.min(20, this.maxAccuracyM);
     this.maxSpeedMps = config.maxSpeedMps ?? 7.2;
     this.rollingWindowSec = config.rollingWindowSec ?? preset.rollingWindowSec;
     this.kalmanQ = config.kalmanProcessNoise ?? preset.kalmanQ;
@@ -491,6 +499,10 @@ export class GpsPaceSmoother {
     this.lowSpeedAccumSec = 0;
     this.isPaused = false;
     this.imuBridgeActiveSec = 0;
+    this.coastedDistM = 0;
+    this.coastActiveSec = 0;
+    this.distanceDebtM = 0;
+    this.coherentHighSpeedStreak = 0;
     this.paceConfidence = 'warming';
     if (this.lastAccepted !== null) {
       this.reanchorOnNextFix = true;
@@ -555,20 +567,27 @@ export class GpsPaceSmoother {
       };
     }
 
-    const prevTimeMs = this.lastTimelineMs ?? this.lastAccepted.timestampMs;
-    const dtSec = (sample.timestampMs - prevTimeMs) / 1000;
-    if (dtSec <= 0 || dtSec < this.minDeltaSec) {
+    // Enforce monotonic & minimum spacing against the last REAL accepted GPS fix
+    // (NOT lastTimelineMs, which 1 Hz bridge/coast ticks advance)
+    const gpsDtSec = (sample.timestampMs - this.lastAccepted.timestampMs) / 1000;
+    if (gpsDtSec <= 0 || gpsDtSec < this.minDeltaSec) {
       this.rejectedCount++;
       return this.buildRejectedUpdate('non_monotonic_time', 0);
     }
+
+    const prevTimeMs = this.lastTimelineMs ?? this.lastAccepted.timestampMs;
+    const timelineDtSec = Math.max(0, (sample.timestampMs - prevTimeMs) / 1000);
 
     // Re-anchor cleanly on first fix after a manual pause OR after exiting a long tunnel IMU bridge
     if (this.reanchorOnNextFix) {
       this.reanchorOnNextFix = false;
       this.imuBridgeActiveSec = 0;
-      this.elapsedSec = (sample.timestampMs - this.startTimestampMs) / 1000;
+      this.coastedDistM = 0;
+      this.coastActiveSec = 0;
+      this.distanceDebtM = 0;
+      this.elapsedSec = Math.max(this.elapsedSec, (sample.timestampMs - this.startTimestampMs) / 1000);
       this.lastAccepted = sample;
-      this.lastTimelineMs = sample.timestampMs;
+      this.lastTimelineMs = Math.max(this.lastTimelineMs ?? 0, sample.timestampMs);
       this.reanchorEnuPosition(sample.lat, sample.lon, sample.accuracyM);
       const tp = this.recordTrackPoint(sample, sample.lat, sample.lon, this.cumDistanceM, undefined);
       return {
@@ -597,21 +616,69 @@ export class GpsPaceSmoother {
     const returningFromTunnelBridge = this.imuBridgeActiveSec > 0;
     if (returningFromTunnelBridge) {
       this.imuBridgeActiveSec = 0;
+      this.coastedDistM = 0;
+      this.coastActiveSec = 0;
+      this.distanceDebtM = 0;
       this.reanchorEnuPosition(sample.lat, sample.lon, sample.accuracyM);
     }
 
-    const gpsDtSec = Math.max(dtSec, (sample.timestampMs - this.lastAccepted.timestampMs) / 1000);
     const rawDistM = returningFromTunnelBridge
       ? 0
       : haversineMeters(this.lastAccepted.lat, this.lastAccepted.lon, sample.lat, sample.lon);
     const rawPosSpeedMps = returningFromTunnelBridge ? this.kalmanSpeed : rawDistM / gpsDtSec;
 
     // 1. Evaluate hardware GNSS Doppler velocity & speedAccuracyMps
+    // Also detect coherent high-speed GNSS motion (e.g. car/bike test at 26-126 km/h) where
+    // Doppler speed and position delta agree tightly and no calibrated running cadence contradicts it.
+    const rawHighSpeedDoppler =
+      typeof sample.speedMps === 'number' &&
+      Number.isFinite(sample.speedMps) &&
+      sample.speedMps > this.maxSpeedMps &&
+      sample.speedMps <= 35
+        ? sample.speedMps
+        : undefined;
+
+    const hasCoherentHighSpeedCandidate =
+      rawHighSpeedDoppler !== undefined &&
+      !returningFromTunnelBridge &&
+      (sample.accuracyM ?? 10) <= 18 &&
+      (sample.speedAccuracyMps === undefined ||
+        sample.speedAccuracyMps === null ||
+        sample.speedAccuracyMps <= 1.5) &&
+      Math.abs(rawPosSpeedMps - rawHighSpeedDoppler) <=
+        Math.max(2.5, rawHighSpeedDoppler * 0.25) &&
+      !(
+        typeof sample.cadenceSpm === 'number' &&
+        sample.cadenceSpm >= 115 &&
+        this.strideCalibrator.isCalibrated()
+      );
+
+    if (hasCoherentHighSpeedCandidate) {
+      this.coherentHighSpeedStreak++;
+    } else {
+      this.coherentHighSpeedStreak = 0;
+    }
+
+    const prevRefSpeed =
+      typeof this.lastAccepted.speedMps === 'number' &&
+      Number.isFinite(this.lastAccepted.speedMps) &&
+      this.lastAccepted.speedMps >= 0
+        ? this.lastAccepted.speedMps
+        : this.kalmanInitialized
+          ? this.kalmanSpeed
+          : undefined;
+    const coherentHighSpeedActive =
+      hasCoherentHighSpeedCandidate &&
+      (this.coherentHighSpeedStreak >= 2 ||
+        (prevRefSpeed !== undefined &&
+          rawHighSpeedDoppler! - prevRefSpeed <= 4.0 * Math.max(1, gpsDtSec)));
+    const activeMaxSpeedMps = coherentHighSpeedActive ? 35 : this.maxSpeedMps;
+
     const rawDoppler =
       typeof sample.speedMps === 'number' &&
       Number.isFinite(sample.speedMps) &&
       sample.speedMps >= 0 &&
-      sample.speedMps <= this.maxSpeedMps
+      sample.speedMps <= activeMaxSpeedMps
         ? sample.speedMps
         : undefined;
 
@@ -624,10 +691,10 @@ export class GpsPaceSmoother {
       (rawDoppler > 0.05 ||
         this.hasSeenPositiveDoppler ||
         rawPosSpeedMps < 1.2 ||
-        rawPosSpeedMps > this.maxSpeedMps);
+        rawPosSpeedMps > activeMaxSpeedMps);
 
     // Reject unassisted raw position teleport spikes before updating ENU state
-    if (!hasTrustedDoppler && rawPosSpeedMps > this.maxSpeedMps) {
+    if (!hasTrustedDoppler && rawPosSpeedMps > activeMaxSpeedMps) {
       this.rejectedCount++;
       return this.buildRejectedUpdate('speed_spike', rawPosSpeedMps);
     }
@@ -639,11 +706,18 @@ export class GpsPaceSmoother {
       ? {
           east: this.kfEast,
           north: this.kfNorth,
-          filteredDistM: Math.max(0, this.kalmanSpeed * dtSec),
+          filteredDistM: Math.max(0, this.kalmanSpeed * timelineDtSec),
           kalmanPosSpeedMps: this.kalmanSpeed,
           zScore: 0,
         }
-      : this.stepEnuKalman(sample.lat, sample.lon, dtSec, sample.accuracyM, rawDistM);
+      : this.stepEnuKalman(
+          sample.lat,
+          sample.lon,
+          gpsDtSec,
+          sample.accuracyM,
+          rawDistM,
+          activeMaxSpeedMps,
+        );
 
     // 3. Fuse GNSS Doppler (weighted by speedAccuracyMps) + 2D ENU Position Velocity
     const speedAcc =
@@ -681,17 +755,20 @@ export class GpsPaceSmoother {
           dopplerWeight = 0.25;
         }
       }
+      if (sample.accuracyM !== undefined && sample.accuracyM > this.softAccuracyM) {
+        dopplerWeight = Math.max(dopplerWeight, 0.78);
+      }
 
-      if (rawPosSpeedMps > this.maxSpeedMps || rawPosSpeedMps > dopplerSpeed + 1.8) {
+      if (rawPosSpeedMps > activeMaxSpeedMps || rawPosSpeedMps > dopplerSpeed + Math.max(1.8, dopplerSpeed * 0.25)) {
         // Multipath position bounce while hardware Doppler velocity is steady:
         // integrate Doppler directly for pace & distance so multipath bounce cannot inflate either.
         multipathDetected = true;
         gnssSpeedMps = dopplerSpeed;
-        effectiveDistM = Math.min(rawDistM, Math.max(dopplerSpeed, 0) * dtSec);
+        effectiveDistM = Math.min(rawDistM, Math.max(dopplerSpeed, 0) * gpsDtSec);
       } else {
         gnssSpeedMps = dopplerWeight * dopplerSpeed + (1 - dopplerWeight) * cleanPosSpeedMps;
         // Guard against post-outlier ENU catch-up inflating distance beyond hardware Doppler velocity
-        const dopplerCeilDist = Math.max(dopplerSpeed, this.kalmanInitialized ? this.kalmanSpeed : dopplerSpeed, 0.3) * dtSec * 1.12;
+        const dopplerCeilDist = Math.max(dopplerSpeed, this.kalmanInitialized ? this.kalmanSpeed : dopplerSpeed, 0.3) * gpsDtSec * 1.12;
         effectiveDistM = Math.min(enuUpdate.filteredDistM, dopplerCeilDist);
       }
     } else {
@@ -746,7 +823,7 @@ export class GpsPaceSmoother {
         if (gnssSpeedMps > imuSpeed * 1.42 && gnssSpeedMps - imuSpeed > 0.85) {
           imuDisagreement = true;
           measuredSpeedMps = 0.8 * imuSpeed + 0.2 * Math.min(gnssSpeedMps, imuSpeed * 1.35);
-          effectiveDistM = Math.min(effectiveDistM, imuSpeed * dtSec * 1.18);
+          effectiveDistM = Math.min(effectiveDistM, imuSpeed * gpsDtSec * 1.18);
         } else if (gnssSpeedMps < imuSpeed * 0.52 && imuSpeed - gnssSpeedMps > 0.9 && (sample.accuracyM ?? 8) > 12) {
           // Poor GPS canopy drag while runner is still striding cleanly
           imuDisagreement = true;
@@ -785,16 +862,18 @@ export class GpsPaceSmoother {
           ? Math.min(rawDoppler!, measuredSpeedMps)
           : Math.min(rawPosSpeedMps, measuredSpeedMps);
 
-    this.elapsedSec = (sample.timestampMs - this.startTimestampMs) / 1000;
+    this.elapsedSec = Math.max(this.elapsedSec, (sample.timestampMs - this.startTimestampMs) / 1000);
     const wasPaused = this.isPaused;
 
     if (this.autoPauseEnabled) {
       if (autoPauseSpeedCheck < this.autoPauseSpeedMps) {
-        this.lowSpeedAccumSec += dtSec;
+        this.lowSpeedAccumSec += timelineDtSec;
         if (!this.isPaused && this.lowSpeedAccumSec >= this.autoPauseSustainedSec - 1e-9) {
           this.isPaused = true;
           this.kfVEast = 0;
           this.kfVNorth = 0;
+          this.coastedDistM = 0;
+          this.coastActiveSec = 0;
         }
       } else {
         this.lowSpeedAccumSec = 0;
@@ -808,9 +887,7 @@ export class GpsPaceSmoother {
     // 6. Median + Slew-Rate Clamped Kalman + Exponential Rolling Window
     let deltaDistanceM = 0;
     if (!this.isPaused) {
-      this.movingSec += dtSec;
-      deltaDistanceM = effectiveDistM;
-      this.cumDistanceM += deltaDistanceM;
+      this.movingSec += timelineDtSec;
 
       if (wasPaused) {
         this.rollingWindow = [];
@@ -821,25 +898,53 @@ export class GpsPaceSmoother {
         this.posKalmanInitialized = false;
         this.kfEast = rawPosSpeedMps > 0 ? this.kfEast : prevKfEast;
         this.kfNorth = rawPosSpeedMps > 0 ? this.kfNorth : prevKfNorth;
+        this.coastedDistM = 0;
+        this.coastActiveSec = 0;
+        this.distanceDebtM = 0;
         const freshResumedSpeed = hasTrustedDoppler ? rawDoppler! : rawPosSpeedMps;
         measuredSpeedMps = freshResumedSpeed;
         deltaDistanceM = rawDistM;
-        this.cumDistanceM = this.cumDistanceM - effectiveDistM + deltaDistanceM;
+        this.cumDistanceM += deltaDistanceM;
+      } else {
+        // Reconcile against any 1 Hz short-gap coasting distance so distance never double-counts or jumps backwards
+        let reconciledDistM = effectiveDistM;
+        if (this.coastedDistM > 0) {
+          const netDist = reconciledDistM - this.coastedDistM - this.distanceDebtM;
+          if (netDist >= 0) {
+            reconciledDistM = netDist;
+            this.distanceDebtM = 0;
+          } else {
+            reconciledDistM = 0;
+            this.distanceDebtM = Math.min(25, -netDist);
+          }
+          this.coastedDistM = 0;
+          this.coastActiveSec = 0;
+        } else if (this.distanceDebtM > 0 && reconciledDistM > 0) {
+          // Absorb at most 50% of this tick's movement so live distance continues rising monotonically
+          const absorb = Math.min(this.distanceDebtM, reconciledDistM * 0.5);
+          reconciledDistM -= absorb;
+          this.distanceDebtM -= absorb;
+        }
+        deltaDistanceM = reconciledDistM;
+        this.cumDistanceM += deltaDistanceM;
       }
 
+      const speedDtSec = timelineDtSec > 0 ? timelineDtSec : Math.min(0.25, gpsDtSec);
       const medianSpeedMps = this.updateMedianSpeed(measuredSpeedMps);
       const kalmanSpeedMps = this.updateKalmanSpeed(
         medianSpeedMps,
-        dtSec,
+        speedDtSec,
         sample.accuracyM,
         speedAcc,
         adaptiveQBoost,
+        activeMaxSpeedMps,
+        coherentHighSpeedActive ? Math.max(this.maxAccelMps2, 3.0) : undefined,
       );
       this.smoothedSpeedMps = Math.min(
-        this.maxSpeedMps,
+        activeMaxSpeedMps,
         Math.max(
           0,
-          this.updateRollingWindow(sample.timestampMs, dtSec, deltaDistanceM, kalmanSpeedMps),
+          this.updateRollingWindow(sample.timestampMs, speedDtSec, deltaDistanceM, kalmanSpeedMps),
         ),
       );
     } else {
@@ -853,7 +958,7 @@ export class GpsPaceSmoother {
     }
 
     this.lastAccepted = sample;
-    this.lastTimelineMs = sample.timestampMs;
+    this.lastTimelineMs = Math.max(this.lastTimelineMs ?? 0, sample.timestampMs);
     this.velocitySource = this.isPaused ? 'none' : source;
     this.paceConfidence = this.computeConfidence(sample.accuracyM, multipathDetected || imuDisagreement);
 
@@ -969,6 +1074,104 @@ export class GpsPaceSmoother {
     };
   }
 
+  /**
+   * Unified 1 Hz live bridge tick called by the HUD clock heartbeat when no fresh GPS fix
+   * arrived during the last second (e.g. HyperOS/MIUI GPS batching, canopy, short tunnel).
+   * - Uses calibrated IMU dead-reckoning when stepping with a calibrated stride model.
+   * - Otherwise coasts smoothly from the current smoothed running speed and reconciles
+   *   seamlessly on the next real GPS fix without double-counting or dropping backwards.
+   */
+  public advanceLiveBridgeTick(options: {
+    timestampMs: number;
+    cadenceSpm?: number;
+    isStepping?: boolean;
+    maxCoastSec?: number;
+  }): GpsSmootherUpdate | null {
+    if (this.startTimestampMs === null || this.lastTimelineMs === null || this.isPaused) {
+      return null;
+    }
+    const dtSec = (options.timestampMs - this.lastTimelineMs) / 1000;
+    if (dtSec < 0.45 || dtSec > 5) {
+      return null;
+    }
+
+    const cadence = options.cadenceSpm;
+    // Branch A: Calibrated IMU stepping -> delegate to full tunnel dead-reckoning model
+    if (
+      options.isStepping === true &&
+      cadence !== undefined &&
+      cadence >= 110 &&
+      this.strideCalibrator.isCalibrated()
+    ) {
+      this.coastedDistM = 0;
+      this.coastActiveSec = 0;
+      return this.addImuDeadReckoningTick(options.timestampMs, cadence, true);
+    }
+
+    // Branch B: Reconciled short-gap coasting (or uncalibrated active stepping)
+    if (options.isStepping === false) {
+      return null;
+    }
+    if (this.smoothedSpeedMps < 0.85 || this.movingSec < 2 || this.cumDistanceM < 5) {
+      return null;
+    }
+
+    const activeImuStep = options.isStepping === true && cadence !== undefined && cadence >= 110;
+    const limitSec = options.maxCoastSec ?? (activeImuStep ? 15 : 8);
+    if (this.coastActiveSec >= limitSec) {
+      return null;
+    }
+
+    const decay = activeImuStep
+      ? this.coastActiveSec <= 10
+        ? 1.0
+        : Math.max(0.6, 1.0 - (this.coastActiveSec - 10) * 0.08)
+      : this.coastActiveSec <= 3
+        ? 1.0
+        : Math.max(0.45, 1.0 - (this.coastActiveSec - 3) * 0.11);
+
+    const bridgeMaxSpeed = this.coherentHighSpeedStreak > 0 ? 35 : this.maxSpeedMps;
+    const coastedSpeed = Math.min(bridgeMaxSpeed, this.smoothedSpeedMps * decay);
+    const deltaDistanceM = Math.max(0, coastedSpeed * dtSec);
+
+    this.coastActiveSec += dtSec;
+    this.coastedDistM += deltaDistanceM;
+    this.lastTimelineMs = options.timestampMs;
+    this.elapsedSec = Math.max(this.elapsedSec, (options.timestampMs - this.startTimestampMs) / 1000);
+    this.movingSec += dtSec;
+    this.cumDistanceM += deltaDistanceM;
+    if (cadence !== undefined && cadence > 0) {
+      this.lastCadenceSpm = cadence;
+    }
+
+    const smoothedPaceSecPerKm =
+      coastedSpeed > 0.25 ? Math.round(1000 / coastedSpeed) : undefined;
+    const displayPaceSecPerKm = this.computeDisplayPace(smoothedPaceSecPerKm);
+    const paceConfidence: PaceConfidence = activeImuStep ? 'imu_bridge' : this.paceConfidence;
+    const velocitySource: PaceVelocitySource = activeImuStep ? 'imu_cadence' : this.velocitySource;
+
+    return {
+      accepted: true,
+      isPaused: false,
+      elapsedSec: Math.round(this.elapsedSec * 100) / 100,
+      movingSec: Math.round(this.movingSec * 100) / 100,
+      cumDistanceM: Math.round(this.cumDistanceM * 100) / 100,
+      deltaDistanceM: Math.round(deltaDistanceM * 100) / 100,
+      instantSpeedMps: coastedSpeed,
+      smoothedSpeedMps: coastedSpeed,
+      smoothedPaceSecPerKm,
+      displayPaceSecPerKm,
+      paceConfidence,
+      velocitySource,
+      liveCadenceSpm:
+        this.lastCadenceSpm && this.lastCadenceSpm > 0 ? Math.round(this.lastCadenceSpm) : undefined,
+      calibratedStrideLengthM: this.getRoundedStrideM(),
+      gradePercent: Math.round(this.gradePercent * 10) / 10,
+      elevationGainM: Math.round(this.elevationGainM * 10) / 10,
+      elevationLossM: Math.round(this.elevationLossM * 10) / 10,
+    };
+  }
+
   public getState(): GpsSmootherSnapshot {
     const smoothedPaceSecPerKm =
       !this.isPaused && this.smoothedSpeedMps > 0.25
@@ -1023,7 +1226,11 @@ export class GpsPaceSmoother {
     this.lowSpeedAccumSec = 0;
     this.reanchorOnNextFix = false;
     this.imuBridgeActiveSec = 0;
+    this.coastedDistM = 0;
+    this.coastActiveSec = 0;
+    this.distanceDebtM = 0;
     this.hasSeenPositiveDoppler = false;
+    this.coherentHighSpeedStreak = 0;
     this.strideCalibrator.reset();
     this.lastCadenceSpm = undefined;
     this.paceConfidence = 'warming';
@@ -1102,6 +1309,7 @@ export class GpsPaceSmoother {
     dtSec: number,
     accuracyM: number | undefined,
     rawDistM: number,
+    speedCapMps = this.maxSpeedMps,
   ): {
     east: number;
     north: number;
@@ -1147,7 +1355,10 @@ export class GpsPaceSmoother {
     const innovN = rawNorth - predNorth;
     const innovDist = Math.hypot(innovE, innovN);
 
-    const sigmaPos = Math.max(2.0, (accuracyM ?? 6) * 0.55);
+    const sigmaPos =
+      accuracyM !== undefined && accuracyM > this.softAccuracyM
+        ? Math.max(2.0, accuracyM * 0.65)
+        : Math.max(2.0, (accuracyM ?? 6) * 0.55);
     const baseR = sigmaPos * sigmaPos;
     const expectedSpread = Math.max(1.5, Math.sqrt(predPosVar + baseR));
     const zScore = innovDist / expectedSpread;
@@ -1170,10 +1381,10 @@ export class GpsPaceSmoother {
     this.kfVEast = this.kfVEast + kVel * innovE;
     this.kfVNorth = this.kfVNorth + kVel * innovN;
 
-    // Clamp 2D velocity magnitude to physical running limit
+    // Clamp 2D velocity magnitude to active physical speed cap
     const vMag = Math.hypot(this.kfVEast, this.kfVNorth);
-    if (vMag > this.maxSpeedMps) {
-      const scale = this.maxSpeedMps / vMag;
+    if (vMag > speedCapMps) {
+      const scale = speedCapMps / vMag;
       this.kfVEast *= scale;
       this.kfVNorth *= scale;
     }
@@ -1216,8 +1427,10 @@ export class GpsPaceSmoother {
     accuracyM?: number,
     speedAccuracyMps?: number,
     adaptiveQBoost = 1.0,
+    speedCapMps = this.maxSpeedMps,
+    accelOverrideMps2?: number,
   ): number {
-    const boundedInitial = Math.max(0, Math.min(this.maxSpeedMps, measuredSpeedMps));
+    const boundedInitial = Math.max(0, Math.min(speedCapMps, measuredSpeedMps));
     if (!this.kalmanInitialized) {
       this.kalmanSpeed = boundedInitial;
       this.kalmanVariance = this.kalmanR * 2;
@@ -1225,13 +1438,18 @@ export class GpsPaceSmoother {
       return this.kalmanSpeed;
     }
 
-    // Physical acceleration slew-rate limiter (relaxed slightly when IMU confirms a real stride burst)
-    const effectiveMaxAccel = adaptiveQBoost > 1.5 ? Math.max(this.maxAccelMps2, 1.85) : this.maxAccelMps2;
+    // Physical acceleration slew-rate limiter (relaxed when IMU confirms stride burst or coherent vehicle GNSS)
+    const effectiveMaxAccel =
+      accelOverrideMps2 !== undefined
+        ? accelOverrideMps2
+        : adaptiveQBoost > 1.5
+          ? Math.max(this.maxAccelMps2, 1.85)
+          : this.maxAccelMps2;
     const maxDelta = effectiveMaxAccel * Math.max(0.5, dtSec);
     const clampedMeasurement = Math.max(
       0,
       Math.min(
-        this.maxSpeedMps,
+        speedCapMps,
         Math.max(
           this.kalmanSpeed - maxDelta,
           Math.min(this.kalmanSpeed + maxDelta, measuredSpeedMps),
@@ -1256,7 +1474,7 @@ export class GpsPaceSmoother {
     this.kalmanSpeed = this.kalmanSpeed + gain * (clampedMeasurement - this.kalmanSpeed);
     this.kalmanVariance = (1 - gain) * predictedVariance;
 
-    return Math.max(0, Math.min(this.maxSpeedMps, this.kalmanSpeed));
+    return Math.max(0, Math.min(speedCapMps, this.kalmanSpeed));
   }
 
   private updateRollingWindow(

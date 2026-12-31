@@ -727,6 +727,229 @@ describe('GpsPaceSmoother & haversineMeters', () => {
     expect(smoother.getState().isPaused).toBe(true);
     expect(smoother.getState().cumDistanceM).toBeCloseTo(distAtStop, 1);
   });
+
+  it('v0.1.32: tracks moderate urban accuracy (22-38m) every second without freezing or 300m jumps', () => {
+    const smoother = new GpsPaceSmoother({ maxAccuracyM: 45, softAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 31, 8, 0, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    let maxDeltaM = 0;
+    let prevDistM = 0;
+    // 100s at 3.0 m/s (300m total) while horizontal accuracy stays in 22-38m urban canyon band
+    for (let s = 0; s <= 100; s++) {
+      const dist = s * 3.0;
+      const acc = 22 + ((s * 7) % 17); // 22..38m
+      const res = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: acc,
+        speedMps: 3.0,
+        speedAccuracyMps: 0.5,
+      });
+      expect(res.accepted).toBe(true);
+      if (s >= 1) {
+        expect(res.deltaDistanceM).toBeGreaterThan(0);
+        maxDeltaM = Math.max(maxDeltaM, res.deltaDistanceM);
+        expect(res.cumDistanceM).toBeGreaterThanOrEqual(prevDistM);
+        prevDistM = res.cumDistanceM;
+      }
+    }
+
+    expect(maxDeltaM).toBeLessThan(6);
+    const finalDist = smoother.getState().cumDistanceM;
+    expect(finalDist).toBeGreaterThan(285);
+    expect(finalDist).toBeLessThan(315);
+  });
+
+  it('v0.1.32: bridges 5s HyperOS GPS batching at 1 Hz and reconciles cleanly without double-counting', () => {
+    const smoother = new GpsPaceSmoother({ maxAccuracyM: 45, softAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 31, 8, 5, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    // 10s clean 1 Hz warmup at 3.0 m/s (30m)
+    for (let s = 0; s <= 10; s++) {
+      smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(s * 3.0),
+        lon: baseLon,
+        accuracyM: 6,
+        speedMps: 3.0,
+        speedAccuracyMps: 0.3,
+      });
+    }
+
+    let lastDist = smoother.getState().cumDistanceM;
+    // Next 4s: zero GPS fixes delivered (HyperOS batching) -> 1 Hz bridge ticks advance distance smoothly
+    for (let s = 11; s <= 14; s++) {
+      const bridge = smoother.advanceLiveBridgeTick({ timestampMs: t0 + s * 1000 });
+      expect(bridge).not.toBeNull();
+      expect(bridge!.deltaDistanceM).toBeGreaterThan(2.5);
+      expect(bridge!.cumDistanceM).toBeGreaterThan(lastDist);
+      lastDist = bridge!.cumDistanceM;
+    }
+
+    // At s=15, batched GPS fix arrives at exact 45m mark
+    const batchFix = smoother.addSample({
+      timestampMs: t0 + 15000,
+      lat: baseLat + latOffsetForMeters(45),
+      lon: baseLon,
+      accuracyM: 6,
+      speedMps: 3.0,
+      speedAccuracyMps: 0.3,
+    });
+    expect(batchFix.accepted).toBe(true);
+    const state = smoother.getState();
+    expect(state.movingSec).toBeCloseTo(15, 1);
+    expect(state.cumDistanceM).toBeGreaterThan(42);
+    expect(state.cumDistanceM).toBeLessThan(48);
+  });
+
+  it('v0.1.32: reconciles slight coasting overshoot debt monotonically without freezing next ticks', () => {
+    const smoother = new GpsPaceSmoother({ maxAccuracyM: 45, softAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 31, 8, 10, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    // 6s at 4.0 m/s -> 24m
+    for (let s = 0; s <= 6; s++) {
+      smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(s * 4.0),
+        lon: baseLon,
+        accuracyM: 6,
+        speedMps: 4.0,
+      });
+    }
+
+    // Bridge coasts 3s at ~4.0 m/s -> ~36m
+    for (let s = 7; s <= 9; s++) {
+      const b = smoother.advanceLiveBridgeTick({ timestampMs: t0 + s * 1000 });
+      expect(b).not.toBeNull();
+    }
+    const distAfterCoast = smoother.getState().cumDistanceM;
+
+    // Runner slowed to 30m real GPS position (6m overshoot debt)
+    const slowFix = smoother.addSample({
+      timestampMs: t0 + 10000,
+      lat: baseLat + latOffsetForMeters(30),
+      lon: baseLon,
+      accuracyM: 6,
+      speedMps: 2.8,
+    });
+    expect(slowFix.accepted).toBe(true);
+    expect(slowFix.cumDistanceM).toBeGreaterThanOrEqual(distAfterCoast);
+
+    // Subsequent fixes continue climbing smoothly while absorbing overshoot debt (max 50% absorbed per tick)
+    let prevD = slowFix.cumDistanceM;
+    for (let s = 11; s <= 15; s++) {
+      const next = smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(30 + (s - 10) * 2.8),
+        lon: baseLon,
+        accuracyM: 6,
+        speedMps: 2.8,
+      });
+      expect(next.accepted).toBe(true);
+      expect(next.deltaDistanceM).toBeGreaterThan(0);
+      expect(next.cumDistanceM).toBeGreaterThan(prevD);
+      prevD = next.cumDistanceM;
+    }
+  });
+
+  it('v0.1.32: accepts real GPS fix arriving 150ms after a bridge tick (no false non_monotonic_time)', () => {
+    const smoother = new GpsPaceSmoother({ maxAccuracyM: 45, softAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 31, 8, 15, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    for (let s = 0; s <= 5; s++) {
+      smoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(s * 3.0),
+        lon: baseLon,
+        accuracyM: 6,
+        speedMps: 3.0,
+      });
+    }
+
+    const bridge = smoother.advanceLiveBridgeTick({ timestampMs: t0 + 6000 });
+    expect(bridge).not.toBeNull();
+
+    // Real GPS fix arrives 150ms after the bridge tick (1.15s after last REAL GPS fix at 5000ms)
+    const afterBridge = smoother.addSample({
+      timestampMs: t0 + 6150,
+      lat: baseLat + latOffsetForMeters(18.45),
+      lon: baseLon,
+      accuracyM: 6,
+      speedMps: 3.0,
+    });
+    expect(afterBridge.accepted).toBe(true);
+    expect(afterBridge.rejectReason).toBeUndefined();
+    expect(smoother.getState().movingSec).toBeCloseTo(6.15, 2);
+  });
+
+  it('v0.1.32: tracks coherent 5.2 km car GPS test (~12 m/s / 43 km/h) without losing distance while still blocking isolated running spikes', () => {
+    const carSmoother = new GpsPaceSmoother({ maxAccuracyM: 45, softAccuracyM: 20 });
+    const t0 = Date.UTC(2026, 11, 31, 8, 25, 0);
+    const baseLat = 31.2304;
+    const baseLon = 121.4737;
+
+    // Smooth acceleration from 0 -> 12 m/s, steady drive to exact 5,200 m
+    let dist = 0;
+    let speed = 0;
+    let sec = 0;
+    while (dist < 5200 && sec < 600) {
+      if (sec > 0) {
+        if (speed < 12) {
+          speed = Math.min(12, speed + 1.5);
+        }
+        const remaining = 5200 - dist;
+        const step = Math.min(speed, remaining);
+        dist += step;
+        speed = step;
+      }
+      const res = carSmoother.addSample({
+        timestampMs: t0 + sec * 1000,
+        lat: baseLat + latOffsetForMeters(dist),
+        lon: baseLon,
+        accuracyM: 8,
+        speedMps: sec === 0 ? 0 : speed,
+        speedAccuracyMps: 0.4,
+      });
+      expect(res.accepted).toBe(true);
+      sec++;
+    }
+
+    const carState = carSmoother.getState();
+    expect(carState.rejectedCount).toBe(0);
+    expect(carState.cumDistanceM).toBeGreaterThanOrEqual(5000);
+    expect(carState.cumDistanceM).toBeLessThanOrEqual(5400);
+    expect(carState.isPaused).toBe(false);
+
+    // Ensure isolated 8.7 m/s multipath jump without coherent Doppler is STILL rejected/clamped during running
+    const runSmoother = new GpsPaceSmoother({ maxAccuracyM: 45, softAccuracyM: 20 });
+    let runDist = 0;
+    for (let s = 0; s <= 15; s++) {
+      if (s > 0) runDist += 2.8;
+      runSmoother.addSample({
+        timestampMs: t0 + s * 1000,
+        lat: baseLat + latOffsetForMeters(runDist),
+        lon: baseLon,
+        accuracyM: 8,
+      });
+    }
+    const spikeRes = runSmoother.addSample({
+      timestampMs: t0 + 16000,
+      lat: baseLat + latOffsetForMeters(runDist + 8.7),
+      lon: baseLon,
+      accuracyM: 8,
+    });
+    expect(spikeRes.accepted).toBe(false);
+    expect(spikeRes.rejectReason).toBe('speed_spike');
+  });
 });
 
 // ============================================================================

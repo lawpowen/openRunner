@@ -20,12 +20,21 @@ class OpenRunnerRunServiceModule : Module() {
     val existing = telemetryManager
     if (existing != null) return existing
     val created = OpenRunnerTelemetryManager(ctx)
+    created.onNativeLocation = { payload ->
+      try {
+        sendEvent("onNativeLocation", payload)
+      } catch (_: Throwable) {
+        // Ignore event emission errors when JS bridge is tearing down
+      }
+    }
     telemetryManager = created
     return created
   }
 
   override fun definition() = ModuleDefinition {
     Name("OpenRunnerRunService")
+
+    Events("onNativeLocation")
 
     OnDestroy {
       telemetryManager?.stop()

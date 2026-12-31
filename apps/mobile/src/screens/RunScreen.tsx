@@ -66,6 +66,7 @@ import {
   isNativeTelemetrySupported,
   startNativeTelemetrySensors,
   stopNativeTelemetrySensors,
+  subscribeNativeLocationFixes,
   type NativeTelemetrySnapshot,
 } from '../services/nativeTelemetry';
 import {
@@ -732,8 +733,10 @@ export function RunScreen({
   const treadmillTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const telemetryPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const hudClockTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const nativeLocUnsubRef = useRef<(() => void) | null>(null);
   const nativeTelemetryRef = useRef<NativeTelemetrySnapshot | null>(null);
   const lastAcceptedGpsWallMsRef = useRef<number>(0);
+  const lastHudTickWallMsRef = useRef<number>(0);
   const lastSampleWallMsRef = useRef<number>(0);
   const lastAutoPausedRef = useRef<boolean>(false);
   const lastKnownPaceRef = useRef<number | undefined>(undefined);
@@ -953,6 +956,10 @@ export function RunScreen({
       if (hudClockTimerRef.current) {
         clearInterval(hudClockTimerRef.current);
         hudClockTimerRef.current = null;
+      }
+      if (nativeLocUnsubRef.current) {
+        nativeLocUnsubRef.current();
+        nativeLocUnsubRef.current = null;
       }
       void audioCoach.stop();
     };
@@ -1248,6 +1255,10 @@ export function RunScreen({
       clearInterval(hudClockTimerRef.current);
       hudClockTimerRef.current = null;
     }
+    if (nativeLocUnsubRef.current) {
+      nativeLocUnsubRef.current();
+      nativeLocUnsubRef.current = null;
+    }
 
     const engine = runnerEngineRef.current;
     const smoother = smootherRef.current;
@@ -1510,7 +1521,8 @@ export function RunScreen({
     // 1. Instantiate @openrunner/core engines
     const smoother = new GpsPaceSmoother({
       autoPauseEnabled: coachingSettings.autoPause,
-      maxAccuracyM: runMode === 'gps_live' ? 20 : 25,
+      maxAccuracyM: runMode === 'gps_live' ? 45 : 25,
+      softAccuracyM: 20,
       smoothingProfile: coachingSettings.paceSmoothingProfile ?? 'balanced',
       paceDisplayRoundingSec: coachingSettings.paceDisplayRoundingSec ?? 1,
     });
@@ -1544,6 +1556,7 @@ export function RunScreen({
     liveGpsClockOffsetMsRef.current = null;
     lastLiveSampleTsRef.current = null;
     lastAcceptedGpsWallMsRef.current = startWallMs;
+    lastHudTickWallMsRef.current = startWallMs;
     lastSampleWallMsRef.current = startWallMs;
     lastAutoPausedRef.current = false;
     lastKnownPaceRef.current = undefined;
@@ -1705,7 +1718,9 @@ export function RunScreen({
           ? 'simulated_track'
           : 'simulated_outdoor';
 
-    const handleGpsSample = (sample: TrackerGpsSample) => {
+    const handleGpsSample = (
+      sample: TrackerGpsSample & { speedAccuracyMps?: number | null },
+    ) => {
       const currentSmoother = smootherRef.current;
       const currentEngine = runnerEngineRef.current;
       const currentPolicy = alertPolicyRef.current;
@@ -1728,17 +1743,20 @@ export function RunScreen({
           engineTickTs = virtualClockMsRef.current;
         }
       } else {
+        const nowWall = Date.now();
         // Discard stale cached OS fixes delivered from before the run started
         if (sample.timestampMs < runStartWallMsRef.current - 2500) {
           return;
         }
+        // Signed offset keeps GNSS clock aligned to wall clock even when satellite UTC leads Date.now()
         if (liveGpsClockOffsetMsRef.current === null) {
-          liveGpsClockOffsetMsRef.current = Math.max(
-            0,
-            runStartWallMsRef.current - sample.timestampMs,
-          );
+          liveGpsClockOffsetMsRef.current = nowWall - sample.timestampMs;
         }
-        const adjustedLiveTs = sample.timestampMs + liveGpsClockOffsetMsRef.current;
+        let adjustedLiveTs = sample.timestampMs + liveGpsClockOffsetMsRef.current;
+        if (Math.abs(adjustedLiveTs - nowWall) > 5000) {
+          liveGpsClockOffsetMsRef.current = nowWall - sample.timestampMs;
+          adjustedLiveTs = nowWall;
+        }
         if (lastLiveSampleTsRef.current !== null && adjustedLiveTs <= lastLiveSampleTsRef.current) {
           return;
         }
@@ -1747,6 +1765,27 @@ export function RunScreen({
         engineTickTs = Math.max(virtualClockMsRef.current, adjustedLiveTs);
         virtualClockMsRef.current = engineTickTs;
       }
+
+      // Resolve live BLE biometrics BEFORE calling paceSmoother so watch cadence can assist fusion & stepping checks
+      const nowWallForBle = Date.now();
+      const bleStateNow = bleConnStateRef.current;
+      const bleDataNow = bleSnapRef.current;
+      const isRealBleConnected = bleStateNow.status === 'connected';
+      const bleHrTs = bleDataNow.lastHrTimestampMs ?? bleDataNow.timestampMs;
+      const bleRscTs = bleDataNow.lastRscTimestampMs ?? bleDataNow.timestampMs;
+      const bleHrFresh =
+        isRealBleConnected &&
+        bleDataNow.hrBpm !== null &&
+        bleDataNow.hrBpm > 0 &&
+        bleHrTs !== null &&
+        nowWallForBle - bleHrTs <= 6000;
+      const bleCadFresh =
+        isRealBleConnected &&
+        bleDataNow.cadenceSpm !== null &&
+        bleDataNow.cadenceSpm > 0 &&
+        bleRscTs !== null &&
+        nowWallForBle - bleRscTs <= 6000;
+      const bleSaysStepping = bleCadFresh && (bleDataNow.cadenceSpm as number) >= 100;
 
       const preStepIdx = currentEngine.getSnapshot().currentStepIndex;
       const hwSnap = !sample.simulated ? nativeTelemetryRef.current : null;
@@ -1757,11 +1796,33 @@ export function RunScreen({
           : hwFixFresh && hwSnap.nativeSpeedMps !== null && hwSnap.nativeSpeedMps >= 0
             ? hwSnap.nativeSpeedMps
             : null;
-      const effectiveSpeedAccMps = hwFixFresh ? hwSnap.nativeSpeedAccuracyMps : null;
+      const effectiveSpeedAccMps =
+        typeof sample.speedAccuracyMps === 'number' &&
+        Number.isFinite(sample.speedAccuracyMps) &&
+        sample.speedAccuracyMps > 0
+          ? sample.speedAccuracyMps
+          : hwFixFresh
+            ? hwSnap.nativeSpeedAccuracyMps
+            : null;
       const hwImuActive = hwSnap !== null && hwSnap.active && hwSnap.imuAvailable;
       const hwCadenceSpm =
         hwImuActive && hwSnap.isStepping && hwSnap.cadenceSpm >= 60 ? hwSnap.cadenceSpm : undefined;
-      const hwIsStepping = hwImuActive ? hwSnap.isStepping : undefined;
+      const hasTrustedHighSpeedGnss =
+        effectiveSpeedMps !== null &&
+        ((effectiveSpeedMps >= 1.8 && sample.accuracyM <= 15) ||
+          (effectiveSpeedMps >= 2.2 && sample.accuracyM <= 25)) &&
+        (effectiveSpeedAccMps === null || effectiveSpeedAccMps <= 1.2);
+      const imuHasProvenSteps = hwImuActive && hwSnap.sessionSteps >= 4;
+      const hwIsStepping: boolean | undefined = !hwImuActive
+        ? bleSaysStepping
+          ? true
+          : undefined
+        : hwSnap.isStepping || bleSaysStepping
+          ? true
+          : imuHasProvenSteps && !hasTrustedHighSpeedGnss
+            ? false
+            : undefined;
+      const fusedCadenceInput = bleCadFresh ? (bleDataNow.cadenceSpm as number) : hwCadenceSpm;
 
       const update = currentSmoother.addSample({
         timestampMs: smootherTsMs,
@@ -1772,15 +1833,17 @@ export function RunScreen({
         speedMps: effectiveSpeedMps,
         speedAccuracyMps: effectiveSpeedAccMps,
         headingDeg: sample.headingDeg,
-        cadenceSpm: hwCadenceSpm,
+        cadenceSpm: fusedCadenceInput,
         isStepping: hwIsStepping,
         stepIndex: preStepIdx,
       });
 
       if (update.accepted) {
-        lastAcceptedGpsWallMsRef.current = Date.now();
+        const acceptedWall = Date.now();
+        lastAcceptedGpsWallMsRef.current = acceptedWall;
+        lastHudTickWallMsRef.current = acceptedWall;
+        lastSampleWallMsRef.current = acceptedWall;
       }
-      lastSampleWallMsRef.current = Date.now();
       lastAutoPausedRef.current = update.isPaused;
 
       // Cold-start display & voice gate on real outdoor GPS (4s & 12m warm-up like Garmin/Apple Watch)
@@ -1801,26 +1864,6 @@ export function RunScreen({
           calculateGapSecPerKm(exactSmoothedPace, update.gradePercent / 100),
         );
       }
-
-      // Resolve live BLE biometrics (or realistic simulated biometrics in Simulator mode when no real BLE device is connected)
-      const nowWallForBle = Date.now();
-      const bleStateNow = bleConnStateRef.current;
-      const bleDataNow = bleSnapRef.current;
-      const isRealBleConnected = bleStateNow.status === 'connected';
-      const bleHrTs = bleDataNow.lastHrTimestampMs ?? bleDataNow.timestampMs;
-      const bleRscTs = bleDataNow.lastRscTimestampMs ?? bleDataNow.timestampMs;
-      const bleHrFresh =
-        isRealBleConnected &&
-        bleDataNow.hrBpm !== null &&
-        bleDataNow.hrBpm > 0 &&
-        bleHrTs !== null &&
-        nowWallForBle - bleHrTs <= 6000;
-      const bleCadFresh =
-        isRealBleConnected &&
-        bleDataNow.cadenceSpm !== null &&
-        bleDataNow.cadenceSpm > 0 &&
-        bleRscTs !== null &&
-        nowWallForBle - bleRscTs <= 6000;
 
       const preStepTargetPace = getStepTargetMidpointPace(currentEngine.getSnapshot().currentStep);
       const simBio =
@@ -1975,11 +2018,30 @@ export function RunScreen({
         keepScreenOn: Boolean(coachingSettings.keepScreenOn),
       });
 
+      if (nativeLocUnsubRef.current) {
+        nativeLocUnsubRef.current();
+        nativeLocUnsubRef.current = null;
+      }
       if (trackerMode === 'live' && Platform.OS === 'android') {
         await startNativeTelemetrySensors({
           enableGnss: true,
           enableImu: true,
           requestStepPermission: true,
+        });
+        nativeLocUnsubRef.current = subscribeNativeLocationFixes((fix) => {
+          if (isFinishingRef.current) return;
+          if (runnerEngineRef.current?.getSnapshot().status === 'paused') return;
+          handleGpsSample({
+            timestampMs: fix.timestampMs,
+            lat: fix.lat,
+            lon: fix.lon,
+            elevationM: fix.elevationM,
+            accuracyM: fix.accuracyM,
+            speedMps: fix.speedMps,
+            speedAccuracyMps: fix.speedAccuracyMps,
+            headingDeg: fix.headingDeg,
+            simulated: false,
+          });
         });
         if (telemetryPollRef.current) {
           clearInterval(telemetryPollRef.current);
@@ -1987,51 +2049,6 @@ export function RunScreen({
         telemetryPollRef.current = setInterval(() => {
           void getNativeTelemetrySnapshot().then((hwSnap) => {
             nativeTelemetryRef.current = hwSnap;
-            // Tunnel / Overpass seamless IMU dead-reckoning bridge when GPS stalls > 2.2s while actively stepping
-            const currentSmoother = smootherRef.current;
-            const currentEngine = runnerEngineRef.current;
-            if (!currentSmoother || !currentEngine || isFinishingRef.current) return;
-            const curSnap = currentEngine.getSnapshot();
-            if (curSnap.status !== 'running') return;
-            const nowMs = Date.now();
-            const msSinceGps = nowMs - lastAcceptedGpsWallMsRef.current;
-            if (msSinceGps >= 2200 && hwSnap.imuAvailable && hwSnap.isStepping && hwSnap.cadenceSpm >= 115) {
-              const bridgeTs = Math.max(virtualClockMsRef.current + 1000, nowMs);
-              const bridgeUpdate = currentSmoother.addImuDeadReckoningTick(
-                bridgeTs,
-                hwSnap.cadenceSpm,
-                true,
-              );
-              if (bridgeUpdate) {
-                virtualClockMsRef.current = bridgeTs;
-                const bridgeEvents = currentEngine.tick({
-                  timestampMs: bridgeTs,
-                  deltaDistanceM: bridgeUpdate.deltaDistanceM,
-                  currentPaceSecPerKm: bridgeUpdate.smoothedPaceSecPerKm,
-                  cadenceSpm: bridgeUpdate.liveCadenceSpm,
-                  isAutoPaused: false,
-                });
-                const nextSnap = currentEngine.getSnapshot();
-                setLiveTelemetry((prev) => ({
-                  ...prev,
-                  snapshot: nextSnap,
-                  smoothedPaceSecPerKm: bridgeUpdate.smoothedPaceSecPerKm,
-                  displayPaceSecPerKm: bridgeUpdate.displayPaceSecPerKm ?? bridgeUpdate.smoothedPaceSecPerKm,
-                  paceConfidence: 'imu_bridge',
-                  velocitySource: 'imu_cadence',
-                  liveCadenceSpm: bridgeUpdate.liveCadenceSpm,
-                  calibratedStrideLengthM: bridgeUpdate.calibratedStrideLengthM,
-                  satellitesUsed: hwSnap.satellitesUsed,
-                  hasDualBandL5: hwSnap.hasDualBandL5,
-                  isAutoPaused: false,
-                }));
-                processRunnerEvents(bridgeEvents, nextSnap);
-                syncLockScreenNotification(
-                  nextSnap,
-                  bridgeUpdate.displayPaceSecPerKm ?? bridgeUpdate.smoothedPaceSecPerKm,
-                );
-              }
-            }
           });
         }, 1000);
       }
@@ -2041,27 +2058,27 @@ export function RunScreen({
         hudClockTimerRef.current = null;
       }
       if (trackerMode === 'live') {
-        // 500ms wall-clock heartbeat ensures HUD timers, BLE HR/cadence, and lock-screen notification
-        // tick smoothly every 1s even when the OS batches GPS callbacks (e.g. every ~5s on HyperOS/MIUI).
+        // Single-source-of-truth 1 Hz wall-clock heartbeat: drives smooth live distance bridging,
+        // elapsed/moving timers, pace/GAP, progress bar, BLE HR/cadence (clearing stale values),
+        // and lock-screen notification updates even when OS GPS batches or temporarily degrades.
         hudClockTimerRef.current = setInterval(() => {
           const currentEngine = runnerEngineRef.current;
-          if (!currentEngine || isFinishingRef.current) return;
+          const currentSmoother = smootherRef.current;
+          if (!currentEngine || !currentSmoother || isFinishingRef.current) return;
           const curSnap = currentEngine.getSnapshot();
           if (curSnap.status !== 'running' && curSnap.status !== 'paused') return;
 
           const nowMs = Date.now();
-          if (nowMs - lastSampleWallMsRef.current < 750 || nowMs <= virtualClockMsRef.current) {
+          if (
+            nowMs - lastHudTickWallMsRef.current < 900 ||
+            nowMs - lastAcceptedGpsWallMsRef.current < 900
+          ) {
             return;
           }
 
-          const tickTs = Math.max(virtualClockMsRef.current, nowMs);
+          lastHudTickWallMsRef.current = nowMs;
+          const tickTs = Math.max(virtualClockMsRef.current + 1, nowMs);
           virtualClockMsRef.current = tickTs;
-          const heartbeatEvents = currentEngine.tick({
-            timestampMs: tickTs,
-            deltaDistanceM: 0,
-            isAutoPaused: lastAutoPausedRef.current,
-          });
-          const nextSnap = currentEngine.getSnapshot();
 
           const bleStateNow = bleConnStateRef.current;
           const bleDataNow = bleSnapRef.current;
@@ -2080,13 +2097,12 @@ export function RunScreen({
             bleDataNow.cadenceSpm > 0 &&
             bleRscTs !== null &&
             nowMs - bleRscTs <= 6000;
+          const bleSaysStepping = bleCadFresh && (bleDataNow.cadenceSpm as number) >= 100;
+
           const hwSnapNow = nativeTelemetryRef.current;
+          const hwImuActive = hwSnapNow !== null && hwSnapNow.active && hwSnapNow.imuAvailable;
           const hwCadFresh =
-            hwSnapNow !== null &&
-            hwSnapNow.active &&
-            hwSnapNow.imuAvailable &&
-            hwSnapNow.isStepping &&
-            hwSnapNow.cadenceSpm >= 60;
+            hwImuActive && hwSnapNow.isStepping && hwSnapNow.cadenceSpm >= 60;
           const freshHrBpm = bleHrFresh ? (bleDataNow.hrBpm as number) : undefined;
           const freshHrZone = freshHrBpm
             ? computeHrZoneForBpm(
@@ -2094,22 +2110,107 @@ export function RunScreen({
                 profileRef.current.maxHr,
                 profileRef.current.restingHr,
               )
-            : undefined;
+            : null;
           const freshCadenceSpm = bleCadFresh
             ? (bleDataNow.cadenceSpm as number)
             : hwCadFresh
               ? hwSnapNow.cadenceSpm
               : undefined;
 
+          if (curSnap.status === 'running' && !lastAutoPausedRef.current) {
+            const msSinceAcceptedGps = nowMs - lastAcceptedGpsWallMsRef.current;
+            const bridgeIsStepping: boolean | undefined =
+              (hwImuActive && hwSnapNow.isStepping) || bleSaysStepping
+                ? true
+                : hwImuActive &&
+                    hwSnapNow.sessionSteps >= 4 &&
+                    !hwSnapNow.isStepping &&
+                    !bleSaysStepping &&
+                    msSinceAcceptedGps >= 4000
+                  ? false
+                  : undefined;
+
+            const bridgeUpdate = currentSmoother.advanceLiveBridgeTick({
+              timestampMs: tickTs,
+              cadenceSpm: freshCadenceSpm,
+              isStepping: bridgeIsStepping,
+            });
+
+            if (bridgeUpdate) {
+              const bridgeReady =
+                bridgeUpdate.movingSec >= 4 && bridgeUpdate.cumDistanceM >= 12;
+              const bridgeExactPace = bridgeReady
+                ? bridgeUpdate.smoothedPaceSecPerKm
+                : undefined;
+              const bridgeDisplayPace = bridgeReady
+                ? (bridgeUpdate.displayPaceSecPerKm ?? bridgeUpdate.smoothedPaceSecPerKm)
+                : undefined;
+              const bridgeGap =
+                bridgeExactPace !== undefined && bridgeExactPace > 0
+                  ? Math.round(
+                      calculateGapSecPerKm(bridgeExactPace, bridgeUpdate.gradePercent / 100),
+                    )
+                  : undefined;
+
+              const bridgeEvents = currentEngine.tick({
+                timestampMs: tickTs,
+                deltaDistanceM: bridgeUpdate.deltaDistanceM,
+                currentPaceSecPerKm: bridgeExactPace,
+                currentGapSecPerKm: bridgeGap,
+                cadenceSpm: freshCadenceSpm ?? bridgeUpdate.liveCadenceSpm,
+                isAutoPaused: false,
+              });
+              const nextSnap = currentEngine.getSnapshot();
+              lastKnownPaceRef.current = bridgeGap ?? bridgeDisplayPace;
+
+              setLiveTelemetry((prev) => ({
+                ...prev,
+                snapshot: nextSnap,
+                smoothedPaceSecPerKm: bridgeExactPace,
+                displayPaceSecPerKm: bridgeDisplayPace,
+                currentGapSecPerKm: bridgeGap,
+                paceConfidence: bridgeReady ? bridgeUpdate.paceConfidence : 'warming',
+                velocitySource: bridgeUpdate.velocitySource,
+                liveHrBpm: freshHrBpm,
+                liveHrIsSimulated: false,
+                liveHrZone: freshHrZone,
+                liveCadenceSpm: freshCadenceSpm ?? bridgeUpdate.liveCadenceSpm,
+                calibratedStrideLengthM: bridgeUpdate.calibratedStrideLengthM,
+                satellitesUsed: hwSnapNow?.satellitesUsed,
+                hasDualBandL5: hwSnapNow?.hasDualBandL5,
+                isAutoPaused: false,
+              }));
+              processRunnerEvents(bridgeEvents, nextSnap);
+              syncLockScreenNotification(nextSnap, lastKnownPaceRef.current);
+              persistCheckpointIfDue(
+                nextSnap,
+                bridgeUpdate.elevationGainM,
+                bridgeUpdate.elevationLossM,
+              );
+              return;
+            }
+          }
+
+          const heartbeatEvents = currentEngine.tick({
+            timestampMs: tickTs,
+            deltaDistanceM: 0,
+            isAutoPaused: lastAutoPausedRef.current,
+          });
+          const nextSnap = currentEngine.getSnapshot();
+
           setLiveTelemetry((prev) => ({
             ...prev,
             snapshot: nextSnap,
-            ...(freshHrBpm !== undefined
-              ? { liveHrBpm: freshHrBpm, liveHrIsSimulated: false, liveHrZone: freshHrZone ?? null }
-              : {}),
-            ...(freshCadenceSpm !== undefined ? { liveCadenceSpm: freshCadenceSpm } : {}),
+            liveHrBpm: freshHrBpm,
+            liveHrIsSimulated: false,
+            liveHrZone: freshHrZone,
+            liveCadenceSpm: freshCadenceSpm,
+            satellitesUsed: hwSnapNow?.satellitesUsed,
+            hasDualBandL5: hwSnapNow?.hasDualBandL5,
           }));
-          processRunnerEvents(heartbeatEvents, nextSnap);
+          if (curSnap.status === 'running') {
+            processRunnerEvents(heartbeatEvents, nextSnap);
+          }
           syncLockScreenNotification(nextSnap, lastKnownPaceRef.current);
         }, 500);
       }
@@ -2138,6 +2239,10 @@ export function RunScreen({
       if (hudClockTimerRef.current) {
         clearInterval(hudClockTimerRef.current);
         hudClockTimerRef.current = null;
+      }
+      if (nativeLocUnsubRef.current) {
+        nativeLocUnsubRef.current();
+        nativeLocUnsubRef.current = null;
       }
       setGpsLaunchError(err instanceof Error ? err.message : String(err));
       setPhase('pre_run');
@@ -2199,13 +2304,20 @@ export function RunScreen({
       void audioCoach.announcePauseState(true);
     } else if (status === 'paused') {
       const nowWall = Date.now();
-      if (pausedAtWallMsRef.current !== null) {
-        const pausedDeltaMs = Math.max(0, nowWall - pausedAtWallMsRef.current);
-        virtualClockMsRef.current += pausedDeltaMs;
-        pausedAtWallMsRef.current = null;
+      const isSim = runModeRef.current === 'sim_hills' || runModeRef.current === 'sim_track';
+      if (isSim) {
+        if (pausedAtWallMsRef.current !== null) {
+          const pausedDeltaMs = Math.max(0, nowWall - pausedAtWallMsRef.current);
+          virtualClockMsRef.current += pausedDeltaMs;
+        }
+      } else {
+        virtualClockMsRef.current = Math.max(virtualClockMsRef.current, nowWall);
       }
+      pausedAtWallMsRef.current = null;
       lastRawSampleMsRef.current = nowWall;
       lastSampleWallMsRef.current = nowWall;
+      lastAcceptedGpsWallMsRef.current = nowWall;
+      lastHudTickWallMsRef.current = nowWall;
       smootherRef.current?.notifyManualResume();
       engine.resume(virtualClockMsRef.current);
       if (!isTreadmillMode) {
@@ -2236,6 +2348,10 @@ export function RunScreen({
     if (hudClockTimerRef.current) {
       clearInterval(hudClockTimerRef.current);
       hudClockTimerRef.current = null;
+    }
+    if (nativeLocUnsubRef.current) {
+      nativeLocUnsubRef.current();
+      nativeLocUnsubRef.current = null;
     }
     void audioCoach.stop();
     setCompletedDraft(null);

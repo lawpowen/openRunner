@@ -1,13 +1,16 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Modal,
+  Platform,
   Pressable,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import {
   computeRtss,
@@ -115,6 +118,11 @@ export function PostRunSummaryModal({
     updateProfile,
   } = useApp();
   const { colors, surface, spacing, typography, shadows, skinId } = theme;
+  const insets = useSafeAreaInsets();
+  const topSafePad =
+    Platform.OS === 'android'
+      ? Math.max(insets.top, StatusBar.currentHeight ?? 0)
+      : insets.top;
   const isZine = skinId === 'zine';
   const dividerWidth = isZine ? 1.5 : StyleSheet.hairlineWidth;
 
@@ -380,7 +388,8 @@ export function PostRunSummaryModal({
               borderBottomColor: colors.border,
               borderBottomWidth: dividerWidth,
               paddingHorizontal: spacing.lg,
-              paddingVertical: spacing.md,
+              paddingTop: topSafePad + spacing.md,
+              paddingBottom: spacing.md,
             },
           ]}
         >
@@ -1023,7 +1032,9 @@ export function PostRunSummaryModal({
               backgroundColor: colors.surface,
               borderTopColor: colors.border,
               borderTopWidth: dividerWidth,
-              padding: spacing.lg,
+              paddingHorizontal: spacing.lg,
+              paddingTop: spacing.lg,
+              paddingBottom: Math.max(insets.bottom, spacing.lg),
             },
           ]}
         >

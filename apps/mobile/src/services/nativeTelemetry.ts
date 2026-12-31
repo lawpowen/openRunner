@@ -1,5 +1,16 @@
 import { PermissionsAndroid, Platform } from 'react-native';
-import { requireOptionalNativeModule } from 'expo-modules-core';
+import { requireOptionalNativeModule, type EventSubscription } from 'expo-modules-core';
+
+export interface NativeLocationFix {
+  timestampMs: number;
+  lat: number;
+  lon: number;
+  elevationM: number;
+  accuracyM: number;
+  speedMps: number | null;
+  speedAccuracyMps: number | null;
+  headingDeg: number | null;
+}
 
 export interface NativeTelemetrySnapshot {
   active: boolean;
@@ -8,6 +19,9 @@ export interface NativeTelemetrySnapshot {
   avgCn0DbHz: number;
   hasDualBandL5: boolean;
   signalBars: 0 | 1 | 2 | 3 | 4;
+  nativeLat: number | null;
+  nativeLon: number | null;
+  nativeAltitudeM: number | null;
   nativeSpeedMps: number | null;
   nativeSpeedAccuracyMps: number | null;
   nativeAccuracyM: number | null;
@@ -28,6 +42,10 @@ interface NativeTelemetryModule {
   startTelemetrySensorsAsync?(enableGnss: boolean, enableImu: boolean): Promise<boolean>;
   stopTelemetrySensorsAsync?(): Promise<boolean>;
   getTelemetrySnapshotAsync?(): Promise<Record<string, unknown>>;
+  addListener?(
+    eventName: 'onNativeLocation',
+    listener: (payload: Record<string, unknown>) => void,
+  ): EventSubscription;
 }
 
 const nativeModule =
@@ -42,6 +60,9 @@ const EMPTY_SNAPSHOT: NativeTelemetrySnapshot = {
   avgCn0DbHz: 0,
   hasDualBandL5: false,
   signalBars: 0,
+  nativeLat: null,
+  nativeLon: null,
+  nativeAltitudeM: null,
   nativeSpeedMps: null,
   nativeSpeedAccuracyMps: null,
   nativeAccuracyM: null,
@@ -108,6 +129,38 @@ export async function stopNativeTelemetrySensors(): Promise<void> {
   }
 }
 
+export function subscribeNativeLocationFixes(
+  listener: (fix: NativeLocationFix) => void,
+): () => void {
+  if (Platform.OS !== 'android' || typeof nativeModule?.addListener !== 'function') {
+    return () => {};
+  }
+  const numOrNull = (val: unknown): number | null =>
+    typeof val === 'number' && Number.isFinite(val) ? val : null;
+  const sub = nativeModule.addListener('onNativeLocation', (raw) => {
+    const lat = numOrNull(raw.lat);
+    const lon = numOrNull(raw.lon);
+    if (lat === null || lon === null) return;
+    listener({
+      timestampMs: numOrNull(raw.timestampMs) ?? Date.now(),
+      lat,
+      lon,
+      elevationM: numOrNull(raw.elevationM) ?? 0,
+      accuracyM: numOrNull(raw.accuracyM) ?? 12,
+      speedMps: numOrNull(raw.speedMps),
+      speedAccuracyMps: numOrNull(raw.speedAccuracyMps),
+      headingDeg: numOrNull(raw.headingDeg),
+    });
+  });
+  return () => {
+    try {
+      sub.remove();
+    } catch {
+      // Ignore cleanup errors
+    }
+  };
+}
+
 export async function getNativeTelemetrySnapshot(): Promise<NativeTelemetrySnapshot> {
   if (!nativeModule?.getTelemetrySnapshotAsync) {
     return EMPTY_SNAPSHOT;
@@ -135,6 +188,9 @@ export async function getNativeTelemetrySnapshot(): Promise<NativeTelemetrySnaps
       avgCn0DbHz: numOrZero(raw.avgCn0DbHz),
       hasDualBandL5: Boolean(raw.hasDualBandL5),
       signalBars: rawBars as 0 | 1 | 2 | 3 | 4,
+      nativeLat: numOrNull(raw.nativeLat),
+      nativeLon: numOrNull(raw.nativeLon),
+      nativeAltitudeM: numOrNull(raw.nativeAltitudeM),
       nativeSpeedMps: numOrNull(raw.nativeSpeedMps),
       nativeSpeedAccuracyMps: numOrNull(raw.nativeSpeedAccuracyMps),
       nativeAccuracyM: numOrNull(raw.nativeAccuracyM),

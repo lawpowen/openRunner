@@ -151,7 +151,7 @@ export async function updateRunKeepAliveNotification(
 ): Promise<void> {
   if (Platform.OS !== 'android' || !nativeRunService) return;
   const now = Date.now();
-  if (!force && now - lastNotificationUpdateMs < 2800) {
+  if (!force && now - lastNotificationUpdateMs < 950) {
     return;
   }
   lastNotificationUpdateMs = now;

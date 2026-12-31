@@ -32,6 +32,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private val mainHandler = Handler(Looper.getMainLooper())
 
   private var started = false
+  var onNativeLocation: ((Map<String, Any?>) -> Unit)? = null
   private var sensorManager: SensorManager? = null
   private var locationManager: LocationManager? = null
   private var gnssCallback: GnssStatus.Callback? = null
@@ -47,6 +48,9 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private var lastGnssStatusElapsedMs = 0L
 
   // Native GPS hardware fix precision metrics
+  private var nativeLat: Double? = null
+  private var nativeLon: Double? = null
+  private var nativeAltitudeM: Double? = null
   private var nativeSpeedMps: Double? = null
   private var nativeSpeedAccuracyMps: Double? = null
   private var nativeAccuracyM: Double? = null
@@ -59,6 +63,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private val stepTimestampsMs = ArrayDeque<Long>()
   private var sessionSteps = 0
   private var lastStepElapsedMs = 0L
+  private var lastHwStepElapsedMs = 0L
   private var hardwareStepDetectorAvailable = false
   private var hardwareStepDetectorFired = false
   private var cadenceSource = "none"
@@ -117,6 +122,9 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
         "avgCn0DbHz" to if (gnssFresh) ((avgCn0DbHz * 10.0).roundToInt() / 10.0) else 0.0,
         "hasDualBandL5" to (gnssFresh && hasDualBandL5),
         "signalBars" to signalBars,
+        "nativeLat" to if (fixFresh) nativeLat else null,
+        "nativeLon" to if (fixFresh) nativeLon else null,
+        "nativeAltitudeM" to if (fixFresh) nativeAltitudeM else null,
         "nativeSpeedMps" to if (fixFresh) nativeSpeedMps else null,
         "nativeSpeedAccuracyMps" to if (fixFresh) nativeSpeedAccuracyMps else null,
         "nativeAccuracyM" to if (fixFresh) nativeAccuracyM else null,
@@ -141,6 +149,9 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     hasDualBandL5 = false
     lastGnssStatusElapsedMs = 0L
 
+    nativeLat = null
+    nativeLon = null
+    nativeAltitudeM = null
     nativeSpeedMps = null
     nativeSpeedAccuracyMps = null
     nativeAccuracyM = null
@@ -152,6 +163,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     stepTimestampsMs.clear()
     sessionSteps = 0
     lastStepElapsedMs = 0L
+    lastHwStepElapsedMs = 0L
     hardwareStepDetectorAvailable = false
     hardwareStepDetectorFired = false
     cadenceSource = "none"
@@ -185,19 +197,10 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
           val nowElapsed = SystemClock.elapsedRealtime()
           synchronized(lock) {
             if (!started) return
-            if (!hardwareStepDetectorFired) {
-              hardwareStepDetectorFired = true
-              cadenceSource = "hardware_step_detector"
-              // Disable accelerometer fallback once hardware step detector proves active
-              accelListener?.let { al ->
-                try {
-                  sensorManager?.unregisterListener(al)
-                } catch (_: Throwable) {
-                  // Ignore
-                }
-                accelListener = null
-              }
-            }
+            hardwareStepDetectorFired = true
+            lastHwStepElapsedMs = nowElapsed
+            cadenceSource = "hardware_step_detector"
+            // Keep accelerometer listener alive as automatic fallback if OEM batches TYPE_STEP_DETECTOR
             recordStepLocked(nowElapsed)
           }
         }
@@ -227,20 +230,19 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
           val nowElapsed = SystemClock.elapsedRealtime()
 
           synchronized(lock) {
-            if (!started || hardwareStepDetectorFired) return
+            if (!started) return
+            if (hardwareStepDetectorFired && (nowElapsed - lastHwStepElapsedMs) <= 2200L) return
             accelGravityEma = 0.90 * accelGravityEma + 0.10 * mag
             val dyn = mag - accelGravityEma
             accelDynSmooth = 0.62 * accelDynSmooth + 0.38 * dyn
 
             // Running/walking footstrike peak detector with 255ms refractory window (max ~235 spm)
-            val threshold = 2.15
-            val releaseThreshold = 0.85
+            val threshold = 1.65
+            val releaseThreshold = 0.65
             if (!accelWasAboveThreshold && accelDynSmooth >= threshold) {
               if (nowElapsed - accelLastPeakElapsedMs >= 255L) {
                 accelLastPeakElapsedMs = nowElapsed
-                if (cadenceSource == "none") {
-                  cadenceSource = "accelerometer_imu"
-                }
+                cadenceSource = "accelerometer_imu"
                 recordStepLocked(nowElapsed)
               }
               accelWasAboveThreshold = true
@@ -330,8 +332,11 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     val locListener = object : LocationListener {
       override fun onLocationChanged(loc: Location) {
         val nowElapsed = SystemClock.elapsedRealtime()
-        synchronized(lock) {
-          if (!started) return
+        val payload: Map<String, Any?>? = synchronized(lock) {
+          if (!started) return@synchronized null
+          nativeLat = loc.latitude
+          nativeLon = loc.longitude
+          nativeAltitudeM = if (loc.hasAltitude()) loc.altitude else null
           nativeAccuracyM = if (loc.hasAccuracy()) loc.accuracy.toDouble() else null
           nativeSpeedMps = if (loc.hasSpeed()) loc.speed.toDouble() else null
           nativeBearingDeg = if (loc.hasBearing()) loc.bearing.toDouble() else null
@@ -343,6 +348,20 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
           }
           nativeFixWallMs = loc.time
           nativeFixElapsedMs = nowElapsed
+
+          mapOf(
+            "timestampMs" to loc.time.toDouble(),
+            "lat" to loc.latitude,
+            "lon" to loc.longitude,
+            "elevationM" to (if (loc.hasAltitude()) loc.altitude else 0.0),
+            "accuracyM" to (if (loc.hasAccuracy()) loc.accuracy.toDouble() else 12.0),
+            "speedMps" to nativeSpeedMps,
+            "speedAccuracyMps" to nativeSpeedAccuracyMps,
+            "headingDeg" to nativeBearingDeg,
+          )
+        }
+        if (payload != null) {
+          onNativeLocation?.invoke(payload)
         }
       }
 

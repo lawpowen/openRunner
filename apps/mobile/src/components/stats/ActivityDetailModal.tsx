@@ -2,13 +2,16 @@ import React, { useEffect, useMemo, useState } from 'react';
 import {
   LayoutChangeEvent,
   Modal,
+  Platform,
   Pressable,
   ScrollView,
+  StatusBar,
   StyleSheet,
   Text,
   TextInput,
   View,
 } from 'react-native';
+import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import { InfoTipButton } from '../common/InfoTipButton';
@@ -62,6 +65,11 @@ export function ActivityDetailModal({
 }: ActivityDetailModalProps): React.ReactElement | null {
   const { profile, shoes, prs, unitSystem, locale, theme, t, saveActivity, deleteActivity } = useApp();
   const { colors, surface, typography } = theme;
+  const insets = useSafeAreaInsets();
+  const topSafePad =
+    Platform.OS === 'android'
+      ? Math.max(insets.top, StatusBar.currentHeight ?? 0)
+      : insets.top;
   const isZh = locale === 'zh-CN';
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
   const selectableShoes = useMemo(() => {
@@ -378,6 +386,7 @@ export function ActivityDetailModal({
             {
               backgroundColor: colors.surface,
               borderBottomColor: colors.border,
+              paddingTop: topSafePad + 14,
             },
           ]}
         >

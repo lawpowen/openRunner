@@ -732,12 +732,37 @@ async function runProfileAudit(browser, baseUrl, profile) {
     await clickVisibleText(page, '开始跑步', { exact: true });
     await page.getByText('移动耗时', { exact: true }).waitFor({ state: 'visible', timeout: 10000 });
 
+    const parseLiveDistanceMeters = () =>
+      page.evaluate(() => {
+        const walker = document.createTreeWalker(document.body, NodeFilter.SHOW_TEXT);
+        const texts = [];
+        let node;
+        while ((node = walker.nextNode())) {
+          const val = (node.nodeValue || '').trim();
+          if (val) texts.push(val);
+        }
+        const idx = texts.findIndex((t) => t === '总距离' || t === 'DIST');
+        if (idx === -1) return { found: false, raw: null, km: -1 };
+        const candidates = [texts[idx + 1], texts[idx - 1], texts[idx + 2]].filter(Boolean);
+        for (const c of candidates) {
+          const m = c.match(/^(\d+(?:\.\d+)?)$/);
+          if (m) return { found: true, raw: c, km: Number(m[1]) };
+        }
+        return { found: false, raw: candidates.join(' | '), km: -1 };
+      });
+
     const t0 = await parseMovingClockSeconds(page);
-    await wait(2600);
+    const d0 = await parseLiveDistanceMeters();
+    await wait(3200);
     const t1 = await parseMovingClockSeconds(page);
+    const d1 = await parseLiveDistanceMeters();
     assert(
       t1.found && t1.seconds >= Math.max(2, t0.seconds + 2),
-      `Expected 移动耗时 to tick smoothly over 2.6s (t0=${t0.raw}/${t0.seconds}s -> t1=${t1.raw}/${t1.seconds}s)`,
+      `Expected 移动耗时 to tick smoothly over 3.2s (t0=${t0.raw}/${t0.seconds}s -> t1=${t1.raw}/${t1.seconds}s)`,
+    );
+    assert(
+      d1.found && d1.km > Math.max(0, d0.km),
+      `Expected 总距离 to advance smoothly over 3.2s (d0=${d0.raw}/${d0.km}km -> d1=${d1.raw}/${d1.km}km)`,
     );
 
     const hudText = await page.evaluate(() => document.body.innerText);

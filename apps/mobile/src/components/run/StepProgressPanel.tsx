@@ -121,7 +121,7 @@ export function StepProgressPanel({
         ? colors.hudAccent
         : gpsAccuracyM !== undefined && gpsAccuracyM <= 10
           ? hud.good
-          : gpsAccuracyM !== undefined && gpsAccuracyM <= 20
+          : gpsAccuracyM !== undefined && gpsAccuracyM <= 25
             ? hud.warn
             : colors.hudTextSecondary;
 
@@ -158,7 +158,7 @@ export function StepProgressPanel({
     const splitDist = unitSystem === 'imperial' ? METERS_PER_MILE : 1000;
     return Math.max(0, Math.min(1, (snapshot.totalDistanceMeters % splitDist) / splitDist));
   })();
-  const progressPct = Math.round(progressRatio * 100);
+  const progressPct = Math.round(progressRatio * 1000) / 10;
 
   return (
     <View style={styles.container}>

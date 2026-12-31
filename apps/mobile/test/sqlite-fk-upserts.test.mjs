@@ -287,3 +287,60 @@ test('v0.1.31 AI plan patch proposal flow defaults to pending & provides self-co
   const inboxSrc = readFileSync(resolve(import.meta.dirname, '../src/components/ai/ProposalsInboxPane.tsx'), 'utf8');
   assert.ok(inboxSrc.includes('basePlan: targetPlan.plan'), 'ProposalsInboxPane must hydrate stored patch proposals against targetPlan.plan');
 });
+
+test('v0.1.32 live 1 Hz GPS/HUD pipeline, native GNSS event stream, resilient IMU fallback, and modal safe-area insets', () => {
+  const runSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/RunScreen.tsx'), 'utf8');
+  assert.ok(
+    runSrc.includes("maxAccuracyM: runMode === 'gps_live' ? 45 : 25"),
+    'RunScreen must use soft-accuracy ceiling 45m on live GPS to avoid urban stalls/jumps',
+  );
+  assert.ok(runSrc.includes('softAccuracyM: 20'), 'RunScreen must configure softAccuracyM: 20');
+  assert.ok(
+    runSrc.includes('subscribeNativeLocationFixes'),
+    'RunScreen must consume native Android 1 Hz LocationManager GPS_PROVIDER fixes',
+  );
+  assert.ok(
+    runSrc.includes('advanceLiveBridgeTick'),
+    'RunScreen 1 Hz heartbeat must call advanceLiveBridgeTick for smooth live distance updates',
+  );
+  assert.ok(
+    runSrc.includes('hasTrustedHighSpeedGnss'),
+    'RunScreen must guard IMU stationary lock against trusted GNSS motion',
+  );
+  assert.ok(
+    runSrc.includes('liveGpsClockOffsetMsRef.current = nowWall - sample.timestampMs;'),
+    'RunScreen must compute signed GNSS-to-wall-clock offset',
+  );
+  assert.ok(
+    runSrc.includes("const isSim = runModeRef.current === 'sim_hills' || runModeRef.current === 'sim_track';"),
+    'RunScreen resume must only add pausedDeltaMs in simulator mode',
+  );
+
+  const keepAliveSrc = readFileSync(resolve(import.meta.dirname, '../src/services/runKeepAlive.ts'), 'utf8');
+  assert.ok(
+    keepAliveSrc.includes('now - lastNotificationUpdateMs < 950'),
+    'Lock-screen notification throttle must be <= 950ms for 1 Hz updates',
+  );
+
+  const ktSrc = readFileSync(
+    resolve(
+      import.meta.dirname,
+      '../modules/openrunner-run-service/android/src/main/java/dev/openrunner/app/runservice/OpenRunnerTelemetryManager.kt',
+    ),
+    'utf8',
+  );
+  assert.ok(ktSrc.includes('var onNativeLocation'), 'OpenRunnerTelemetryManager must emit onNativeLocation fixes');
+  assert.ok(ktSrc.includes('lastHwStepElapsedMs'), 'OpenRunnerTelemetryManager must keep accelListener fallback alive via lastHwStepElapsedMs');
+
+  const postRunSrc = readFileSync(resolve(import.meta.dirname, '../src/components/run/PostRunSummaryModal.tsx'), 'utf8');
+  assert.ok(
+    postRunSrc.includes('useSafeAreaInsets') && postRunSrc.includes('StatusBar.currentHeight'),
+    'PostRunSummaryModal must apply Android status bar safe-area top padding',
+  );
+
+  const detailSrc = readFileSync(resolve(import.meta.dirname, '../src/components/stats/ActivityDetailModal.tsx'), 'utf8');
+  assert.ok(
+    detailSrc.includes('useSafeAreaInsets') && detailSrc.includes('StatusBar.currentHeight'),
+    'ActivityDetailModal must apply Android status bar safe-area top padding',
+  );
+});
