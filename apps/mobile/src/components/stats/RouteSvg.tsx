@@ -62,17 +62,17 @@ export function projectTrackpointsToSvg(
     return null;
   }
 
-  // Downsample gently if very dense so SVG segments stay silky smooth
+  // Downsample with exact evenly-spaced indices so sampled.length <= maxPoints strictly
   const safeMaxPoints = Math.max(2, maxPoints);
-  const stride = Math.max(1, Math.floor(geoPoints.length / safeMaxPoints));
   const sampled: Array<TrackPoint & { lat: number; lon: number }> = [];
-  for (let i = 0; i < geoPoints.length; i += stride) {
-    const pt = geoPoints[i];
-    if (pt) sampled.push(pt);
-  }
-  const lastGeo = geoPoints[geoPoints.length - 1];
-  if (lastGeo && sampled[sampled.length - 1] !== lastGeo) {
-    sampled.push(lastGeo);
+  if (geoPoints.length <= safeMaxPoints) {
+    sampled.push(...geoPoints);
+  } else {
+    for (let k = 0; k < safeMaxPoints; k++) {
+      const idx = Math.round((k * (geoPoints.length - 1)) / (safeMaxPoints - 1));
+      const pt = geoPoints[idx];
+      if (pt) sampled.push(pt);
+    }
   }
 
   let minLat = Infinity;
@@ -191,6 +191,7 @@ export interface RouteSvgProps {
   glowColor?: string;
   showMarkers?: boolean;
   showGrid?: boolean;
+  maxPoints?: number;
 }
 
 export function RouteSvg({
@@ -204,6 +205,7 @@ export function RouteSvg({
   glowColor,
   showMarkers = true,
   showGrid = false,
+  maxPoints,
 }: RouteSvgProps): React.ReactElement {
   const { theme } = useTheme();
   const resolvedStroke = strokeColor ?? theme.colors.charts.routeStroke;
@@ -218,6 +220,7 @@ export function RouteSvg({
     [theme.colors.accent, theme.colors.amber, theme.colors.sky, theme.colors.emerald],
   );
 
+  const resolvedMaxPoints = maxPoints ?? (colorMode === 'solid' ? 900 : 360);
   const projected = useMemo(
     () =>
       projectTrackpointsToSvg(
@@ -225,9 +228,9 @@ export function RouteSvg({
         width,
         height,
         padding,
-        colorMode === 'solid' ? 900 : 360,
+        resolvedMaxPoints,
       ),
-    [trackpoints, width, height, padding, colorMode],
+    [trackpoints, width, height, padding, resolvedMaxPoints],
   );
 
   if (!projected) {

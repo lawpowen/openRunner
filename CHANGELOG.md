@@ -11,6 +11,33 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Bilingual Website & Localized Live Demo Content (`website/`, `apps/mobile/src/db/seedDataZh.ts`)**: Added an `EN | 中文` switcher to the landing page, Web URL launch parameters (`?demo=1&lang=en|zh-CN&skin=volt`), full Chinese localization for seeded demo training plans/workouts/activities/AI proposals, and refreshed 2x Retina `Volt` screenshots across all 5 tabs in both English and Chinese.
 
+## [1.0.2] - 2026-12-31
+
+### Added
+
+- **Per-Kilometer Pace Splits with Horizontal Pace Bars (`ActivityDetailModal.tsx`, `gpx.ts`)**:
+  - Activity detail now lists every single kilometer (`KM 1`, `KM 2`, ..., `KM N`, or `MI` in imperial mode) by default with proportional horizontal pace bars, fastest-split highlight, trailing partial-km distance sublabel, `GAP`, `HR`, and `TIME`.
+  - Structured/manual runs show a compact segmented toggle (`每公里 (N)` | `课表分段 (M)`).
+
+### Fixed (Codex `gpt-6.3-astra --effort high` Review P1-01..P1-06 & P2)
+
+- **Watch HR Merge Default Zero Offset & Strict Bounds (`sensorMerge.ts`)**:
+  - Defaulted `autoDetectOffset` to `false` so late-starting/late-stopping synced watches never shift the HR timeline (`[30, 601]` vs `[0, 600]` previously shifted `-15 s`).
+  - Blocked single-sided backfill outside the watch's actual recorded `[minTs, maxTs]` per metric, switched lap slicing to half-open `[lo, hi)` excluding paused points, respected `overwriteExisting` in no-trackpoint fallback, and computed union coverage ratio.
+- **Display-Only 400 m Oval Alignment (`trackOvalAligner.ts`, `RunScreen.tsx`, `ActivityDetailModal.tsx`, `ShareRunCardModal.tsx`)**:
+  - Removed `alignTrackOvalTrajectory()` from `finalizeRun()` so saved/exported RTS coordinates stay pure and are never double-projected.
+  - Skipped paused points during projection, added a `5%` perimeter-vs-`referenceLapMeters` guard, strictly capped fit sampling to `<= 400` evenly-spaced points, and skipped re-aligning legacy `v1.0.1` records tagged `track_oval_aligned`.
+- **Accepted-Fix GPS Arbitrator & Altitude Datum Re-Anchor (`RunScreen.tsx`, `paceSmoother.ts`, `OpenRunnerTelemetryManager.kt`)**:
+  - Tracked `native_gnss` freshness on monotonic clock ONLY after `update.accepted === true`, required 2 consecutive valid native fixes before reclaiming from `expo_fused`, and re-anchored the elevation LPF when switching `native_gnss ↔ expo_fused` (`0 m` fake jump across WGS84/geoid offsets).
+  - Added 3 s startup accel warm-up grace and non-uniform `dt` guard to Kotlin parabolic peak interpolation.
+- **Exact RTS Time-Boundary Laps, Independent Split/Step Stats & Serial TTS Queue (`workoutRunner.ts`, `RunScreen.tsx`, `audioCoach.ts`)**:
+  - Recorded `startedAtMs`/`endedAtMs` on `LapSplit` and sliced RTS distance via `D_RTS(t_end) - D_RTS(t_start)` instead of global proportional scaling.
+  - Separated `splitHrSamplesRef`/`splitCadenceSamplesRef` from `step*` refs, allowed final-km `km_split` alongside `workout_completed`, checked `canInterruptSpeech` before calling `PaceAlertPolicy.evaluate()` (so cooldown is never burned silently), and added a FIFO serial TTS queue so queued cues never cut each other off.
+- **Exact 15 s Overlap Window & Dual-Window OLS GPS Grade (`paceSmoother.ts`)**:
+  - Weighted `alertPaceSecPerKm` by exact overlap seconds inside `[timestampMs - 15s, timestampMs]` (requiring `>= 8 s` active coverage), froze GPS elevation LPF while paused, and added a `120 m` / `2.6 m` long OLS window so sustained `3%` gentle climbs are detected cleanly while flat `±2.5 m` jitter stays `>= 95%` exact `0%`.
+- **Strict Evenly-Spaced `RouteSvg` Sampling (`RouteSvg.tsx`, `StatsScreen.tsx`, `WorkoutCard.tsx`)**:
+  - Replaced `Math.floor(len / maxPoints)` with exact evenly-spaced index sampling (`1,799` points with `maxPoints = 900` strictly yields `900`), and passed `maxPoints={150}` in list thumbnails.
+
 ## [1.0.1] - 2026-12-31
 
 ### Fixed

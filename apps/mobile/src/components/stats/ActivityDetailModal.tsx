@@ -26,6 +26,7 @@ import {
   formatDuration,
   formatPace,
   kmToMeters,
+  METERS_PER_MILE,
   milesToMeters,
   reconcileTrackpointsToDistance,
   serializeActivityToGpx,
@@ -73,10 +74,14 @@ export function ActivityDetailModal({
       : insets.top;
   const isZh = locale === 'zh-CN';
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
-  const displayTrackpoints = useMemo(
-    () => alignTrackOvalTrajectory(activity?.trackpoints ?? []).trackpoints,
-    [activity?.id, activity?.trackpoints],
-  );
+  const displayTrackpoints = useMemo(() => {
+    const raw = activity?.trackpoints ?? [];
+    // Skip re-aligning activities already aligned at save time (v1.0.1 legacy)
+    if (activity?.distanceAudit?.notes?.includes('track_oval_aligned')) {
+      return raw;
+    }
+    return alignTrackOvalTrajectory(raw).trackpoints;
+  }, [activity?.id, activity?.trackpoints, activity?.distanceAudit?.notes]);
   const selectableShoes = useMemo(() => {
     const currentRetired = activity?.shoeId
       ? shoes.find((s) => s.id === activity.shoeId && s.isRetired)
@@ -85,6 +90,7 @@ export function ActivityDetailModal({
   }, [activeShoes, shoes, activity?.shoeId]);
 
   const [routeMode, setRouteMode] = useState<RouteColorMode>('pace');
+  const [splitView, setSplitView] = useState<'km' | 'laps'>('km');
   const [mapWidth, setMapWidth] = useState(320);
   const [exportNotice, setExportNotice] = useState<string | null>(null);
   const [editingCalibration, setEditingCalibration] = useState(false);
@@ -102,6 +108,7 @@ export function ActivityDetailModal({
   useEffect(() => {
     setDeleteConfirmOpen(false);
     setDeleting(false);
+    setSplitView('km');
     if (!visible) {
       setEditingCalibration(false);
       setCalError(null);
@@ -253,11 +260,36 @@ export function ActivityDetailModal({
     [prs, activity],
   );
 
+  const splitUnitDistM = unitSystem === 'imperial' ? METERS_PER_MILE : 1000;
+  const splitUnitPrefix = unitSystem === 'imperial' ? 'MI' : 'KM';
+  const perUnitSplits = useMemo(
+    () =>
+      activity?.trackpoints && activity.trackpoints.length >= 2
+        ? buildKmSplitsFromTrackpoints(activity.trackpoints, splitUnitDistM, splitUnitPrefix)
+        : [],
+    [activity?.trackpoints, splitUnitDistM, splitUnitPrefix],
+  );
+  const hasDistinctLaps = useMemo(() => {
+    if (!activity || activity.laps.length === 0) return false;
+    if (perUnitSplits.length === 0) return true;
+    return !(
+      activity.laps.length === perUnitSplits.length &&
+      activity.laps.every((l, i) => l.label === perUnitSplits[i]?.label)
+    );
+  }, [activity, perUnitSplits]);
+  const activeSplits = useMemo(() => {
+    if (!activity) return [];
+    if (perUnitSplits.length > 0 && (splitView === 'km' || !hasDistinctLaps)) {
+      return perUnitSplits;
+    }
+    return activity.laps;
+  }, [activity, perUnitSplits, splitView, hasDistinctLaps]);
+
   const lapPaceBounds = useMemo(() => {
-    if (!activity || activity.laps.length === 0) return { fastest: 240, slowest: 360 };
+    if (activeSplits.length === 0) return { fastest: 240, slowest: 360 };
     let fastest = Infinity;
     let slowest = 0;
-    for (const lap of activity.laps) {
+    for (const lap of activeSplits) {
       if (lap.avgPaceSecPerKm > 0) {
         if (lap.avgPaceSecPerKm < fastest) fastest = lap.avgPaceSecPerKm;
         if (lap.avgPaceSecPerKm > slowest) slowest = lap.avgPaceSecPerKm;
@@ -267,7 +299,7 @@ export function ActivityDetailModal({
       fastest: Number.isFinite(fastest) ? fastest : 240,
       slowest: Math.max(slowest, (Number.isFinite(fastest) ? fastest : 240) + 15),
     };
-  }, [activity]);
+  }, [activeSplits]);
 
   if (!activity) return null;
 
@@ -1005,11 +1037,74 @@ export function ActivityDetailModal({
           )}
 
           {/* Per-km / Lap Splits Table */}
-          {activity.laps.length > 0 && (
+          {activeSplits.length > 0 && (
             <View style={[surface.cardStyle, styles.sectionCard]}>
-              <Text style={[typography.h3, { color: colors.textPrimary }]}>
-                {t('run.splits')} ({activity.laps.length})
-              </Text>
+              <View style={styles.mapHeaderRow}>
+                <Text style={[typography.h3, { color: colors.textPrimary }]}>
+                  {perUnitSplits.length > 0 && (splitView === 'km' || !hasDistinctLaps)
+                    ? isZh
+                      ? unitSystem === 'imperial'
+                        ? `每英里配速 (${perUnitSplits.length})`
+                        : `每公里配速 (${perUnitSplits.length})`
+                      : unitSystem === 'imperial'
+                        ? `Mile Splits (${perUnitSplits.length})`
+                        : `Km Splits (${perUnitSplits.length})`
+                    : `${t('run.splits')} (${activeSplits.length})`}
+                </Text>
+
+                {perUnitSplits.length > 0 && hasDistinctLaps && (
+                  <View
+                    style={[
+                      styles.colorModeToggle,
+                      {
+                        backgroundColor: colors.surfaceMuted,
+                        borderRadius: surface.buttonRadius,
+                      },
+                    ]}
+                  >
+                    {(
+                      [
+                        {
+                          id: 'km' as const,
+                          label: isZh
+                            ? `${unitSystem === 'imperial' ? '每英里' : '每公里'} (${perUnitSplits.length})`
+                            : `${unitSystem === 'imperial' ? 'MI' : 'KM'} (${perUnitSplits.length})`,
+                        },
+                        {
+                          id: 'laps' as const,
+                          label: isZh
+                            ? `课表分段 (${activity.laps.length})`
+                            : `Laps (${activity.laps.length})`,
+                        },
+                      ] as const
+                    ).map((tab) => {
+                      const active = splitView === tab.id;
+                      return (
+                        <Pressable
+                          key={tab.id}
+                          onPress={() => setSplitView(tab.id)}
+                          style={[
+                            styles.colorModeBtn,
+                            {
+                              borderRadius: Math.max(4, surface.buttonRadius - 2),
+                              backgroundColor: active ? colors.accent : 'transparent',
+                            },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              typography.micro,
+                              { color: active ? colors.accentText : colors.textSecondary },
+                            ]}
+                          >
+                            {tab.label}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                )}
+              </View>
 
               {/* Table Header */}
               <View style={[styles.splitHeaderRow, { borderBottomColor: colors.border }]}>
@@ -1030,20 +1125,25 @@ export function ActivityDetailModal({
                 </Text>
               </View>
 
-              {activity.laps.map((lap, idx) => {
+              {activeSplits.map((lap, idx) => {
                 // Faster splits get a wider bar (0.35 .. 1.0)
                 const paceSpan = Math.max(10, lapPaceBounds.slowest - lapPaceBounds.fastest);
                 const speedRatio =
                   1 - Math.max(0, Math.min(1, (lap.avgPaceSecPerKm - lapPaceBounds.fastest) / paceSpan));
                 const barWidthPct = Math.round(35 + speedRatio * 65);
                 const isFastest = lap.avgPaceSecPerKm <= lapPaceBounds.fastest + 1;
+                const isPartialKm =
+                  perUnitSplits.length > 0 &&
+                  (splitView === 'km' || !hasDistinctLaps) &&
+                  lap.distanceMeters > 0 &&
+                  lap.distanceMeters < splitUnitDistM * 0.96;
 
                 return (
                   <View
                     key={`lap-${lap.lapIndex}-${idx}`}
                     style={[
                       styles.splitRow,
-                      idx < activity.laps.length - 1 && {
+                      idx < activeSplits.length - 1 && {
                         borderBottomWidth: StyleSheet.hairlineWidth,
                         borderBottomColor: colors.border,
                       },
@@ -1052,12 +1152,19 @@ export function ActivityDetailModal({
                       },
                     ]}
                   >
-                    <Text
-                      numberOfLines={1}
-                      style={[styles.colSplit, typography.captionStrong, { color: colors.textPrimary }]}
-                    >
-                      {lap.label}
-                    </Text>
+                    <View style={styles.colSplit}>
+                      <Text
+                        numberOfLines={1}
+                        style={[typography.captionStrong, { color: colors.textPrimary }]}
+                      >
+                        {lap.label}
+                      </Text>
+                      {isPartialKm && (
+                        <Text style={[typography.micro, { color: colors.textMuted }]}>
+                          {formatDistance(lap.distanceMeters, unitSystem, 2)}
+                        </Text>
+                      )}
+                    </View>
 
                     <View style={styles.colPace}>
                       <Text

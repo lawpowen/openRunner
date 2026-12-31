@@ -17,7 +17,8 @@ import { guardedHermiteArcLength, reconstructTrajectoryRts } from '../src/runnin
 import { alignTrackOvalTrajectory } from '../src/running/trackOvalAligner';
 import { buildCoachCueFromRunnerEvent, PaceAlertPolicy } from '../src/running/alertPolicy';
 import { WorkoutRunnerEngine } from '../src/running/workoutRunner';
-import type { ExpandedStep, TrackPoint } from '../src/types';
+import { mergeWatchSensorsIntoActivity } from '../src/formats/sensorMerge';
+import type { ActivityRecord, ExpandedStep, TrackPoint } from '../src/types';
 
 // ---------------------------------------------------------------------------
 // Shared deterministic helpers
@@ -1314,5 +1315,209 @@ describe('v1.0.1 flat-track live pace/alerts, km_split boundaries, and track ova
       });
     }
     expect(alignTrackOvalTrajectory(fig8Pts).applied).toBe(false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 12. v1.0.2 regression: Codex Astra P1-01..P1-06 behavioral verification
+// ---------------------------------------------------------------------------
+describe('v1.0.2 Astra P1 behavioral regression tests', () => {
+  it('P1-02: watch late-start 30s + late-stop 0/1/10/30s keeps 0s offset, never backfills pre-start HR, and preserves phone metrics', () => {
+    const tps: TrackPoint[] = [];
+    for (let s = 0; s <= 600; s++) {
+      tps.push({
+        seq: s,
+        timestampMs: T0 + s * 1000,
+        lat: LAT0 + (s * 3.0) / M_PER_DEG,
+        lon: LON0,
+        cumDistanceM: s * 3.0,
+        smoothedPaceSecPerKm: 333,
+      });
+    }
+    const phone: ActivityRecord = {
+      id: 'phone_late_watch',
+      source: 'phone_gps',
+      startedAt: new Date(T0).toISOString(),
+      endedAt: new Date(T0 + 600_000).toISOString(),
+      elapsedSec: 600,
+      movingSec: 600,
+      distanceMeters: 1800,
+      avgPaceSecPerKm: 333,
+      elevationGainMeters: 0,
+      elevationLossMeters: 0,
+      laps: [
+        { lapIndex: 0, label: 'Warmup', distanceMeters: 900, elapsedSec: 300, movingSec: 300, avgPaceSecPerKm: 333 },
+        { lapIndex: 1, label: 'Main', distanceMeters: 900, elapsedSec: 300, movingSec: 300, avgPaceSecPerKm: 333 },
+      ],
+      trackpoints: tps,
+    };
+
+    for (const lateStopSec of [0, 1, 10, 30]) {
+      const samples = [];
+      for (let s = 30; s <= 600 + lateStopSec; s++) {
+        samples.push({ timestampMs: T0 + s * 1000, hrBpm: s < 300 ? 145 : 172, cadenceSpm: 174 });
+      }
+      const res = mergeWatchSensorsIntoActivity(phone, samples, { maxDriftSec: 10 });
+      expect(res.detectedOffsetSec).toBe(0);
+      expect(res.activity.distanceMeters).toBe(1800);
+      expect(res.activity.avgPaceSecPerKm).toBe(333);
+      expect(res.activity.trackpoints![0]!.lat).toBe(tps[0]!.lat);
+      expect(res.activity.trackpoints![0]!.cumDistanceM).toBe(0);
+      // Pre-start seconds 0..29 must stay undefined (no single-sided backfill from s=30!)
+      expect(res.activity.trackpoints![20]!.hrBpm).toBeUndefined();
+      expect(res.activity.trackpoints![29]!.hrBpm).toBeUndefined();
+      // Overlapping point s=30 gets exact watch HR
+      expect(res.activity.trackpoints![30]!.hrBpm).toBe(145);
+      // Boundary point s=300 belongs strictly to lap 1 (half-open [0, 900))
+      expect(res.activity.trackpoints![300]!.hrBpm).toBe(172);
+    }
+  });
+
+  it('P1-01: switching GPS altitude datum (native_gnss <-> expo_fused) re-anchors LPF with 0 m fake climb', () => {
+    const sm = new GpsPaceSmoother({ elevationDeadbandM: 4 });
+    for (let s = 0; s <= 15; s++) {
+      const { lat, lon } = toLatLon(0, s * 3.0);
+      sm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        elevationM: 45,
+        accuracyM: 4,
+        altitudeSource: 'native_gnss',
+      });
+    }
+    // Simulate expo_fused takeover at 31 m geoid altitude (14 m datum step)
+    for (let s = 16; s <= 30; s++) {
+      const { lat, lon } = toLatLon(0, s * 3.0);
+      sm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        elevationM: 31,
+        accuracyM: 4,
+        altitudeSource: 'expo_fused',
+      });
+    }
+    // Switch back to native_gnss at 45 m ellipsoid altitude
+    for (let s = 31; s <= 45; s++) {
+      const { lat, lon } = toLatLon(0, s * 3.0);
+      sm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        elevationM: 45,
+        accuracyM: 4,
+        altitudeSource: 'native_gnss',
+      });
+    }
+    expect(sm.getState().elevationGainM).toBe(0);
+    expect(sm.getState().elevationLossM).toBe(0);
+  });
+
+  it('P1-05: alertPaceSecPerKm weights by exact 15s overlap and dual-window OLS detects sustained 3% gentle climb', () => {
+    // 1. Variable-dt entry straddling the 15s cutoff (8s at 2 m/s, only 1s overlaps [t-15s, t])
+    const sm = new GpsPaceSmoother({ smoothingProfile: 'responsive' });
+    let t = T0;
+    let d = 0;
+    sm.addSample({ timestampMs: t, lat: LAT0, lon: LON0, accuracyM: 4 });
+    t += 8000;
+    d += 16; // 2.0 m/s for 8s
+    sm.addSample({ timestampMs: t, lat: LAT0 + d / M_PER_DEG, lon: LON0, accuracyM: 4 });
+    let lastAlertPace: number | undefined;
+    for (let s = 1; s <= 14; s++) {
+      t += 1000;
+      d += 4.0; // 4.0 m/s (250 s/km) for 14s
+      const u = sm.addSample({ timestampMs: t, lat: LAT0 + d / M_PER_DEG, lon: LON0, accuracyM: 4 });
+      lastAlertPace = u.alertPaceSecPerKm;
+    }
+    // Exact overlap pace is ~259-275 s/km (NOT ~306 s/km from weighting the full 8s slow interval!)
+    expect(lastAlertPace).toBeDefined();
+    expect(lastAlertPace!).toBeLessThan(285);
+
+    // 2. Sustained 3% gentle climb over 160 m must be detected by long 120 m OLS window
+    const hillSm = new GpsPaceSmoother({ elevationDeadbandM: 4 });
+    let maxGrade = 0;
+    for (let s = 0; s <= 60; s++) {
+      const dist = s * 3.0; // 180 m
+      const u = hillSm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat: LAT0 + dist / M_PER_DEG,
+        lon: LON0,
+        elevationM: 20 + dist * 0.03,
+        accuracyM: 4,
+      });
+      if (u.gradePercent > maxGrade) maxGrade = u.gradePercent;
+    }
+    expect(maxGrade).toBeGreaterThanOrEqual(2.2);
+    expect(maxGrade).toBeLessThanOrEqual(3.8);
+  });
+
+  it('P1-06: alignTrackOvalTrajectory leaves paused points untouched', () => {
+    const { path } = ovalPath();
+    const pts: TrackPoint[] = [];
+    for (let s = 0; s <= 1800; s++) {
+      const p = path(s * 3.0);
+      const { lat, lon } = toLatLon(p.x, p.y);
+      pts.push({
+        seq: s,
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        cumDistanceM: s * 3.0,
+        isPaused: false,
+      });
+    }
+    // Inject a paused restroom/bench point offset 5 m outside the oval
+    const bench = toLatLon(pts[200]!.lat ? 0 : 0, 41.5);
+    const pausedIdx = 200;
+    const origPaused = {
+      ...pts[pausedIdx]!,
+      lat: bench.lat,
+      lon: bench.lon,
+      isPaused: true,
+    };
+    pts[pausedIdx] = origPaused;
+
+    const aligned = alignTrackOvalTrajectory(pts);
+    expect(aligned.applied).toBe(true);
+    expect(aligned.trackpoints[pausedIdx]!.lat).toBe(origPaused.lat);
+    expect(aligned.trackpoints[pausedIdx]!.lon).toBe(origPaused.lon);
+  });
+
+  it('P1-03 & P1-04: WorkoutRunnerEngine records lap startedAtMs/endedAtMs and emits km_split with workout_completed at exact 5 km', () => {
+    const steps: ExpandedStep[] = [
+      {
+        index: 0,
+        role: 'work',
+        label: '5 km 节奏跑',
+        duration: { kind: 'distance', meters: 5000 },
+        paceSource: 'override',
+        resolvedPaceRangeSecPerKm: [300, 320],
+        estimatedDistanceMeters: 5000,
+        estimatedDurationSec: 1500,
+      },
+    ];
+    const engine = new WorkoutRunnerEngine({ mode: 'gps', steps, splitDistanceMeters: 1000 });
+    engine.start(T0);
+
+    let finalEvents: ReturnType<WorkoutRunnerEngine['tick']> = [];
+    for (let s = 1; s <= 1250; s++) {
+      const evts = engine.tick({
+        timestampMs: T0 + s * 1000,
+        deltaDistanceM: 4.0,
+        currentPaceSecPerKm: 250,
+      });
+      if (evts.some((e) => e.type === 'workout_completed')) {
+        finalEvents = evts;
+      }
+    }
+
+    const km5 = finalEvents.find((e) => e.type === 'km_split' && e.splitNumber === 5);
+    const done = finalEvents.find((e) => e.type === 'workout_completed');
+    expect(km5).toBeDefined();
+    expect(done).toBeDefined();
+    const lap0 = engine.getLaps()[0]!;
+    expect(lap0.startedAtMs).toBe(T0);
+    expect(lap0.endedAtMs).toBe(T0 + 1250_000);
   });
 });

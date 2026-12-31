@@ -183,6 +183,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private var lastHwStepElapsedMs = 0L
   private var lastAccelStepElapsedMs = 0L
   private var prevAccelEventMs = 0L
+  private var prevAccelDtMs = 0.0
   private var hardwareStepDetectorAvailable = false
   private var hardwareStepDetectorFired = false
   private var cadenceSource = "none"
@@ -499,6 +500,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     lastHwStepElapsedMs = 0L
     lastAccelStepElapsedMs = 0L
     prevAccelEventMs = 0L
+    prevAccelDtMs = 0.0
     hardwareStepDetectorAvailable = false
     hardwareStepDetectorFired = false
     cadenceSource = "none"
@@ -583,6 +585,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     pkPrev2 = 0.0
     pkArmed = true
     prevAccelEventMs = 0L
+    prevAccelDtMs = 0.0
   }
 
   private fun clearYawLocked() {
@@ -629,8 +632,13 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
             hardwareStepDetectorFired = true
             lastHwStepElapsedMs = nowElapsed
             // Pure fallback when 50 Hz 3D Butterworth accelerometer is unavailable or silent > 3s
-            // (prevents Xiaomi Sensor-Hub quantized 75/150 spm ticks from hijacking live cadence)
-            if (!accelRegistered || (nowElapsed - lastAccelStepElapsedMs) > 3000L) {
+            // (with 3s startup warm-up grace so Xiaomi Sensor-Hub quantized 75/150 spm ticks don't hijack start)
+            val accelQuiet = if (lastAccelStepElapsedMs == 0L) {
+              sessionStartElapsedMs > 0L && (nowElapsed - sessionStartElapsedMs) > 3000L
+            } else {
+              (nowElapsed - lastAccelStepElapsedMs) > 3000L
+            }
+            if (!accelRegistered || accelQuiet) {
               cadenceSource = "hardware_step_detector"
               // Use hardware SensorEvent.timestamp so HyperOS/MIUI batched steps aren't collapsed by debounce
               val stepElapsedMs = resolveSensorEventElapsedMs(event.timestamp, nowElapsed)
@@ -917,11 +925,12 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
       pkArmed = true
     }
     val threshold = max(PEAK_MIN_THRESHOLD_MPS2, 0.5 * 1.41421356 * verticalRmsMps2)
+    val curDtMs = if (prevAccelEventMs > 0L && eventMs > prevAccelEventMs) (eventMs - prevAccelEventMs).toDouble() else dt * 1000.0
     if (pkArmed && pkPrev1 > pkPrev2 && pkPrev1 >= y && pkPrev1 > threshold) {
       val denom = pkPrev2 - 2.0 * pkPrev1 + y
-      val offsetFrac = if (denom < -1e-9) ((0.5 * (pkPrev2 - y)) / denom).coerceIn(-0.5, 0.5) else 0.0
-      val stepDtMs = if (prevAccelEventMs > 0L && eventMs > prevAccelEventMs) (eventMs - prevAccelEventMs).toDouble() else dt * 1000.0
-      val interpEventMs = if (prevAccelEventMs > 0L) (prevAccelEventMs + (offsetFrac * stepDtMs)).toLong() else eventMs
+      val uniformSpacing = prevAccelDtMs > 0.0 && curDtMs > 0.0 && curDtMs >= prevAccelDtMs * 0.5 && curDtMs <= prevAccelDtMs * 2.0
+      val offsetFrac = if (uniformSpacing && denom < -1e-9) ((0.5 * (pkPrev2 - y)) / denom).coerceIn(-0.5, 0.5) else 0.0
+      val interpEventMs = if (prevAccelEventMs > 0L) (prevAccelEventMs + (offsetFrac * curDtMs)).toLong() else eventMs
       if (lastPeakEventMs == 0L || interpEventMs - lastPeakEventMs >= PEAK_REFRACTORY_MS) {
         pkArmed = false
         val interval = if (lastPeakEventMs > 0L) interpEventMs - lastPeakEventMs else 0L
@@ -939,6 +948,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     pkPrev2 = pkPrev1
     pkPrev1 = y
     prevAccelEventMs = eventMs
+    prevAccelDtMs = curDtMs
   }
 
   /** Rate-aware 2nd-order Butterworth HP (1.25 Hz) + 4th-order Butterworth LP (4.3 Hz). */

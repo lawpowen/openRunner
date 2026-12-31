@@ -528,6 +528,7 @@ export function WorkoutCard({
                 strokeColor="#FF5A1F"
                 glowColor="rgba(255, 90, 31, 0.34)"
                 showMarkers={false}
+                maxPoints={150}
               />
             ) : null}
           </View>

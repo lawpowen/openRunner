@@ -450,7 +450,7 @@ test('v0.1.35 CarryModePreference UI/settings/AI wiring and native setter contra
 
 test('v0.1.36 single GPS source exclusion, RTS smoothed elevation, and accel-primary cadence contract', () => {
   const runSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/RunScreen.tsx'), 'utf8');
-  assert.ok(runSrc.includes('lastNativeFixWallMsRef'), 'RunScreen must track native GPS freshness');
+  assert.ok(runSrc.includes('lastAcceptedNativeFixMonoMsRef'), 'RunScreen must track accepted native GPS freshness on monotonic clock');
   assert.ok(runSrc.includes("sample.fixSource === 'expo_fused'"), 'RunScreen must drop lagged expo_fused fixes when native GPS is active');
   assert.ok(runSrc.includes('rts.smoothedElevationMeters'), 'RunScreen must compute final elevation gain/loss from RTS smoothed elevation');
   assert.ok(runSrc.includes('elevationDeadbandM: runMode === \'gps_live\' ? 4 : 2'), 'RunScreen must use 4m deadband for live GPS elevation');
@@ -464,7 +464,26 @@ test('v0.1.36 single GPS source exclusion, RTS smoothed elevation, and accel-pri
   );
   assert.ok(
     ktSrc.includes('lastAccelStepElapsedMs') &&
-      ktSrc.includes('!accelRegistered || (nowElapsed - lastAccelStepElapsedMs) > 3000L'),
+      ktSrc.includes('!accelRegistered || accelQuiet'),
     'OpenRunnerTelemetryManager must use 50 Hz accelerometer as primary cadence source and TYPE_STEP_DETECTOR strictly as fallback',
   );
+});
+
+test('v1.0.2 display-only oval, strict RouteSvg sampling, serial TTS queue, and per-km pace bars UI', () => {
+  const runSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/RunScreen.tsx'), 'utf8');
+  assert.equal(runSrc.includes('alignTrackOvalTrajectory('), false, 'RunScreen must keep saved RTS trackpoints unmutated');
+  assert.ok(runSrc.includes('stepHrSamplesRef') && runSrc.includes('splitHrSamplesRef'), 'RunScreen must separate step and split HR accumulators');
+  assert.ok(runSrc.includes('interpRtsDistAtMs'), 'RunScreen must slice RTS laps by timestamps instead of global scaling');
+  assert.ok(runSrc.includes('altitudeSource:'), 'RunScreen must pass altitudeSource to GpsPaceSmoother');
+
+  const routeSrc = readFileSync(resolve(import.meta.dirname, '../src/components/stats/RouteSvg.tsx'), 'utf8');
+  assert.ok(routeSrc.includes('Math.round((k * (geoPoints.length - 1)) / (safeMaxPoints - 1))'), 'RouteSvg must use exact evenly-spaced decimation');
+
+  const detailSrc = readFileSync(resolve(import.meta.dirname, '../src/components/stats/ActivityDetailModal.tsx'), 'utf8');
+  assert.ok(detailSrc.includes('buildKmSplitsFromTrackpoints'), 'ActivityDetailModal must build per-km splits with pace bars');
+  assert.ok(detailSrc.includes("useState<'km' | 'laps'>('km')"), 'ActivityDetailModal must default to per-km splits view');
+  assert.ok(detailSrc.includes("track_oval_aligned"), 'ActivityDetailModal must skip double-projecting legacy v1.0.1 aligned runs');
+
+  const audioSrc = readFileSync(resolve(import.meta.dirname, '../src/services/audioCoach.ts'), 'utf8');
+  assert.ok(audioSrc.includes('speechQueue') && audioSrc.includes('pumpSpeechQueue'), 'AudioCoach must serialize queued non-interrupting cues');
 });

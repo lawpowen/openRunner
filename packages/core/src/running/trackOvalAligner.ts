@@ -219,12 +219,16 @@ export function alignTrackOvalTrajectory(
   const sortedU = pcaPts.map((p) => p.u).sort((a, b) => a - b);
   const sortedV = pcaPts.map((p) => p.v).sort((a, b) => a - b);
 
-  // Downsample up to 400 evenly spaced points for ultra-fast coordinate descent (< 1 ms)
+  // Sample strictly <= 400 evenly-spaced points for ultra-fast coordinate descent (< 1 ms)
   const sampleCount = 400;
-  const stride = Math.max(1, Math.floor(pcaPts.length / sampleCount));
   const fitPts: Array<{ u: number; v: number }> = [];
-  for (let i = 0; i < pcaPts.length; i += stride) {
-    fitPts.push(pcaPts[i]!);
+  if (pcaPts.length <= sampleCount) {
+    fitPts.push(...pcaPts);
+  } else {
+    for (let k = 0; k < sampleCount; k++) {
+      const idx = Math.round((k * (pcaPts.length - 1)) / (sampleCount - 1));
+      fitPts.push(pcaPts[idx]!);
+    }
   }
 
   let u0 = 0;
@@ -309,7 +313,11 @@ export function alignTrackOvalTrajectory(
   }
 
   const perimeterM = 4 * L + 2 * Math.PI * R;
-  if (perimeterM < 370 || perimeterM > 460) {
+  if (
+    perimeterM < 370 ||
+    perimeterM > 460 ||
+    Math.abs(perimeterM - loop.referenceLapMeters) / loop.referenceLapMeters > 0.05
+  ) {
     return passthrough();
   }
 
@@ -333,6 +341,7 @@ export function alignTrackOvalTrajectory(
   const alignedErrors: number[] = [];
   const alignedTrackpoints: TrackPoint[] = trackpoints.map((tp) => {
     if (
+      tp.isPaused === true ||
       tp.lat === undefined ||
       tp.lon === undefined ||
       !Number.isFinite(tp.lat) ||
@@ -346,7 +355,7 @@ export function alignTrackOvalTrajectory(
     const proj = projectToStadium(u, v, u0, v0, cosD, sinD, L, R);
 
     if (proj.absErr > maxSnapDistanceM) {
-      if (tp.isPaused !== true) alignedErrors.push(proj.absErr);
+      alignedErrors.push(proj.absErr);
       return { ...tp };
     }
 
@@ -358,9 +367,7 @@ export function alignTrackOvalTrajectory(
     const uNew = u + w * (proj.uSnap - u);
     const vNew = v + w * (proj.vSnap - v);
 
-    if (tp.isPaused !== true) {
-      alignedErrors.push(Math.abs(stadiumSignedError(uNew, vNew, u0, v0, cosD, sinD, L, R)));
-    }
+    alignedErrors.push(Math.abs(stadiumSignedError(uNew, vNew, u0, v0, cosD, sinD, L, R)));
 
     const xNew = uNew * cosB - vNew * sinB;
     const yNew = uNew * sinB + vNew * cosB;

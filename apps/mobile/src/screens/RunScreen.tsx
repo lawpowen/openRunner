@@ -15,7 +15,6 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
 import {
-  alignTrackOvalTrajectory,
   BiometricAlertPolicy,
   buildCoachCueFromRunnerEvent,
   calculateGapSecPerKm,
@@ -741,8 +740,10 @@ export function RunScreen({
   const bleHrCapturedRef = useRef<boolean>(false);
   const runHrSamplesRef = useRef<number[]>([]);
   const splitHrSamplesRef = useRef<number[]>([]);
+  const stepHrSamplesRef = useRef<number[]>([]);
   const runCadenceSamplesRef = useRef<number[]>([]);
   const splitCadenceSamplesRef = useRef<number[]>([]);
+  const stepCadenceSamplesRef = useRef<number[]>([]);
   const liveTelemetryOwnedByRunRef = useRef<boolean>(false);
   const treadmillTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const telemetryPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -755,7 +756,9 @@ export function RunScreen({
   const lastFusionSessionRef = useRef<string>('');
   const latestFusionFrameRef = useRef<NativeFusionFrame | null>(null);
   const lastNativeFixMonoRef = useRef<number>(0);
-  const lastNativeFixWallMsRef = useRef<number>(0);
+  const lastAcceptedNativeFixMonoMsRef = useRef<number>(0);
+  const nativeRecoveryStreakRef = useRef<number>(0);
+  const activeGpsSourceRef = useRef<'native_gnss' | 'expo_fused' | null>(null);
   const lastPriorityCueWallMsRef = useRef<number>(0);
   const pendingDeltaHeadingRef = useRef<number>(0);
   const lastHandlingEndMsRef = useRef<number>(0);
@@ -1267,7 +1270,7 @@ export function RunScreen({
   }, []);
 
   // --- Finalize Run -> Post-Run Summary & PR Evaluation ---
-  const finalizeRun = useCallback(() => {
+  const finalizeRun = useCallback((hasQueuedSplitCue = false) => {
     if (isFinishingRef.current) return;
     isFinishingRef.current = true;
     setShowFinishConfirm(false);
@@ -1361,25 +1364,69 @@ export function RunScreen({
           );
           finalElevationGainM = rtsElev.gainMeters;
           finalElevationLossM = rtsElev.lossMeters;
-          const trackAlign = alignTrackOvalTrajectory(normalizedTrackpoints);
-          if (trackAlign.applied) {
-            normalizedTrackpoints = trackAlign.trackpoints;
-          }
           if (snap.laps.length > 0) {
-            const lapSum = snap.laps.reduce((acc, l) => acc + l.distanceMeters, 0);
-            if (lapSum > 0 && Math.abs(rtsMeters - lapSum) / lapSum > 0.01) {
-              const scale = rtsMeters / lapSum;
+            const interpRtsDistAtMs = (tsMs: number): number | undefined => {
+              const tps = normalizedTrackpoints;
+              if (tps.length < 2) return undefined;
+              const firstTp = tps[0]!;
+              const lastTp = tps[tps.length - 1]!;
+              if (tsMs <= firstTp.timestampMs) return firstTp.cumDistanceM;
+              if (tsMs >= lastTp.timestampMs) return lastTp.cumDistanceM;
+              let lo = 0;
+              let hi = tps.length - 1;
+              while (lo + 1 < hi) {
+                const mid = (lo + hi) >>> 1;
+                if (tps[mid]!.timestampMs <= tsMs) lo = mid;
+                else hi = mid;
+              }
+              const a = tps[lo]!;
+              const b = tps[hi]!;
+              const span = b.timestampMs - a.timestampMs;
+              const frac = span > 0 ? Math.max(0, Math.min(1, (tsMs - a.timestampMs) / span)) : 0;
+              return a.cumDistanceM + frac * (b.cumDistanceM - a.cumDistanceM);
+            };
+            const allHaveTimestamps = snap.laps.every(
+              (l) =>
+                typeof l.startedAtMs === 'number' &&
+                typeof l.endedAtMs === 'number' &&
+                l.endedAtMs >= l.startedAtMs,
+            );
+            if (allHaveTimestamps) {
+              // Align lap timestamps onto the normalized wall-clock end timeline
+              const lastRawTs = rawTrackpoints[rawTrackpoints.length - 1]?.timestampMs;
+              const shiftMs = lastRawTs !== undefined ? endedAtMs - lastRawTs : 0;
               reconciledLaps = snap.laps.map((l) => {
-                const scaledDist = Math.round(l.distanceMeters * scale);
-                return {
-                  ...l,
-                  distanceMeters: scaledDist,
-                  avgPaceSecPerKm:
-                    scaledDist > 5 && l.movingSec > 0
-                      ? Math.round((l.movingSec / scaledDist) * 1000)
-                      : l.avgPaceSecPerKm,
-                };
+                const dStart = interpRtsDistAtMs((l.startedAtMs as number) + shiftMs);
+                const dEnd = interpRtsDistAtMs((l.endedAtMs as number) + shiftMs);
+                if (dStart !== undefined && dEnd !== undefined && dEnd >= dStart) {
+                  const exactDist = Math.round(dEnd - dStart);
+                  return {
+                    ...l,
+                    distanceMeters: exactDist,
+                    avgPaceSecPerKm:
+                      exactDist > 5 && l.movingSec > 0
+                        ? Math.round((l.movingSec / exactDist) * 1000)
+                        : l.avgPaceSecPerKm,
+                  };
+                }
+                return l;
               });
+            } else {
+              const lapSum = snap.laps.reduce((acc, l) => acc + l.distanceMeters, 0);
+              if (lapSum > 0 && Math.abs(rtsMeters - lapSum) / lapSum > 0.01) {
+                const scale = rtsMeters / lapSum;
+                reconciledLaps = snap.laps.map((l) => {
+                  const scaledDist = Math.round(l.distanceMeters * scale);
+                  return {
+                    ...l,
+                    distanceMeters: scaledDist,
+                    avgPaceSecPerKm:
+                      scaledDist > 5 && l.movingSec > 0
+                        ? Math.round((l.movingSec / scaledDist) * 1000)
+                        : l.avgPaceSecPerKm,
+                  };
+                });
+              }
             }
           }
           distanceAudit = {
@@ -1390,7 +1437,6 @@ export function RunScreen({
             confidence: Number.isFinite(rts.qualityScore)
               ? Math.max(0, Math.min(1, rts.qualityScore))
               : 0,
-            ...(trackAlign.applied ? { notes: ['track_oval_aligned'] } : {}),
           };
         } else if (Number.isFinite(rtsMeters)) {
           distanceAudit = {
@@ -1443,6 +1489,7 @@ export function RunScreen({
       formatDistance(totalDistanceMeters, activeUnit),
       formatDuration(totalMovingSec),
       formatPace(avgPaceSecPerKm, activeUnit),
+      { interrupt: !hasQueuedSplitCue },
     );
 
     const workoutTitle =
@@ -1513,6 +1560,8 @@ export function RunScreen({
 
       const splitHrs = splitHrSamplesRef.current;
       const splitCads = splitCadenceSamplesRef.current;
+      const stepHrs = stepHrSamplesRef.current;
+      const stepCads = stepCadenceSamplesRef.current;
       const splitAvgHr =
         splitHrs.length > 0
           ? Math.round(splitHrs.reduce((acc, h) => acc + h, 0) / splitHrs.length)
@@ -1529,6 +1578,22 @@ export function RunScreen({
               profileRef.current.restingHr,
             ).zone
           : undefined;
+      const stepAvgHr =
+        stepHrs.length > 0
+          ? Math.round(stepHrs.reduce((acc, h) => acc + h, 0) / stepHrs.length)
+          : bleSnapRef.current.hrBpm ?? undefined;
+      const stepAvgCad =
+        stepCads.length > 0
+          ? Math.round(stepCads.reduce((acc, c) => acc + c, 0) / stepCads.length)
+          : bleSnapRef.current.cadenceSpm ?? undefined;
+      const stepHrZone =
+        stepAvgHr && stepAvgHr > 0
+          ? computeHrZoneForBpm(
+              stepAvgHr,
+              profileRef.current.maxHr,
+              profileRef.current.restingHr,
+            ).zone
+          : undefined;
 
       // Handle countdown beeps (if multiple fired in one 5x tick, announce only the lowest remaining sec)
       const countdowns = events.filter(
@@ -1541,13 +1606,13 @@ export function RunScreen({
         void audioCoach.announceCountdown(urgent.secondsRemaining, snapshot.nextStep?.label);
       }
 
-      let shouldResetSplitSamples = false;
+      let announcedKmSplitThisTick = false;
 
-      // Announce km splits BEFORE step_completed so split HR/cadence averages remain intact
-      // and splits at structured step boundaries (e.g. 2.00 km) are never silently dropped.
-      if (coachingRef.current.announceKmSplits !== false && !hasWorkoutComplete) {
-        for (const evt of events) {
-          if (evt.type !== 'km_split') continue;
+      // Announce km splits independently (including step boundaries and exact workout finish km)
+      // and reset ONLY split accumulators so step_completed never truncates split averages.
+      for (const evt of events) {
+        if (evt.type !== 'km_split') continue;
+        if (coachingRef.current.announceKmSplits !== false) {
           const cue = buildCoachCueFromRunnerEvent(evt, unitSystemRef.current, {
             avgHr: splitAvgHr,
             hrZone: splitHrZone,
@@ -1556,13 +1621,15 @@ export function RunScreen({
             announceCadence: coachingRef.current.announceCadenceInSplits,
           });
           lastPriorityCueWallMsRef.current = Date.now();
+          announcedKmSplitThisTick = true;
           void audioCoach.triggerHaptic('light');
           void audioCoach.speak(cue.text[audioCoach.getEffectiveLocale()], {
             interrupt: false,
             type: unitSystemRef.current === 'imperial' ? 'mile_split' : 'km_split',
           });
-          shouldResetSplitSamples = true;
         }
+        splitHrSamplesRef.current = [];
+        splitCadenceSamplesRef.current = [];
       }
 
       for (const evt of events) {
@@ -1578,7 +1645,9 @@ export function RunScreen({
               ? '自由跑'
               : evt.label;
           lastPriorityCueWallMsRef.current = Date.now();
-          void audioCoach.announceStepStart(spokenLabel, targetPaceText, evt.step?.audioCue);
+          void audioCoach.announceStepStart(spokenLabel, targetPaceText, evt.step?.audioCue, {
+            interrupt: !announcedKmSplitThisTick,
+          });
 
           // Automatically track the new step's pace when Simulator is in "On Pace" mode
           const nextMidPace = getStepTargetMidpointPace(evt.step);
@@ -1592,33 +1661,31 @@ export function RunScreen({
             treadmillBeltPaceRef.current = nextMidPace;
             setTreadmillBeltPace(nextMidPace);
           }
-        } else if (evt.type === 'step_completed' && !hasWorkoutComplete) {
-          const wantHr = coachingRef.current.announceHrInSplits && splitAvgHr !== undefined;
-          const wantCad = coachingRef.current.announceCadenceInSplits && splitAvgCad !== undefined;
-          if (wantHr || wantCad) {
-            const cue = buildCoachCueFromRunnerEvent(evt, unitSystemRef.current, {
-              avgHr: splitAvgHr,
-              hrZone: splitHrZone,
-              avgCadenceSpm: splitAvgCad,
-              announceHr: coachingRef.current.announceHrInSplits,
-              announceCadence: coachingRef.current.announceCadenceInSplits,
-            });
-            void audioCoach.speak(cue.text[audioCoach.getEffectiveLocale()], {
-              interrupt: false,
-              type: 'custom',
-            });
+        } else if (evt.type === 'step_completed') {
+          if (!hasWorkoutComplete) {
+            const wantHr = coachingRef.current.announceHrInSplits && stepAvgHr !== undefined;
+            const wantCad = coachingRef.current.announceCadenceInSplits && stepAvgCad !== undefined;
+            if (wantHr || wantCad) {
+              const cue = buildCoachCueFromRunnerEvent(evt, unitSystemRef.current, {
+                avgHr: stepAvgHr,
+                hrZone: stepHrZone,
+                avgCadenceSpm: stepAvgCad,
+                announceHr: coachingRef.current.announceHrInSplits,
+                announceCadence: coachingRef.current.announceCadenceInSplits,
+              });
+              void audioCoach.speak(cue.text[audioCoach.getEffectiveLocale()], {
+                interrupt: false,
+                type: 'custom',
+              });
+            }
           }
-          shouldResetSplitSamples = true;
+          stepHrSamplesRef.current = [];
+          stepCadenceSamplesRef.current = [];
         }
       }
 
-      if (shouldResetSplitSamples) {
-        splitHrSamplesRef.current = [];
-        splitCadenceSamplesRef.current = [];
-      }
-
       if (hasWorkoutComplete) {
-        finalizeRun();
+        finalizeRun(announcedKmSplitThisTick);
       }
     },
     [finalizeRun],
@@ -1685,8 +1752,10 @@ export function RunScreen({
     bleHrCapturedRef.current = false;
     runHrSamplesRef.current = [];
     splitHrSamplesRef.current = [];
+    stepHrSamplesRef.current = [];
     runCadenceSamplesRef.current = [];
     splitCadenceSamplesRef.current = [];
+    stepCadenceSamplesRef.current = [];
 
     const startWallMs = Date.now();
     runStartWallMsRef.current = startWallMs;
@@ -1703,7 +1772,9 @@ export function RunScreen({
     lastFusionSessionRef.current = '';
     latestFusionFrameRef.current = null;
     lastNativeFixMonoRef.current = 0;
-    lastNativeFixWallMsRef.current = 0;
+    lastAcceptedNativeFixMonoMsRef.current = 0;
+    nativeRecoveryStreakRef.current = 0;
+    activeGpsSourceRef.current = null;
     lastPriorityCueWallMsRef.current = 0;
     pendingDeltaHeadingRef.current = 0;
     lastHandlingEndMsRef.current = 0;
@@ -1788,12 +1859,14 @@ export function RunScreen({
           bleHrCapturedRef.current = true;
           runHrSamplesRef.current.push(liveHrBpm);
           splitHrSamplesRef.current.push(liveHrBpm);
+          stepHrSamplesRef.current.push(liveHrBpm);
         }
         if (liveCadenceSpm) {
           if (liveCadenceSpm >= 60 && liveCadenceSpm <= 240) {
             runCadenceSamplesRef.current.push(liveCadenceSpm);
           }
           splitCadenceSamplesRef.current.push(liveCadenceSpm);
+          stepCadenceSamplesRef.current.push(liveCadenceSpm);
         }
 
         const events = currentEngine.tick({
@@ -1881,19 +1954,37 @@ export function RunScreen({
       const currentPolicy = alertPolicyRef.current;
       if (!currentSmoother || !currentEngine || !currentPolicy || isFinishingRef.current) return;
 
-      // Single authoritative GPS source: ignore lagged Expo FusedLocationProvider fixes while
-      // native 1 Hz GPS_PROVIDER is active (prevents ellipsoid/geoid altitude bounce & pace whipsaw)
+      // Single authoritative GPS arbitrator (monotonic clock, accepted-fix freshness,
+      // and 2-fix recovery hysteresis before switching back from expo_fused -> native_gnss)
+      const fixMonoMs =
+        !sample.simulated && typeof sample.monotonicMs === 'number' && Number.isFinite(sample.monotonicMs)
+          ? sample.monotonicMs
+          : Date.now();
+      let isNativeRecoveringFirstFix = false;
       if (!sample.simulated) {
-        const nowGateMs = Date.now();
         if (
           sample.fixSource === 'expo_fused' &&
-          lastNativeFixWallMsRef.current > 0 &&
-          nowGateMs - lastNativeFixWallMsRef.current <= 3500
+          lastAcceptedNativeFixMonoMsRef.current > 0 &&
+          fixMonoMs - lastAcceptedNativeFixMonoMsRef.current <= 3500
         ) {
           return;
         }
-        if (sample.fixSource === 'native_gnss' && typeof sample.replayWallMs !== 'number') {
-          lastNativeFixWallMsRef.current = nowGateMs;
+        if (sample.fixSource === 'expo_fused') {
+          activeGpsSourceRef.current = 'expo_fused';
+          nativeRecoveryStreakRef.current = 0;
+        } else if (sample.fixSource === 'native_gnss' && typeof sample.replayWallMs !== 'number') {
+          const accOk = sample.accuracyM === undefined || sample.accuracyM <= 45;
+          if (activeGpsSourceRef.current === 'expo_fused') {
+            if (accOk) {
+              nativeRecoveryStreakRef.current += 1;
+              if (nativeRecoveryStreakRef.current < 2) {
+                isNativeRecoveringFirstFix = true;
+              }
+            } else {
+              nativeRecoveryStreakRef.current = 0;
+              return;
+            }
+          }
         }
       }
 
@@ -1904,6 +1995,9 @@ export function RunScreen({
         Number.isFinite(sample.deltaHeadingRad);
       if (hasFusionHeading) {
         pendingDeltaHeadingRef.current += sample.deltaHeadingRad as number;
+      }
+      if (isNativeRecoveringFirstFix) {
+        return;
       }
 
       // Advance timestamps cleanly: keep smoother delta time tied to real GPS/sim inter-fix times,
@@ -2083,6 +2177,11 @@ export function RunScreen({
         baroRelativeAltM: fusionBaroAltM,
         carryModeHint: !sample.simulated ? steppingDecision.effectiveCarryMode : undefined,
         isHandlingTransient: sampleIsHandling ? true : undefined,
+        altitudeSource:
+          !sample.simulated &&
+          (sample.fixSource === 'native_gnss' || sample.fixSource === 'expo_fused')
+            ? sample.fixSource
+            : undefined,
       });
 
       if (update.accepted) {
@@ -2090,6 +2189,15 @@ export function RunScreen({
         lastAcceptedGpsWallMsRef.current = acceptedWall;
         lastHudTickWallMsRef.current = acceptedWall;
         lastSampleWallMsRef.current = acceptedWall;
+        if (
+          !sample.simulated &&
+          sample.fixSource === 'native_gnss' &&
+          typeof sample.replayWallMs !== 'number'
+        ) {
+          lastAcceptedNativeFixMonoMsRef.current = fixMonoMs;
+          activeGpsSourceRef.current = 'native_gnss';
+          nativeRecoveryStreakRef.current = 0;
+        }
       }
       lastAutoPausedRef.current = update.isPaused;
 
@@ -2143,12 +2251,14 @@ export function RunScreen({
       if (!update.isPaused && liveHrBpm && liveHrBpm > 0) {
         runHrSamplesRef.current.push(liveHrBpm);
         splitHrSamplesRef.current.push(liveHrBpm);
+        stepHrSamplesRef.current.push(liveHrBpm);
       }
       if (!update.isPaused && liveCadenceSpm && liveCadenceSpm > 0) {
         if (liveCadenceSpm >= 60 && liveCadenceSpm <= 240) {
           runCadenceSamplesRef.current.push(liveCadenceSpm);
         }
         splitCadenceSamplesRef.current.push(liveCadenceSpm);
+        stepCadenceSamplesRef.current.push(liveCadenceSpm);
       }
 
       if (update.accepted && update.trackPoint) {
@@ -2211,50 +2321,55 @@ export function RunScreen({
             ? Math.round(calculateGapSecPerKm(alertBasePace, update.gradePercent / 100))
             : undefined;
         const canInterruptSpeech = Date.now() - lastPriorityCueWallMsRef.current >= 6000;
-        const cue = currentPolicy.evaluate({
-          timestampMs: engineTickTs,
-          stepIndex: snap.currentStepIndex,
-          stepLabel: snap.currentStep?.label,
-          stepElapsedSec: snap.stepMovingSec,
-          targetPaceRangeSecPerKm: snap.currentStep?.resolvedPaceRangeSecPerKm,
-          currentPaceSecPerKm: alertBasePace,
-          currentGapSecPerKm: alertGapPace,
-          isPaused: update.isPaused,
-          isLowConfidence: update.paceConfidence === 'low' || update.paceConfidence === 'warming',
-        });
+        if (canInterruptSpeech) {
+          const cue = currentPolicy.evaluate({
+            timestampMs: engineTickTs,
+            stepIndex: snap.currentStepIndex,
+            stepLabel: snap.currentStep?.label,
+            stepElapsedSec: snap.stepMovingSec,
+            targetPaceRangeSecPerKm: snap.currentStep?.resolvedPaceRangeSecPerKm,
+            currentPaceSecPerKm: alertBasePace,
+            currentGapSecPerKm: alertGapPace,
+            isPaused: update.isPaused,
+            isLowConfidence:
+              update.paceConfidence === 'low' ||
+              update.paceConfidence === 'warming' ||
+              update.paceConfidence === 'imu_bridge',
+          });
 
-        if (cue && canInterruptSpeech) {
-          const spoken = cue.text[audioCoach.getEffectiveLocale()];
-          void audioCoach.triggerHaptic('warning');
-          void audioCoach.speak(spoken, {
-            interrupt: true,
-            type: cue.type === 'too_fast' ? 'too_fast' : 'too_slow',
-          });
-        } else if (canInterruptSpeech) {
-          const targetHr = resolveTargetHrRange(
-            snap.currentStep,
-            activeWorkoutRef.current?.type,
-            profileRef.current.maxHr,
-            profileRef.current.restingHr,
-          );
-          const bioCue = biometricPolicyRef.current?.evaluate({
-            elapsedSec: snap.totalMovingSec,
-            locale: audioCoach.getEffectiveLocale(),
-            liveHrBpm,
-            targetHrRange: targetHr?.range,
-            hrZoneLabel: targetHr?.label,
-            hrAlertEnabled: coachingRef.current.hrZoneAlertEnabled,
-            liveCadenceSpm,
-            targetMinCadenceSpm: coachingRef.current.targetMinCadenceSpm,
-            cadenceAlertEnabled: coachingRef.current.cadenceAlertEnabled,
-            moving: !update.isPaused,
-          });
-          if (bioCue) {
+          if (cue) {
+            const spoken = cue.text[audioCoach.getEffectiveLocale()];
             void audioCoach.triggerHaptic('warning');
-            void audioCoach.speak(bioCue.text[audioCoach.getEffectiveLocale()], {
+            void audioCoach.speak(spoken, {
               interrupt: true,
-              type: 'custom',
+              type: cue.type === 'too_fast' ? 'too_fast' : 'too_slow',
             });
+          } else {
+            const targetHr = resolveTargetHrRange(
+              snap.currentStep,
+              activeWorkoutRef.current?.type,
+              profileRef.current.maxHr,
+              profileRef.current.restingHr,
+            );
+            const bioCue = biometricPolicyRef.current?.evaluate({
+              elapsedSec: snap.totalMovingSec,
+              locale: audioCoach.getEffectiveLocale(),
+              liveHrBpm,
+              targetHrRange: targetHr?.range,
+              hrZoneLabel: targetHr?.label,
+              hrAlertEnabled: coachingRef.current.hrZoneAlertEnabled,
+              liveCadenceSpm,
+              targetMinCadenceSpm: coachingRef.current.targetMinCadenceSpm,
+              cadenceAlertEnabled: coachingRef.current.cadenceAlertEnabled,
+              moving: !update.isPaused,
+            });
+            if (bioCue) {
+              void audioCoach.triggerHaptic('warning');
+              void audioCoach.speak(bioCue.text[audioCoach.getEffectiveLocale()], {
+                interrupt: true,
+                type: 'custom',
+              });
+            }
           }
         }
       }

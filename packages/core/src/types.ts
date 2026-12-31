@@ -261,6 +261,10 @@ export interface LapSplit {
   lapIndex: number;
   label: string;
   stepIndex?: number;
+  /** Optional wall/monotonic start timestamp (ms) for exact RTS boundary distance slicing */
+  startedAtMs?: number;
+  /** Optional wall/monotonic end timestamp (ms) for exact RTS boundary distance slicing */
+  endedAtMs?: number;
   distanceMeters: number;
   elapsedSec: number;
   movingSec: number;

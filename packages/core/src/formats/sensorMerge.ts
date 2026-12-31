@@ -18,7 +18,7 @@ export interface SensorMergeOptions {
   maxDriftSec?: number;
   /** Explicit hrSource label to set on the merged activity */
   source?: HrMergeSource;
-  /** Automatically search for watch clock offset up to +/- maxOffsetSearchSec. Default: true */
+  /** Automatically search for watch clock offset up to +/- maxOffsetSearchSec. Default: false (prevents late-start/late-stop shifting on synced watches) */
   autoDetectOffset?: boolean;
   /** Maximum clock offset search window in seconds (default: 60) */
   maxOffsetSearchSec?: number;
@@ -178,7 +178,16 @@ function interpolateMetric(
   queryMs: number,
   maxDriftMs: number,
   selector: (s: WatchSensorSample) => number | undefined,
+  bounds?: { minTs: number; maxTs: number } | null,
 ): number | undefined {
+  // Never backfill outside the watch's actual recorded range for this metric
+  if (bounds === null) {
+    return undefined;
+  }
+  if (bounds !== undefined && (queryMs < bounds.minTs || queryMs > bounds.maxTs)) {
+    return undefined;
+  }
+
   const idx = lowerBound(watchSamples, queryMs);
 
   // Find nearest valid sample at or before queryMs within maxDriftMs
@@ -236,31 +245,43 @@ function recomputeLapSensorStats(laps: LapSplit[], trackpoints: TrackPoint[]): L
     return laps.map((l) => ({ ...l }));
   }
 
-  const hasStepIndices = trackpoints.some((tp) => tp.stepIndex !== undefined);
+  const allHaveStepIndex =
+    trackpoints.every((tp) => tp.stepIndex !== undefined) &&
+    laps.every((l) => l.stepIndex !== undefined);
   const startMs = trackpoints[0]!.timestampMs;
 
   let cumDistBoundary = 0;
   let cumElapsedBoundarySec = 0;
 
-  return laps.map((lap) => {
+  return laps.map((lap, lapIdx) => {
+    const isLast = lapIdx === laps.length - 1;
     let slice: TrackPoint[];
 
-    if (hasStepIndices && lap.stepIndex !== undefined) {
+    if (allHaveStepIndex) {
       slice = trackpoints.filter((tp) => tp.stepIndex === lap.stepIndex);
     } else if (lap.distanceMeters > 0) {
       const loDist = cumDistBoundary;
       const hiDist = cumDistBoundary + lap.distanceMeters;
-      slice = trackpoints.filter(
-        (tp) => tp.cumDistanceM >= loDist - 1e-3 && tp.cumDistanceM <= hiDist + 1e-3,
+      slice = trackpoints.filter((tp) =>
+        isLast
+          ? tp.cumDistanceM >= loDist - 1e-3 && tp.cumDistanceM <= hiDist + 1e-3
+          : tp.cumDistanceM >= loDist - 1e-3 && tp.cumDistanceM < hiDist - 1e-3,
       );
     } else {
-      const loMs = startMs + cumElapsedBoundarySec * 1000;
-      const hiMs = loMs + lap.elapsedSec * 1000;
-      slice = trackpoints.filter((tp) => tp.timestampMs >= loMs && tp.timestampMs <= hiMs);
+      const loMs = lap.startedAtMs ?? startMs + cumElapsedBoundarySec * 1000;
+      const hiMs = lap.endedAtMs ?? loMs + lap.elapsedSec * 1000;
+      slice = trackpoints.filter((tp) =>
+        isLast
+          ? tp.timestampMs >= loMs && tp.timestampMs <= hiMs
+          : tp.timestampMs >= loMs && tp.timestampMs < hiMs,
+      );
     }
 
     cumDistBoundary += lap.distanceMeters;
     cumElapsedBoundarySec += lap.elapsedSec;
+
+    const movingSlice = slice.filter((tp) => tp.isPaused !== true);
+    const activeSlice = movingSlice.length > 0 ? movingSlice : slice;
 
     let hrSum = 0;
     let hrCount = 0;
@@ -268,7 +289,7 @@ function recomputeLapSensorStats(laps: LapSplit[], trackpoints: TrackPoint[]): L
     let cadSum = 0;
     let cadCount = 0;
 
-    for (const tp of slice) {
+    for (const tp of activeSlice) {
       if (tp.hrBpm !== undefined && tp.hrBpm > 0) {
         hrSum += tp.hrBpm;
         hrCount++;
@@ -304,7 +325,7 @@ export function mergeWatchSensorsIntoActivity(
 ): SensorMergeResult {
   const maxDriftSec = options.maxDriftSec ?? 10;
   const maxDriftMs = maxDriftSec * 1000;
-  const autoDetectOffset = options.autoDetectOffset ?? true;
+  const autoDetectOffset = options.autoDetectOffset ?? false;
   const maxOffsetSearchSec = options.maxOffsetSearchSec ?? 60;
   const overwriteExisting = options.overwriteExisting ?? true;
   const hrSource = options.source ?? inferMergeSource(watchSamplesInput);
@@ -331,17 +352,22 @@ export function mergeWatchSensorsIntoActivity(
           cadCount++;
         }
       }
+      const hasHr = hrCount > 0;
+      const hasCad = cadCount > 0;
+      const shouldWriteHr = hasHr && (overwriteExisting || phoneActivity.avgHr === undefined);
+      const shouldWriteMaxHr = hasHr && (overwriteExisting || phoneActivity.maxHr === undefined);
+      const shouldWriteCad = hasCad && (overwriteExisting || phoneActivity.avgCadenceSpm === undefined);
       const updatedActivity: ActivityRecord = {
         ...phoneActivity,
-        hrSource: hrCount > 0 ? hrSource : phoneActivity.hrSource,
-        avgHr: hrCount > 0 ? Math.round(hrSum / hrCount) : phoneActivity.avgHr,
-        maxHr: hrCount > 0 ? Math.round(maxHr) : phoneActivity.maxHr,
-        avgCadenceSpm: cadCount > 0 ? Math.round(cadSum / cadCount) : phoneActivity.avgCadenceSpm,
+        hrSource: shouldWriteHr ? hrSource : phoneActivity.hrSource,
+        avgHr: shouldWriteHr ? Math.round(hrSum / hrCount) : phoneActivity.avgHr,
+        maxHr: shouldWriteMaxHr ? Math.round(maxHr) : phoneActivity.maxHr,
+        avgCadenceSpm: shouldWriteCad ? Math.round(cadSum / cadCount) : phoneActivity.avgCadenceSpm,
       };
       return {
         activity: updatedActivity,
-        matchedHrPoints: hrCount,
-        matchedCadencePoints: cadCount,
+        matchedHrPoints: shouldWriteHr ? hrCount : 0,
+        matchedCadencePoints: shouldWriteCad ? cadCount : 0,
         totalTrackpoints: 0,
         coverageRatio: 0,
         detectedOffsetSec: 0,
@@ -398,24 +424,56 @@ export function mergeWatchSensorsIntoActivity(
     : 0;
   const detectedOffsetMs = detectedOffsetSec * 1000;
 
+  const hrBounds = (() => {
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    for (const s of watchSamples) {
+      if (s.hrBpm !== undefined) {
+        if (s.timestampMs < minTs) minTs = s.timestampMs;
+        if (s.timestampMs > maxTs) maxTs = s.timestampMs;
+      }
+    }
+    return Number.isFinite(minTs) ? { minTs, maxTs } : null;
+  })();
+  const cadBounds = (() => {
+    let minTs = Infinity;
+    let maxTs = -Infinity;
+    for (const s of watchSamples) {
+      if (s.cadenceSpm !== undefined) {
+        if (s.timestampMs < minTs) minTs = s.timestampMs;
+        if (s.timestampMs > maxTs) maxTs = s.timestampMs;
+      }
+    }
+    return Number.isFinite(minTs) ? { minTs, maxTs } : null;
+  })();
+
   let matchedHrPoints = 0;
   let matchedCadencePoints = 0;
+  let matchedUnionPoints = 0;
 
   const mergedTrackpoints: TrackPoint[] = phoneTrackpoints.map((tp) => {
     const queryMs = tp.timestampMs - detectedOffsetMs;
-    const mergedHr = interpolateMetric(watchSamples, queryMs, maxDriftMs, (s) => s.hrBpm);
-    const mergedCad = interpolateMetric(watchSamples, queryMs, maxDriftMs, (s) => s.cadenceSpm);
+    const mergedHr = interpolateMetric(watchSamples, queryMs, maxDriftMs, (s) => s.hrBpm, hrBounds);
+    const mergedCad = interpolateMetric(watchSamples, queryMs, maxDriftMs, (s) => s.cadenceSpm, cadBounds);
 
     let nextHr = tp.hrBpm;
+    let hrMatched = false;
     if (mergedHr !== undefined && (overwriteExisting || nextHr === undefined)) {
       nextHr = mergedHr;
       matchedHrPoints++;
+      hrMatched = true;
     }
 
     let nextCad = tp.cadenceSpm;
+    let cadMatched = false;
     if (mergedCad !== undefined && (overwriteExisting || nextCad === undefined)) {
       nextCad = mergedCad;
       matchedCadencePoints++;
+      cadMatched = true;
+    }
+
+    if (hrMatched || cadMatched) {
+      matchedUnionPoints++;
     }
 
     return {
@@ -458,10 +516,9 @@ export function mergeWatchSensorsIntoActivity(
     trackpoints: mergedTrackpoints,
   };
 
-  const matchedAny = Math.max(matchedHrPoints, matchedCadencePoints);
   const coverageRatio =
     phoneTrackpoints.length > 0
-      ? Math.round((matchedAny / phoneTrackpoints.length) * 1000) / 1000
+      ? Math.round((matchedUnionPoints / phoneTrackpoints.length) * 1000) / 1000
       : 0;
 
   return {

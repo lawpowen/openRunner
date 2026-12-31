@@ -1637,6 +1637,7 @@ describe('mergeWatchSensorsIntoActivity & matchActivityToPlannedWorkout', () => 
 
     const result = mergeWatchSensorsIntoActivity(phoneActivity, watchSamples, {
       maxDriftSec: 5,
+      autoDetectOffset: true,
       source: 'health_connect_merge',
     });
 

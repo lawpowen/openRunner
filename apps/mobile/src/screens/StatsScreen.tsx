@@ -590,6 +590,7 @@ export function StatsScreen({
                           padding={3}
                           strokeWidth={2}
                           showMarkers={false}
+                          maxPoints={150}
                         />
                         <Ionicons
                           name="chevron-forward"

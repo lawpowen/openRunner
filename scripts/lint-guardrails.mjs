@@ -401,7 +401,10 @@ function isTextExt(filePath) {
     'apps/mobile/modules/openrunner-run-service/android/src/main/java/dev/openrunner/app/runservice/OpenRunnerTelemetryManager.kt';
   const ktSrc = readUtf8(ktPath);
   const issues = [];
-  if (!runSrc.includes('lastNativeFixWallMsRef') || !runSrc.includes("sample.fixSource === 'expo_fused'")) {
+  if (
+    !runSrc.includes('lastAcceptedNativeFixMonoMsRef') ||
+    !runSrc.includes("sample.fixSource === 'expo_fused'")
+  ) {
     issues.push('RunScreen missing single authoritative GPS exclusion for expo_fused');
   }
   if (!runSrc.includes('rts.smoothedElevationMeters')) {
@@ -409,7 +412,7 @@ function isTextExt(filePath) {
   }
   if (
     !ktSrc.includes('lastAccelStepElapsedMs') ||
-    !ktSrc.includes('!accelRegistered || (nowElapsed - lastAccelStepElapsedMs) > 3000L')
+    !ktSrc.includes('!accelRegistered || accelQuiet')
   ) {
     issues.push('OpenRunnerTelemetryManager must keep 50 Hz accelerometer primary over TYPE_STEP_DETECTOR');
   }
@@ -434,11 +437,14 @@ function isTextExt(filePath) {
   if (/evt\.type\s*===\s*'km_split'\s*&&\s*!hasStepStarted/.test(runSrc)) {
     issues.push('RunScreen must not suppress km_split voice announcements with !hasStepStarted');
   }
+  if (runSrc.includes('alignTrackOvalTrajectory(')) {
+    issues.push('RunScreen finalizeRun must not permanently mutate saved RTS trackpoints via alignTrackOvalTrajectory');
+  }
   recordRule(
     'route-svg-resolution-and-km-split-voice',
     issues.length === 0,
     issues.length === 0
-      ? 'RouteSvg high-res track decimation & unconditional km_split announcements enforced'
+      ? 'RouteSvg high-res track decimation, display-only oval & unconditional km_split announcements enforced'
       : issues.join('; '),
   );
 }

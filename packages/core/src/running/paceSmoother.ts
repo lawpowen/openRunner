@@ -161,6 +161,8 @@ export interface GpsSample {
   carryModeHint?: 'pelvis_pocket' | 'arm_or_hand' | 'unknown';
   /** True while phone handling transient (pulling out / re-inserting) or initial settling gate is active */
   isHandlingTransient?: boolean;
+  /** Optional GNSS altitude datum source; switching re-anchors the elevation LPF to prevent ellipsoid/geoid jumps */
+  altitudeSource?: 'native_gnss' | 'expo_fused';
 }
 
 /** Gen-2 IMU kinematics window fields that can be merged into a {@link GpsSample}. */
@@ -763,6 +765,7 @@ export class GpsPaceSmoother {
   private preSurgeOscG: number | undefined = undefined;
   private lastImpactG: number | undefined = undefined;
   private elevationSource: 'gps' | 'baro' = 'gps';
+  private lastGpsAltSource: 'native_gnss' | 'expo_fused' | undefined = undefined;
   private baroOffsetM = 0;
 
   constructor(config: PaceSmootherConfig = {}) {
@@ -1545,7 +1548,12 @@ export class GpsPaceSmoother {
     // 7. Elevation & Grade
     const resolvedElevationM = this.resolveElevationM(sample);
     if (resolvedElevationM !== undefined) {
-      this.updateElevation(resolvedElevationM, !this.isPaused, sample.timestampMs);
+      this.updateElevation(
+        resolvedElevationM,
+        !this.isPaused,
+        sample.timestampMs,
+        sample.altitudeSource,
+      );
     }
 
     this.lastAccepted = sample;
@@ -1872,6 +1880,7 @@ export class GpsPaceSmoother {
     this.preSurgeOscG = undefined;
     this.lastImpactG = undefined;
     this.elevationSource = 'gps';
+    this.lastGpsAltSource = undefined;
     this.baroOffsetM = 0;
   }
 
@@ -2237,18 +2246,23 @@ export class GpsPaceSmoother {
     timestampMs: number,
     fallbackPaceSecPerKm?: number,
   ): number | undefined {
-    if (this.isPaused || this.movingSec < 12 || this.rollingWindow.length === 0) {
+    if (this.isPaused || this.rollingWindow.length === 0) {
       return fallbackPaceSecPerKm;
     }
     const cutoffMs = timestampMs - 15_000;
     let speedDtSum = 0;
     let dtSum = 0;
     for (const entry of this.rollingWindow) {
-      if (entry.timestampMs < cutoffMs) continue;
-      speedDtSum += entry.kalmanSpeedMps * entry.dtSec;
-      dtSum += entry.dtSec;
+      if (entry.timestampMs <= cutoffMs) continue;
+      const overlapSec = Math.max(
+        0,
+        Math.min(entry.dtSec, (entry.timestampMs - cutoffMs) / 1000),
+      );
+      if (overlapSec <= 0) continue;
+      speedDtSum += entry.kalmanSpeedMps * overlapSec;
+      dtSum += overlapSec;
     }
-    if (dtSum <= 0) {
+    if (dtSum < 8) {
       return fallbackPaceSecPerKm;
     }
     const avgSpeed = speedDtSum / dtSum;
@@ -2313,12 +2327,64 @@ export class GpsPaceSmoother {
     return stride !== undefined ? Math.round(stride * 100) / 100 : undefined;
   }
 
-  private updateElevation(rawElevationM: number, isMoving: boolean, timestampMs?: number): void {
+  private fitOlsSlope(startIdx: number, endIdxExclusive: number): { slope: number; spanM: number } | null {
+    const count = endIdxExclusive - startIdx;
+    if (count < 6) return null;
+    const spanM = this.cumDistanceM - this.elevationHistory[startIdx]!.cumDistanceM;
+    if (spanM <= 1e-6) return null;
+    let sumD = 0;
+    let sumE = 0;
+    for (let i = startIdx; i < endIdxExclusive; i++) {
+      const pt = this.elevationHistory[i]!;
+      sumD += pt.cumDistanceM;
+      sumE += pt.elevationM;
+    }
+    const meanD = sumD / count;
+    const meanE = sumE / count;
+    let sDD = 0;
+    let sDE = 0;
+    for (let i = startIdx; i < endIdxExclusive; i++) {
+      const pt = this.elevationHistory[i]!;
+      const dd = pt.cumDistanceM - meanD;
+      sDD += dd * dd;
+      sDE += dd * (pt.elevationM - meanE);
+    }
+    if (sDD <= 1e-6) return null;
+    return { slope: sDE / sDD, spanM };
+  }
+
+  private updateElevation(
+    rawElevationM: number,
+    isMoving: boolean,
+    timestampMs?: number,
+    altitudeSource?: 'native_gnss' | 'expo_fused',
+  ): void {
+    const isGpsElev = this.elevationSource === 'gps';
+    if (
+      isGpsElev &&
+      altitudeSource !== undefined &&
+      this.lastGpsAltSource !== undefined &&
+      altitudeSource !== this.lastGpsAltSource
+    ) {
+      // Switching WGS84 ellipsoid <-> geoid altitude datum: re-anchor cleanly so datum offset adds 0 m climb
+      this.smoothedElevationM = rawElevationM;
+      this.elevationAnchorM = rawElevationM;
+      this.elevationHistory = [];
+      if (timestampMs !== undefined) {
+        this.lastElevTimestampMs = timestampMs;
+      }
+      this.lastGpsAltSource = altitudeSource;
+      return;
+    }
+    if (isGpsElev && altitudeSource !== undefined) {
+      this.lastGpsAltSource = altitudeSource;
+    }
+
     let elevationM = rawElevationM;
-    if (this.elevationSource === 'gps') {
+    if (isGpsElev) {
       if (this.smoothedElevationM === null) {
         this.smoothedElevationM = rawElevationM;
-      } else {
+      } else if (isMoving) {
         const dtSec =
           timestampMs !== undefined && this.lastElevTimestampMs !== null
             ? clampNum((timestampMs - this.lastElevTimestampMs) / 1000, 0.25, 5)
@@ -2354,21 +2420,22 @@ export class GpsPaceSmoother {
       elevationM,
     });
 
-    // Keep roughly 2x effective grade window of history so GPS mode has a stable 50 m+ baseline
-    const isGpsElev = this.elevationSource === 'gps';
+    // Keep roughly 2x effective grade window (and >= 180 m in GPS mode for dual-window 120 m gentle-slope detection)
     const effectiveGradeWindowM = isGpsElev
       ? Math.max(this.gradeWindowMeters, 50)
       : this.gradeWindowMeters;
     const verticalNoiseDeadbandM = isGpsElev ? 1.8 : 0.5;
     const minDistSpanM = isGpsElev ? 15 : 10;
-    const maxSpanM = Math.max(effectiveGradeWindowM * 1.5, 40);
+    const maxSpanM = isGpsElev
+      ? Math.max(effectiveGradeWindowM * 1.5, 180)
+      : Math.max(effectiveGradeWindowM * 1.5, 40);
     while (this.elevationHistory.length > 2) {
       const first = this.elevationHistory[0];
       const second = this.elevationHistory[1];
       if (
         first &&
         second &&
-        this.cumDistanceM - second.cumDistanceM >= effectiveGradeWindowM &&
+        this.cumDistanceM - second.cumDistanceM >= (isGpsElev ? 120 : effectiveGradeWindowM) &&
         this.cumDistanceM - first.cumDistanceM > maxSpanM
       ) {
         this.elevationHistory.shift();
@@ -2377,7 +2444,7 @@ export class GpsPaceSmoother {
       }
     }
 
-    // Find reference index at least effectiveGradeWindowM behind (or oldest)
+    // Find short-window reference index (>= effectiveGradeWindowM behind, or oldest)
     let refIdx = 0;
     for (let i = this.elevationHistory.length - 2; i >= 0; i--) {
       const candidate = this.elevationHistory[i];
@@ -2394,39 +2461,42 @@ export class GpsPaceSmoother {
       let slope: number | null = null;
       let fittedRiseM = elevationM - refPoint.elevationM;
 
-      // In GPS-only mode, fit an OLS linear slope over the entire window to minimize variance
-      // from +/-2-3 m altitude jitter without blunting real sustained climbs.
+      // In GPS-only mode, fit an OLS linear slope over the short 50 m window (steep climbs)
+      // and fall back to a longer 120 m window (2.6 m deadband) to catch sustained 3% gentle climbs.
       if (isGpsElev && winCount >= 6) {
-        let sumD = 0;
-        let sumE = 0;
-        for (let i = refIdx; i < this.elevationHistory.length; i++) {
-          const pt = this.elevationHistory[i]!;
-          sumD += pt.cumDistanceM;
-          sumE += pt.elevationM;
-        }
-        const meanD = sumD / winCount;
-        const meanE = sumE / winCount;
-        let sDD = 0;
-        let sDE = 0;
-        for (let i = refIdx; i < this.elevationHistory.length; i++) {
-          const pt = this.elevationHistory[i]!;
-          const dd = pt.cumDistanceM - meanD;
-          sDD += dd * dd;
-          sDE += dd * (pt.elevationM - meanE);
-        }
-        if (sDD > 1e-6) {
-          slope = sDE / sDD;
-          fittedRiseM = slope * fullSpanM;
+        const shortFit = this.fitOlsSlope(refIdx, this.elevationHistory.length);
+        if (shortFit !== null) {
+          slope = shortFit.slope;
+          fittedRiseM = shortFit.slope * shortFit.spanM;
         }
       } else if (fullSpanM > 1e-6) {
         slope = (elevationM - refPoint.elevationM) / fullSpanM;
       }
 
       if (slope !== null && fullSpanM >= minDistSpanM) {
-        const rawGradePct =
+        let rawGradePct =
           Math.abs(fittedRiseM) <= verticalNoiseDeadbandM
             ? 0
             : clampNum(slope * 100, -45, 45);
+
+        if (isGpsElev && rawGradePct === 0) {
+          const totalHistSpanM = this.cumDistanceM - this.elevationHistory[0]!.cumDistanceM;
+          if (totalHistSpanM >= 110) {
+            let longRefIdx = 0;
+            for (let i = this.elevationHistory.length - 2; i >= 0; i--) {
+              const candidate = this.elevationHistory[i];
+              if (candidate && this.cumDistanceM - candidate.cumDistanceM >= 120) {
+                longRefIdx = i;
+                break;
+              }
+            }
+            const longFit = this.fitOlsSlope(longRefIdx, this.elevationHistory.length);
+            if (longFit !== null && Math.abs(longFit.slope * longFit.spanM) > 2.6) {
+              rawGradePct = clampNum(longFit.slope * 100, -45, 45);
+            }
+          }
+        }
+
         if (!this.gradeInitialized) {
           this.gradePercent = rawGradePct;
           this.gradeInitialized = true;

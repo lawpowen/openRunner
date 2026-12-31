@@ -510,6 +510,9 @@ export class AudioCoach {
   private history: AudioCueLogEntry[] = [];
   private listeners = new Set<(entry: AudioCueLogEntry) => void>();
   private countdownTimers: Array<ReturnType<typeof setTimeout>> = [];
+  private speechQueue: Array<{ text: string; type: AudioCueType }> = [];
+  private isSpeaking = false;
+  private speechFallbackTimer: ReturnType<typeof setTimeout> | null = null;
   private cueCounter = 0;
 
   constructor(initialConfig?: Partial<AudioCoachConfig>) {
@@ -613,8 +616,89 @@ export class AudioCoach {
     }
   }
 
+  private clearSpeechQueue(): void {
+    this.speechQueue = [];
+    this.isSpeaking = false;
+    if (this.speechFallbackTimer) {
+      clearTimeout(this.speechFallbackTimer);
+      this.speechFallbackTimer = null;
+    }
+  }
+
+  private pumpSpeechQueue(): void {
+    if (this.isSpeaking || this.speechQueue.length === 0) return;
+    if (!this.config.voiceEnabled) {
+      this.clearSpeechQueue();
+      return;
+    }
+    const next = this.speechQueue.shift();
+    if (!next) return;
+
+    this.isSpeaking = true;
+    const effectiveLocale = this.getEffectiveLocale();
+    const lang = getSpeechLanguageTag(effectiveLocale, this.config.voiceLanguage);
+    let settled = false;
+    const finishItem = () => {
+      if (settled) return;
+      settled = true;
+      if (this.speechFallbackTimer) {
+        clearTimeout(this.speechFallbackTimer);
+        this.speechFallbackTimer = null;
+      }
+      this.isSpeaking = false;
+      this.pumpSpeechQueue();
+    };
+    this.speechFallbackTimer = setTimeout(finishItem, 8000);
+
+    if (Platform.OS === 'web') {
+      if (
+        typeof window !== 'undefined' &&
+        'speechSynthesis' in window &&
+        typeof SpeechSynthesisUtterance !== 'undefined'
+      ) {
+        try {
+          const utterance = new SpeechSynthesisUtterance(next.text);
+          const matched = resolveWebVoice(this.config.voiceIdentifier, effectiveLocale);
+          if (matched) {
+            utterance.voice = matched;
+            utterance.lang = matched.lang || lang;
+          } else {
+            utterance.lang = lang;
+          }
+          utterance.rate = this.config.rate;
+          utterance.pitch = this.config.pitch;
+          utterance.volume = this.config.volume;
+          utterance.onend = finishItem;
+          utterance.onerror = finishItem;
+          window.speechSynthesis.speak(utterance);
+        } catch {
+          finishItem();
+        }
+      } else {
+        finishItem();
+      }
+      return;
+    }
+
+    try {
+      Speech.speak(next.text, {
+        language: lang,
+        ...(this.config.voiceIdentifier ? { voice: this.config.voiceIdentifier } : {}),
+        rate: this.config.rate,
+        pitch: this.config.pitch,
+        volume: this.config.volume,
+        onDone: finishItem,
+        onStopped: finishItem,
+        onError: finishItem,
+      });
+    } catch {
+      finishItem();
+    }
+  }
+
   async stop(): Promise<void> {
     this.cancelCountdown();
+    this.clearSpeechQueue();
     if (Platform.OS === 'web') {
       if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
         try {
@@ -639,58 +723,34 @@ export class AudioCoach {
     const trimmed = text.trim();
     if (!trimmed) return;
 
-    this.emitCue(options?.type ?? 'custom', trimmed);
+    const cueType = options?.type ?? 'custom';
+    this.emitCue(cueType, trimmed);
 
     if (!this.config.voiceEnabled) {
       return;
     }
 
-    const effectiveLocale = this.getEffectiveLocale();
-    const lang = getSpeechLanguageTag(effectiveLocale, this.config.voiceLanguage);
-
-    if (Platform.OS === 'web') {
-      if (
-        typeof window !== 'undefined' &&
-        'speechSynthesis' in window &&
-        typeof SpeechSynthesisUtterance !== 'undefined'
-      ) {
-        try {
-          if (options?.interrupt) {
+    if (options?.interrupt) {
+      this.clearSpeechQueue();
+      if (Platform.OS === 'web') {
+        if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+          try {
             window.speechSynthesis.cancel();
+          } catch {
+            // Ignore web speech cancel errors
           }
-          const utterance = new SpeechSynthesisUtterance(trimmed);
-          const matched = resolveWebVoice(this.config.voiceIdentifier, effectiveLocale);
-          if (matched) {
-            utterance.voice = matched;
-            utterance.lang = matched.lang || lang;
-          } else {
-            utterance.lang = lang;
-          }
-          utterance.rate = this.config.rate;
-          utterance.pitch = this.config.pitch;
-          utterance.volume = this.config.volume;
-          window.speechSynthesis.speak(utterance);
+        }
+      } else {
+        try {
+          await Speech.stop();
         } catch {
-          // Ignore unsupported browser TTS environments
+          // Ignore native stop errors
         }
       }
-      return;
     }
 
-    try {
-      if (options?.interrupt) {
-        await Speech.stop();
-      }
-      Speech.speak(trimmed, {
-        language: lang,
-        ...(this.config.voiceIdentifier ? { voice: this.config.voiceIdentifier } : {}),
-        rate: this.config.rate,
-        pitch: this.config.pitch,
-        volume: this.config.volume,
-      });
-    } catch {
-      // Ignore TTS runtime errors
-    }
+    this.speechQueue.push({ text: trimmed, type: cueType });
+    this.pumpSpeechQueue();
   }
 
   /**
@@ -831,6 +891,7 @@ export class AudioCoach {
     stepLabel: string,
     targetPaceText?: string,
     customCue?: string,
+    options?: { interrupt?: boolean },
   ): Promise<void> {
     const loc = this.getEffectiveLocale();
     const baseText = targetPaceText
@@ -842,7 +903,10 @@ export class AudioCoach {
 
     const fullText = customCue ? `${baseText} ${customCue}` : baseText;
     await this.triggerHaptic('medium');
-    await this.speak(fullText, { interrupt: true, type: 'step_start' });
+    await this.speak(fullText, {
+      interrupt: options?.interrupt ?? true,
+      type: 'step_start',
+    });
   }
 
   async announceCountdown(secondsLeft: 3 | 2 | 1 | 0, nextStepLabel?: string): Promise<void> {
@@ -913,6 +977,7 @@ export class AudioCoach {
     distanceText: string,
     durationText: string,
     avgPaceText: string,
+    options?: { interrupt?: boolean },
   ): Promise<void> {
     playWebBeep(880, 180);
     await this.triggerHaptic('success');
@@ -921,7 +986,10 @@ export class AudioCoach {
       duration: durationText,
       pace: avgPaceText,
     });
-    await this.speak(text, { interrupt: true, type: 'workout_complete' });
+    await this.speak(text, {
+      interrupt: options?.interrupt ?? true,
+      type: 'workout_complete',
+    });
   }
 }
 

@@ -160,6 +160,7 @@ export class WorkoutRunnerEngine {
 
   // Current step / active lap state
   private currentStepIndex = 0;
+  private stepStartedAtMs: number | null = null;
   private stepElapsedSec = 0;
   private stepMovingSec = 0;
   private stepDistanceMeters = 0;
@@ -190,6 +191,7 @@ export class WorkoutRunnerEngine {
     this.startedAtMs = startTimestampMs;
     this.lastTickMs = startTimestampMs;
     this.currentStepIndex = 0;
+    this.stepStartedAtMs = startTimestampMs;
     this.resetCurrentStepState();
 
     const firstStep = this.steps[0];
@@ -373,7 +375,7 @@ export class WorkoutRunnerEngine {
 
     if (this.steps.length === 0) {
       // Free-run manual lap split
-      const lap = this.finalizeCurrentLap(`Lap ${this.laps.length + 1}`, undefined);
+      const lap = this.finalizeCurrentLap(`Lap ${this.laps.length + 1}`, undefined, nowMs);
       this.laps.push(lap);
       events.push({
         type: 'step_completed',
@@ -385,6 +387,7 @@ export class WorkoutRunnerEngine {
       });
 
       this.currentStepIndex++;
+      this.stepStartedAtMs = nowMs;
       this.resetCurrentStepState();
       events.push({
         type: 'step_started',
@@ -451,7 +454,7 @@ export class WorkoutRunnerEngine {
     // Record final partial step/lap if any time/distance accrued or no laps recorded yet
     if (this.stepElapsedSec > 0 || this.stepDistanceMeters > 0 || this.laps.length === 0) {
       const label = currentStep ? currentStep.label : `Lap ${this.laps.length + 1}`;
-      const lap = this.finalizeCurrentLap(label, currentStep ? this.currentStepIndex : undefined);
+      const lap = this.finalizeCurrentLap(label, currentStep ? this.currentStepIndex : undefined, nowMs);
       this.laps.push(lap);
       events.push({
         type: 'step_completed',
@@ -636,7 +639,7 @@ export class WorkoutRunnerEngine {
   ): void {
     const finishedStep = this.steps[this.currentStepIndex];
     const label = finishedStep ? finishedStep.label : `Lap ${this.laps.length + 1}`;
-    const lap = this.finalizeCurrentLap(label, this.currentStepIndex);
+    const lap = this.finalizeCurrentLap(label, this.currentStepIndex, timestampMs);
     this.laps.push(lap);
 
     events.push({
@@ -650,6 +653,7 @@ export class WorkoutRunnerEngine {
     });
 
     this.currentStepIndex++;
+    this.stepStartedAtMs = timestampMs;
     this.resetCurrentStepState();
 
     const nextStep = this.steps[this.currentStepIndex];
@@ -668,7 +672,7 @@ export class WorkoutRunnerEngine {
     }
   }
 
-  private finalizeCurrentLap(label: string, stepIndex?: number): LapSplit {
+  private finalizeCurrentLap(label: string, stepIndex?: number, endedAtMs?: number): LapSplit {
     const dist = Math.round(this.stepDistanceMeters * 100) / 100;
     const elapsed = Math.round(this.stepElapsedSec * 100) / 100;
     const moving = Math.round(this.stepMovingSec * 100) / 100;
@@ -679,6 +683,8 @@ export class WorkoutRunnerEngine {
       lapIndex: this.laps.length,
       label,
       stepIndex,
+      ...(this.stepStartedAtMs !== null ? { startedAtMs: Math.round(this.stepStartedAtMs) } : {}),
+      ...(endedAtMs !== undefined ? { endedAtMs: Math.round(endedAtMs) } : {}),
       distanceMeters: dist,
       elapsedSec: elapsed,
       movingSec: moving,

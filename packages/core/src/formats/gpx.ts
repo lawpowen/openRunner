@@ -249,6 +249,7 @@ export function computeTrackpointMetrics(
 export function buildKmSplitsFromTrackpoints(
   trackpoints: TrackPoint[],
   splitDistanceMeters = 1000,
+  unitLabel = 'KM',
 ): LapSplit[] {
   if (trackpoints.length < 2 || splitDistanceMeters <= 0) {
     return [];
@@ -305,7 +306,7 @@ export function buildKmSplitsFromTrackpoints(
     const rawLapGap = computeActivityAverageGap(acc.pts);
     return {
       lapIndex: laps.length,
-      label: `KM ${laps.length + 1}`,
+      label: `${unitLabel} ${laps.length + 1}`,
       distanceMeters: Math.round(acc.distM * 100) / 100,
       elapsedSec,
       movingSec,

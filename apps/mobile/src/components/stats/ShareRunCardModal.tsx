@@ -340,10 +340,13 @@ export function ShareRunCardModal({
     }
   }, [visible, initialVariant]);
 
-  const displayTrackpoints = useMemo(
-    () => alignTrackOvalTrajectory(activity?.trackpoints ?? []).trackpoints,
-    [activity?.id, activity?.trackpoints],
-  );
+  const displayTrackpoints = useMemo(() => {
+    const raw = activity?.trackpoints ?? [];
+    if (activity?.distanceAudit?.notes?.includes('track_oval_aligned')) {
+      return raw;
+    }
+    return alignTrackOvalTrajectory(raw).trackpoints;
+  }, [activity?.id, activity?.trackpoints, activity?.distanceAudit?.notes]);
   const matchedPr = useMemo(
     () => (activity ? prs.find((p) => p.activityId === activity.id) : undefined),
     [prs, activity],
