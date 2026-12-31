@@ -68,7 +68,7 @@ import {
 } from '../db/repository';
 import { createCleanState, isUntouchedDemoState } from '../db/seedData';
 import { translate, type TranslationKey, type TranslationVars } from '../i18n';
-import { getSkinTheme, type ThemeMode, type ThemeSkinId, type ThemeTokens } from '../theme/tokens';
+import { getSkinTheme, THEME_SKINS, type ThemeMode, type ThemeSkinId, type ThemeTokens } from '../theme/tokens';
 import { audioCoach } from '../services/audioCoach';
 import {
   getSyncConfig,
@@ -167,6 +167,35 @@ interface StoredUiPrefs {
 }
 
 let cachedUiPrefs: StoredUiPrefs | null = null;
+
+const VALID_SKIN_IDS = new Set<string>(THEME_SKINS.map((s) => s.id));
+
+interface WebLaunchParams {
+  lang?: Locale;
+  skin?: ThemeSkinId;
+  demo?: boolean;
+}
+
+function readWebLaunchParams(): WebLaunchParams {
+  if (Platform.OS !== 'web' || typeof globalThis === 'undefined' || !('location' in globalThis)) {
+    return {};
+  }
+  try {
+    const search = globalThis.location?.search;
+    if (!search) return {};
+    const params = new URLSearchParams(search);
+    const rawLang = params.get('lang');
+    const lang: Locale | undefined =
+      rawLang === 'en' ? 'en' : rawLang === 'zh-CN' || rawLang === 'zh' ? 'zh-CN' : undefined;
+    const rawSkin = params.get('skin');
+    const skin: ThemeSkinId | undefined =
+      rawSkin && VALID_SKIN_IDS.has(rawSkin) ? (rawSkin as ThemeSkinId) : undefined;
+    const demo = params.get('demo') === '1' || params.get('demo') === 'true';
+    return { lang, skin, demo };
+  } catch {
+    return {};
+  }
+}
 
 function readUiPrefsSync(): StoredUiPrefs {
   if (cachedUiPrefs) return cachedUiPrefs;
@@ -421,12 +450,15 @@ export interface AppProviderProps {
 
 export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const initialPrefs = useMemo(() => readUiPrefsSync(), []);
+  const webLaunchParams = useMemo(() => readWebLaunchParams(), []);
   const [snapshot, setSnapshot] = useState<AppStateSnapshot>(() => createCleanState());
   const [isReady, setIsReady] = useState(false);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
   const [needsOnboarding, setNeedsOnboarding] = useState(false);
-  const [skinId, setSkinIdState] = useState<ThemeSkinId>(initialPrefs.skinId ?? 'ekiden');
+  const [skinId, setSkinIdState] = useState<ThemeSkinId>(
+    webLaunchParams.skin ?? initialPrefs.skinId ?? 'volt',
+  );
   const [coachingSettings, setCoachingSettings] = useState<CoachingSettings>({
     ...DEFAULT_COACHING_SETTINGS,
     ...(initialPrefs.coachingSettings ?? {}),
@@ -801,15 +833,40 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     setIsLoading(true);
     try {
       const [prefs] = await Promise.all([readUiPrefsAsync(), initDb()]);
-      if (prefs.skinId) {
+      const launch = readWebLaunchParams();
+      if (launch.skin) {
+        setSkinIdState(launch.skin);
+        writeUiPrefs({ skinId: launch.skin, themeMode: getSkinTheme(launch.skin).mode });
+      } else if (prefs.skinId) {
         setSkinIdState(prefs.skinId);
       }
       if (prefs.coachingSettings) {
         setCoachingSettings((prev) => ({ ...prev, ...prefs.coachingSettings }));
       }
-      const loaded = await loadAppState();
+      let loaded = await loadAppState();
+      const untouchedDemo = isUntouchedDemoState(loaded);
+      const isFreshClean =
+        loaded.plans.length === 0 &&
+        loaded.activities.length === 0 &&
+        loaded.prs.length === 0 &&
+        loaded.shoes.length === 0;
+
+      if (launch.demo && (isFreshClean || untouchedDemo)) {
+        loaded = await repoResetToSeedData();
+        writeUiPrefs({ onboardingCompleted: true });
+      }
+      if (launch.lang && loaded.profile.locale !== launch.lang) {
+        const nextProfile: AthleteProfile = {
+          ...loaded.profile,
+          locale: launch.lang,
+          updatedAt: new Date().toISOString(),
+        };
+        await repoSaveProfile(nextProfile);
+        loaded = { ...loaded, profile: nextProfile };
+      }
+
       setSnapshot(loaded);
-      if (loaded.aiProviders.length === 0) {
+      if (loaded.aiProviders.length === 0 && !launch.demo) {
         void maybeAutoDiscoverWebHomelabGemini(loaded).then((discovered) => {
           if (discovered) {
             setSnapshot(discovered);
@@ -817,13 +874,15 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
         });
       }
 
-      const untouchedDemo = isUntouchedDemoState(loaded);
-      const isFreshClean =
+      const finalUntouchedDemo = isUntouchedDemoState(loaded);
+      const finalFreshClean =
         loaded.plans.length === 0 &&
         loaded.activities.length === 0 &&
         loaded.prs.length === 0 &&
         loaded.shoes.length === 0;
-      const shouldOnboard = !prefs.onboardingCompleted && (isFreshClean || untouchedDemo);
+      const shouldOnboard = launch.demo
+        ? false
+        : !prefs.onboardingCompleted && (finalFreshClean || finalUntouchedDemo);
       setNeedsOnboarding(shouldOnboard);
       setError(null);
     } catch (err) {

@@ -20,11 +20,15 @@
         <span>open<strong>Runner</strong></span>
       </a>
       <div class="nav-links">
-        <a href="#features">Features</a>
-        <a href="#screens">Screenshots</a>
-        <a href="#watches">Watches</a>
-        <a href="#selfhost">Self-Host</a>
-        <a href="demo/" class="nav-demo">Live Demo</a>
+        <a href="#features" data-i18n="nav.features">Features</a>
+        <a href="#screens" data-i18n="nav.screens">Screenshots</a>
+        <a href="#watches" data-i18n="nav.watches">Watches</a>
+        <a href="#selfhost" data-i18n="nav.selfhost">Self-Host</a>
+        <div class="lang-switch" role="group" aria-label="Language">
+          <button type="button" data-lang-btn="en" class="active">EN</button>
+          <button type="button" data-lang-btn="zh">中文</button>
+        </div>
+        <a href="demo/?demo=1&amp;lang=en&amp;skin=volt" id="nav-demo-link" class="nav-demo" data-i18n="nav.demo">Live Demo</a>
         <a href="https://github.com/lawpowen/openRunner" class="nav-gh">GitHub</a>
       </div>
     </nav>
@@ -34,32 +38,35 @@
     <!-- Hero -->
     <section class="hero container">
       <div class="hero-copy">
-        <p class="eyebrow">v1.0.0 &middot; AGPL-3.0 &middot; Local-First</p>
-        <h1>Your runs.<br />Your paces.<br /><span class="accent">Your data.</span></h1>
-        <p class="lead">
+        <p class="eyebrow" data-i18n="hero.eyebrow">v1.0.0 &middot; AGPL-3.0 &middot; Local-First &middot; Volt Skin</p>
+        <h1 data-i18n-html="hero.title">Your runs.<br />Your paces.<br /><span class="accent">Your data.</span></h1>
+        <p class="lead" data-i18n="hero.lead">
           A free, open-source running training and GPS voice coaching app.
           Periodized Open JSON plans, VDOT &amp; GAP pacing, 8-brand watch import,
           and Bring-Your-Own AI &mdash; with zero ads, zero telemetry, and no forced cloud.
         </p>
         <div class="cta-row">
-          <a class="btn btn-primary" href="https://github.com/lawpowen/openRunner/releases/latest">
+          <a class="btn btn-primary" href="https://github.com/lawpowen/openRunner/releases/latest" data-i18n="hero.apk">
             Download Android APK
           </a>
-          <a class="btn btn-secondary" href="demo/">
-            Try Live Demo &rarr;
+          <a class="btn btn-secondary" href="demo/?demo=1&amp;lang=en&amp;skin=volt">
+            English Demo &rarr;
+          </a>
+          <a class="btn btn-secondary" href="demo/?demo=1&amp;lang=zh-CN&amp;skin=volt">
+            中文 Demo &rarr;
           </a>
         </div>
-        <p class="meta-note">
+        <p class="meta-note" data-i18n-html="hero.meta">
           Android 7.0+ signed APK with SHA-256 verification &middot;
           <a href="https://github.com/lawpowen/openRunner">Source on GitHub</a>
         </p>
       </div>
       <div class="hero-phones" aria-label="openRunner app preview">
         <div class="phone phone-main">
-          <img src="img/plan-volt.png" alt="openRunner periodized training plan screen" loading="eager" />
+          <img id="hero-img-plan" src="img/plan-en.png" alt="openRunner periodized training plan screen" loading="eager" />
         </div>
         <div class="phone phone-side">
-          <img src="img/run-volt.png" alt="openRunner live GPS run HUD with GAP pacing" loading="eager" />
+          <img id="hero-img-run" src="img/run-en.png" alt="openRunner live GPS run HUD with GAP pacing" loading="eager" />
         </div>
       </div>
     </section>
@@ -67,33 +74,33 @@
     <!-- Features -->
     <section id="features" class="section container">
       <div class="section-head">
-        <h2>Built for the road, track, and trail.</h2>
-        <p>Every tool stays on your phone in local SQLite. Export everything anytime as open JSON or GPX.</p>
+        <h2 data-i18n="features.title">Built for the road, track, and trail.</h2>
+        <p data-i18n="features.sub">Every tool stays on your phone in local SQLite. Export everything anytime as open JSON or GPX.</p>
       </div>
       <div class="grid">
         <article class="card">
-          <h3>Periodized Open JSON Plans</h3>
-          <p>Base, Build, Peak, and Taper phases with weekly mileage/TSS caps, Plan A/B fallbacks, and arbitrarily nested interval steps.</p>
+          <h3 data-i18n="f1.title">Periodized Open JSON Plans</h3>
+          <p data-i18n="f1.desc">Base, Build, Peak, and Taper phases with weekly mileage/TSS caps, Plan A/B fallbacks, and arbitrarily nested interval steps.</p>
         </article>
         <article class="card">
-          <h3>VDOT &amp; GAP Pacing</h3>
-          <p>Automatic Jack Daniels E/M/T/I/R zone expansion, per-step pace overrides, and Minetti Grade Adjusted Pace for hilly routes.</p>
+          <h3 data-i18n="f2.title">VDOT &amp; GAP Pacing</h3>
+          <p data-i18n="f2.desc">Automatic Jack Daniels E/M/T/I/R zone expansion, per-step pace overrides, and Minetti Grade Adjusted Pace for hilly routes.</p>
         </article>
         <article class="card">
-          <h3>Live GPS &amp; Anti-Spam Voice</h3>
-          <p>1D Kalman + 12s rolling velocity smoothing, Auto-Pause, 3-2-1 step countdowns, hysteresis alerts, and Indoor Treadmill mode.</p>
+          <h3 data-i18n="f3.title">Live GPS &amp; Anti-Spam Voice</h3>
+          <p data-i18n="f3.desc">3D IMU/GNSS fusion, Kalman + Cholesky RTS post-run smoothing, Auto-Pause, 3-2-1 step countdowns, and Indoor Treadmill mode.</p>
         </article>
         <article class="card">
-          <h3>PR Wall &amp; Fitness Curve</h3>
-          <p>Strict elapsed-time 5K/10K/HM/FM best efforts, local Banister CTL/ATL/TSB load curve, and running shoe mileage tracking.</p>
+          <h3 data-i18n="f4.title">PR Wall &amp; Fitness Curve</h3>
+          <p data-i18n="f4.desc">Strict elapsed-time 5K/10K/HM/FM best efforts, local Banister CTL/ATL/TSB load curve, and running shoe mileage tracking.</p>
         </article>
         <article class="card">
-          <h3>BYO AI &amp; Local LLM</h3>
-          <p>Use OpenAI-compatible APIs, Anthropic, Gemini, LAN Ollama, or zero-config prompt copy/paste. Visual diff proposals keep you in control.</p>
+          <h3 data-i18n="f5.title">BYO AI &amp; Local LLM</h3>
+          <p data-i18n="f5.desc">Use OpenAI-compatible APIs, Anthropic, Gemini, LAN Ollama, or zero-config prompt copy/paste. Visual diff proposals keep you in control.</p>
         </article>
         <article class="card">
-          <h3>Offline Share Cards &amp; Themes</h3>
-          <p>Generate run summary posters and transparent route stickers completely offline, across 10 athletic light and dark UI skins.</p>
+          <h3 data-i18n="f6.title">10 Skins &amp; Offline Posters</h3>
+          <p data-i18n="f6.desc">Generate run summary posters and transparent route stickers completely offline, across 10 athletic light and dark UI skins.</p>
         </article>
       </div>
     </section>
@@ -102,29 +109,33 @@
     <section id="screens" class="section section-alt">
       <div class="container">
         <div class="section-head">
-          <h2>Five focused screens. Zero clutter.</h2>
-          <p>Swipe through the real app in the dark <strong>Volt</strong> theme, or launch the <a href="demo/">interactive browser demo</a> with a built-in GPS simulator.</p>
+          <h2 data-i18n="screens.title">Five focused screens. Zero clutter.</h2>
+          <p data-i18n-html="screens.sub">
+            Showcased in the signature <strong>Volt</strong> dark theme &mdash; or launch the
+            <a href="demo/?demo=1&amp;lang=en&amp;skin=volt">English Demo</a> /
+            <a href="demo/?demo=1&amp;lang=zh-CN&amp;skin=volt">中文 Demo</a> with a built-in GPS simulator.
+          </p>
         </div>
         <div class="shot-row">
           <figure class="shot">
-            <img src="img/plan-volt.png" alt="Training Plan" loading="lazy" />
-            <figcaption>Plan &amp; A/B Workouts</figcaption>
+            <img data-shot="plan" src="img/plan-en.png" alt="Training Plan" loading="lazy" />
+            <figcaption data-i18n="s1">Plan &amp; A/B Workouts</figcaption>
           </figure>
           <figure class="shot">
-            <img src="img/run-volt.png" alt="Live Run HUD" loading="lazy" />
-            <figcaption>Live GPS &amp; GAP HUD</figcaption>
+            <img data-shot="run" src="img/run-en.png" alt="Live GPS Run HUD" loading="lazy" />
+            <figcaption data-i18n="s2">Live GPS &amp; GAP HUD</figcaption>
           </figure>
           <figure class="shot">
-            <img src="img/ai-volt.png" alt="AI Coach Proposals" loading="lazy" />
-            <figcaption>AI Coach Proposals</figcaption>
+            <img data-shot="stats" src="img/stats-en.png" alt="PR Wall and Fitness Curve" loading="lazy" />
+            <figcaption data-i18n="s3">PRs, CTL/ATL &amp; Shoes</figcaption>
           </figure>
           <figure class="shot">
-            <img src="img/recap-volt.png" alt="Shareable Recap Poster Studio" loading="lazy" />
-            <figcaption>Offline Recap Studio</figcaption>
+            <img data-shot="ai" src="img/ai-en.png" alt="AI Coach Proposals" loading="lazy" />
+            <figcaption data-i18n="s4">AI Coach Proposals</figcaption>
           </figure>
           <figure class="shot">
-            <img src="img/settings-volt.png" alt="Settings, Import and Export" loading="lazy" />
-            <figcaption>Sensors &amp; Data Export</figcaption>
+            <img data-shot="settings" src="img/settings-en.png" alt="Settings, Skins and Sensors" loading="lazy" />
+            <figcaption data-i18n="s5">10 Skins &amp; Sensors</figcaption>
           </figure>
         </div>
       </div>
@@ -133,8 +144,8 @@
     <!-- Watch Compatibility -->
     <section id="watches" class="section container">
       <div class="section-head">
-        <h2>Works with the watch on your wrist.</h2>
-        <p>Import <code>.gpx</code>, <code>.tcx</code>, binary <code>.fit</code>, or your full Strava archive <code>.zip</code>, and backfill heart rate &amp; cadence into phone GPS runs.</p>
+        <h2 data-i18n="watches.title">Works with the watch on your wrist.</h2>
+        <p data-i18n-html="watches.sub">Import <code>.gpx</code>, <code>.tcx</code>, binary <code>.fit</code>, or your full Strava archive <code>.zip</code>, and backfill heart rate &amp; cadence into phone GPS runs.</p>
       </div>
       <div class="brand-list">
         <span>Garmin</span>
@@ -152,12 +163,12 @@
     <section id="selfhost" class="section section-alt">
       <div class="container split">
         <div>
-          <h2>Own your sync server too.</h2>
-          <p>
+          <h2 data-i18n="selfhost.title">Own your sync server too.</h2>
+          <p data-i18n-html="selfhost.desc">
             Run <strong>openRunner</strong> strictly on your phone, or self-host the lightweight
             <code>node:sqlite</code> sync hub with Docker Compose &mdash; free forever under AGPL-3.0.
           </p>
-          <p class="small-muted">
+          <p class="small-muted" data-i18n="selfhost.note">
             To keep development sustainable without locking core features, we may offer an optional
             hosted cloud sync subscription in the future. Self-hosting retains full feature parity.
           </p>
@@ -171,13 +182,141 @@ docker compose up -d --build</code></pre>
   </main>
 
   <footer class="footer container">
-    <p>openRunner &middot; AGPL-3.0 &middot; No ads, no telemetry, no lock-in.</p>
+    <p data-i18n="footer.copy">openRunner &middot; AGPL-3.0 &middot; No ads, no telemetry, no lock-in.</p>
     <div class="footer-links">
-      <a href="demo/">Live Demo</a>
+      <a href="demo/?demo=1&amp;lang=en&amp;skin=volt">EN Demo</a>
+      <a href="demo/?demo=1&amp;lang=zh-CN&amp;skin=volt">中文 Demo</a>
       <a href="https://github.com/lawpowen/openRunner">GitHub</a>
       <a href="https://github.com/lawpowen/openRunner/releases">Releases</a>
-      <a href="https://github.com/sponsors/lawpowen">Sponsor</a>
+      <a href="https://github.com/sponsors/lawpowen" data-i18n="footer.sponsor">Sponsor</a>
     </div>
   </footer>
+
+  <script>
+    const COPY = {
+      en: {
+        'nav.features': 'Features',
+        'nav.screens': 'Screenshots',
+        'nav.watches': 'Watches',
+        'nav.selfhost': 'Self-Host',
+        'nav.demo': 'Live Demo',
+        'hero.eyebrow': 'v1.0.0 · AGPL-3.0 · Local-First · Volt Skin',
+        'hero.title': 'Your runs.<br />Your paces.<br /><span class="accent">Your data.</span>',
+        'hero.lead': 'A free, open-source running training and GPS voice coaching app. Periodized Open JSON plans, VDOT & GAP pacing, 8-brand watch import, and Bring-Your-Own AI — with zero ads, zero telemetry, and no forced cloud.',
+        'hero.apk': 'Download Android APK',
+        'hero.meta': 'Android 7.0+ signed APK with SHA-256 verification · <a href="https://github.com/lawpowen/openRunner">Source on GitHub</a>',
+        'features.title': 'Built for the road, track, and trail.',
+        'features.sub': 'Every tool stays on your phone in local SQLite. Export everything anytime as open JSON or GPX.',
+        'f1.title': 'Periodized Open JSON Plans',
+        'f1.desc': 'Base, Build, Peak, and Taper phases with weekly mileage/TSS caps, Plan A/B fallbacks, and arbitrarily nested interval steps.',
+        'f2.title': 'VDOT & GAP Pacing',
+        'f2.desc': 'Automatic Jack Daniels E/M/T/I/R zone expansion, per-step pace overrides, and Minetti Grade Adjusted Pace for hilly routes.',
+        'f3.title': 'Live GPS & Anti-Spam Voice',
+        'f3.desc': '3D IMU/GNSS fusion, Kalman + Cholesky RTS post-run smoothing, Auto-Pause, 3-2-1 step countdowns, and Indoor Treadmill mode.',
+        'f4.title': 'PR Wall & Fitness Curve',
+        'f4.desc': 'Strict elapsed-time 5K/10K/HM/FM best efforts, local Banister CTL/ATL/TSB load curve, and running shoe mileage tracking.',
+        'f5.title': 'BYO AI & Local LLM',
+        'f5.desc': 'Use OpenAI-compatible APIs, Anthropic, Gemini, LAN Ollama, or zero-config prompt copy/paste. Visual diff proposals keep you in control.',
+        'f6.title': '10 Skins & Offline Posters',
+        'f6.desc': 'Generate run summary posters and transparent route stickers completely offline, across 10 athletic light and dark UI skins.',
+        'screens.title': 'Five focused screens. Zero clutter.',
+        'screens.sub': 'Showcased in the signature <strong>Volt</strong> dark theme — or launch the <a href="demo/?demo=1&amp;lang=en&amp;skin=volt">English Demo</a> / <a href="demo/?demo=1&amp;lang=zh-CN&amp;skin=volt">中文 Demo</a> with a built-in GPS simulator.',
+        's1': 'Plan & A/B Workouts',
+        's2': 'Live GPS & GAP HUD',
+        's3': 'PRs, CTL/ATL & Shoes',
+        's4': 'AI Coach Proposals',
+        's5': '10 Skins & Sensors',
+        'watches.title': 'Works with the watch on your wrist.',
+        'watches.sub': 'Import <code>.gpx</code>, <code>.tcx</code>, binary <code>.fit</code>, or your full Strava archive <code>.zip</code>, and backfill heart rate &amp; cadence into phone GPS runs.',
+        'selfhost.title': 'Own your sync server too.',
+        'selfhost.desc': 'Run <strong>openRunner</strong> strictly on your phone, or self-host the lightweight <code>node:sqlite</code> sync hub with Docker Compose — free forever under AGPL-3.0.',
+        'selfhost.note': 'To keep development sustainable without locking core features, we may offer an optional hosted cloud sync subscription in the future. Self-hosting retains full feature parity.',
+        'footer.copy': 'openRunner · AGPL-3.0 · No ads, no telemetry, no lock-in.',
+        'footer.sponsor': 'Sponsor',
+      },
+      zh: {
+        'nav.features': '核心功能',
+        'nav.screens': '应用截图',
+        'nav.watches': '手表兼容',
+        'nav.selfhost': '自托管',
+        'nav.demo': '在线体验',
+        'hero.eyebrow': 'v1.0.0 · AGPL-3.0 · 本地优先 · Volt 电柠皮肤',
+        'hero.title': '你的跑步。<br />你的配速。<br /><span class="accent">你的数据。</span>',
+        'hero.lead': '免费、开源、本地优先的跑步训练与 GPS 语音教练 App。周期化 Open JSON 课表、VDOT 与 GAP 配速、8 大手表品牌导入、自备 AI / 本地大模型——零广告、零遥测、不强制上云。',
+        'hero.apk': '下载 Android APK',
+        'hero.meta': 'Android 7.0+ 正式签名包（含 SHA-256 校验）· <a href="https://github.com/lawpowen/openRunner">GitHub 源码</a>',
+        'features.title': '为路跑、操场与越野而生。',
+        'features.sub': '所有数据保存在手机本地 SQLite，随时导出开放 JSON 或 GPX。',
+        'f1.title': '周期化 Open JSON 计划',
+        'f1.desc': '支持基础 / 强化 / 巅峰 / 减量四阶段、周跑量与 TSS 上限、Plan A/B 备选课表及任意嵌套间歇结构。',
+        'f2.title': 'VDOT 与 GAP 配速',
+        'f2.desc': '自动推导 Jack Daniels E/M/T/I/R 区间，支持单步绝对配速覆盖及 Minetti 坡度调整配速。',
+        'f3.title': '户外 GPS 与防骚扰语音',
+        'f3.desc': '3D 惯导与 GNSS 融合、卡尔曼 + Cholesky RTS 轨迹重建、自动暂停、3-2-1 倒计时与跑步机模式。',
+        'f4.title': 'PR 荣誉墙与体能曲线',
+        'f4.desc': '严格总时长滑窗检测 5K/10K/HM/FM 最佳成绩，本地计算 CTL/ATL/TSB 负荷曲线并追踪跑鞋里程。',
+        'f5.title': '自备 AI 与本地大模型',
+        'f5.desc': '支持 OpenAI 兼容接口、Anthropic、Gemini、局域网 Ollama 或免配置 Prompt 复制粘贴；改课表先看 Diff 提案。',
+        'f6.title': '10 套皮肤与离线海报',
+        'f6.desc': '完全离线生成跑步总结海报与透明轨迹贴纸，内置 10 套明暗竞技主题皮肤自由切换。',
+        'screens.title': '五个专注界面，零冗余干扰。',
+        'screens.sub': '采用标志性 <strong>Volt</strong> 深色皮肤展示——也可直接体验内置 GPS 模拟器的 <a href="demo/?demo=1&amp;lang=en&amp;skin=volt">English Demo</a> / <a href="demo/?demo=1&amp;lang=zh-CN&amp;skin=volt">中文 Demo</a>。',
+        's1': '计划与 A/B 课表',
+        's2': '实时 GPS 与 GAP',
+        's3': 'PR / CTL / 跑鞋',
+        's4': 'AI 教练提案',
+        's5': '10 套皮肤与传感器',
+        'watches.title': '无缝兼容你手腕上的手表。',
+        'watches.sub': '支持导入 <code>.gpx</code>、<code>.tcx</code>、二进制 <code>.fit</code> 或 Strava 历史归档 <code>.zip</code>，可将手表心率与步频回填进手机 GPS 轨迹。',
+        'selfhost.title': '连同步服务器也归你自己。',
+        'selfhost.desc': '既可纯单机离线使用，也可通过 Docker Compose 一键自托管轻量 <code>node:sqlite</code> 同步中心——基于 AGPL-3.0 永久免费。',
+        'selfhost.note': '为保障长期开发与服务器成本，未来可能会提供可选的官方托管云同步订阅；核心功能永久免费，自托管保留完整功能。',
+        'footer.copy': 'openRunner · AGPL-3.0 · 无广告、无遥测、不锁定数据。',
+        'footer.sponsor': '赞助支持',
+      },
+    };
+
+    function applyLang(lang) {
+      const l = lang === 'zh' ? 'zh' : 'en';
+      document.documentElement.lang = l === 'zh' ? 'zh-CN' : 'en';
+      const dict = COPY[l];
+      document.querySelectorAll('[data-i18n]').forEach((el) => {
+        const key = el.getAttribute('data-i18n');
+        if (dict[key]) el.textContent = dict[key];
+      });
+      document.querySelectorAll('[data-i18n-html]').forEach((el) => {
+        const key = el.getAttribute('data-i18n-html');
+        if (dict[key]) el.innerHTML = dict[key];
+      });
+      document.querySelectorAll('[data-lang-btn]').forEach((btn) => {
+        btn.classList.toggle('active', btn.getAttribute('data-lang-btn') === l);
+      });
+      const navDemo = document.getElementById('nav-demo-link');
+      if (navDemo) {
+        navDemo.href = l === 'zh' ? 'demo/?demo=1&lang=zh-CN&skin=volt' : 'demo/?demo=1&lang=en&skin=volt';
+      }
+      document.getElementById('hero-img-plan').src = `img/plan-${l}.png`;
+      document.getElementById('hero-img-run').src = `img/run-${l}.png`;
+      document.querySelectorAll('[data-shot]').forEach((img) => {
+        img.src = `img/${img.getAttribute('data-shot')}-${l}.png`;
+      });
+      try { localStorage.setItem('openrunner-site-lang', l); } catch {}
+    }
+
+    document.querySelectorAll('[data-lang-btn]').forEach((btn) => {
+      btn.addEventListener('click', () => applyLang(btn.getAttribute('data-lang-btn')));
+    });
+
+    const params = new URLSearchParams(window.location.search);
+    const paramLang = params.get('lang');
+    let saved = null;
+    try { saved = localStorage.getItem('openrunner-site-lang'); } catch {}
+    const initial = paramLang === 'zh' || paramLang === 'zh-CN'
+      ? 'zh'
+      : paramLang === 'en'
+        ? 'en'
+        : saved || 'en';
+    applyLang(initial);
+  </script>
 </body>
 </html>
