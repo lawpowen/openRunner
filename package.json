@@ -9,10 +9,15 @@
     "apps/*"
   ],
   "scripts": {
-    "test": "npm --workspace=@openrunner/core run test",
+    "lint": "node scripts/lint-guardrails.mjs",
+    "test:core": "npm --workspace=@openrunner/core run test",
+    "test:mobile": "node --test apps/mobile/test/sqlite-fk-upserts.test.mjs",
+    "test:sync": "node --test apps/sync-server/test/server.test.mjs",
+    "test": "npm run test:core && npm run test:mobile && npm run test:sync",
     "typecheck:core": "npm --workspace=@openrunner/core run typecheck",
     "typecheck:mobile": "npm --workspace=@openrunner/mobile run typecheck",
     "typecheck": "npm run typecheck:core && npm run typecheck:mobile",
+    "check": "npm run lint && npm run typecheck && npm test",
     "mobile:web": "npm --workspace=@openrunner/mobile run web",
     "android:prebuild": "npm --workspace=@openrunner/mobile exec -- expo prebuild --platform android",
     "android:keystore:init": "node scripts/init-android-keystore.mjs",

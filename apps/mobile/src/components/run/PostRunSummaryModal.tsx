@@ -55,6 +55,7 @@ export interface CompletedRunDraft {
   elevationLossMeters: number;
   avgHr?: number;
   maxHr?: number;
+  avgCadenceSpm?: number;
   hrSource?: HrMergeSource;
   laps: LapSplit[];
   trackpoints: TrackPoint[];
@@ -238,11 +239,13 @@ export function PostRunSummaryModal({
     try {
       const cadenceSamples = draft.trackpoints
         .map((tp) => tp.cadenceSpm)
-        .filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c >= 90);
+        .filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c >= 60 && c <= 240);
       const computedAvgCadenceSpm =
-        cadenceSamples.length > 0
-          ? Math.round(cadenceSamples.reduce((acc, c) => acc + c, 0) / cadenceSamples.length)
-          : undefined;
+        draft.avgCadenceSpm && draft.avgCadenceSpm >= 60 && draft.avgCadenceSpm <= 240
+          ? Math.round(draft.avgCadenceSpm)
+          : cadenceSamples.length > 0
+            ? Math.round(cadenceSamples.reduce((acc, c) => acc + c, 0) / cadenceSamples.length)
+            : undefined;
 
       const hrSamples = draft.trackpoints
         .map((tp) => tp.hrBpm)

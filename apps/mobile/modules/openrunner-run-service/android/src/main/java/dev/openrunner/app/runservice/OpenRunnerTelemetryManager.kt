@@ -60,17 +60,17 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     private const val RMS_WINDOW_MS = 1500L
     private const val SYMMETRY_RING_CAPACITY = 8
 
-    private const val HW_STEP_QUIET_MS = 2200L
+    private const val HW_STEP_QUIET_MS = 1500L
     private const val PEAK_REFRACTORY_MS = 235L
-    private const val PEAK_MIN_THRESHOLD_MPS2 = 0.9
+    private const val PEAK_MIN_THRESHOLD_MPS2 = 0.55
     private const val BP_WARMUP_SAMPLES = 12
 
     private const val MIN_DT_S = 0.005
     private const val MAX_DT_S = 0.080
     private const val GAP_RESET_NS = 250_000_000L
 
-    private const val BP_LOW_HZ = 1.8
-    private const val BP_HIGH_HZ = 4.2
+    private const val BP_LOW_HZ = 1.3
+    private const val BP_HIGH_HZ = 3.8
     private const val ACCEL_UP_LPF_HZ = 0.25
     private const val TURNING_YAW_RATE = 0.12
     private const val YAW_LPF_HZ = 0.9
@@ -193,6 +193,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private var bpWarmup = 0
   private var pkPrev1 = 0.0
   private var pkPrev2 = 0.0
+  private var pkArmed = true
   private var lastPeakEventMs = 0L
 
   // Rolling 1.5 s RMS of filtered vertical acceleration
@@ -452,6 +453,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     bpWarmup = 0
     pkPrev1 = 0.0
     pkPrev2 = 0.0
+    pkArmed = true
   }
 
   private fun hasFineLocationPermission(): Boolean {
@@ -481,8 +483,9 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
             hardwareStepDetectorFired = true
             lastHwStepElapsedMs = nowElapsed
             cadenceSource = "hardware_step_detector"
-            // Accelerometer bandpass fallback stays alive in case the OEM batches TYPE_STEP_DETECTOR
-            recordStepLocked(nowElapsed)
+            // Use hardware SensorEvent.timestamp so HyperOS/MIUI batched steps aren't collapsed by debounce
+            val stepElapsedMs = resolveSensorEventElapsedMs(event.timestamp, nowElapsed)
+            recordStepLocked(stepElapsedMs)
           }
         }
 
@@ -665,10 +668,14 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
 
     pushRmsLocked(y * y, eventMs)
 
-    // Local maximum on the previous sample with adaptive threshold + 235 ms refractory
+    // Local maximum on the previous sample with zero-crossing re-arm + adaptive threshold + 235 ms refractory
+    if (y < 0.0) {
+      pkArmed = true
+    }
     val threshold = max(PEAK_MIN_THRESHOLD_MPS2, 0.5 * 1.41421356 * verticalRmsMps2)
-    if (pkPrev1 > pkPrev2 && pkPrev1 >= y && pkPrev1 > threshold) {
+    if (pkArmed && pkPrev1 > pkPrev2 && pkPrev1 >= y && pkPrev1 > threshold) {
       if (lastPeakEventMs == 0L || eventMs - lastPeakEventMs >= PEAK_REFRACTORY_MS) {
+        pkArmed = false
         val interval = if (lastPeakEventMs > 0L) eventMs - lastPeakEventMs else 0L
         lastPeakEventMs = eventMs
         if (interval in 240L..1500L) {
@@ -677,7 +684,8 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
         val hwActive = hardwareStepDetectorFired && (nowMs - lastHwStepElapsedMs) <= HW_STEP_QUIET_MS
         if (!hwActive) {
           cadenceSource = "accelerometer_imu"
-          recordStepLocked(nowMs)
+          val stepElapsedMs = resolveSensorEventElapsedMs(tsNs, nowMs)
+          recordStepLocked(stepElapsedMs)
         }
       }
     }
@@ -685,7 +693,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     pkPrev1 = y
   }
 
-  /** RBJ constant-0dB-peak biquad bandpass centred at sqrt(1.8*4.2) Hz spanning 1.8-4.2 Hz. */
+  /** RBJ constant-0dB-peak biquad bandpass centred at sqrt(1.3*3.8) Hz spanning 1.3-3.8 Hz. */
   private fun computeBandpassCoefsLocked(dt: Double) {
     val f0 = sqrt(BP_LOW_HZ * BP_HIGH_HZ)
     val q = f0 / (BP_HIGH_HZ - BP_LOW_HZ)
@@ -1106,20 +1114,29 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     return stepRing[(stepHead - stepCount + i + STEP_RING_CAPACITY) % STEP_RING_CAPACITY]
   }
 
-  private fun recordStepLocked(nowElapsedMs: Long) {
-    if (lastStepElapsedMs > 0L && nowElapsedMs - lastStepElapsedMs < 220L) {
+  private fun resolveSensorEventElapsedMs(eventTimestampNs: Long, nowElapsedMs: Long): Long {
+    val monoMs = eventTimestampNs / 1_000_000L
+    return if (monoMs in (nowElapsedMs - 15_000L)..(nowElapsedMs + 250L)) {
+      min(monoMs, nowElapsedMs)
+    } else {
+      nowElapsedMs
+    }
+  }
+
+  private fun recordStepLocked(stepElapsedMs: Long) {
+    if (lastStepElapsedMs > 0L && stepElapsedMs - lastStepElapsedMs < 220L) {
       return
     }
-    lastStepElapsedMs = nowElapsedMs
+    lastStepElapsedMs = stepElapsedMs
     sessionSteps++
-    stepRing[stepHead] = nowElapsedMs
+    stepRing[stepHead] = stepElapsedMs
     stepHead = (stepHead + 1) % STEP_RING_CAPACITY
     if (stepCount < STEP_RING_CAPACITY) stepCount++
-    pruneStepsLocked(nowElapsedMs)
+    pruneStepsLocked(stepElapsedMs)
   }
 
   private fun pruneStepsLocked(nowElapsedMs: Long) {
-    val cutoff = nowElapsedMs - 10_000L
+    val cutoff = nowElapsedMs - 12_000L
     while (stepCount > 0 && stepAt(0) < cutoff) {
       stepCount--
     }
@@ -1129,16 +1146,16 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private fun computeCadenceStateLocked(nowElapsed: Long) {
     pruneStepsLocked(nowElapsed)
     val msSinceLastStep = if (lastStepElapsedMs > 0L) nowElapsed - lastStepElapsedMs else Long.MAX_VALUE
-    var recent4sCount = 0
+    var recentStepCount = 0
     for (i in 0 until stepCount) {
-      if (nowElapsed - stepAt(i) <= 4000L) recent4sCount++
+      if (nowElapsed - stepAt(i) <= 4500L) recentStepCount++
     }
-    outIsStepping = msSinceLastStep <= 2600L && recent4sCount >= 2
+    outIsStepping = msSinceLastStep <= 3200L && recentStepCount >= 2
     outCadenceSpm = if (outIsStepping) computeMedianCadenceLocked(nowElapsed) else 0.0
   }
 
   private fun computeMedianCadenceLocked(nowElapsedMs: Long): Double {
-    val windowCutoff = nowElapsedMs - 6500L
+    val windowCutoff = nowElapsedMs - 8000L
     var n = 0
     var prev = -1L
     var recentCount = 0
@@ -1148,7 +1165,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
       recentCount++
       if (prev >= 0L) {
         val dt = t - prev
-        if (dt in 240L..980L) {
+        if (dt in 240L..1200L) {
           cadenceScratch[n++] = dt
         }
       }

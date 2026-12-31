@@ -735,7 +735,9 @@ export function RunScreen({
   const bleHrCapturedRef = useRef<boolean>(false);
   const runHrSamplesRef = useRef<number[]>([]);
   const splitHrSamplesRef = useRef<number[]>([]);
+  const runCadenceSamplesRef = useRef<number[]>([]);
   const splitCadenceSamplesRef = useRef<number[]>([]);
+  const liveTelemetryOwnedByRunRef = useRef<boolean>(false);
   const treadmillTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const telemetryPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
   const hudClockTimerRef = useRef<ReturnType<typeof setInterval> | null>(null);
@@ -961,6 +963,7 @@ export function RunScreen({
     return () => {
       void gpsTrackerRef.current.stop();
       void stopRunKeepAlive();
+      liveTelemetryOwnedByRunRef.current = false;
       void stopNativeTelemetrySensors();
       if (treadmillTimerRef.current) {
         clearInterval(treadmillTimerRef.current);
@@ -1018,7 +1021,7 @@ export function RunScreen({
         imuReady: isNativeTelemetrySupported(),
       });
 
-      if (Platform.OS === 'android') {
+      if (Platform.OS === 'android' && !liveTelemetryOwnedByRunRef.current) {
         void startNativeTelemetrySensors({
           enableGnss: true,
           enableImu: false,
@@ -1101,7 +1104,7 @@ export function RunScreen({
           // Ignore
         }
       }
-      if (Platform.OS === 'android' && phase === 'pre_run') {
+      if (Platform.OS === 'android' && !liveTelemetryOwnedByRunRef.current) {
         void stopNativeTelemetrySensors();
       }
     };
@@ -1259,6 +1262,7 @@ export function RunScreen({
 
     void gpsTrackerRef.current.stop();
     void stopRunKeepAlive();
+    liveTelemetryOwnedByRunRef.current = false;
     void stopNativeTelemetrySensors();
     if (treadmillTimerRef.current) {
       clearInterval(treadmillTimerRef.current);
@@ -1417,6 +1421,17 @@ export function RunScreen({
         : undefined;
     const computedMaxHr =
       finalHrSamples.length > 0 ? Math.round(Math.max(...finalHrSamples)) : undefined;
+    const cadenceValues = runCadenceSamplesRef.current.filter((c) => c >= 60 && c <= 240);
+    const tpCadenceValues = normalizedTrackpoints
+      .map((tp) => tp.cadenceSpm)
+      .filter((c): c is number => typeof c === 'number' && Number.isFinite(c) && c >= 60 && c <= 240);
+    const finalCadenceSamples = cadenceValues.length > 0 ? cadenceValues : tpCadenceValues;
+    const computedAvgCadenceSpm =
+      finalCadenceSamples.length > 0
+        ? Math.round(
+            finalCadenceSamples.reduce((acc, c) => acc + c, 0) / finalCadenceSamples.length,
+          )
+        : undefined;
 
     setCompletedDraft({
       mode: currentRunMode,
@@ -1432,6 +1447,7 @@ export function RunScreen({
       elevationLossMeters: smootherState?.elevationLossM ?? 0,
       avgHr: computedAvgHr,
       maxHr: computedMaxHr,
+      avgCadenceSpm: computedAvgCadenceSpm,
       hrSource: bleHrCapturedRef.current ? 'ble_hr' : undefined,
       laps: snap.laps,
       trackpoints: normalizedTrackpoints,
@@ -1611,6 +1627,7 @@ export function RunScreen({
     bleHrCapturedRef.current = false;
     runHrSamplesRef.current = [];
     splitHrSamplesRef.current = [];
+    runCadenceSamplesRef.current = [];
     splitCadenceSamplesRef.current = [];
 
     const startWallMs = Date.now();
@@ -1712,6 +1729,9 @@ export function RunScreen({
           splitHrSamplesRef.current.push(liveHrBpm);
         }
         if (liveCadenceSpm) {
+          if (liveCadenceSpm >= 60 && liveCadenceSpm <= 240) {
+            runCadenceSamplesRef.current.push(liveCadenceSpm);
+          }
           splitCadenceSamplesRef.current.push(liveCadenceSpm);
         }
 
@@ -1870,10 +1890,13 @@ export function RunScreen({
         bleDataNow.cadenceSpm > 0 &&
         bleRscTs !== null &&
         nowWallForBle - bleRscTs <= 6000;
-      const bleSaysStepping = bleCadFresh && (bleDataNow.cadenceSpm as number) >= 100;
+      const bleSaysStepping = bleCadFresh && (bleDataNow.cadenceSpm as number) >= 75;
 
       const preStepIdx = currentEngine.getSnapshot().currentStepIndex;
       const hwSnap = !sample.simulated ? nativeTelemetryRef.current : null;
+      const latestFrameNow = !sample.simulated ? latestFusionFrameRef.current : null;
+      const latestFrameFresh =
+        latestFrameNow !== null && Math.abs(nowWallForBle - latestFrameNow.wallTimeMs) <= 2500;
       const hwFixFresh = hwSnap !== null && hwSnap.nativeFixAgeMs !== null && hwSnap.nativeFixAgeMs <= 3500;
       const effectiveSpeedMps =
         sample.speedMps !== null && sample.speedMps >= 0
@@ -1890,21 +1913,39 @@ export function RunScreen({
             ? hwSnap.nativeSpeedAccuracyMps
             : null;
       const hwImuActive = hwSnap !== null && hwSnap.active && hwSnap.imuAvailable;
+      const imuIsStepping = latestFrameFresh
+        ? latestFrameNow.isStepping
+        : hwImuActive && hwSnap.isStepping;
+      const imuCadenceRaw = latestFrameFresh
+        ? latestFrameNow.cadenceSpm
+        : hwImuActive
+          ? hwSnap.cadenceSpm
+          : 0;
       const hwCadenceSpm =
-        hwImuActive && hwSnap.isStepping && hwSnap.cadenceSpm >= 60 ? hwSnap.cadenceSpm : undefined;
-      const hasTrustedHighSpeedGnss =
+        (hwImuActive || latestFrameFresh) && imuIsStepping && imuCadenceRaw >= 60
+          ? imuCadenceRaw
+          : undefined;
+      const hasTrustedMovingGnss =
         effectiveSpeedMps !== null &&
-        ((effectiveSpeedMps >= 1.8 && sample.accuracyM <= 15) ||
-          (effectiveSpeedMps >= 2.2 && sample.accuracyM <= 25)) &&
-        (effectiveSpeedAccMps === null || effectiveSpeedAccMps <= 1.2);
-      const imuHasProvenSteps = hwImuActive && hwSnap.sessionSteps >= 4;
+        ((effectiveSpeedMps >= 0.75 &&
+          sample.accuracyM <= 16 &&
+          (effectiveSpeedAccMps === null || effectiveSpeedAccMps <= 1.2)) ||
+          (effectiveSpeedMps >= 1.15 &&
+            sample.accuracyM <= 20 &&
+            (effectiveSpeedAccMps === null || effectiveSpeedAccMps <= 1.5)) ||
+          (effectiveSpeedMps >= 1.8 &&
+            sample.accuracyM <= 25 &&
+            (effectiveSpeedAccMps === null || effectiveSpeedAccMps <= 1.8)));
+      const imuHasProvenSteps =
+        hwImuActive &&
+        (hwSnap.sessionSteps >= 4 || (latestFrameFresh && latestFrameNow.sessionSteps >= 4));
       const hwIsStepping: boolean | undefined = !hwImuActive
         ? bleSaysStepping
           ? true
           : undefined
-        : hwSnap.isStepping || bleSaysStepping
+        : imuIsStepping || bleSaysStepping
           ? true
-          : imuHasProvenSteps && !hasTrustedHighSpeedGnss
+          : imuHasProvenSteps && !hasTrustedMovingGnss
             ? false
             : undefined;
       const fusedCadenceInput = bleCadFresh ? (bleDataNow.cadenceSpm as number) : hwCadenceSpm;
@@ -2004,6 +2045,9 @@ export function RunScreen({
         splitHrSamplesRef.current.push(liveHrBpm);
       }
       if (!update.isPaused && liveCadenceSpm && liveCadenceSpm > 0) {
+        if (liveCadenceSpm >= 60 && liveCadenceSpm <= 240) {
+          runCadenceSamplesRef.current.push(liveCadenceSpm);
+        }
         splitCadenceSamplesRef.current.push(liveCadenceSpm);
       }
 
@@ -2129,6 +2173,7 @@ export function RunScreen({
         nativeLocUnsubRef.current = null;
       }
       if (trackerMode === 'live' && Platform.OS === 'android') {
+        liveTelemetryOwnedByRunRef.current = true;
         await startNativeTelemetrySensors({
           enableGnss: true,
           enableImu: true,
@@ -2296,12 +2341,23 @@ export function RunScreen({
             bleDataNow.cadenceSpm > 0 &&
             bleRscTs !== null &&
             nowMs - bleRscTs <= 6000;
-          const bleSaysStepping = bleCadFresh && (bleDataNow.cadenceSpm as number) >= 100;
+          const bleSaysStepping = bleCadFresh && (bleDataNow.cadenceSpm as number) >= 75;
 
           const hwSnapNow = nativeTelemetryRef.current;
+          const latestFrame = latestFusionFrameRef.current;
+          const latestFrameFresh =
+            latestFrame !== null && Math.abs(nowMs - latestFrame.wallTimeMs) <= 2500;
           const hwImuActive = hwSnapNow !== null && hwSnapNow.active && hwSnapNow.imuAvailable;
+          const imuIsStepping = latestFrameFresh
+            ? latestFrame.isStepping
+            : hwImuActive && hwSnapNow.isStepping;
+          const imuCadenceRaw = latestFrameFresh
+            ? latestFrame.cadenceSpm
+            : hwImuActive
+              ? hwSnapNow.cadenceSpm
+              : 0;
           const hwCadFresh =
-            hwImuActive && hwSnapNow.isStepping && hwSnapNow.cadenceSpm >= 60;
+            (hwImuActive || latestFrameFresh) && imuIsStepping && imuCadenceRaw >= 60;
           const freshHrBpm = bleHrFresh ? (bleDataNow.hrBpm as number) : undefined;
           const freshHrZone = freshHrBpm
             ? computeHrZoneForBpm(
@@ -2313,27 +2369,26 @@ export function RunScreen({
           const freshCadenceSpm = bleCadFresh
             ? (bleDataNow.cadenceSpm as number)
             : hwCadFresh
-              ? hwSnapNow.cadenceSpm
+              ? imuCadenceRaw
               : undefined;
 
           if (curSnap.status === 'running' && !lastAutoPausedRef.current) {
             const msSinceAcceptedGps = nowMs - lastAcceptedGpsWallMsRef.current;
             const bridgeIsStepping: boolean | undefined =
-              (hwImuActive && hwSnapNow.isStepping) || bleSaysStepping
+              ((hwImuActive || latestFrameFresh) && imuIsStepping) || bleSaysStepping
                 ? true
                 : hwImuActive &&
-                    hwSnapNow.sessionSteps >= 4 &&
-                    !hwSnapNow.isStepping &&
+                    (hwSnapNow.sessionSteps >= 4 ||
+                      (latestFrameFresh && latestFrame.sessionSteps >= 4)) &&
+                    !imuIsStepping &&
                     !bleSaysStepping &&
                     msSinceAcceptedGps >= 4000
                   ? false
                   : undefined;
 
-            const latestFrame = latestFusionFrameRef.current;
-            const frameVertOsc =
-              latestFrame !== null && Math.abs(nowMs - latestFrame.wallTimeMs) <= 2500
-                ? latestFrame.verticalOscillationRmsG
-                : hwSnapNow?.verticalOscillationRmsG;
+            const frameVertOsc = latestFrameFresh
+              ? latestFrame.verticalOscillationRmsG
+              : hwSnapNow?.verticalOscillationRmsG;
             const bridgeVertOscG =
               typeof frameVertOsc === 'number' && Number.isFinite(frameVertOsc) && frameVertOsc > 0
                 ? frameVertOsc
@@ -2362,12 +2417,16 @@ export function RunScreen({
                     )
                   : undefined;
 
+              const bridgeCadence = freshCadenceSpm ?? bridgeUpdate.liveCadenceSpm;
+              if (bridgeCadence !== undefined && bridgeCadence >= 60 && bridgeCadence <= 240) {
+                runCadenceSamplesRef.current.push(bridgeCadence);
+              }
               const bridgeEvents = currentEngine.tick({
                 timestampMs: tickTs,
                 deltaDistanceM: bridgeUpdate.deltaDistanceM,
                 currentPaceSecPerKm: bridgeExactPace,
                 currentGapSecPerKm: bridgeGap,
-                cadenceSpm: freshCadenceSpm ?? bridgeUpdate.liveCadenceSpm,
+                cadenceSpm: bridgeCadence,
                 isAutoPaused: false,
               });
               const nextSnap = currentEngine.getSnapshot();
@@ -2441,6 +2500,7 @@ export function RunScreen({
       processRunnerEvents(startEvents, initSnap);
     } catch (err) {
       void stopRunKeepAlive();
+      liveTelemetryOwnedByRunRef.current = false;
       void stopNativeTelemetrySensors();
       if (telemetryPollRef.current) {
         clearInterval(telemetryPollRef.current);
@@ -2545,6 +2605,7 @@ export function RunScreen({
     setShowFinishConfirm(false);
     void gpsTrackerRef.current.stop();
     void stopRunKeepAlive();
+    liveTelemetryOwnedByRunRef.current = false;
     void stopNativeTelemetrySensors();
     void clearActiveRunCheckpoint();
     if (treadmillTimerRef.current) {

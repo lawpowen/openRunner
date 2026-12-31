@@ -29,6 +29,7 @@ function parseArgs(argv) {
     clean: false,
     unsigned: false,
     debugSigned: false,
+    skipPreflight: false,
     version: null,
     versionCode: null,
     abi: null,
@@ -38,6 +39,7 @@ function parseArgs(argv) {
     if (arg === '--clean') opts.clean = true;
     else if (arg === '--unsigned') opts.unsigned = true;
     else if (arg === '--debug-signed') opts.debugSigned = true;
+    else if (arg === '--skip-preflight') opts.skipPreflight = true;
     else if (arg === '--version' && argv[i + 1]) {
       opts.version = argv[++i];
     } else if (arg === '--version-code' && argv[i + 1]) {
@@ -89,23 +91,29 @@ function findPreferredCmakeVersion(androidHome) {
   }) ?? null;
 }
 
-function findApksigner(androidHome) {
+function findBuildTool(androidHome, baseName) {
   if (!androidHome) return null;
   const buildToolsDir = path.join(androidHome, 'build-tools');
   if (!fs.existsSync(buildToolsDir)) return null;
   const versions = fs
     .readdirSync(buildToolsDir)
     .sort((a, b) => b.localeCompare(a, undefined, { numeric: true }));
-  const binName = process.platform === 'win32' ? 'apksigner.bat' : 'apksigner';
+  const binName = process.platform === 'win32' ? `${baseName}.bat` : baseName;
+  const exeName = process.platform === 'win32' ? `${baseName}.exe` : baseName;
   for (const ver of versions) {
-    const candidate = path.join(buildToolsDir, ver, binName);
-    if (fs.existsSync(candidate)) return candidate;
+    const candidateBat = path.join(buildToolsDir, ver, binName);
+    if (fs.existsSync(candidateBat)) return candidateBat;
+    const candidateExe = path.join(buildToolsDir, ver, exeName);
+    if (fs.existsSync(candidateExe)) return candidateExe;
   }
   return null;
 }
 
 function main() {
   const opts = parseArgs(process.argv.slice(2));
+  if (!opts.skipPreflight) {
+    runOrFail(process.execPath, [path.join(__dirname, 'lint-guardrails.mjs')], { cwd: repoRoot });
+  }
   const appJson = JSON.parse(fs.readFileSync(path.join(mobileDir, 'app.json'), 'utf8'));
   const versionName = (opts.version || process.env.OPENRUNNER_VERSION_NAME || appJson.expo.version).replace(/^v/, '');
 
@@ -205,9 +213,16 @@ function main() {
   fs.writeFileSync(sumsPath, `${hash}  ${outName}\n`, 'utf8');
 
   if (!isUnsigned) {
-    const apksigner = findApksigner(androidHome);
+    const apksigner = findBuildTool(androidHome, 'apksigner');
     if (apksigner) {
-      runOrFail(apksigner, ['verify', '--print-certs', outApk], { cwd: repoRoot, env });
+      runOrFail(apksigner, ['verify', '--min-sdk-version', '24', '--print-certs', outApk], {
+        cwd: repoRoot,
+        env,
+      });
+    }
+    const zipalign = findBuildTool(androidHome, 'zipalign');
+    if (zipalign) {
+      runOrFail(zipalign, ['-c', '-P', '16', '4', outApk], { cwd: repoRoot, env });
     }
   }
 

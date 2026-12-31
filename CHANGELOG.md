@@ -7,6 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.1.34] - 2026-12-31
+
+### Added
+
+- **Zero-Dependency Static Lint & Preflight Gate (`scripts/lint-guardrails.mjs`)**
+  - Added `npm run lint` enforcing 12 static rules derived from real device/release bugs: `no-utf8-bom`, `no-sqlite-insert-or-replace`, `no-empty-on-error`, `no-rare-tofu-glyphs`, `android-manifest-guard`, `android-version-sync`, `android-sensor-batch-timestamp`, `react-native-telemetry-cleanup-guard`, `android-clipboard-parcel-guard`, `android-modal-safe-area`, `android-walking-cadence-guards`, and `no-secrets-tracked`.
+  - Updated root `package.json` with unified `npm test` (`test:core` + `test:mobile` + `test:sync`) and `npm run check` (`lint` + `typecheck` + `test`).
+  - Wired `lint-guardrails.mjs` as a mandatory preflight gate in `scripts/build-android-release.mjs` (bypassable only via `--skip-preflight`), and upgraded APK verification to pass `apksigner verify --min-sdk-version 24 --print-certs` plus `zipalign -c -P 16 4`.
+
+### Fixed
+
+- **Walking While Holding Phone False Auto-Pause (`@openrunner/core` & `@openrunner/mobile`)**
+  - Replaced `hasTrustedHighSpeedGnss` (`>= 1.8 m/s`) with `hasTrustedMovingGnss` (`>= 0.75 m/s` at good GNSS accuracy) and lowered `bleSaysStepping` threshold from `>= 100` to `>= 75 spm` in `RunScreen.tsx`, while reading fresh `latestFusionFrameRef.current` stepping state directly in `handleGpsSample` and the 1 Hz bridge tick.
+  - Tuned IMU vertical-acceleration bandpass in `imuKinematics.ts` and `OpenRunnerTelemetryManager.kt` from `1.8–4.2 Hz` to `1.3–3.8 Hz` (covering `78–228 spm` while preserving `7.5 Hz` zipper-bounce rejection), lowered peak floor from `0.9` to `0.55 m/s²` with zero-crossing re-arm (`pkArmed`), shortened `HW_STEP_QUIET_MS` to `1500 ms` with `3200 ms` timeout overlap, and widened cadence interval cap from `980 ms` to `1200 ms`.
+- **Missing Cadence During Live Android Runs**
+  - Fixed `pre_run` GNSS warmup `useEffect` cleanup race in `RunScreen.tsx` by guarding `startNativeTelemetrySensors` / `stopNativeTelemetrySensors` with `liveTelemetryOwnedByRunRef` so transitioning `pre_run → running` no longer stops `OpenRunnerTelemetryManager`.
+  - Fixed Xiaomi/HyperOS batched `TYPE_STEP_DETECTOR` cadence collapse in `OpenRunnerTelemetryManager.kt` by recording hardware `event.timestamp` via `resolveSensorEventElapsedMs(event.timestamp, nowElapsed)` instead of callback arrival time `elapsedRealtime()`, and widened step ring/median windows to `12 s` / `8 s`.
+  - Added `runCadenceSamplesRef` across GPS, 1 Hz bridge, and treadmill ticks and lowered `PostRunSummaryModal.tsx` cadence filter from `>= 90` to `60–240 spm` preferring `draft.avgCadenceSpm`.
+
 ## [0.1.33] - 2026-12-31
 
 ### Added

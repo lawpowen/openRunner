@@ -6,7 +6,7 @@
  *   (AOSP SensorManager.getRotationMatrixFromVector R[6..8]).
  * - Accelerometer-only gravity fallback (0.25 Hz LPF on the 3D vector BEFORE normalizing) with
  *   turn-aware gravity freeze so centripetal v^2/r acceleration cannot tilt the Up estimate.
- * - Vertical net acceleration a_v = dot(a_body, upHat) - g, 4th-order (2x biquad) 1.8-4.2 Hz bandpass,
+ * - Vertical net acceleration a_v = dot(a_body, upHat) - g, 4th-order (2x biquad) 1.3-3.8 Hz bandpass,
  *   235 ms refractory adaptive-threshold peak detector -> cadence, stepping state, vertical oscillation.
  * - Horizontal CCW-positive ENU yaw rate omega_yaw = +dot(gyro, upHat) with stride-cycle (0.7 s)
  *   moving-average suppression of the ~1.43 Hz pelvic yaw oscillation, integrated per 1 s window.
@@ -60,15 +60,15 @@ type Vec3 = [number, number, number];
 const MIN_DT_SEC = 0.005;
 const MAX_DT_SEC = 0.08;
 const GAP_RESET_MS = 250;
-const BANDPASS_LOW_HZ = 1.8;
-const BANDPASS_HIGH_HZ = 4.2;
+const BANDPASS_LOW_HZ = 1.3;
+const BANDPASS_HIGH_HZ = 3.8;
 const REFRACTORY_MS = 235;
-const PEAK_FLOOR_MPS2 = 0.9;
+const PEAK_FLOOR_MPS2 = 0.55;
 const PEAK_RELATIVE_THRESHOLD = 0.45;
 const PEAK_ENVELOPE_TAU_SEC = 3;
 const OSC_WINDOW_MS = 1500;
-const STEP_RECENT_MS = 3500;
-const STEP_STALE_MS = 2400;
+const STEP_RECENT_MS = 4500;
+const STEP_STALE_MS = 3200;
 const MAX_STEP_INTERVAL_MS = 1200;
 const YAW_SMOOTH_WINDOW_MS = 700;
 const GRAVITY_LPF_HZ = 0.25;

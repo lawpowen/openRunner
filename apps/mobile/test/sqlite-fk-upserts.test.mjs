@@ -304,7 +304,7 @@ test('v0.1.32 live 1 Hz GPS/HUD pipeline, native GNSS event stream, resilient IM
     'RunScreen 1 Hz heartbeat must call advanceLiveBridgeTick for smooth live distance updates',
   );
   assert.ok(
-    runSrc.includes('hasTrustedHighSpeedGnss'),
+    runSrc.includes('hasTrustedMovingGnss'),
     'RunScreen must guard IMU stationary lock against trusted GNSS motion',
   );
   assert.ok(
@@ -378,4 +378,57 @@ test('v0.1.33 Gen-2 native fusion bridge, RTS post-run reconstruction, and 8-bra
   for (const brand of ['Garmin', 'COROS', 'Apple Watch', 'Huawei', 'Zepp', 'Suunto', 'Polar', 'Stryd']) {
     assert.ok(docSrc.includes(brand), `docs/WATCH_COMPATIBILITY_AND_GPS_ENGINE.md must document ${brand}`);
   }
+});
+
+test('v0.1.34 walking-while-holding-phone false auto-pause guard and IMU bandpass/handoff contract', () => {
+  const runSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/RunScreen.tsx'), 'utf8');
+  assert.ok(runSrc.includes('hasTrustedMovingGnss'), 'RunScreen.tsx must define hasTrustedMovingGnss');
+  assert.ok(
+    runSrc.includes('effectiveSpeedMps >= 0.75'),
+    'RunScreen.tsx must protect walking GNSS speeds (>= 0.75 m/s) from IMU stationary veto',
+  );
+  assert.ok(
+    runSrc.includes('bleCadFresh && (bleDataNow.cadenceSpm as number) >= 75'),
+    'RunScreen.tsx must treat BLE walking cadence >= 75 spm as stepping',
+  );
+  assert.equal(
+    runSrc.includes('bleCadFresh && (bleDataNow.cadenceSpm as number) >= 100'),
+    false,
+    'RunScreen.tsx must not require >= 100 spm BLE cadence to count as stepping',
+  );
+
+  const ktSrc = readFileSync(
+    resolve(
+      import.meta.dirname,
+      '../modules/openrunner-run-service/android/src/main/java/dev/openrunner/app/runservice/OpenRunnerTelemetryManager.kt',
+    ),
+    'utf8',
+  );
+  for (const token of [
+    'BP_LOW_HZ = 1.3',
+    'BP_HIGH_HZ = 3.8',
+    'PEAK_MIN_THRESHOLD_MPS2 = 0.55',
+    'HW_STEP_QUIET_MS = 1500L',
+    'msSinceLastStep <= 3200L',
+    'dt in 240L..1200L',
+    'pkArmed',
+    'resolveSensorEventElapsedMs(event.timestamp, nowElapsed)',
+  ]) {
+    assert.ok(ktSrc.includes(token), `OpenRunnerTelemetryManager.kt must include ${token}`);
+  }
+
+  assert.ok(
+    runSrc.includes('liveTelemetryOwnedByRunRef'),
+    'RunScreen.tsx must guard pre_run warmup cleanup with liveTelemetryOwnedByRunRef so starting a run never kills native IMU/GNSS',
+  );
+  assert.ok(
+    runSrc.includes('if (Platform.OS === \'android\' && !liveTelemetryOwnedByRunRef.current) {\n        void stopNativeTelemetrySensors();') ||
+      runSrc.includes('if (Platform.OS === \'android\' && !liveTelemetryOwnedByRunRef.current) {\r\n        void stopNativeTelemetrySensors();'),
+    'RunScreen.tsx pre_run cleanup must not call stopNativeTelemetrySensors once owned by an active run',
+  );
+  assert.ok(runSrc.includes('runCadenceSamplesRef'), 'RunScreen.tsx must collect runCadenceSamplesRef across GPS, bridge, and treadmill ticks');
+
+  const postRunSrc = readFileSync(resolve(import.meta.dirname, '../src/components/run/PostRunSummaryModal.tsx'), 'utf8');
+  assert.ok(postRunSrc.includes('c >= 60 && c <= 240'), 'PostRunSummaryModal.tsx must include walking cadence (60-240 spm)');
+  assert.ok(postRunSrc.includes('draft.avgCadenceSpm'), 'PostRunSummaryModal.tsx must prefer draft.avgCadenceSpm when present');
 });

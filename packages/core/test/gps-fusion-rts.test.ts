@@ -712,3 +712,102 @@ describe('3-hour RTS performance & stability', () => {
     expect(res.qualityScore).toBeGreaterThan(0);
   });
 });
+
+// ---------------------------------------------------------------------------
+// 8. v0.1.34 regression: walking while holding phone to view screen
+// ---------------------------------------------------------------------------
+describe('v0.1.34 walking while holding phone does not falsely auto-pause', () => {
+  it('detects damped 100 spm handheld walking steps while rejecting stationary jitter', () => {
+    const tilt40 = rotAxis([1, 0, 0], 40 * DEG);
+    const quat = matToQuat(tilt40);
+    const walkProc = new OrientationInvariantImuProcessor();
+    const walkHz = 100;
+    const fs = 100 / 60; // 1.667 Hz walking cadence
+    const walkWindows: ImuKinematicsWindow[] = [];
+    for (let i = 0; i < 12 * walkHz; i++) {
+      const t = i / walkHz;
+      const aw: Vec3 = [
+        0.25 * Math.sin(2 * Math.PI * (fs / 2) * t),
+        0.35 * Math.sin(2 * Math.PI * fs * t + 0.8),
+        STANDARD_GRAVITY_MPS2 + 0.95 * Math.sin(2 * Math.PI * fs * t),
+      ];
+      const ab = matVec(tilt40, aw);
+      walkProc.addSample({
+        timestampMs: T0 + i * 10,
+        ax: ab[0],
+        ay: ab[1],
+        az: ab[2],
+        qx: quat.x,
+        qy: quat.y,
+        qz: quat.z,
+        qw: quat.w,
+      });
+      if ((i + 1) % walkHz === 0) {
+        walkWindows.push(walkProc.flushWindow(T0 + (i + 1) * 10));
+      }
+    }
+    const steady = walkWindows.slice(-6);
+    for (const w of steady) {
+      expect(w.isStepping).toBe(true);
+      expect(Math.abs(w.cadenceSpm - 100)).toBeLessThan(2);
+    }
+
+    const stillProc = new OrientationInvariantImuProcessor();
+    const stillWindows: ImuKinematicsWindow[] = [];
+    for (let i = 0; i < 6 * walkHz; i++) {
+      const t = i / walkHz;
+      const aw: Vec3 = [
+        0.08 * Math.sin(2 * Math.PI * 1.9 * t),
+        0.08 * Math.cos(2 * Math.PI * 1.4 * t),
+        STANDARD_GRAVITY_MPS2 + 0.15 * Math.sin(2 * Math.PI * 1.7 * t),
+      ];
+      const ab = matVec(tilt40, aw);
+      stillProc.addSample({
+        timestampMs: T0 + i * 10,
+        ax: ab[0],
+        ay: ab[1],
+        az: ab[2],
+        qx: quat.x,
+        qy: quat.y,
+        qz: quat.z,
+        qw: quat.w,
+      });
+      if ((i + 1) % walkHz === 0) {
+        stillWindows.push(stillProc.flushWindow(T0 + (i + 1) * 10));
+      }
+    }
+    for (const w of stillWindows) {
+      expect(w.isStepping).toBe(false);
+      expect(w.cadenceSpm).toBe(0);
+    }
+  });
+
+  it('keeps walking at 1.15 m/s active without auto-pause when IMU isStepping is undefined', () => {
+    const sm = new GpsPaceSmoother({
+      autoPauseEnabled: true,
+      autoPauseSpeedThresholdMps: 0.7,
+      autoPauseSustainedSec: 3,
+      maxAccuracyM: 45,
+      softAccuracyM: 20,
+    });
+    for (let s = 0; s <= 20; s++) {
+      const { lat, lon } = toLatLon(0, s * 1.15);
+      const up = sm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        accuracyM: 8,
+        speedMps: 1.15,
+        speedAccuracyMps: 0.9,
+        isStepping: undefined,
+      });
+      expect(up.accepted).toBe(true);
+      expect(up.isPaused).toBe(false);
+    }
+    const snap = sm.getState();
+    expect(snap.isPaused).toBe(false);
+    expect(snap.movingSec).toBe(20);
+    expect(snap.cumDistanceM).toBeGreaterThanOrEqual(20);
+    expect(snap.cumDistanceM).toBeLessThanOrEqual(26);
+  });
+});
