@@ -358,3 +358,90 @@ function resolveGapElevations(
   }
   return trackpoints.map((tp) => tp.elevationM);
 }
+
+export interface ElevationDespikeResult {
+  elevations: Array<number | undefined>;
+  stepJumps: number;
+  minEle: number;
+  maxEle: number;
+  medianEle: number;
+}
+
+/**
+ * Removes physically impossible vertical step jumps (e.g. dual-provider WGS84 ellipsoid vs
+ * geoid datum toggling or GPS altitude glitches) by clamping step deltas exceeding both
+ * `0.45 * max(dd, 4)` and `1.6 * max(dt, 1)` (with a `1.8 m` floor) and re-anchoring cleanly.
+ */
+export function despikeElevationStepJumps(
+  trackpoints: readonly TrackPoint[],
+): ElevationDespikeResult {
+  const n = trackpoints.length;
+  const elevations: Array<number | undefined> = new Array(n);
+  const validRaw: number[] = [];
+
+  let prevRaw: number | undefined;
+  let prevClean: number | undefined;
+  let prevIdx = -1;
+  let stepJumps = 0;
+  let minEle = Infinity;
+  let maxEle = -Infinity;
+
+  for (let i = 0; i < n; i++) {
+    const tp = trackpoints[i];
+    if (!tp || !isFiniteNumber(tp.elevationM)) {
+      elevations[i] = undefined;
+      continue;
+    }
+    const rawEle = tp.elevationM;
+    validRaw.push(rawEle);
+    if (rawEle < minEle) minEle = rawEle;
+    if (rawEle > maxEle) maxEle = rawEle;
+
+    const prevTp = prevIdx >= 0 ? trackpoints[prevIdx] : undefined;
+    const dtSec =
+      prevTp !== undefined ? (tp.timestampMs - prevTp.timestampMs) / 1000 : Infinity;
+
+    if (
+      prevRaw === undefined ||
+      prevClean === undefined ||
+      !prevTp ||
+      tp.isPaused ||
+      prevTp.isPaused ||
+      !Number.isFinite(dtSec) ||
+      dtSec > DEFAULT_ELEVATION_MAX_GAP_SEC
+    ) {
+      prevRaw = rawEle;
+      prevClean = rawEle;
+      prevIdx = i;
+      elevations[i] = prevClean;
+      continue;
+    }
+
+    const dt = Math.max(0.1, dtSec);
+    const dd = Math.max(0, tp.cumDistanceM - prevTp.cumDistanceM);
+    const dz = rawEle - prevRaw;
+    const maxDz = Math.max(1.8, Math.min(0.45 * Math.max(dd, 4), 1.6 * Math.max(dt, 1)));
+
+    if (Math.abs(dz) > maxDz) {
+      stepJumps += 1;
+      elevations[i] = prevClean;
+    } else {
+      prevClean += dz;
+      elevations[i] = prevClean;
+    }
+    prevRaw = rawEle;
+    prevIdx = i;
+  }
+
+  let medianEle = NaN;
+  if (validRaw.length > 0) {
+    validRaw.sort((a, b) => a - b);
+    const mid = validRaw.length >> 1;
+    medianEle =
+      validRaw.length % 2 === 1
+        ? validRaw[mid]!
+        : (validRaw[mid - 1]! + validRaw[mid]!) / 2;
+  }
+
+  return { elevations, stepJumps, minEle, maxEle, medianEle };
+}

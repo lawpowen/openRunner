@@ -3,7 +3,7 @@
     "name": "openRunner",
     "slug": "openrunner",
     "scheme": "openrunner",
-    "version": "1.0.3",
+    "version": "1.0.4",
     "orientation": "portrait",
     "icon": "./assets/icon.png",
     "userInterfaceStyle": "automatic",
@@ -21,7 +21,7 @@
     },
     "android": {
       "package": "dev.openrunner.app",
-      "versionCode": 10003,
+      "versionCode": 10004,
       "softwareKeyboardLayoutMode": "resize",
       "adaptiveIcon": {
         "backgroundColor": "#F7F5F0",

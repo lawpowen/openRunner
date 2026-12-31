@@ -33,6 +33,14 @@ import {
 } from '../services/runKeepAlive';
 import { requestGpsPermissions } from '../services/gpsTracker';
 import type { CarryModePreference, Locale, PaceSmoothingProfile } from '@openrunner/core';
+import appConfig from '../../app.json';
+
+const APP_VERSION = appConfig.expo.version;
+const APP_BUILD_CODE = appConfig.expo.android?.versionCode;
+const VERSION_BADGE =
+  Platform.OS === 'web'
+    ? `v${APP_VERSION} · Web`
+    : `v${APP_VERSION} (${APP_BUILD_CODE ?? ''})`;
 
 const HYSTERESIS_OPTIONS = [8, 12, 15, 20] as const;
 const COOLDOWN_OPTIONS = [30, 45, 60, 90] as const;
@@ -215,20 +223,27 @@ export function SettingsScreen(): React.ReactElement {
       >
         {/* Compact Editorial Header */}
         <View style={styles.headerBlock}>
-          <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
-            {isZh ? '偏好与数据主权' : 'PREFERENCES & DATA'}
-          </Text>
-          <Text
-            style={[
-              styles.title,
-              {
-                color: colors.textPrimary,
-                fontFamily: surface.displayFontFamily,
-              },
-            ]}
-          >
-            {isZh ? '设置' : 'Settings'}
-          </Text>
+          <View style={styles.headerTitleRow}>
+            <View style={{ flex: 1, gap: 1 }}>
+              <Text style={[styles.eyebrow, { color: colors.textSecondary }]}>
+                {isZh ? '偏好与数据主权' : 'PREFERENCES & DATA'}
+              </Text>
+              <Text
+                style={[
+                  styles.title,
+                  {
+                    color: colors.textPrimary,
+                    fontFamily: surface.displayFontFamily,
+                  },
+                ]}
+              >
+                {isZh ? '设置' : 'Settings'}
+              </Text>
+            </View>
+            <Text style={[styles.versionBadge, { color: colors.textMuted }]}>
+              {VERSION_BADGE}
+            </Text>
+          </View>
         </View>
 
         {/* 0. Strava-Style Athlete Profile Card */}
@@ -1019,6 +1034,13 @@ export function SettingsScreen(): React.ReactElement {
 
         {/* 3. EXACT PREVIEW-MATCHED IMPORT / EXPORT CARD + RESET DEMO DATA */}
         <DataMigrationSection />
+
+        {/* Bundled App Version Footer */}
+        <Text style={[styles.versionFooter, { color: colors.textMuted }]}>
+          {`openRunner v${APP_VERSION}${APP_BUILD_CODE ? ` · Build ${APP_BUILD_CODE}` : ''} · ${
+            Platform.OS === 'web' ? 'Web' : 'Android'
+          }`}
+        </Text>
       </ScrollView>
 
       {/* Coaching Voice Picker Modal */}
@@ -1052,6 +1074,28 @@ const styles = StyleSheet.create({
   },
   headerBlock: {
     gap: 1,
+  },
+  headerTitleRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-end',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  versionBadge: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '600',
+    fontVariant: ['tabular-nums'],
+    paddingBottom: 2,
+  },
+  versionFooter: {
+    fontSize: 11,
+    lineHeight: 15,
+    fontWeight: '500',
+    fontVariant: ['tabular-nums'],
+    textAlign: 'center',
+    paddingTop: 2,
+    paddingBottom: 8,
   },
   eyebrow: {
     fontSize: 10,

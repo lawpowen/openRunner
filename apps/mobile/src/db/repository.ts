@@ -12,7 +12,9 @@ import {
   evaluateNewPrs,
   extractPlanShoeSpecs,
   reconcileShoesWithActivities,
+  reconcileTrackpointsToDistance,
   resolveShoeIdByName,
+  sanitizeActivityElevation,
   sanitizeAiProvidersForSync,
   type ActivityRecord,
   type ActivitySource,
@@ -202,24 +204,32 @@ function enrichActivityDerivedMetrics(
   profile: AthleteProfile,
   force = false,
 ): ActivityRecord {
-  let avgGapSecPerKm = activity.avgGapSecPerKm;
+  const sanitized = sanitizeActivityElevation(activity);
+  const working = sanitized.changed ? sanitized.activity : activity;
+  const forceLoad = force || sanitized.changed;
+
+  let avgGapSecPerKm = working.avgGapSecPerKm;
   if (
     (force || avgGapSecPerKm === undefined || avgGapSecPerKm <= 0) &&
-    activity.trackpoints &&
-    activity.trackpoints.length >= 2
+    working.trackpoints &&
+    working.trackpoints.length >= 2
   ) {
-    const computed = computeActivityAverageGap(activity.trackpoints);
+    const gapPts =
+      working.distanceMeters > 0
+        ? reconcileTrackpointsToDistance(working.trackpoints, working.distanceMeters)
+        : working.trackpoints;
+    const computed = computeActivityAverageGap(gapPts);
     if (computed !== null && computed > 0) {
       avgGapSecPerKm = Math.round(computed);
     }
   }
 
-  const durationSec = activity.movingSec > 0 ? activity.movingSec : activity.elapsedSec;
+  const durationSec = working.movingSec > 0 ? working.movingSec : working.elapsedSec;
   const paceForLoad =
-    avgGapSecPerKm && avgGapSecPerKm > 0 ? avgGapSecPerKm : activity.avgPaceSecPerKm;
+    avgGapSecPerKm && avgGapSecPerKm > 0 ? avgGapSecPerKm : working.avgPaceSecPerKm;
 
-  let computedRtss = activity.computedRtss;
-  if ((force || computedRtss === undefined || computedRtss <= 0) && durationSec > 0 && paceForLoad > 0) {
+  let computedRtss = working.computedRtss;
+  if ((forceLoad || computedRtss === undefined || computedRtss <= 0) && durationSec > 0 && paceForLoad > 0) {
     const thresholdPace =
       profile.thresholdPaceSecPerKm ??
       estimateThresholdPaceFromVdot(profile.fitnessVdot || 45);
@@ -229,22 +239,23 @@ function enrichActivityDerivedMetrics(
     }
   }
 
-  let computedTrimp = activity.computedTrimp;
+  let computedTrimp = working.computedTrimp;
   if (
-    (force || computedTrimp === undefined || computedTrimp <= 0) &&
+    (forceLoad || computedTrimp === undefined || computedTrimp <= 0) &&
     durationSec > 0 &&
-    activity.avgHr !== undefined &&
-    activity.avgHr > 0
+    working.avgHr !== undefined &&
+    working.avgHr > 0
   ) {
     const restingHr = profile.restingHr ?? 50;
     const maxHr = profile.maxHr ?? 190;
-    const trimp = computeTrimp(durationSec, activity.avgHr, restingHr, maxHr);
+    const trimp = computeTrimp(durationSec, working.avgHr, restingHr, maxHr);
     if (Number.isFinite(trimp) && trimp > 0) {
       computedTrimp = Math.round(trimp * 10) / 10;
     }
   }
 
   if (
+    !sanitized.changed &&
     avgGapSecPerKm === activity.avgGapSecPerKm &&
     computedRtss === activity.computedRtss &&
     computedTrimp === activity.computedTrimp
@@ -253,10 +264,11 @@ function enrichActivityDerivedMetrics(
   }
 
   return {
-    ...activity,
+    ...working,
     avgGapSecPerKm,
     computedRtss,
     computedTrimp,
+    ...(sanitized.changed ? { updatedAt: new Date().toISOString() } : {}),
   };
 }
 
@@ -1179,14 +1191,29 @@ async function loadStateFromSqlite(db: SQLite.SQLiteDatabase): Promise<AppStateS
     proposals,
   };
 
-  // Backfill derived GAP / rTSS / TRIMP & CTL/ATL/TSB for any previously imported watch activities
+  // Backfill derived GAP / rTSS / TRIMP, heal corrupted elevation & recompute CTL/ATL/TSB automatically
   const needsBackfill = activities.some(
     (a) =>
       (a.computedRtss === undefined && a.avgPaceSecPerKm > 0 && (a.movingSec > 0 || a.elapsedSec > 0)) ||
       (a.computedTrimp === undefined && a.avgHr !== undefined && a.avgHr > 0) ||
-      (a.avgGapSecPerKm === undefined && (a.trackpoints?.length ?? 0) >= 2),
+      (a.avgGapSecPerKm === undefined && (a.trackpoints?.length ?? 0) >= 2) ||
+      sanitizeActivityElevation(a).changed,
   );
-  return needsBackfill ? recomputeShoesAndFitness(baseState) : baseState;
+  if (!needsBackfill) {
+    return baseState;
+  }
+  const prevActMap = new Map(activities.map((a) => [a.id, a]));
+  const enriched = recomputeShoesAndFitness(baseState);
+  await db.withTransactionAsync(async () => {
+    for (const act of enriched.activities) {
+      const prev = prevActMap.get(act.id);
+      if (prev !== act) {
+        await upsertActivitySqlite(db, act);
+      }
+    }
+    await replaceDailyFitnessSqlite(db, enriched.dailyFitness);
+  });
+  return enriched;
 }
 
 function mutateWorkoutInPlan(
@@ -1254,7 +1281,8 @@ export async function loadAppState(): Promise<AppStateSnapshot> {
         (a) =>
           (a.computedRtss === undefined && a.avgPaceSecPerKm > 0 && (a.movingSec > 0 || a.elapsedSec > 0)) ||
           (a.computedTrimp === undefined && a.avgHr !== undefined && a.avgHr > 0) ||
-          (a.avgGapSecPerKm === undefined && (a.trackpoints?.length ?? 0) >= 2),
+          (a.avgGapSecPerKm === undefined && (a.trackpoints?.length ?? 0) >= 2) ||
+          sanitizeActivityElevation(a).changed,
       );
       if (needsBackfill) {
         const enriched = recomputeShoesAndFitness(existing);
@@ -1899,10 +1927,22 @@ export async function recalculateAllMetrics(
   };
 
   let updatedActivities = 0;
+  const elevationUpdatedIds = new Set<string>();
   for (const act of finalState.activities) {
     const prev = prevActMap.get(act.id);
+    const elevationOrTrackChanged = Boolean(
+      prev &&
+        (prev.elevationGainMeters !== act.elevationGainMeters ||
+          prev.elevationLossMeters !== act.elevationLossMeters ||
+          prev.laps !== act.laps ||
+          prev.trackpoints !== act.trackpoints),
+    );
+    if (elevationOrTrackChanged) {
+      elevationUpdatedIds.add(act.id);
+    }
     if (
       !prev ||
+      elevationOrTrackChanged ||
       prev.avgGapSecPerKm !== act.avgGapSecPerKm ||
       prev.computedRtss !== act.computedRtss ||
       prev.computedTrimp !== act.computedTrimp
@@ -1921,13 +1961,17 @@ export async function recalculateAllMetrics(
       }
       if (forceActivityLoad) {
         for (const act of finalState.activities) {
-          await db.runAsync(
-            `UPDATE activities SET avg_gap_sec_per_km = ?, computed_rtss = ?, computed_trimp = ? WHERE id = ?`,
-            act.avgGapSecPerKm ?? null,
-            act.computedRtss ?? null,
-            act.computedTrimp ?? null,
-            act.id,
-          );
+          if (elevationUpdatedIds.has(act.id)) {
+            await upsertActivitySqlite(db, act);
+          } else {
+            await db.runAsync(
+              `UPDATE activities SET avg_gap_sec_per_km = ?, computed_rtss = ?, computed_trimp = ? WHERE id = ?`,
+              act.avgGapSecPerKm ?? null,
+              act.computedRtss ?? null,
+              act.computedTrimp ?? null,
+              act.id,
+            );
+          }
         }
       }
       if (shouldRecomputeShoes) {

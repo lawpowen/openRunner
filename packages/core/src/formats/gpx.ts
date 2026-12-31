@@ -1,5 +1,10 @@
-import { computeActivityAverageGap } from '../pace/gap';
+import {
+  computeActivityAverageGap,
+  despikeElevationStepJumps,
+  smoothElevationByDistance,
+} from '../pace/gap';
 import { computeElevationGainLoss, haversineMeters } from '../running/paceSmoother';
+import { alignTrackOvalTrajectory } from '../running/trackOvalAligner';
 import type { ActivityRecord, ActivitySource, LapSplit, TrackPoint } from '../types';
 import {
   buildDistanceAudit,
@@ -569,6 +574,7 @@ export function reconcileLapsWithActivity(
   trackpoints: readonly TrackPoint[] | undefined,
   targetDistanceMeters: number,
   targetMovingSec?: number,
+  forceRecompute = false,
 ): LapSplit[] {
   if (laps.length === 0) return [];
 
@@ -589,7 +595,7 @@ export function reconcileLapsWithActivity(
     const needsTimeScale =
       targetMovingSec !== undefined && targetMovingSec > 0 && lapMovSum > 0 && Math.abs(lapMovSum - targetMovingSec) > 2;
 
-    if (distDrift <= 0.01 && !missingHr && !paceDrift && !needsTimeScale) {
+    if (!forceRecompute && distDrift <= 0.01 && !missingHr && !paceDrift && !needsTimeScale) {
       return [...laps];
     }
 
@@ -680,6 +686,125 @@ export function reconcileLapsWithActivity(
       avgPaceSecPerKm,
     };
   });
+}
+
+export interface ElevationSanitizationResult {
+  changed: boolean;
+  reason?: 'track_oval_flat' | 'datum_step_jumps' | 'gps_noise_gain';
+  stepJumps: number;
+  isTrackOval: boolean;
+  activity: ActivityRecord;
+}
+
+/**
+ * Automatically and idempotently heals corrupted GPS elevation on recorded activities:
+ * - `track_oval_flat`: detected repeated 400m oval track flattened to median elevation (`0 m` gain/loss)
+ * - `datum_step_jumps`: >= 3 physically impossible vertical jumps (dual-provider datum toggling)
+ * - `gps_noise_gain`: non-barometric phone GPS whose saved climb grossly exceeds smoothed gain
+ *
+ * Strictly preserves genuine hilly road runs and watch barometric profiles.
+ */
+export function sanitizeActivityElevation(activity: ActivityRecord): ElevationSanitizationResult {
+  const rawPts = activity.trackpoints;
+  if (!rawPts || rawPts.length < 4) {
+    return { changed: false, stepJumps: 0, isTrackOval: false, activity };
+  }
+
+  const basePts =
+    activity.distanceMeters > 0
+      ? reconcileTrackpointsToDistance(rawPts, activity.distanceMeters)
+      : rawPts;
+  const despiked = despikeElevationStepJumps(basePts);
+  if (!Number.isFinite(despiked.medianEle)) {
+    return { changed: false, stepJumps: 0, isTrackOval: false, activity };
+  }
+
+  const isTrackOval = alignTrackOvalTrajectory(basePts).applied;
+  const rawSpread = despiked.maxEle - despiked.minEle;
+  const despikedPts = basePts.map((tp, i) =>
+    despiked.elevations[i] !== undefined ? { ...tp, elevationM: despiked.elevations[i] } : tp,
+  );
+  const smoothedEles = smoothElevationByDistance(despikedPts, { elevationSource: 'gps' });
+  const { gainMeters: smGain, lossMeters: smLoss } = computeElevationGainLoss(smoothedEles, 4);
+
+  let reason: ElevationSanitizationResult['reason'];
+  if (
+    isTrackOval &&
+    (activity.elevationGainMeters > 5 || activity.elevationLossMeters > 5 || rawSpread > 4)
+  ) {
+    reason = 'track_oval_flat';
+  } else if (despiked.stepJumps >= 3) {
+    reason = 'datum_step_jumps';
+  } else if (
+    activity.source === 'phone_gps' &&
+    activity.deviceMeta?.elevationSource !== 'barometric' &&
+    activity.elevationGainMeters >= 25 &&
+    activity.elevationGainMeters > Math.max(15, smGain * 2.5)
+  ) {
+    reason = 'gps_noise_gain';
+  }
+
+  if (!reason) {
+    return { changed: false, stepJumps: despiked.stepJumps, isTrackOval, activity };
+  }
+
+  const flatEle = Math.round(despiked.medianEle * 10) / 10;
+  let elevationModified = false;
+  const cleanedTrackpoints: TrackPoint[] = basePts.map((tp, i) => {
+    const origEle = tp.elevationM;
+    if (origEle === undefined || !Number.isFinite(origEle)) {
+      return tp;
+    }
+    const nextEle =
+      reason === 'track_oval_flat'
+        ? flatEle
+        : smoothedEles[i] !== undefined && Number.isFinite(smoothedEles[i])
+          ? Math.round(smoothedEles[i]! * 10) / 10
+          : origEle;
+    if (Math.abs(nextEle - origEle) > 0.05) {
+      elevationModified = true;
+    }
+    return nextEle === origEle ? tp : { ...tp, elevationM: nextEle };
+  });
+
+  const nextGain = reason === 'track_oval_flat' ? 0 : smGain;
+  const nextLoss = reason === 'track_oval_flat' ? 0 : smLoss;
+  const avgGapRaw = computeActivityAverageGap(cleanedTrackpoints);
+  const nextAvgGap =
+    avgGapRaw !== null && avgGapRaw > 0 ? Math.round(avgGapRaw) : activity.avgGapSecPerKm;
+
+  const changed =
+    elevationModified ||
+    nextGain !== activity.elevationGainMeters ||
+    nextLoss !== activity.elevationLossMeters ||
+    nextAvgGap !== activity.avgGapSecPerKm;
+
+  if (!changed) {
+    return { changed: false, stepJumps: despiked.stepJumps, isTrackOval, activity };
+  }
+
+  const nextLaps = reconcileLapsWithActivity(
+    activity.laps,
+    cleanedTrackpoints,
+    activity.distanceMeters,
+    activity.movingSec || activity.elapsedSec,
+    true,
+  );
+
+  return {
+    changed: true,
+    reason,
+    stepJumps: despiked.stepJumps,
+    isTrackOval,
+    activity: {
+      ...activity,
+      elevationGainMeters: nextGain,
+      elevationLossMeters: nextLoss,
+      avgGapSecPerKm: nextAvgGap,
+      laps: nextLaps,
+      trackpoints: cleanedTrackpoints,
+    },
+  };
 }
 
 function extractGpxHeaderAttr(xml: string, attrName: string): string | undefined {

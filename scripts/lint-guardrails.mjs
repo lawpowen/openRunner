@@ -475,6 +475,29 @@ function isTextExt(filePath) {
   );
 }
 
+// 16. auto-elevation-sanitization
+{
+  const repoSrc = readUtf8('apps/mobile/src/db/repository.ts');
+  const issues = [];
+  if (!repoSrc.includes('sanitizeActivityElevation(')) {
+    issues.push('repository.ts must call sanitizeActivityElevation() automatically');
+  }
+  const occurrences = (repoSrc.match(/sanitizeActivityElevation\(/g) || []).length;
+  if (occurrences < 3) {
+    issues.push(`repository.ts must invoke sanitizeActivityElevation in enrich + sqlite/web startup backfill (found ${occurrences})`);
+  }
+  if (!repoSrc.includes('if (elevationUpdatedIds.has(act.id))')) {
+    issues.push('recalculateAllMetrics must persist sanitized elevation/trackpoints/laps via upsertActivitySqlite');
+  }
+  recordRule(
+    'auto-elevation-sanitization',
+    issues.length === 0,
+    issues.length === 0
+      ? 'automatic idempotent elevation sanitization wired into enrich, startup backfill & recalculateAllMetrics'
+      : issues.join('; '),
+  );
+}
+
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 console.log(`\nLint guardrails summary: ${passed}/${results.length} passed, ${failed} failed.`);

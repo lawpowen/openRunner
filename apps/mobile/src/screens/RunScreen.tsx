@@ -38,6 +38,7 @@ import {
   resolveImuSteppingDecision,
   resolvePlanPaceZones,
   resolveShoeIdByName,
+  sanitizeActivityElevation,
   WorkoutRunnerEngine,
   type ActivityDistanceAudit,
   type BestEffortCandidate,
@@ -1450,6 +1451,33 @@ export function RunScreen({
         }
       } catch {
         // Keep live smoother distance & trackpoints on any reconstruction failure
+      }
+    }
+
+    if (!isTreadmill && normalizedTrackpoints.length >= 4) {
+      const sanitizedElev = sanitizeActivityElevation({
+        id: 'draft-finalize',
+        source: 'phone_gps',
+        startedAt: new Date(startedAtMs).toISOString(),
+        endedAt: new Date(endedAtMs).toISOString(),
+        elapsedSec: Math.round(totalElapsedSec),
+        movingSec: Math.round(totalMovingSec),
+        distanceMeters: totalDistanceMeters,
+        avgPaceSecPerKm:
+          totalDistanceMeters > 10 && totalMovingSec > 0
+            ? Math.round((totalMovingSec / totalDistanceMeters) * 1000)
+            : snap.overallPaceSecPerKm ?? 0,
+        elevationGainMeters: finalElevationGainM,
+        elevationLossMeters: finalElevationLossM,
+        laps: reconciledLaps,
+        trackpoints: normalizedTrackpoints,
+        distanceAudit,
+      });
+      if (sanitizedElev.changed) {
+        normalizedTrackpoints = sanitizedElev.activity.trackpoints ?? normalizedTrackpoints;
+        finalElevationGainM = sanitizedElev.activity.elevationGainMeters;
+        finalElevationLossM = sanitizedElev.activity.elevationLossMeters;
+        reconciledLaps = sanitizedElev.activity.laps;
       }
     }
 

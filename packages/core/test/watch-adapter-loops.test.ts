@@ -5,6 +5,7 @@ import {
   parseGpxActivity,
   reconcileLapsWithActivity,
   reconcileTrackpointsToDistance,
+  sanitizeActivityElevation,
 } from '../src/formats/gpx';
 import { detectAndCalibrateRepeatedLoops } from '../src/formats/loopCalibrator';
 import { FIT_EPOCH_MS, computeFitCrc, parseFitActivity, parseTcxActivity } from '../src/formats/tcxFit';
@@ -836,5 +837,144 @@ describe('v1.0.3 split & lap reconciliation ("分段与记圈的配速不对")',
     expect(scaled[1]!.distanceMeters).toBe(4800);
     expect(scaled[0]!.avgPaceSecPerKm).toBe(Math.round((400 / 1200) * 1000));
     expect(scaled[1]!.avgPaceSecPerKm).toBe(Math.round((1400 / 4800) * 1000));
+  });
+});
+
+describe('v1.0.4 automatic elevation sanitization ("海拔还是有问题")', () => {
+  it('flattens 400m oval track dual-datum elevation jumps to 0 m gain/loss and is idempotent', () => {
+    const t0 = 1_798_710_804_000;
+    const { path, length } = ovalPath(); // 400 m oval
+    const totalArc = 17 * length; // 6800 m
+    const speed = 3.03; // ~5:30/km
+    const totalSec = Math.round(totalArc / speed);
+    const tps: TrackPoint[] = [];
+    for (let s = 0; s <= totalSec; s += 1) {
+      const xy = path(s * speed);
+      const p = toLatLon(xy.x, xy.y);
+      // Simulate dual-provider WGS84/geoid toggle (31 m <-> 49 m)
+      const elevationM = s % 40 < 20 ? 31.2 : 48.9;
+      tps.push({
+        seq: s,
+        timestampMs: t0 + s * 1000,
+        lat: p.lat,
+        lon: p.lon,
+        elevationM,
+        cumDistanceM: Math.min(totalArc, s * speed),
+      });
+    }
+    const act: ActivityRecord = {
+      id: 'act-track-dirty',
+      source: 'phone_gps',
+      startedAt: new Date(t0).toISOString(),
+      endedAt: new Date(t0 + totalSec * 1000).toISOString(),
+      elapsedSec: totalSec,
+      movingSec: totalSec,
+      distanceMeters: Math.round(totalArc),
+      avgPaceSecPerKm: Math.round((totalSec / totalArc) * 1000),
+      avgGapSecPerKm: 312,
+      elevationGainMeters: 359,
+      elevationLossMeters: 359,
+      laps: [
+        {
+          lapIndex: 0,
+          label: 'Warmup',
+          distanceMeters: 2000,
+          elapsedSec: 660,
+          movingSec: 660,
+          avgPaceSecPerKm: 330,
+          avgGapSecPerKm: 300,
+        },
+        {
+          lapIndex: 1,
+          label: 'Main',
+          distanceMeters: Math.round(totalArc) - 2000,
+          elapsedSec: totalSec - 660,
+          movingSec: totalSec - 660,
+          avgPaceSecPerKm: 330,
+          avgGapSecPerKm: 295,
+        },
+      ],
+      trackpoints: tps,
+    };
+
+    const res1 = sanitizeActivityElevation(act);
+    expect(res1.changed).toBe(true);
+    expect(res1.isTrackOval).toBe(true);
+    expect(res1.reason).toBe('track_oval_flat');
+    expect(res1.activity.elevationGainMeters).toBe(0);
+    expect(res1.activity.elevationLossMeters).toBe(0);
+    expect(Math.abs((res1.activity.avgGapSecPerKm ?? 0) - act.avgPaceSecPerKm)).toBeLessThanOrEqual(1);
+    expect(Math.abs((res1.activity.laps[0]!.avgGapSecPerKm ?? 0) - 330)).toBeLessThanOrEqual(2);
+    expect(Math.abs((res1.activity.laps[1]!.avgGapSecPerKm ?? 0) - 330)).toBeLessThanOrEqual(2);
+
+    // Strictly idempotent
+    const res2 = sanitizeActivityElevation(res1.activity);
+    expect(res2.changed).toBe(false);
+  });
+
+  it('heals non-oval datum step jumps on a flat road run and is idempotent', () => {
+    const t0 = 1_798_800_000_000;
+    const speed = 3.2;
+    const tps: TrackPoint[] = [];
+    for (let s = 0; s <= 600; s += 1) {
+      const { lat, lon } = toLatLon(s * speed, 0);
+      // 6 alternating +12 m / -12 m datum toggle jumps on straight road
+      const block = Math.floor(s / 100);
+      const elevationM = block % 2 === 0 ? 30 : 42;
+      tps.push({ seq: s, timestampMs: t0 + s * 1000, lat, lon, elevationM, cumDistanceM: s * speed });
+    }
+    const act: ActivityRecord = {
+      id: 'act-road-jumps',
+      source: 'phone_gps',
+      startedAt: new Date(t0).toISOString(),
+      endedAt: new Date(t0 + 600_000).toISOString(),
+      elapsedSec: 600,
+      movingSec: 600,
+      distanceMeters: 1920,
+      avgPaceSecPerKm: 313,
+      elevationGainMeters: 48,
+      elevationLossMeters: 36,
+      laps: [],
+      trackpoints: tps,
+    };
+
+    const res1 = sanitizeActivityElevation(act);
+    expect(res1.changed).toBe(true);
+    expect(res1.reason).toBe('datum_step_jumps');
+    expect(res1.activity.elevationGainMeters).toBeLessThanOrEqual(4);
+    expect(Math.abs((res1.activity.avgGapSecPerKm ?? 0) - 313)).toBeLessThanOrEqual(2);
+    expect(sanitizeActivityElevation(res1.activity).changed).toBe(false);
+  });
+
+  it('preserves genuine hilly road runs untouched', () => {
+    const t0 = 1_798_900_000_000;
+    const speed = 3.0;
+    const tps: TrackPoint[] = [];
+    // Smooth 3000 m rolling hills (+90 m total climb, 0 step jumps)
+    for (let s = 0; s <= 1000; s += 1) {
+      const d = s * speed;
+      const { lat, lon } = toLatLon(d, 0);
+      const elevationM = 50 + 45 * Math.sin((d / 1500) * Math.PI * 2);
+      tps.push({ seq: s, timestampMs: t0 + s * 1000, lat, lon, elevationM, cumDistanceM: d });
+    }
+    const act: ActivityRecord = {
+      id: 'act-hilly-clean',
+      source: 'phone_gps',
+      startedAt: new Date(t0).toISOString(),
+      endedAt: new Date(t0 + 1_000_000).toISOString(),
+      elapsedSec: 1000,
+      movingSec: 1000,
+      distanceMeters: 3000,
+      avgPaceSecPerKm: 333,
+      elevationGainMeters: 180,
+      elevationLossMeters: 180,
+      laps: [],
+      trackpoints: tps,
+    };
+
+    const res = sanitizeActivityElevation(act);
+    expect(res.changed).toBe(false);
+    expect(res.stepJumps).toBe(0);
+    expect(res.activity.elevationGainMeters).toBe(180);
   });
 });
