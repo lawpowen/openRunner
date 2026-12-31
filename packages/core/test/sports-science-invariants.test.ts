@@ -10,19 +10,24 @@
  *   Layer 3  Physiological plausibility & cross-sensor (P01-P07)
  *   Layer 4  Seeded property-based / metamorphic fuzz  (F01-F09, 200+ seeds each) + stateful oracle (O01)
  *   Layer 5  Real-world replays & Astra top-10 traps   (R01-R09)
+ *   Layer 6  Canonical analysis parity & content hash  (CP01-CP03)
  */
 import { describe, expect, it } from 'vitest';
 import {
+  CURRENT_ANALYSIS_VERSION,
   GpsPaceSmoother,
   buildKmSplitsFromTrackpoints,
+  buildRoutePreview,
   calculateGapSecPerKm,
   calculateVdotFromRace,
   computeActivityAverageGap,
+  computeCanonicalActivityAnalysis,
   computeElevationGainLoss,
   computeFitnessCurve,
   computeRtss,
   computeShoeMileageStats,
   computeTrackpointMetrics,
+  computeTrackpointsHash,
   computeTrimp,
   computeWeeklySummary,
   detectAndCalibrateRepeatedLoops,
@@ -842,10 +847,7 @@ describe('Layer 3: physiological plausibility & cross-sensor guardrails', () => 
     expect(idle.avgPaceSecPerKm).toBe(0);
   });
 
-  // KNOWN GAP (documented, tracked by the invariant bench): i.i.d. +/-1 m white GPS noise with Doppler
-  // speed 0 and accuracy 3 m currently integrates to ~130 m in 300 s (0.43 m/s phantom speed).
-  // it.fails passes while the bug exists and turns RED the moment it is fixed - then flip to it.
-  it.fails('P04b KNOWN GAP: white-noise stationary jitter (+/-1 m, Doppler 0) must stay below 60 m / 300 s', () => {
+  it('P04b white-noise stationary jitter (+/-1 m, Doppler 0) stays below 15 m / 300 s and slow walk remains accurate', () => {
     const rng = mulberry32(3106);
     const sm = new GpsPaceSmoother();
     const lonScale = M_PER_DEG_LAT * Math.cos((31 * Math.PI) / 180);
@@ -860,7 +862,24 @@ describe('Layer 3: physiological plausibility & cross-sensor guardrails', () => 
         speedAccuracyMps: 0.3,
       }).cumDistanceM;
     }
-    expect(last).toBeLessThan(60);
+    expect(last).toBeLessThan(15);
+
+    // Control: slow walk at 0.8 m/s must still integrate 0.7-1.3x truth
+    const walkRng = mulberry32(3108);
+    const walkSm = new GpsPaceSmoother();
+    let walked = 0;
+    for (let s = 0; s < 300; s++) {
+      walked = walkSm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat: 31 + (s * 0.8 + (walkRng() - 0.5) * 0.8) / M_PER_DEG_LAT,
+        lon: 121 + ((walkRng() - 0.5) * 0.8) / lonScale,
+        accuracyM: 5,
+        speedMps: 0.8,
+        speedAccuracyMps: 0.3,
+      }).cumDistanceM;
+    }
+    expect(walked).toBeGreaterThan(0.8 * 299 * 0.7);
+    expect(walked).toBeLessThan(0.8 * 299 * 1.3);
   });
 
   it('P05 pause interval is never double-subtracted when importing TCX with pause gaps', () => {
@@ -1397,6 +1416,114 @@ describe('Layer 5: real-world replays & Astra top-10 traps', () => {
     expect(afterRest.tsb).toBeGreaterThan(lastTrain.tsb);
     expect(afterRest.ctl).toBeGreaterThan(0);
     expect(afterRest.atl).toBeLessThan(lastTrain.atl);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Layer 6 - Canonical analysis parity & trackpoints content hash
+// ---------------------------------------------------------------------------
+describe('Layer 6: canonical analysis parity & content hash', () => {
+  it('CP01 computeCanonicalActivityAnalysis matches direct helpers for distance, pace, splits, laps, elevation, GAP, routePreview, and trackpointsHash', () => {
+    const rng = mulberry32(6001);
+    const pts = randomTrack(rng, 450);
+    const act = makeActivity('cp1', pts, {
+      laps: buildKmSplitsFromTrackpoints(pts),
+    });
+
+    const analysis = computeCanonicalActivityAnalysis(act);
+    const a = analysis.activity;
+
+    expect(a.analysisVersion).toBe(CURRENT_ANALYSIS_VERSION);
+    expect(a.distanceMeters).toBe(act.distanceMeters);
+    expect(a.avgPaceSecPerKm).toBe(act.avgPaceSecPerKm);
+    expect(a.trackpointCount).toBe(pts.length);
+    expect(analysis.trackpointCount).toBe(pts.length);
+
+    const directSanitized = sanitizeActivityElevation(act).activity;
+    const directReconciled = reconcileTrackpointsToDistance(
+      directSanitized.trackpoints!,
+      directSanitized.distanceMeters,
+    );
+    const directSplits = buildKmSplitsFromTrackpoints(directReconciled, 1000, 'KM');
+    const directLaps = reconcileLapsWithActivity(
+      directSanitized.laps,
+      directReconciled,
+      directSanitized.distanceMeters,
+      directSanitized.movingSec || directSanitized.elapsedSec,
+    );
+    const directPreview = buildRoutePreview(directReconciled);
+    const directHash = computeTrackpointsHash(directReconciled);
+
+    expect(a.elevationGainMeters).toBe(directSanitized.elevationGainMeters);
+    expect(a.elevationLossMeters).toBe(directSanitized.elevationLossMeters);
+    expect(computeActivityAverageGap(a.trackpoints!)).toEqual(
+      computeActivityAverageGap(directReconciled),
+    );
+    expect(analysis.kmSplits).toEqual(directSplits);
+    expect(a.kmSplits).toEqual(directSplits);
+    expect(a.laps).toEqual(directLaps);
+    expect(analysis.routePreview).toEqual(directPreview);
+    expect(a.routePreview).toEqual(directPreview);
+    expect(a.trackpointsHash).toBe(directHash);
+    expect(directHash).toMatch(/^[0-9a-f]{16}$/);
+
+    // Strict idempotency
+    const second = computeCanonicalActivityAnalysis(a);
+    expect(second.activity).toEqual(a);
+    expect(second.kmSplits).toEqual(analysis.kmSplits);
+    expect(second.routePreview).toEqual(analysis.routePreview);
+    expect(second.activity.trackpointsHash).toBe(a.trackpointsHash);
+  });
+
+  it('CP02 computeTrackpointsHash is deterministic, undefined on empty, and changes on 1-point edit', () => {
+    expect(computeTrackpointsHash(undefined)).toBeUndefined();
+    expect(computeTrackpointsHash([])).toBeUndefined();
+
+    const rng = mulberry32(6002);
+    const pts = randomTrack(rng, 2000);
+    const t0 = performance.now();
+    const h1 = computeTrackpointsHash(pts);
+    const elapsedMs = performance.now() - t0;
+    const h2 = computeTrackpointsHash(pts.map((p) => ({ ...p })));
+
+    expect(h1).toMatch(/^[0-9a-f]{16}$/);
+    expect(h2).toBe(h1);
+    expect(elapsedMs).toBeLessThan(25); // well under <1 ms typically; generous CI margin
+
+    // Modifying any single canonical field changes the hash
+    const mutations: Array<(p: TrackPoint) => TrackPoint> = [
+      (p) => ({ ...p, seq: p.seq + 1 }),
+      (p) => ({ ...p, timestampMs: p.timestampMs + 1 }),
+      (p) => ({ ...p, lat: (p.lat ?? 31) + 0.00001 }),
+      (p) => ({ ...p, lon: (p.lon ?? 121) + 0.00001 }),
+      (p) => ({ ...p, elevationM: (p.elevationM ?? 0) + 0.1 }),
+      (p) => ({ ...p, cumDistanceM: p.cumDistanceM + 0.01 }),
+      (p) => ({ ...p, isPaused: !p.isPaused }),
+      (p) => ({ ...p, hrBpm: (p.hrBpm ?? 140) + 1 }),
+      (p) => ({ ...p, cadenceSpm: (p.cadenceSpm ?? 170) + 1 }),
+      (p) => ({ ...p, stepIndex: (p.stepIndex ?? 0) + 1 }),
+    ];
+    for (const mutate of mutations) {
+      const copy = pts.slice();
+      copy[1000] = mutate(copy[1000]!);
+      expect(computeTrackpointsHash(copy)).not.toBe(h1);
+    }
+  });
+
+  it('CP03 summary-only analysis preserves cached kmSplits, routePreview, trackpointCount, and trackpointsHash', () => {
+    const rng = mulberry32(6003);
+    const pts = randomTrack(rng, 350);
+    const full = computeCanonicalActivityAnalysis(makeActivity('cp3', pts)).activity;
+    const { trackpoints: _drop, ...summary } = full;
+
+    const reanalyzed = computeCanonicalActivityAnalysis(summary);
+    expect(reanalyzed.activity.trackpoints).toBeUndefined();
+    expect(reanalyzed.activity.kmSplits).toEqual(full.kmSplits);
+    expect(reanalyzed.kmSplits).toEqual(full.kmSplits);
+    expect(reanalyzed.activity.routePreview).toEqual(full.routePreview);
+    expect(reanalyzed.activity.trackpointCount).toBe(full.trackpointCount);
+    expect(reanalyzed.activity.trackpointsHash).toBe(full.trackpointsHash);
+    expect(reanalyzed.activity.laps).toEqual(full.laps);
   });
 });
 

@@ -391,6 +391,10 @@ export interface ActivityRecord {
   trackpointCount?: number;
   /** Pipeline version of the precomputed canonical activity analysis */
   analysisVersion?: number;
+  /** Cached canonical 1 km splits for instant UI display */
+  kmSplits?: LapSplit[];
+  /** Deterministic content hash of trackpoints for Sync v2 dedup */
+  trackpointsHash?: string;
   /** Watch brand / sampling / cadence-unit provenance (optional; absent on legacy records) */
   deviceMeta?: ActivityDeviceMeta;
   /** 3-tier distance arbitration provenance (optional; absent on legacy records) */

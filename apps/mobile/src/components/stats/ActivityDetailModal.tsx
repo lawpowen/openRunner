@@ -20,6 +20,7 @@ import {
   buildKmSplitsFromTrackpoints,
   computeActivityAverageGap,
   computeRtss,
+  computeTrackpointsHash,
   computeTrimp,
   estimateThresholdPaceFromVdot,
   formatDistance,
@@ -304,6 +305,17 @@ export function ActivityDetailModal({
           ) / 10
         : undefined;
 
+    const nextKmSplits =
+      hasTracks && nextTrackpoints
+        ? buildKmSplitsFromTrackpoints(nextTrackpoints, 1000, 'KM')
+        : distanceChanged
+          ? undefined
+          : activity.kmSplits;
+    const nextTrackpointsHash =
+      nextTrackpoints && nextTrackpoints.length > 0
+        ? computeTrackpointsHash(nextTrackpoints)
+        : activity.trackpointsHash;
+
     setSavingCal(true);
     setCalError(null);
     try {
@@ -322,6 +334,8 @@ export function ActivityDetailModal({
         computedTrimp: nextTrimp,
         laps: nextLaps,
         trackpoints: nextTrackpoints,
+        kmSplits: nextKmSplits,
+        trackpointsHash: nextTrackpointsHash,
         updatedAt: new Date().toISOString(),
       });
       setEditingCalibration(false);
@@ -367,13 +381,15 @@ export function ActivityDetailModal({
 
   const splitUnitDistM = unitSystem === 'imperial' ? METERS_PER_MILE : 1000;
   const splitUnitPrefix = unitSystem === 'imperial' ? 'MI' : 'KM';
-  const perUnitSplits = useMemo(
-    () =>
-      reconciledTrackpoints && reconciledTrackpoints.length >= 2
-        ? buildKmSplitsFromTrackpoints(reconciledTrackpoints, splitUnitDistM, splitUnitPrefix)
-        : [],
-    [reconciledTrackpoints, splitUnitDistM, splitUnitPrefix],
-  );
+  const perUnitSplits = useMemo(() => {
+    if (reconciledTrackpoints && reconciledTrackpoints.length >= 2) {
+      return buildKmSplitsFromTrackpoints(reconciledTrackpoints, splitUnitDistM, splitUnitPrefix);
+    }
+    if (unitSystem === 'metric' && activity?.kmSplits && activity.kmSplits.length > 0) {
+      return activity.kmSplits;
+    }
+    return [];
+  }, [reconciledTrackpoints, splitUnitDistM, splitUnitPrefix, unitSystem, activity?.kmSplits]);
   const hasDistinctLaps = useMemo(() => {
     if (!activity || reconciledLaps.length === 0) return false;
     if (perUnitSplits.length === 0) return true;

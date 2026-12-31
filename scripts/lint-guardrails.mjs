@@ -582,6 +582,36 @@ function isTextExt(filePath) {
   );
 }
 
+// 20. sync-v2-and-best-efforts-index
+{
+  const issues = [];
+  const serverSrc = readUtf8('apps/sync-server/src/server.mjs');
+  if (!serverSrc.includes('trackpoint_blobs')) {
+    issues.push('apps/sync-server/src/server.mjs missing trackpoint_blobs table');
+  }
+  if (!/syncProtocolVersion\s*:\s*2\b/.test(serverSrc)) {
+    issues.push('apps/sync-server/src/server.mjs must advertise syncProtocolVersion: 2');
+  }
+  const schemaSrc = readUtf8('apps/mobile/src/db/schemaSql.ts');
+  if (!schemaSrc.includes('activity_best_efforts')) {
+    issues.push('apps/mobile/src/db/schemaSql.ts missing activity_best_efforts table');
+  }
+  if (!schemaSrc.includes('idx_best_efforts_rank')) {
+    issues.push('apps/mobile/src/db/schemaSql.ts missing idx_best_efforts_rank index');
+  }
+  const syncClientSrc = readUtf8('apps/mobile/src/services/syncClient.ts');
+  if (!syncClientSrc.includes('uploadTrackpointBlobs')) {
+    issues.push('apps/mobile/src/services/syncClient.ts missing uploadTrackpointBlobs');
+  }
+  recordRule(
+    'sync-v2-and-best-efforts-index',
+    issues.length === 0,
+    issues.length === 0
+      ? 'Sync v2 trackpoint_blobs/protocolVersion/uploadTrackpointBlobs and activity_best_efforts index enforced'
+      : issues.join('; '),
+  );
+}
+
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 console.log(`\nLint guardrails summary: ${passed}/${results.length} passed, ${failed} failed.`);

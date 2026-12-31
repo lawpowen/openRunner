@@ -10,6 +10,7 @@ import React, {
 import { AppState, Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import {
+  computeTrackpointsHash,
   countSnapshotEntities,
   detectBestEfforts,
   evaluateNewPrs,
@@ -77,12 +78,17 @@ import { translate, type TranslationKey, type TranslationVars } from '../i18n';
 import { getSkinTheme, THEME_SKINS, type ThemeMode, type ThemeSkinId, type ThemeTokens } from '../theme/tokens';
 import { audioCoach } from '../services/audioCoach';
 import {
+  detectSyncProtocolVersion,
+  fetchRemoteTrackpointHashes,
+  fetchTrackpointBlobs,
   getSyncConfig,
   getSyncStatus,
   pullSyncSnapshot,
   pushSyncSnapshot,
   saveSyncConfig,
   SyncConflictError,
+  SyncMissingBlobsError,
+  uploadTrackpointBlobs,
 } from '../services/syncClient';
 import {
   getHealthConnectSyncMeta,
@@ -516,8 +522,18 @@ function areSyncSnapshotsEqual(a: AppStateSnapshot, b: AppStateSnapshot): boolea
   );
 }
 
+export interface ThemeContextValue {
+  theme: ThemeTokens;
+  skinId: ThemeSkinId;
+  setSkinId: (skin: ThemeSkinId) => void;
+  themeMode: ThemeMode;
+  setThemeMode: (mode: ThemeMode) => void;
+  toggleThemeMode: () => void;
+}
+
 const AppContext = createContext<CoreAppContextValue | null>(null);
 const SyncStatusContext = createContext<SyncStatusContextValue | null>(null);
+const ThemeContext = createContext<ThemeContextValue | null>(null);
 
 export interface AppProviderProps {
   children: React.ReactNode;
@@ -575,6 +591,8 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const lastForegroundStravaSyncMsRef = useRef<number>(0);
   const localeRef = useRef<Locale>(snapshot.profile.locale);
   localeRef.current = snapshot.profile.locale;
+  const coachingSettingsRef = useRef<CoachingSettings>(coachingSettings);
+  coachingSettingsRef.current = coachingSettings;
 
   const refreshSyncConfigState = useCallback(async () => {
     const cfg = await getSyncConfig();
@@ -670,7 +688,11 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
         }));
 
         try {
-          const status = await getSyncStatus(cfg, activeLocale);
+          const [status, protocolVersion] = await Promise.all([
+            getSyncStatus(cfg, activeLocale),
+            detectSyncProtocolVersion(cfg),
+          ]);
+          const useV2 = protocolVersion >= 2;
           const remoteRev = status.revision;
           const knownRev = cfg.lastRevision ?? 0;
 
@@ -679,6 +701,223 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
           const untouchedDemo = isUntouchedDemoState(localState);
           const hasRealLocalData = localCounts.total > 0 && !untouchedDemo;
           const pendingPush = Boolean(cfg.pendingPush);
+
+          const buildLocalHashIndex = async (
+            summaryState: AppStateSnapshot,
+          ): Promise<{
+            hashToActivityId: Map<string, string>;
+            activityIdToHash: Map<string, string>;
+          }> => {
+            const hashToActivityId = new Map<string, string>();
+            const activityIdToHash = new Map<string, string>();
+            const unhashedIds: string[] = [];
+            for (const act of summaryState.activities) {
+              if (act.trackpointsHash) {
+                hashToActivityId.set(act.trackpointsHash, act.id);
+                activityIdToHash.set(act.id, act.trackpointsHash);
+              } else if ((act.trackpointCount ?? 0) > 0) {
+                unhashedIds.push(act.id);
+              }
+            }
+            if (unhashedIds.length > 0) {
+              const ptsMap = await repoGetActivitiesTrackpointsMap(unhashedIds);
+              for (const id of unhashedIds) {
+                const pts = ptsMap.get(id);
+                const hash = computeTrackpointsHash(pts);
+                if (hash) {
+                  hashToActivityId.set(hash, id);
+                  activityIdToHash.set(id, hash);
+                }
+              }
+            }
+            return { hashToActivityId, activityIdToHash };
+          };
+
+          const buildSlimSnapshotPayload = async (
+            state: AppStateSnapshot,
+            localHashIndex: {
+              hashToActivityId: Map<string, string>;
+              activityIdToHash: Map<string, string>;
+            },
+          ): Promise<{
+            slimJson: string;
+            blobSources: Map<string, { activityId: string; points?: TrackPoint[]; localActivityId?: string }>;
+          }> => {
+            const blobSources = new Map<
+              string,
+              { activityId: string; points?: TrackPoint[]; localActivityId?: string }
+            >();
+            const slimActivities: ActivityRecord[] = state.activities.map((act) => {
+              if (Array.isArray(act.trackpoints) && act.trackpoints.length > 0) {
+                const hash =
+                  act.trackpointsHash ||
+                  localHashIndex.activityIdToHash.get(act.id) ||
+                  computeTrackpointsHash(act.trackpoints);
+                if (hash) {
+                  blobSources.set(hash, {
+                    activityId: act.id,
+                    points: act.trackpoints,
+                    localActivityId: localHashIndex.hashToActivityId.get(hash),
+                  });
+                }
+                const { trackpoints: _omitted, ...rest } = act;
+                return {
+                  ...rest,
+                  ...(hash ? { trackpointsHash: hash } : {}),
+                  trackpointCount: act.trackpoints.length,
+                };
+              }
+              const resolvedHash =
+                act.trackpointsHash || localHashIndex.activityIdToHash.get(act.id);
+              if (resolvedHash) {
+                blobSources.set(resolvedHash, {
+                  activityId: act.id,
+                  localActivityId: localHashIndex.hashToActivityId.get(resolvedHash),
+                });
+                if (!act.trackpointsHash) {
+                  const { trackpoints: _omitted, ...rest } = act;
+                  return {
+                    ...rest,
+                    trackpointsHash: resolvedHash,
+                  };
+                }
+              }
+              return act;
+            });
+            const slimJson = serializeFullJsonBackup({
+              ...state,
+              activities: slimActivities,
+            });
+            return { slimJson, blobSources };
+          };
+
+          const uploadSpecificBlobs = async (
+            hashes: readonly string[],
+            blobSources: Map<string, { activityId: string; points?: TrackPoint[]; localActivityId?: string }>,
+          ): Promise<void> => {
+            if (hashes.length === 0) return;
+            const localIdsNeeded: string[] = [];
+            for (const hash of hashes) {
+              const src = blobSources.get(hash);
+              if (src && (!src.points || src.points.length === 0) && src.localActivityId) {
+                localIdsNeeded.push(src.localActivityId);
+              }
+            }
+            const loadedMap =
+              localIdsNeeded.length > 0
+                ? await repoGetActivitiesTrackpointsMap(Array.from(new Set(localIdsNeeded)))
+                : new Map<string, TrackPoint[]>();
+
+            const toUpload: Array<{ hash: string; activityId?: string; points: TrackPoint[] }> = [];
+            for (const hash of hashes) {
+              const src = blobSources.get(hash);
+              if (!src) continue;
+              const pts =
+                src.points && src.points.length > 0
+                  ? src.points
+                  : src.localActivityId
+                    ? loadedMap.get(src.localActivityId)
+                    : undefined;
+              if (pts && pts.length > 0) {
+                toUpload.push({ hash, activityId: src.activityId, points: pts });
+              }
+            }
+
+            if (toUpload.length > 0) {
+              await uploadTrackpointBlobs(toUpload, cfg, activeLocale);
+            }
+          };
+
+          const pushV2SlimWithBlobSync = async (
+            state: AppStateSnapshot,
+            localSummary: AppStateSnapshot,
+            expectedRevision: number,
+          ) => {
+            const localHashIndex = await buildLocalHashIndex(localSummary);
+            const { slimJson, blobSources } = await buildSlimSnapshotPayload(state, localHashIndex);
+            const allHashes = Array.from(blobSources.keys());
+            if (allHashes.length > 0) {
+              const remoteHashSet = new Set(await fetchRemoteTrackpointHashes(cfg, activeLocale));
+              const missingOnRemote = allHashes.filter((h) => !remoteHashSet.has(h));
+              if (missingOnRemote.length > 0) {
+                await uploadSpecificBlobs(missingOnRemote, blobSources);
+              }
+            }
+            try {
+              return await pushSyncSnapshot(slimJson, cfg, activeLocale, { expectedRevision });
+            } catch (err) {
+              if (err instanceof SyncMissingBlobsError && err.missingHashes.length > 0) {
+                await uploadSpecificBlobs(err.missingHashes, blobSources);
+                return await pushSyncSnapshot(slimJson, cfg, activeLocale, { expectedRevision });
+              }
+              throw err;
+            }
+          };
+
+          const hydrateRemoteV2State = async (
+            remoteSlim: AppStateSnapshot,
+            localSummary: AppStateSnapshot,
+          ): Promise<AppStateSnapshot> => {
+            const { hashToActivityId: localHashIndex } = await buildLocalHashIndex(localSummary);
+            const neededRemoteHashes: string[] = [];
+            const localIdsToLoad: string[] = [];
+            const seenRemote = new Set<string>();
+            const seenLocal = new Set<string>();
+
+            for (const act of remoteSlim.activities) {
+              if (Array.isArray(act.trackpoints) && act.trackpoints.length > 0) continue;
+              if (!act.trackpointsHash) continue;
+              const localId = localHashIndex.get(act.trackpointsHash);
+              if (localId) {
+                if (!seenLocal.has(localId)) {
+                  seenLocal.add(localId);
+                  localIdsToLoad.push(localId);
+                }
+              } else if (!seenRemote.has(act.trackpointsHash)) {
+                seenRemote.add(act.trackpointsHash);
+                neededRemoteHashes.push(act.trackpointsHash);
+              }
+            }
+
+            const [localPtsMap, remoteFetched] = await Promise.all([
+              localIdsToLoad.length > 0
+                ? repoGetActivitiesTrackpointsMap(localIdsToLoad)
+                : Promise.resolve(new Map<string, TrackPoint[]>()),
+              neededRemoteHashes.length > 0
+                ? fetchTrackpointBlobs(neededRemoteHashes, cfg, activeLocale)
+                : Promise.resolve({ ok: true as const, blobs: {} as Record<string, TrackPoint[]>, missingHashes: [] as string[] }),
+            ]);
+
+            if (remoteFetched.missingHashes.length > 0) {
+              throw new Error(
+                isZh
+                  ? `云端缺少 ${remoteFetched.missingHashes.length} 个轨迹数据块，已中止拉取。`
+                  : `Missing ${remoteFetched.missingHashes.length} remote trackpoint blob(s); aborted pull.`,
+              );
+            }
+
+            const hydratedActivities = remoteSlim.activities.map((act) => {
+              if (Array.isArray(act.trackpoints) && act.trackpoints.length > 0) return act;
+              if (!act.trackpointsHash) return act;
+              const localId = localHashIndex.get(act.trackpointsHash);
+              const pts = localId
+                ? localPtsMap.get(localId)
+                : remoteFetched.blobs[act.trackpointsHash];
+              if (pts && pts.length > 0) {
+                return {
+                  ...act,
+                  trackpoints: pts,
+                  trackpointCount: pts.length,
+                };
+              }
+              return act;
+            });
+
+            return {
+              ...remoteSlim,
+              activities: hydratedActivities,
+            };
+          };
 
           const mergeAndPush = async (
             baseRemoteRev: number,
@@ -697,11 +936,14 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
             };
 
             for (let attempt = 0; attempt < 2; attempt += 1) {
-              const pulled = await pullSyncSnapshot(cfg, activeLocale);
+              const pulled = await pullSyncSnapshot(cfg, activeLocale, { slim: useV2 });
               const fullLocalState =
                 preloadedLocal ?? (await loadAppState({ includeTrackpoints: true }));
               preloadedLocal = undefined;
-              const remoteState = parseRemoteSnapshotState(pulled.snapshotJson, fullLocalState);
+              const rawRemoteState = parseRemoteSnapshotState(pulled.snapshotJson, fullLocalState);
+              const remoteState = useV2
+                ? await hydrateRemoteV2State(rawRemoteState, localState)
+                : rawRemoteState;
               const { merged, stats } = mergeSyncSnapshots(fullLocalState, remoteState);
               if (attempt === 0) {
                 mergedStats = stats;
@@ -733,6 +975,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
               }
 
               let serializedMerged: string | null = null;
+              let latestLocalSummary = localState;
               if (localNeedsUpdate) {
                 if (hasRealLocalData && !rollbackSaved) {
                   await savePreSyncRollbackBackup(serializeFullJsonBackup(fullLocalState));
@@ -741,6 +984,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
                 serializedMerged = serializeFullJsonBackup(merged);
                 const restored = await repoImportFullJsonBackup(serializedMerged);
                 setSnapshot(restored);
+                latestLocalSummary = restored;
                 const mergedCounts = countSnapshotEntities(restored);
                 if (mergedCounts.total > 0 && !isUntouchedDemoState(restored)) {
                   writeUiPrefs({ onboardingCompleted: true });
@@ -770,11 +1014,15 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
                 return { ok: true, message: summary };
               }
 
-              const pushPayload = serializedMerged ?? serializeFullJsonBackup(merged);
               try {
-                const pushed = await pushSyncSnapshot(pushPayload, cfg, activeLocale, {
-                  expectedRevision: currentRev,
-                });
+                const pushed = useV2
+                  ? await pushV2SlimWithBlobSync(merged, latestLocalSummary, currentRev)
+                  : await pushSyncSnapshot(
+                      serializedMerged ?? serializeFullJsonBackup(merged),
+                      cfg,
+                      activeLocale,
+                      { expectedRevision: currentRev },
+                    );
                 const totalMerged =
                   mergedStats.addedActivities +
                   mergedStats.mergedActivities +
@@ -819,10 +1067,14 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
           // Branch A: Remote ahead & no pending local edits (or local is blank/untouched demo)
           if (remoteRev > knownRev && (!pendingPush || !hasRealLocalData)) {
-            const pulled = await pullSyncSnapshot(cfg, activeLocale);
+            const pulled = await pullSyncSnapshot(cfg, activeLocale, { slim: useV2 });
+            const rawRemoteState = parseRemoteSnapshotState(pulled.snapshotJson, localState);
+            const remoteState = useV2
+              ? await hydrateRemoteV2State(rawRemoteState, localState)
+              : rawRemoteState;
+
             if (hasRealLocalData) {
               const fullLocalState = await loadAppState({ includeTrackpoints: true });
-              const remoteState = parseRemoteSnapshotState(pulled.snapshotJson, fullLocalState);
               if (areSyncSnapshotsEqual(fullLocalState, remoteState)) {
                 await saveSyncConfig({
                   lastRevision: pulled.revision,
@@ -846,7 +1098,9 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
               }
               await savePreSyncRollbackBackup(serializeFullJsonBackup(fullLocalState));
             }
-            const restored = await repoImportFullJsonBackup(pulled.snapshotJson);
+            const restored = await repoImportFullJsonBackup(
+              useV2 ? serializeFullJsonBackup(remoteState) : pulled.snapshotJson,
+            );
             setSnapshot(restored);
             const restoredCounts = countSnapshotEntities(restored);
             if (restoredCounts.total > 0 && !isUntouchedDemoState(restored)) {
@@ -875,6 +1129,34 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
           // Branch C: Remote matches knownRev (or empty cloud) & local has real data
           if (hasRealLocalData && (pendingPush || remoteRev === 0 || reason === 'manual')) {
+            if (useV2) {
+              try {
+                const pushed = await pushV2SlimWithBlobSync(localState, localState, remoteRev);
+                const summary = pushed.unchanged
+                  ? isZh
+                    ? `已是最新 · #${pushed.revision}`
+                    : `Up to date · #${pushed.revision}`
+                  : isZh
+                    ? `已自动推送 · #${pushed.revision}`
+                    : `Auto-pushed · #${pushed.revision}`;
+                setSyncState({
+                  configured: true,
+                  autoSyncEnabled: cfg.autoSyncEnabled,
+                  status: 'synced',
+                  pendingPush: false,
+                  lastRevision: pushed.revision,
+                  lastSyncAt: pushed.updatedAt,
+                  lastSummary: summary,
+                });
+                return { ok: true, message: summary };
+              } catch (pushErr) {
+                if (pushErr instanceof SyncConflictError) {
+                  return await mergeAndPush(pushErr.currentRevision);
+                }
+                throw pushErr;
+              }
+            }
+
             const fullLocalState = await loadAppState({ includeTrackpoints: true });
             const payload = serializeFullJsonBackup(fullLocalState);
             const localSha = sha256Hex(payload.trim());
@@ -1329,30 +1611,36 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     coachingSettings.voicePitch,
   ]);
 
-  const setSkinId = useCallback(
-    (skin: ThemeSkinId) => {
-      setSkinIdState(skin);
-      writeUiPrefs({ skinId: skin, themeMode: getSkinTheme(skin).mode, coachingSettings });
-    },
-    [coachingSettings],
-  );
+  const setSkinId = useCallback((skin: ThemeSkinId) => {
+    setSkinIdState(skin);
+    writeUiPrefs({
+      skinId: skin,
+      themeMode: getSkinTheme(skin).mode,
+      coachingSettings: coachingSettingsRef.current,
+    });
+  }, []);
 
-  const setThemeMode = useCallback(
-    (mode: ThemeMode) => {
-      const nextSkin: ThemeSkinId = mode === 'dark' ? 'volt' : 'ekiden';
-      setSkinIdState(nextSkin);
-      writeUiPrefs({ skinId: nextSkin, themeMode: mode, coachingSettings });
-    },
-    [coachingSettings],
-  );
+  const setThemeMode = useCallback((mode: ThemeMode) => {
+    const nextSkin: ThemeSkinId = mode === 'dark' ? 'volt' : 'ekiden';
+    setSkinIdState(nextSkin);
+    writeUiPrefs({
+      skinId: nextSkin,
+      themeMode: mode,
+      coachingSettings: coachingSettingsRef.current,
+    });
+  }, []);
 
   const toggleThemeMode = useCallback(() => {
     setSkinIdState((prev) => {
       const nextSkin: ThemeSkinId = prev === 'volt' ? 'ekiden' : 'volt';
-      writeUiPrefs({ skinId: nextSkin, themeMode: getSkinTheme(nextSkin).mode, coachingSettings });
+      writeUiPrefs({
+        skinId: nextSkin,
+        themeMode: getSkinTheme(nextSkin).mode,
+        coachingSettings: coachingSettingsRef.current,
+      });
       return nextSkin;
     });
-  }, [coachingSettings]);
+  }, []);
 
   const updateCoachingSettings = useCallback(
     (patch: Partial<CoachingSettings>) => {
@@ -1944,12 +2232,26 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
     ],
   );
 
+  const themeValue = useMemo<ThemeContextValue>(
+    () => ({
+      theme,
+      skinId,
+      setSkinId,
+      themeMode,
+      setThemeMode,
+      toggleThemeMode,
+    }),
+    [theme, skinId, setSkinId, themeMode, setThemeMode, toggleThemeMode],
+  );
+
   return (
-    <AppContext.Provider value={value}>
-      <SyncStatusContext.Provider value={syncStatusValue}>
-        {children}
-      </SyncStatusContext.Provider>
-    </AppContext.Provider>
+    <ThemeContext.Provider value={themeValue}>
+      <AppContext.Provider value={value}>
+        <SyncStatusContext.Provider value={syncStatusValue}>
+          {children}
+        </SyncStatusContext.Provider>
+      </AppContext.Provider>
+    </ThemeContext.Provider>
   );
 }
 
@@ -1976,20 +2278,12 @@ export function useApp(): AppContextValue {
   );
 }
 
-export function useTheme(): {
-  theme: ThemeTokens;
-  skinId: ThemeSkinId;
-  setSkinId: (skin: ThemeSkinId) => void;
-  themeMode: ThemeMode;
-  setThemeMode: (mode: ThemeMode) => void;
-  toggleThemeMode: () => void;
-} {
-  const ctx = useContext(AppContext);
+export function useTheme(): ThemeContextValue {
+  const ctx = useContext(ThemeContext);
   if (!ctx) {
     throw new Error('useTheme must be used inside <AppProvider>.');
   }
-  const { theme, skinId, setSkinId, themeMode, setThemeMode, toggleThemeMode } = ctx;
-  return { theme, skinId, setSkinId, themeMode, setThemeMode, toggleThemeMode };
+  return ctx;
 }
 
 export function useI18n(): {

@@ -17,6 +17,7 @@ export const TABLE_NAMES = [
   'shoes',
   'activities',
   'activity_trackpoints',
+  'activity_best_efforts',
   'daily_fitness_metrics',
   'ai_providers',
   'ai_proposals',
@@ -103,6 +104,8 @@ CREATE TABLE IF NOT EXISTS activities (
   route_preview_json TEXT,
   trackpoint_count INTEGER,
   analysis_version INTEGER,
+  km_splits_json TEXT,
+  trackpoints_hash TEXT,
   updated_at TEXT,
   created_at TEXT NOT NULL,
   FOREIGN KEY (shoe_id) REFERENCES shoes(id) ON DELETE SET NULL
@@ -214,6 +217,19 @@ CREATE TABLE IF NOT EXISTS activity_trackpoints (
   FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE
 );
 
+-- 9b. Precomputed Best Efforts per Activity (Indexed for O(1) PR Promotion on Delete)
+CREATE TABLE IF NOT EXISTS activity_best_efforts (
+  activity_id TEXT NOT NULL,
+  distance_category TEXT NOT NULL,
+  distance_meters REAL NOT NULL,
+  duration_sec INTEGER NOT NULL,
+  avg_pace_sec_per_km INTEGER NOT NULL,
+  estimated_vdot REAL NOT NULL,
+  achieved_at TEXT NOT NULL,
+  PRIMARY KEY (activity_id, distance_category),
+  FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE
+);
+
 -- 10. Daily Fitness / Fatigue / Form Cache (CTL / ATL / TSB)
 CREATE TABLE IF NOT EXISTS daily_fitness_metrics (
   date TEXT PRIMARY KEY,
@@ -273,6 +289,9 @@ CREATE INDEX IF NOT EXISTS idx_activities_shoe_id
 CREATE INDEX IF NOT EXISTS idx_tp_activity_seq
   ON activity_trackpoints (activity_id, seq);
 
+CREATE INDEX IF NOT EXISTS idx_best_efforts_rank
+  ON activity_best_efforts (distance_category, duration_sec ASC);
+
 CREATE INDEX IF NOT EXISTS idx_personal_records_category
   ON personal_records (distance_category, is_all_time_best);
 
@@ -285,6 +304,7 @@ DELETE FROM sync_changelog;
 DELETE FROM ai_proposals;
 DELETE FROM ai_providers;
 DELETE FROM daily_fitness_metrics;
+DELETE FROM activity_best_efforts;
 DELETE FROM activity_trackpoints;
 DELETE FROM planned_workouts;
 DELETE FROM plan_weeks;

@@ -90,6 +90,8 @@ test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackp
       '[{"lat":3.1,"lon":101.6},{"lat":3.11,"lon":101.61}]',
       1,
       1,
+      '[{"lapIndex":1,"label":"KM 1","distanceMeters":1000,"elapsedSec":380,"movingSec":380,"avgPaceSecPerKm":380}]',
+      '0123456789abcdef',
       '2026-12-20T18:30:00.000Z',
       '2026-12-20T17:14:32.000Z',
     );
@@ -166,6 +168,8 @@ test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackp
       null,
       null,
       null,
+      null,
+      null,
       '2026-12-30T14:00:00.000Z',
       '2026-12-20T17:14:32.000Z',
     );
@@ -173,7 +177,7 @@ test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackp
     // Assert NO foreign key was wiped to NULL and NO trackpoint or metadata column was lost
     const act = db
       .prepare(
-        'SELECT shoe_id, notes, updated_at, field_updated_at_json, route_preview_json, trackpoint_count, analysis_version FROM activities WHERE id = ?',
+        'SELECT shoe_id, notes, updated_at, field_updated_at_json, route_preview_json, trackpoint_count, analysis_version, km_splits_json, trackpoints_hash FROM activities WHERE id = ?',
       )
       .get('tcx_1797786872000');
     assert.equal(act.shoe_id, 'shoe-flamemix-5', 'activities.shoe_id must survive shoe re-upsert');
@@ -191,6 +195,12 @@ test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackp
     );
     assert.equal(act.trackpoint_count, 1, 'trackpoint_count must survive summary-only re-upsert');
     assert.equal(act.analysis_version, 1, 'analysis_version must survive summary-only re-upsert');
+    assert.equal(
+      act.km_splits_json,
+      '[{"lapIndex":1,"label":"KM 1","distanceMeters":1000,"elapsedSec":380,"movingSec":380,"avgPaceSecPerKm":380}]',
+      'km_splits_json must survive summary-only re-upsert',
+    );
+    assert.equal(act.trackpoints_hash, '0123456789abcdef', 'trackpoints_hash must survive summary-only re-upsert');
 
     const tpCount = db.prepare('SELECT COUNT(*) AS cnt FROM activity_trackpoints WHERE activity_id = ?').get('tcx_1797786872000');
     assert.equal(tpCount.cnt, 1, 'activity_trackpoints must survive activity re-upsert');
@@ -613,6 +623,8 @@ test('Stage 2 summary-only SQLite: schema indexes, 0-row trackpoint load contrac
       '[{"lat":3.1,"lon":101.6},{"lat":3.12,"lon":101.62}]',
       3,
       1,
+      '[]',
+      'fedcba9876543210',
       '2026-12-25T07:45:00.000Z',
       '2026-12-25T07:00:00.000Z',
     );
@@ -948,4 +960,181 @@ test('Stage 3 Web IndexedDB trackpoint separation: fallback store behavior & sum
     1,
     'fallbackSticky = true must only be set inside openTrackpointDb() failure path',
   );
+});
+
+test('Stage 4 persisted canonical analysis, activity_best_efforts index, O(1) PR promotion & incremental recompute', () => {
+  // 1. Static schema & repository contracts
+  for (const token of [
+    'km_splits_json TEXT',
+    'trackpoints_hash TEXT',
+    'CREATE TABLE IF NOT EXISTS activity_best_efforts',
+    'idx_best_efforts_rank',
+    'DELETE FROM activity_best_efforts;',
+  ]) {
+    assert.ok(schemaSrc.includes(token), `schemaSql.ts must include ${token}`);
+  }
+  for (const token of [
+    "{ name: 'km_splits_json', sqlType: 'TEXT' }",
+    "{ name: 'trackpoints_hash', sqlType: 'TEXT' }",
+    'buildKmSplitsFromTrackpoints(',
+    'computeTrackpointsHash(',
+    'replaceActivityBestEffortsSqlite(',
+    'COALESCE(excluded.km_splits_json, activities.km_splits_json)',
+    'COALESCE(excluded.trackpoints_hash, activities.trackpoints_hash)',
+    'CREATE TABLE IF NOT EXISTS activity_best_efforts',
+    'FROM activity_best_efforts',
+    'ORDER BY duration_sec ASC',
+    'act.analysisVersion === CURRENT_ANALYSIS_VERSION &&',
+    'act.avgGapSecPerKm !== undefined &&',
+    'act.computedRtss !== undefined &&',
+    '(act.avgHr === undefined || act.computedTrimp !== undefined)',
+  ]) {
+    assert.ok(repoSrc.includes(token), `repository.ts must include ${token}`);
+  }
+
+  const detailSrc = readFileSync(
+    resolve(import.meta.dirname, '../src/components/stats/ActivityDetailModal.tsx'),
+    'utf8',
+  );
+  assert.ok(
+    detailSrc.includes("unitSystem === 'metric' && activity?.kmSplits && activity.kmSplits.length > 0"),
+    'ActivityDetailModal must show cached activity.kmSplits on frame 1 in metric mode before trackpoints hydrate',
+  );
+  assert.ok(
+    detailSrc.includes('kmSplits: nextKmSplits') && detailSrc.includes('trackpointsHash: nextTrackpointsHash'),
+    'ActivityDetailModal.handleSaveCalibration must persist updated kmSplits and trackpointsHash',
+  );
+
+  // 2. Real node:sqlite test for activity_best_efforts CASCADE, idx_best_efforts_rank & 0-trackpoint PR promotion
+  const db = new DatabaseSync(':memory:');
+  try {
+    db.exec(extractSchemaSql(schemaSrc));
+    assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
+
+    const actStmt = db.prepare(extractInsertSql(repoSrc, 'upsertActivitySqlite'));
+    const insAct = (id, startedAt, distM, kmSplitsJson, hash) =>
+      actStmt.run(
+        id,
+        null,
+        null,
+        'phone_gps',
+        null,
+        null,
+        id,
+        startedAt,
+        startedAt,
+        1500,
+        1500,
+        distM,
+        300,
+        null,
+        10,
+        10,
+        160,
+        175,
+        180,
+        null,
+        45,
+        60,
+        '[]',
+        null,
+        null,
+        '[]',
+        100,
+        1,
+        kmSplitsJson,
+        hash,
+        startedAt,
+        startedAt,
+      );
+
+    insAct('run-fast', '2026-12-20T07:00:00.000Z', 10000, '[{"lapIndex":1,"label":"KM 1","distanceMeters":1000,"elapsedSec":240,"movingSec":240,"avgPaceSecPerKm":240}]', 'aaaa1111bbbb2222');
+    insAct('run-second', '2026-12-18T07:00:00.000Z', 10000, '[{"lapIndex":1,"label":"KM 1","distanceMeters":1000,"elapsedSec":255,"movingSec":255,"avgPaceSecPerKm":255}]', 'cccc3333dddd4444');
+    insAct('run-slow', '2026-12-15T07:00:00.000Z', 6000, '[]', 'eeee5555ffff6666');
+
+    const insEffort = db.prepare(`
+      INSERT INTO activity_best_efforts (
+        activity_id, distance_category, distance_meters, duration_sec,
+        avg_pace_sec_per_km, estimated_vdot, achieved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)
+    `);
+    insEffort.run('run-fast', '5K', 5000, 1200, 240, 50.0, '2026-12-20T07:00:00.000Z');
+    insEffort.run('run-fast', '10K', 10000, 2500, 250, 49.5, '2026-12-20T07:00:00.000Z');
+    insEffort.run('run-second', '5K', 5000, 1275, 255, 46.8, '2026-12-18T07:00:00.000Z');
+    insEffort.run('run-second', '10K', 10000, 2650, 265, 46.2, '2026-12-18T07:00:00.000Z');
+    insEffort.run('run-slow', '5K', 5000, 1500, 300, 38.0, '2026-12-15T07:00:00.000Z');
+
+    // Insert a trackpoint row on each run to confirm promotion never reads activity_trackpoints
+    const insTp = db.prepare(`
+      INSERT INTO activity_trackpoints (
+        activity_id, seq, timestamp_ms, lat, lon, elevation_m, accuracy_m,
+        cum_distance_m, is_paused, smoothed_pace_sec_per_km, gap_sec_per_km,
+        hr_bpm, cadence_spm, step_index
+      ) VALUES (?, 0, 1000, 3.1, 101.6, 10, 5, 0, 0, 250, 250, 160, 180, 0)
+    `);
+    insTp.run('run-fast');
+    insTp.run('run-second');
+    insTp.run('run-slow');
+
+    // Verify idx_best_efforts_rank query plan
+    const promoSql = `SELECT activity_id, distance_category, distance_meters, duration_sec,
+            avg_pace_sec_per_km, estimated_vdot, achieved_at
+       FROM activity_best_efforts
+      WHERE distance_category = ?
+        AND activity_id != ?
+      ORDER BY duration_sec ASC
+      LIMIT 1`;
+    const planText = db
+      .prepare(`EXPLAIN QUERY PLAN ${promoSql}`)
+      .all('5K', 'run-fast')
+      .map((r) => r.detail)
+      .join(' | ');
+    assert.ok(
+      planText.includes('idx_best_efforts_rank'),
+      `Runner-up PR promotion query must use idx_best_efforts_rank, got: ${planText}`,
+    );
+
+    // Delete #1 activity -> ON DELETE CASCADE wipes its efforts AND query promotes #2 with 0 trackpoint reads
+    const executedSql = [];
+    const runQuery = (sql, ...params) => {
+      executedSql.push(sql);
+      return db.prepare(sql).get(...params);
+    };
+    db.prepare('DELETE FROM activities WHERE id = ?').run('run-fast');
+
+    const deletedEfforts = db
+      .prepare('SELECT COUNT(*) AS cnt FROM activity_best_efforts WHERE activity_id = ?')
+      .get('run-fast');
+    assert.equal(deletedEfforts.cnt, 0, 'ON DELETE CASCADE must remove deleted activity best efforts');
+
+    const deletedTps = db
+      .prepare('SELECT COUNT(*) AS cnt FROM activity_trackpoints WHERE activity_id = ?')
+      .get('run-fast');
+    assert.equal(deletedTps.cnt, 0, 'ON DELETE CASCADE must remove deleted activity trackpoints');
+
+    const runnerUp5k = runQuery(promoSql, '5K', 'run-fast');
+    const runnerUp10k = runQuery(promoSql, '10K', 'run-fast');
+    assert.equal(runnerUp5k.activity_id, 'run-second');
+    assert.equal(runnerUp5k.duration_sec, 1275);
+    assert.equal(runnerUp10k.activity_id, 'run-second');
+    assert.equal(runnerUp10k.duration_sec, 2650);
+    assert.equal(
+      executedSql.filter((s) => s.includes('activity_trackpoints')).length,
+      0,
+      'PR promotion must perform 0 queries against activity_trackpoints',
+    );
+
+    // Confirm summary-only re-upsert with nulls preserves km_splits_json and trackpoints_hash
+    insAct('run-second', '2026-12-18T07:00:00.000Z', 10000, null, null);
+    const preserved = db
+      .prepare('SELECT km_splits_json, trackpoints_hash FROM activities WHERE id = ?')
+      .get('run-second');
+    assert.equal(
+      preserved.km_splits_json,
+      '[{"lapIndex":1,"label":"KM 1","distanceMeters":1000,"elapsedSec":255,"movingSec":255,"avgPaceSecPerKm":255}]',
+    );
+    assert.equal(preserved.trackpoints_hash, 'cccc3333dddd4444');
+  } finally {
+    db.close();
+  }
 });

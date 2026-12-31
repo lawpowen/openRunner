@@ -1,6 +1,6 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
-import { sha256Hex, type Locale } from '@openrunner/core';
+import { sha256Hex, type Locale, type TrackPoint } from '@openrunner/core';
 
 export interface SyncConfig {
   serverUrl: string;
@@ -19,6 +19,7 @@ export interface SyncServerHealth {
   message: string;
   service?: string;
   version?: string;
+  syncProtocolVersion?: number;
   revision?: number;
   hasSyncToken?: boolean;
   llmUpstreamConfigured?: boolean;
@@ -71,6 +72,35 @@ export interface PushSyncOptions {
 
 export interface PullSyncOptions {
   revision?: number;
+  slim?: boolean;
+}
+
+export interface TrackpointBlobUploadEntry {
+  hash: string;
+  activityId?: string;
+  points: TrackPoint[];
+}
+
+export interface TrackpointBlobUploadResult {
+  ok: true;
+  stored: number;
+  totalRequested: number;
+}
+
+export interface TrackpointBlobFetchResult {
+  ok: true;
+  blobs: Record<string, TrackPoint[]>;
+  missingHashes: string[];
+}
+
+export class SyncMissingBlobsError extends Error {
+  public readonly missingHashes: string[];
+
+  constructor(message: string, missingHashes: string[]) {
+    super(message);
+    this.name = 'SyncMissingBlobsError';
+    this.missingHashes = missingHashes;
+  }
 }
 
 export class SyncConflictError extends Error {
@@ -514,6 +544,7 @@ export async function checkSyncServerHealth(
       ok?: boolean;
       service?: string;
       version?: string;
+      syncProtocolVersion?: number;
       revision?: number;
       hasSyncToken?: boolean;
       llmUpstreamConfigured?: boolean;
@@ -552,6 +583,8 @@ export async function checkSyncServerHealth(
           latencyMs: Math.max(1, Date.now() - startedAt),
           service: payload.service,
           version: payload.version,
+          syncProtocolVersion:
+            typeof payload.syncProtocolVersion === 'number' ? payload.syncProtocolVersion : 1,
           revision: payload.revision,
           hasSyncToken: payload.hasSyncToken,
           llmUpstreamConfigured: payload.llmUpstreamConfigured,
@@ -590,6 +623,8 @@ export async function checkSyncServerHealth(
       latencyMs: totalMs,
       service: payload.service,
       version: payload.version,
+      syncProtocolVersion:
+        typeof payload.syncProtocolVersion === 'number' ? payload.syncProtocolVersion : 1,
       revision: statusRevision,
       hasSyncToken: payload.hasSyncToken,
       llmUpstreamConfigured: payload.llmUpstreamConfigured,
@@ -660,10 +695,23 @@ export async function pushSyncSnapshot(
   }
   if (res.status === 409) {
     const body = (await res.json().catch(() => ({}))) as {
+      error?: string;
+      missingHashes?: unknown;
       currentRevision?: number;
       updatedAt?: string | null;
       sha256?: string | null;
     };
+    if (body.error === 'MissingTrackpointBlobs' && Array.isArray(body.missingHashes)) {
+      const missingHashes = body.missingHashes.filter(
+        (h): h is string => typeof h === 'string' && h.length > 0,
+      );
+      throw new SyncMissingBlobsError(
+        isZh
+          ? `云端缺少 ${missingHashes.length} 个轨迹数据块。`
+          : `Server is missing ${missingHashes.length} trackpoint blob(s).`,
+        missingHashes,
+      );
+    }
     throw new SyncConflictError(
       isZh ? '云端已有更新版本，正在合并。' : 'Remote revision changed (409 Conflict).',
       {
@@ -738,10 +786,15 @@ export async function pullSyncSnapshot(
   const isZh = locale === 'zh-CN';
   const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
 
-  const query =
-    typeof options.revision === 'number' && Number.isInteger(options.revision) && options.revision > 0
-      ? `?revision=${options.revision}`
-      : '';
+  const params = new URLSearchParams();
+  if (typeof options.revision === 'number' && Number.isInteger(options.revision) && options.revision > 0) {
+    params.set('revision', String(options.revision));
+  }
+  if (options.slim) {
+    params.set('slim', '1');
+  }
+  const qs = params.toString();
+  const query = qs ? `?${qs}` : '';
 
   const res = await fetchWithTimeout(
     `${baseUrl}/api/sync/snapshot${query}`,
@@ -835,5 +888,162 @@ export async function pullSyncSnapshot(
     updatedAt,
     sha256,
     sizeBytes: snapshotJson.length,
+  };
+}
+
+/**
+ * Probes `/health` to detect whether the configured hub supports Sync Protocol v2
+ * (content-addressed trackpoint blobs & `?slim=1` snapshots). Falls back to `1`.
+ */
+export async function detectSyncProtocolVersion(
+  overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+): Promise<number> {
+  try {
+    const { baseUrl } = await resolveEffectiveConfig(overrideConfig);
+    const res = await fetchWithTimeout(
+      `${baseUrl}/health`,
+      { method: 'GET', headers: { Accept: 'application/json' } },
+      DEFAULT_HEALTH_TIMEOUT_MS,
+    );
+    if (!res.ok) return 1;
+    const payload = (await res.json()) as { ok?: boolean; syncProtocolVersion?: number };
+    if (payload?.ok === true && typeof payload.syncProtocolVersion === 'number') {
+      return payload.syncProtocolVersion >= 2 ? payload.syncProtocolVersion : 1;
+    }
+    return 1;
+  } catch {
+    return 1;
+  }
+}
+
+export async function fetchRemoteTrackpointHashes(
+  overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  locale: Locale = 'en',
+): Promise<string[]> {
+  const isZh = locale === 'zh-CN';
+  const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
+  const res = await fetchWithTimeout(
+    `${baseUrl}/api/sync/trackpoints/hashes`,
+    {
+      method: 'GET',
+      headers: buildAuthHeaders(token, { Accept: 'application/json' }),
+    },
+    DEFAULT_HEALTH_TIMEOUT_MS,
+  );
+  if (res.status === 401) {
+    throw new Error(
+      isZh
+        ? '鉴权失败 (401)：请检查访问令牌。'
+        : 'Unauthorized (401): check your Sync Bearer Token.',
+    );
+  }
+  if (!res.ok) {
+    const detail = await readErrorSummary(res);
+    throw new Error(
+      isZh ? `拉取轨迹索引失败 (${res.status})：${detail}` : `Fetch hashes failed (${res.status}): ${detail}`,
+    );
+  }
+  const json = (await res.json()) as { hashes?: unknown };
+  return Array.isArray(json.hashes)
+    ? json.hashes.filter((h): h is string => typeof h === 'string' && h.length > 0)
+    : [];
+}
+
+export async function uploadTrackpointBlobs(
+  blobs: TrackpointBlobUploadEntry[],
+  overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  locale: Locale = 'en',
+): Promise<TrackpointBlobUploadResult> {
+  if (blobs.length === 0) {
+    return { ok: true, stored: 0, totalRequested: 0 };
+  }
+  const isZh = locale === 'zh-CN';
+  const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
+  const res = await fetchWithTimeout(
+    `${baseUrl}/api/sync/trackpoints/upload`,
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(token, {
+        'Content-Type': 'application/json; charset=utf-8',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify({ blobs }),
+    },
+    DEFAULT_TRANSFER_TIMEOUT_MS,
+  );
+  if (res.status === 401) {
+    throw new Error(
+      isZh
+        ? '鉴权失败 (401)：请检查访问令牌。'
+        : 'Unauthorized (401): check your Sync Bearer Token.',
+    );
+  }
+  if (res.status === 413) {
+    throw new Error(
+      isZh
+        ? '轨迹数据块超出服务端体积上限 (413)。'
+        : 'Trackpoint blob batch exceeds server size limit (413).',
+    );
+  }
+  if (!res.ok) {
+    const detail = await readErrorSummary(res);
+    throw new Error(
+      isZh ? `上传轨迹块失败 (${res.status})：${detail}` : `Upload blobs failed (${res.status}): ${detail}`,
+    );
+  }
+  const json = (await res.json()) as Partial<TrackpointBlobUploadResult>;
+  return {
+    ok: true,
+    stored: typeof json.stored === 'number' ? json.stored : 0,
+    totalRequested: typeof json.totalRequested === 'number' ? json.totalRequested : blobs.length,
+  };
+}
+
+export async function fetchTrackpointBlobs(
+  hashes: string[],
+  overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  locale: Locale = 'en',
+): Promise<TrackpointBlobFetchResult> {
+  if (hashes.length === 0) {
+    return { ok: true, blobs: {}, missingHashes: [] };
+  }
+  const isZh = locale === 'zh-CN';
+  const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
+  const res = await fetchWithTimeout(
+    `${baseUrl}/api/sync/trackpoints/fetch`,
+    {
+      method: 'POST',
+      headers: buildAuthHeaders(token, {
+        'Content-Type': 'application/json; charset=utf-8',
+        Accept: 'application/json',
+      }),
+      body: JSON.stringify({ hashes }),
+    },
+    DEFAULT_TRANSFER_TIMEOUT_MS,
+  );
+  if (res.status === 401) {
+    throw new Error(
+      isZh
+        ? '鉴权失败 (401)：请检查访问令牌。'
+        : 'Unauthorized (401): check your Sync Bearer Token.',
+    );
+  }
+  if (!res.ok) {
+    const detail = await readErrorSummary(res);
+    throw new Error(
+      isZh ? `拉取轨迹块失败 (${res.status})：${detail}` : `Fetch blobs failed (${res.status}): ${detail}`,
+    );
+  }
+  const json = (await res.json()) as {
+    blobs?: Record<string, TrackPoint[]>;
+    missingHashes?: unknown;
+  };
+  const missingHashes = Array.isArray(json.missingHashes)
+    ? json.missingHashes.filter((h): h is string => typeof h === 'string' && h.length > 0)
+    : [];
+  return {
+    ok: true,
+    blobs: json.blobs && typeof json.blobs === 'object' ? json.blobs : {},
+    missingHashes,
   };
 }

@@ -15,6 +15,78 @@ export interface CanonicalActivityAnalysis {
   trackpointCount: number;
 }
 
+const HASH_BUF = new ArrayBuffer(8);
+const HASH_DV = new DataView(HASH_BUF);
+const FNV_OFFSET_1 = 0x811c9dc5;
+const FNV_OFFSET_2 = 0x9e3779b9;
+const FNV_PRIME = 0x01000193;
+
+/**
+ * Computes a deterministic 64-bit hex content hash (two independent FNV-1a 32-bit lanes)
+ * over the canonical trackpoint fields:
+ *   seq, timestampMs, lat, lon, elevationM, cumDistanceM, isPaused, hrBpm, cadenceSpm, stepIndex
+ * Pure, zero-dependency, < 1 ms for 2,000 points, identical across Node, Hermes, and browsers.
+ * Returns `undefined` when `trackpoints` is missing or empty.
+ */
+export function computeTrackpointsHash(
+  trackpoints: readonly TrackPoint[] | undefined,
+): string | undefined {
+  if (!trackpoints || trackpoints.length === 0) {
+    return undefined;
+  }
+
+  let h1 = FNV_OFFSET_1;
+  let h2 = FNV_OFFSET_2;
+
+  const mixByte = (b: number): void => {
+    const byte = b & 0xff;
+    h1 ^= byte;
+    h1 = Math.imul(h1, FNV_PRIME);
+    h2 ^= (byte + 0x9e) & 0xff;
+    h2 = Math.imul(h2, FNV_PRIME);
+  };
+
+  const mixU32 = (v: number): void => {
+    mixByte(v);
+    mixByte(v >>> 8);
+    mixByte(v >>> 16);
+    mixByte(v >>> 24);
+  };
+
+  const mixOptionalF64 = (v: number | undefined): void => {
+    if (v === undefined || typeof v !== 'number' || !Number.isFinite(v)) {
+      mixByte(0);
+      return;
+    }
+    mixByte(1);
+    const normalized = v === 0 ? 0 : v;
+    HASH_DV.setFloat64(0, normalized, true);
+    mixU32(HASH_DV.getUint32(0, true));
+    mixU32(HASH_DV.getUint32(4, true));
+  };
+
+  mixU32(trackpoints.length);
+
+  for (let i = 0; i < trackpoints.length; i++) {
+    const tp = trackpoints[i]!;
+    mixOptionalF64(tp.seq);
+    mixOptionalF64(tp.timestampMs);
+    mixOptionalF64(tp.lat);
+    mixOptionalF64(tp.lon);
+    mixOptionalF64(tp.elevationM);
+    mixOptionalF64(tp.cumDistanceM);
+    mixByte(tp.isPaused === undefined ? 0 : tp.isPaused ? 2 : 1);
+    mixOptionalF64(tp.hrBpm);
+    mixOptionalF64(tp.cadenceSpm);
+    mixOptionalF64(tp.stepIndex);
+  }
+
+  return (
+    (h1 >>> 0).toString(16).padStart(8, '0') +
+    (h2 >>> 0).toString(16).padStart(8, '0')
+  );
+}
+
 const DEG_TO_RAD = Math.PI / 180;
 const EARTH_RADIUS_M = 6_371_000;
 const M_PER_DEG_LAT = DEG_TO_RAD * EARTH_RADIUS_M;
@@ -266,20 +338,26 @@ export function computeCanonicalActivityAnalysis(
       sanitized.distanceMeters,
       sanitized.movingSec || sanitized.elapsedSec,
     );
+    const kmSplits = activity.kmSplits
+      ? activity.kmSplits.map((l) => ({ ...l }))
+      : [];
     const routePreview = activity.routePreview
       ? activity.routePreview.map((p) => ({ lat: p.lat, lon: p.lon }))
       : [];
     const trackpointCount = activity.trackpointCount ?? 0;
+    const trackpointsHash = activity.trackpointsHash;
 
     return {
       activity: {
         ...sanitized,
         laps,
+        kmSplits,
+        ...(trackpointsHash !== undefined ? { trackpointsHash } : {}),
         routePreview,
         trackpointCount,
         analysisVersion: CURRENT_ANALYSIS_VERSION,
       },
-      kmSplits: [],
+      kmSplits,
       routePreview,
       trackpointCount,
     };
@@ -299,10 +377,13 @@ export function computeCanonicalActivityAnalysis(
     sanitized.movingSec || sanitized.elapsedSec,
   );
   const routePreview = buildRoutePreview(reconciledTrackpoints);
+  const trackpointsHash = computeTrackpointsHash(reconciledTrackpoints);
 
   const nextActivity: ActivityRecord = {
     ...sanitized,
     laps,
+    kmSplits,
+    ...(trackpointsHash !== undefined ? { trackpointsHash } : {}),
     trackpoints: reconciledTrackpoints,
     routePreview,
     trackpointCount,

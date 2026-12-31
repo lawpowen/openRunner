@@ -2,9 +2,11 @@ import { Platform } from 'react-native';
 import { File as ExpoFile, Paths } from 'expo-file-system';
 import type * as SQLite from 'expo-sqlite';
 import {
+  buildKmSplitsFromTrackpoints,
   buildRoutePreview,
   computeActivityAverageGap,
   computeFitnessCurve,
+  computeTrackpointsHash,
   CURRENT_ANALYSIS_VERSION,
   estimateRealisticFitnessAndRaces,
   computeRtss,
@@ -199,11 +201,23 @@ function stripStateTrackpoints(state: AppStateSnapshot): AppStateSnapshot {
 
 function stampPreviewMetadata(activity: ActivityRecord): ActivityRecord {
   if (activity.trackpoints === undefined) return activity;
+  const pts = activity.trackpoints;
+  const reconciledPts =
+    pts.length >= 2 && activity.distanceMeters > 0
+      ? reconcileTrackpointsToDistance(pts, activity.distanceMeters)
+      : pts;
+  const kmSplits =
+    reconciledPts.length >= 2
+      ? buildKmSplitsFromTrackpoints(reconciledPts, 1000, 'KM')
+      : [];
+  const trackpointsHash = computeTrackpointsHash(pts);
   return {
     ...activity,
-    routePreview: buildRoutePreview(activity.trackpoints),
-    trackpointCount: activity.trackpoints.length,
+    routePreview: buildRoutePreview(pts),
+    trackpointCount: pts.length,
     analysisVersion: CURRENT_ANALYSIS_VERSION,
+    kmSplits,
+    trackpointsHash,
   };
 }
 
@@ -400,9 +414,18 @@ function recomputeShoesAndFitness(
   state: AppStateSnapshot,
   forceActivityLoad = false,
 ): AppStateSnapshot {
-  const activities = state.activities.map((act) =>
-    enrichActivityDerivedMetrics(act, state.profile, forceActivityLoad),
-  );
+  const activities = state.activities.map((act) => {
+    if (
+      !forceActivityLoad &&
+      act.analysisVersion === CURRENT_ANALYSIS_VERSION &&
+      act.avgGapSecPerKm !== undefined &&
+      act.computedRtss !== undefined &&
+      (act.avgHr === undefined || act.computedTrimp !== undefined)
+    ) {
+      return act;
+    }
+    return enrichActivityDerivedMetrics(act, state.profile, forceActivityLoad);
+  });
   const shoes = reconcileShoesWithActivities(state.shoes, activities);
 
   const todayIso = formatIsoDate(new Date());
@@ -597,6 +620,37 @@ function areTrackpointsUnchanged(
 
 const TRACKPOINT_BATCH_SIZE = 60; // 60 * 14 = 840 params (< 999 SQLITE_MAX_VARIABLE_NUMBER)
 
+async function replaceActivityBestEffortsSqlite(
+  db: SQLite.SQLiteDatabase,
+  activity: ActivityRecord,
+): Promise<void> {
+  await db.runAsync('DELETE FROM activity_best_efforts WHERE activity_id = ?', activity.id);
+  const pts = activity.trackpoints;
+  if (!pts || pts.length < 2) return;
+  const reconciledPts =
+    activity.distanceMeters > 0
+      ? reconcileTrackpointsToDistance(pts, activity.distanceMeters)
+      : pts;
+  const candidates = detectBestEfforts(reconciledPts).filter(
+    (cand) => !(activity.distanceMeters > 0 && cand.distanceMeters > activity.distanceMeters),
+  );
+  for (const cand of candidates) {
+    await db.runAsync(
+      `INSERT INTO activity_best_efforts (
+        activity_id, distance_category, distance_meters, duration_sec,
+        avg_pace_sec_per_km, estimated_vdot, achieved_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      activity.id,
+      cand.distanceCategory,
+      cand.distanceMeters,
+      Math.round(cand.durationSec),
+      Math.round(cand.avgPaceSecPerKm),
+      Math.round(cand.estimatedVdot * 10) / 10,
+      activity.startedAt,
+    );
+  }
+}
+
 async function upsertActivitySqlite(
   db: SQLite.SQLiteDatabase,
   activity: ActivityRecord,
@@ -604,17 +658,35 @@ async function upsertActivitySqlite(
 ): Promise<void> {
   const fieldClocks = readActivityFieldClocks(activity);
   const writingTrackpoints = activity.trackpoints !== undefined && !options?.skipTrackpoints;
+  const pts = writingTrackpoints ? activity.trackpoints! : undefined;
+  const reconciledPts =
+    pts && pts.length >= 2 && activity.distanceMeters > 0
+      ? reconcileTrackpointsToDistance(pts, activity.distanceMeters)
+      : pts;
   const routePreviewJson = writingTrackpoints
-    ? JSON.stringify(activity.routePreview ?? buildRoutePreview(activity.trackpoints))
+    ? JSON.stringify(activity.routePreview ?? buildRoutePreview(pts))
     : activity.routePreview !== undefined
       ? JSON.stringify(activity.routePreview)
       : null;
   const trackpointCount = writingTrackpoints
-    ? activity.trackpoints!.length
+    ? pts!.length
     : activity.trackpointCount ?? null;
   const analysisVersion = writingTrackpoints
     ? activity.analysisVersion ?? CURRENT_ANALYSIS_VERSION
     : activity.analysisVersion ?? null;
+  const kmSplitsJson = writingTrackpoints
+    ? JSON.stringify(
+        activity.kmSplits ??
+          (reconciledPts && reconciledPts.length >= 2
+            ? buildKmSplitsFromTrackpoints(reconciledPts, 1000, 'KM')
+            : []),
+      )
+    : activity.kmSplits !== undefined
+      ? JSON.stringify(activity.kmSplits)
+      : null;
+  const trackpointsHash = writingTrackpoints
+    ? (activity.trackpointsHash ?? computeTrackpointsHash(pts) ?? null)
+    : activity.trackpointsHash ?? null;
 
   await db.runAsync(
     `INSERT INTO activities (
@@ -623,8 +695,8 @@ async function upsertActivitySqlite(
       avg_pace_sec_per_km, avg_gap_sec_per_km, elevation_gain_meters, elevation_loss_meters,
       avg_hr, max_hr, avg_cadence_spm, rpe, computed_rtss, computed_trimp,
       laps_json, notes, field_updated_at_json, route_preview_json, trackpoint_count,
-      analysis_version, updated_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      analysis_version, km_splits_json, trackpoints_hash, updated_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       planned_workout_id = excluded.planned_workout_id,
       shoe_id = excluded.shoe_id,
@@ -653,6 +725,8 @@ async function upsertActivitySqlite(
       route_preview_json = COALESCE(excluded.route_preview_json, activities.route_preview_json),
       trackpoint_count = COALESCE(excluded.trackpoint_count, activities.trackpoint_count),
       analysis_version = COALESCE(excluded.analysis_version, activities.analysis_version),
+      km_splits_json = COALESCE(excluded.km_splits_json, activities.km_splits_json),
+      trackpoints_hash = COALESCE(excluded.trackpoints_hash, activities.trackpoints_hash),
       updated_at = excluded.updated_at,
       created_at = excluded.created_at`,
     activity.id,
@@ -683,15 +757,17 @@ async function upsertActivitySqlite(
     routePreviewJson,
     trackpointCount,
     analysisVersion,
+    kmSplitsJson,
+    trackpointsHash,
     activity.updatedAt ?? null,
     activity.startedAt,
   );
 
   if (writingTrackpoints) {
     await db.runAsync('DELETE FROM activity_trackpoints WHERE activity_id = ?', activity.id);
-    const pts = activity.trackpoints!;
-    for (let start = 0; start < pts.length; start += TRACKPOINT_BATCH_SIZE) {
-      const slice = pts.slice(start, start + TRACKPOINT_BATCH_SIZE);
+    const tpList = pts!;
+    for (let start = 0; start < tpList.length; start += TRACKPOINT_BATCH_SIZE) {
+      const slice = tpList.slice(start, start + TRACKPOINT_BATCH_SIZE);
       const placeholders = slice.map(() => '(?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)').join(', ');
       const params: Array<string | number | null> = [];
       for (const pt of slice) {
@@ -721,6 +797,7 @@ async function upsertActivitySqlite(
         ...params,
       );
     }
+    await replaceActivityBestEffortsSqlite(db, activity);
   }
 }
 
@@ -1044,6 +1121,20 @@ interface ActivityRow {
   trackpoint_count?: number | null;
   /** Canonical analysis version stamp (added by migrateActivityColumns). */
   analysis_version?: number | null;
+  /** Cached canonical 1 km splits JSON (added by migrateActivityColumns). */
+  km_splits_json?: string | null;
+  /** Deterministic content hash of trackpoints (added by migrateActivityColumns). */
+  trackpoints_hash?: string | null;
+}
+
+interface BestEffortRow {
+  activity_id: string;
+  distance_category: string;
+  distance_meters: number;
+  duration_sec: number;
+  avg_pace_sec_per_km: number;
+  estimated_vdot: number;
+  achieved_at: string;
 }
 
 interface TrackPointRow {
@@ -1147,6 +1238,8 @@ const ACTIVITY_MIGRATION_COLUMNS: Array<{ name: string; sqlType: string }> = [
   { name: 'route_preview_json', sqlType: 'TEXT' },
   { name: 'trackpoint_count', sqlType: 'INTEGER' },
   { name: 'analysis_version', sqlType: 'INTEGER' },
+  { name: 'km_splits_json', sqlType: 'TEXT' },
+  { name: 'trackpoints_hash', sqlType: 'TEXT' },
   { name: 'updated_at', sqlType: 'TEXT' },
 ];
 
@@ -1244,6 +1337,9 @@ function mapActivityRow(row: ActivityRow, trackpoints?: TrackPoint[]): ActivityR
   const parsedPreview = row.route_preview_json
     ? safeJsonParse<RoutePreviewPoint[] | undefined>(row.route_preview_json, undefined)
     : undefined;
+  const parsedKmSplits = row.km_splits_json
+    ? safeJsonParse<LapSplit[] | undefined>(row.km_splits_json, undefined)
+    : undefined;
   return {
     ...parseFieldClocksColumn(row.field_updated_at_json),
     id: row.id,
@@ -1273,6 +1369,8 @@ function mapActivityRow(row: ActivityRow, trackpoints?: TrackPoint[]): ActivityR
     ...(parsedPreview !== undefined ? { routePreview: parsedPreview } : {}),
     ...(typeof row.trackpoint_count === 'number' ? { trackpointCount: row.trackpoint_count } : {}),
     ...(typeof row.analysis_version === 'number' ? { analysisVersion: row.analysis_version } : {}),
+    ...(parsedKmSplits !== undefined ? { kmSplits: parsedKmSplits } : {}),
+    ...(row.trackpoints_hash ? { trackpointsHash: row.trackpoints_hash } : {}),
     notes: row.notes ?? undefined,
     updatedAt: row.updated_at ?? undefined,
   };
@@ -1523,6 +1621,8 @@ async function loadStateFromSqlite(
              SET route_preview_json = ?,
                  trackpoint_count = ?,
                  analysis_version = ?,
+                 km_splits_json = ?,
+                 trackpoints_hash = ?,
                  avg_gap_sec_per_km = ?,
                  computed_rtss = ?,
                  computed_trimp = ?
@@ -1530,11 +1630,14 @@ async function loadStateFromSqlite(
           JSON.stringify(act.routePreview ?? []),
           act.trackpointCount ?? 0,
           act.analysisVersion ?? CURRENT_ANALYSIS_VERSION,
+          JSON.stringify(act.kmSplits ?? []),
+          act.trackpointsHash ?? null,
           act.avgGapSecPerKm ?? null,
           act.computedRtss ?? null,
           act.computedTrimp ?? null,
           act.id,
         );
+        await replaceActivityBestEffortsSqlite(db, act);
       }
     });
     for (const id of healedIds) {
@@ -1676,6 +1779,21 @@ export async function initDb(): Promise<void> {
   const db = await getNativeDb();
   await migrateShoeColumns(db);
   await migrateActivityColumns(db);
+  await db.execAsync(`
+    CREATE TABLE IF NOT EXISTS activity_best_efforts (
+      activity_id TEXT NOT NULL,
+      distance_category TEXT NOT NULL,
+      distance_meters REAL NOT NULL,
+      duration_sec INTEGER NOT NULL,
+      avg_pace_sec_per_km INTEGER NOT NULL,
+      estimated_vdot REAL NOT NULL,
+      achieved_at TEXT NOT NULL,
+      PRIMARY KEY (activity_id, distance_category),
+      FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE
+    );
+    CREATE INDEX IF NOT EXISTS idx_best_efforts_rank
+      ON activity_best_efforts (distance_category, duration_sec ASC);
+  `);
   const countRow = await db.getFirstAsync<{ count: number }>(
     'SELECT COUNT(*) as count FROM athlete_profiles',
   );
@@ -1992,6 +2110,8 @@ export async function saveActivityWithState(
           routePreview: enrichedBase.routePreview ?? rawExisting.routePreview,
           trackpointCount: enrichedBase.trackpointCount ?? rawExisting.trackpointCount,
           analysisVersion: enrichedBase.analysisVersion ?? rawExisting.analysisVersion,
+          kmSplits: enrichedBase.kmSplits ?? rawExisting.kmSplits,
+          trackpointsHash: enrichedBase.trackpointsHash ?? rawExisting.trackpointsHash,
         }
       : enrichedBase;
   const enrichedActivity: ActivityRecord =
@@ -2493,10 +2613,90 @@ export async function deleteActivity(activityId: string): Promise<boolean> {
     return true;
   }
 
+  const ownedGpsPrs = state.prs.filter(
+    (pr) => pr.activityId === activityId && pr.source === 'gps_auto',
+  );
+  const affectedCategories = Array.from(
+    new Set(ownedGpsPrs.map((pr) => pr.distanceCategory)),
+  );
+  const ownedGpsPrIds = new Set(ownedGpsPrs.map((pr) => pr.id));
+  const remainingPrs = ownedGpsPrs.length > 0
+    ? state.prs.filter((pr) => !ownedGpsPrIds.has(pr.id))
+    : state.prs;
+
   const db = await getNativeDb();
   invalidateTrackpointCache(activityId);
   await db.withTransactionAsync(async () => {
     await db.runAsync('DELETE FROM activities WHERE id = ?', activityId);
+    if (ownedGpsPrs.length > 0) {
+      const delPlaceholders = ownedGpsPrs.map(() => '?').join(', ');
+      await db.runAsync(
+        `DELETE FROM personal_records WHERE id IN (${delPlaceholders})`,
+        ...ownedGpsPrs.map((pr) => pr.id),
+      );
+      for (const pr of ownedGpsPrs) {
+        await recordSyncChangelogSqlite(db, 'personal_record', pr.id, 'delete', { id: pr.id });
+      }
+
+      const nextPrs = [...remainingPrs];
+      const promotedPrs: PersonalRecord[] = [];
+      const stamp = Date.now();
+      for (let i = 0; i < affectedCategories.length; i += 1) {
+        const category = affectedCategories[i]!;
+        const bestEffort = await db.getFirstAsync<BestEffortRow>(
+          `SELECT activity_id, distance_category, distance_meters, duration_sec,
+                  avg_pace_sec_per_km, estimated_vdot, achieved_at
+             FROM activity_best_efforts
+            WHERE distance_category = ?
+              AND activity_id != ?
+            ORDER BY duration_sec ASC
+            LIMIT 1`,
+          category,
+          activityId,
+        );
+        if (!bestEffort) continue;
+
+        const fastestRemaining = nextPrs
+          .filter((pr) => pr.distanceCategory === category)
+          .sort((a, b) => a.durationSec - b.durationSec)[0];
+        if (fastestRemaining && fastestRemaining.durationSec <= bestEffort.duration_sec) {
+          continue;
+        }
+        const alreadyTracked = nextPrs.some(
+          (pr) =>
+            pr.distanceCategory === category &&
+            pr.activityId === bestEffort.activity_id &&
+            Math.abs(pr.durationSec - bestEffort.duration_sec) <= 2,
+        );
+        if (alreadyTracked) continue;
+
+        const promoted: PersonalRecord = {
+          id: `pr-promo-${bestEffort.activity_id}-${category}-${stamp}-${i}`,
+          distanceCategory: category,
+          distanceMeters: bestEffort.distance_meters,
+          durationSec: bestEffort.duration_sec,
+          avgPaceSecPerKm: bestEffort.avg_pace_sec_per_km,
+          estimatedVdot: bestEffort.estimated_vdot,
+          achievedAt: bestEffort.achieved_at,
+          source: 'gps_auto',
+          activityId: bestEffort.activity_id,
+          isAllTimeBest: true,
+        };
+        nextPrs.unshift(promoted);
+        promotedPrs.push(promoted);
+      }
+
+      const normalizedPrs = normalizePrAllTimeFlags(nextPrs);
+      const affectedSet = new Set<DistanceCategory>(affectedCategories);
+      for (const pr of normalizedPrs) {
+        if (affectedSet.has(pr.distanceCategory)) {
+          await upsertPrSqlite(db, pr);
+        }
+      }
+      for (const promoted of promotedPrs) {
+        await recordSyncChangelogSqlite(db, 'personal_record', promoted.id, 'upsert', promoted);
+      }
+    }
     for (const sp of cleanedPlans) {
       if (sp.updatedAt === nowIso) {
         await upsertPlanSqlite(db, sp);
@@ -2676,13 +2876,25 @@ export async function recalculateAllMetrics(
           if (elevationUpdatedIds.has(act.id)) {
             await upsertActivitySqlite(db, stampPreviewMetadata(act));
           } else {
+            const stamped = act.trackpoints !== undefined ? stampPreviewMetadata(act) : act;
             await db.runAsync(
-              `UPDATE activities SET avg_gap_sec_per_km = ?, computed_rtss = ?, computed_trimp = ? WHERE id = ?`,
-              act.avgGapSecPerKm ?? null,
-              act.computedRtss ?? null,
-              act.computedTrimp ?? null,
-              act.id,
+              `UPDATE activities
+                 SET avg_gap_sec_per_km = ?,
+                     computed_rtss = ?,
+                     computed_trimp = ?,
+                     km_splits_json = COALESCE(?, km_splits_json),
+                     trackpoints_hash = COALESCE(?, trackpoints_hash)
+               WHERE id = ?`,
+              stamped.avgGapSecPerKm ?? null,
+              stamped.computedRtss ?? null,
+              stamped.computedTrimp ?? null,
+              stamped.kmSplits !== undefined ? JSON.stringify(stamped.kmSplits) : null,
+              stamped.trackpointsHash ?? null,
+              stamped.id,
             );
+            if (stamped.trackpoints !== undefined) {
+              await replaceActivityBestEffortsSqlite(db, stamped);
+            }
           }
         }
       }

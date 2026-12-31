@@ -218,6 +218,7 @@ test('GET /health reports hub metadata, SQLite WAL mode, web status, and APK lis
       ok: true,
       service: 'openrunner-hub',
       version: '0.1.0',
+      syncProtocolVersion: 2,
       revision: 0,
       hasSyncToken: true,
       llmUpstreamConfigured: true,
@@ -1126,6 +1127,239 @@ test('Gemini public proxy mode allows unauthenticated /gemini/* while keeping /a
   } finally {
     await unkeyedPublicHub.close();
     await new Promise((resolve) => geminiUpstream.close(resolve));
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync Hub v2: blob upload/hashes/fetch, slim PUT -> full v1 GET parity, ?slim=1 pull, 409 MissingTrackpointBlobs, and auth', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'v2-secret',
+  });
+
+  const authHeaders = {
+    Authorization: 'Bearer v2-secret',
+    'Content-Type': 'application/json',
+  };
+
+  const trackpointsA = [
+    { seq: 0, timestampMs: 1700000000000, lat: 37.7749, lon: -122.4194, elevationM: 12.5, cumDistanceM: 0, isPaused: false, hrBpm: 140, cadenceSpm: 172 },
+    { seq: 1, timestampMs: 1700000001000, lat: 37.775, lon: -122.4193, elevationM: 12.7, cumDistanceM: 14.2, isPaused: false, hrBpm: 142, cadenceSpm: 174 },
+  ];
+  const hashA = 'hash-act-a-0001';
+
+  try {
+    const { url } = await hub.listen();
+
+    // 1. /health advertises syncProtocolVersion: 2
+    const health = await (await fetch(`${url}/health`)).json();
+    assert.equal(health.syncProtocolVersion, 2);
+
+    // 2. Auth enforcement on all 3 v2 blob endpoints
+    for (const [method, route, body] of [
+      ['GET', '/api/sync/trackpoints/hashes', undefined],
+      ['POST', '/api/sync/trackpoints/upload', JSON.stringify({ blobs: [] })],
+      ['POST', '/api/sync/trackpoints/fetch', JSON.stringify({ hashes: [] })],
+    ]) {
+      const unauth = await fetch(`${url}${route}`, {
+        method,
+        headers: body ? { 'Content-Type': 'application/json' } : undefined,
+        body,
+      });
+      assert.equal(unauth.status, 401, `${method} ${route} must require Bearer auth`);
+    }
+
+    // 3. Upload validation rejects bad entries
+    const badUpload = await fetch(`${url}/api/sync/trackpoints/upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ blobs: [{ hash: '', points: trackpointsA }] }),
+    });
+    assert.equal(badUpload.status, 400);
+
+    // 4. PUT slim snapshot referencing unknown hash -> 409 MissingTrackpointBlobs (no revision advance!)
+    const missingPut = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'X-OpenRunner-Expected-Revision': '0' },
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          profile: { id: 'athlete-1', locale: 'en' },
+          plans: [],
+          activities: [
+            { id: 'act-a', distanceMeters: 5000, trackpointsHash: hashA, trackpointCount: 2 },
+          ],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(missingPut.status, 409);
+    const missingJson = await missingPut.json();
+    assert.equal(missingJson.ok, false);
+    assert.equal(missingJson.error, 'MissingTrackpointBlobs');
+    assert.deepEqual(missingJson.missingHashes, [hashA]);
+    const statusAfter409 = await (
+      await fetch(`${url}/api/sync/status`, { headers: { Authorization: 'Bearer v2-secret' } })
+    ).json();
+    assert.equal(statusAfter409.revision, 0);
+
+    // 5. Upload blob A (idempotent on duplicate upload)
+    const up1 = await fetch(`${url}/api/sync/trackpoints/upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        blobs: [{ hash: hashA, activityId: 'act-a', points: trackpointsA }],
+      }),
+    });
+    assert.equal(up1.status, 200);
+    assert.deepEqual(await up1.json(), { ok: true, stored: 1, totalRequested: 1 });
+
+    const upDup = await fetch(`${url}/api/sync/trackpoints/upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({
+        blobs: [{ hash: hashA, activityId: 'act-a', points: trackpointsA }],
+      }),
+    });
+    assert.equal(upDup.status, 200);
+    assert.deepEqual(await upDup.json(), { ok: true, stored: 0, totalRequested: 1 });
+
+    // 6. Hashes & fetch endpoints
+    const hashesJson = await (
+      await fetch(`${url}/api/sync/trackpoints/hashes`, {
+        headers: { Authorization: 'Bearer v2-secret' },
+      })
+    ).json();
+    assert.deepEqual(hashesJson, { ok: true, hashes: [hashA] });
+
+    const fetchJson = await (
+      await fetch(`${url}/api/sync/trackpoints/fetch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ hashes: [hashA, 'missing-hash-999'] }),
+      })
+    ).json();
+    assert.equal(fetchJson.ok, true);
+    assert.deepEqual(fetchJson.blobs[hashA], trackpointsA);
+    assert.deepEqual(fetchJson.missingHashes, ['missing-hash-999']);
+
+    // 7. Slim PUT (0 inline trackpoint bytes) -> full v1 GET returns hydrated trackpoints!
+    const slimPut = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'X-OpenRunner-Expected-Revision': '0' },
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          profile: { id: 'athlete-1', locale: 'en' },
+          plans: [],
+          activities: [
+            { id: 'act-a', distanceMeters: 5000, trackpointsHash: hashA, trackpointCount: 2 },
+          ],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(slimPut.status, 200);
+    const slimPutJson = await slimPut.json();
+    assert.equal(slimPutJson.revision, 1);
+
+    const v1FullGet = await fetch(`${url}/api/sync/snapshot`, {
+      headers: { Authorization: 'Bearer v2-secret' },
+    });
+    assert.equal(v1FullGet.status, 200);
+    const v1FullText = await v1FullGet.text();
+    assert.equal(
+      crypto.createHash('sha256').update(v1FullText, 'utf8').digest('hex'),
+      v1FullGet.headers.get('x-openrunner-sha256'),
+    );
+    const v1FullJson = JSON.parse(v1FullText);
+    assert.deepEqual(v1FullJson.data.activities[0].trackpoints, trackpointsA);
+    assert.equal(v1FullJson.data.activities[0].trackpointsHash, hashA);
+
+    // 8. ?slim=1 GET strips inline trackpoints while keeping trackpointsHash & trackpointCount
+    const slimGet = await fetch(`${url}/api/sync/snapshot?slim=1`, {
+      headers: { Authorization: 'Bearer v2-secret' },
+    });
+    assert.equal(slimGet.status, 200);
+    const slimGetText = await slimGet.text();
+    assert.equal(
+      crypto.createHash('sha256').update(slimGetText, 'utf8').digest('hex'),
+      slimGet.headers.get('x-openrunner-sha256'),
+    );
+    const slimGetJson = JSON.parse(slimGetText);
+    assert.equal(slimGetJson.data.activities[0].trackpoints, undefined);
+    assert.equal(slimGetJson.data.activities[0].trackpointsHash, hashA);
+    assert.equal(slimGetJson.data.activities[0].trackpointCount, 2);
+
+    // 9. Identical slim PUT deduplicates against hydrated revision 1 (unchanged: true)
+    const dupSlimPut = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'X-OpenRunner-Expected-Revision': '1' },
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          profile: { id: 'athlete-1', locale: 'en' },
+          plans: [],
+          activities: [
+            { id: 'act-a', distanceMeters: 5000, trackpointsHash: hashA, trackpointCount: 2 },
+          ],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(dupSlimPut.status, 200);
+    const dupSlimPutJson = await dupSlimPut.json();
+    assert.equal(dupSlimPutJson.revision, 1);
+    assert.equal(dupSlimPutJson.unchanged, true);
+
+    // 10. v1 client pushes inline trackpoints (no hash) -> server auto-caches blob for ?slim=1
+    const trackpointsB = [
+      { seq: 0, timestampMs: 1700000100000, lat: 37.78, lon: -122.41, elevationM: 20, cumDistanceM: 0, isPaused: false },
+      { seq: 1, timestampMs: 1700000101000, lat: 37.781, lon: -122.411, elevationM: 21, cumDistanceM: 140, isPaused: false },
+    ];
+    const v1Put = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'X-OpenRunner-Expected-Revision': '1' },
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          profile: { id: 'athlete-1', locale: 'en' },
+          plans: [],
+          activities: [
+            { id: 'act-b', distanceMeters: 140, trackpoints: trackpointsB },
+          ],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(v1Put.status, 200);
+    const slimAfterV1 = await (
+      await fetch(`${url}/api/sync/snapshot?slim=1`, {
+        headers: { Authorization: 'Bearer v2-secret' },
+      })
+    ).json();
+    const actBSlim = slimAfterV1.data.activities[0];
+    assert.equal(actBSlim.trackpoints, undefined);
+    assert.equal(actBSlim.trackpointCount, 2);
+    assert.match(actBSlim.trackpointsHash, /^[0-9a-f]{16}$/);
+
+    const hashesAfterV1 = await (
+      await fetch(`${url}/api/sync/trackpoints/hashes`, {
+        headers: { Authorization: 'Bearer v2-secret' },
+      })
+    ).json();
+    assert.ok(hashesAfterV1.hashes.includes(actBSlim.trackpointsHash));
+  } finally {
+    await hub.close();
     cleanupTempDir(dirs.root);
   }
 });

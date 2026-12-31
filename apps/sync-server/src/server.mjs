@@ -464,6 +464,71 @@ function isValidSnapshotObject(parsed) {
   return hasBackupVersion || hasData;
 }
 
+const TP_HASH_BUF = new ArrayBuffer(8);
+const TP_HASH_DV = new DataView(TP_HASH_BUF);
+const TP_FNV_OFFSET_1 = 0x811c9dc5;
+const TP_FNV_OFFSET_2 = 0x9e3779b9;
+const TP_FNV_PRIME = 0x01000193;
+
+/**
+ * Computes the exact same deterministic 64-bit hex content hash as @openrunner/core
+ * `computeTrackpointsHash(trackpoints)` (two FNV-1a 32-bit lanes over IEEE-754 LE bytes).
+ */
+function computeTrackpointsHash(trackpoints) {
+  if (!Array.isArray(trackpoints) || trackpoints.length === 0) {
+    return undefined;
+  }
+  let h1 = TP_FNV_OFFSET_1;
+  let h2 = TP_FNV_OFFSET_2;
+
+  const mixByte = (b) => {
+    const byte = b & 0xff;
+    h1 ^= byte;
+    h1 = Math.imul(h1, TP_FNV_PRIME);
+    h2 ^= (byte + 0x9e) & 0xff;
+    h2 = Math.imul(h2, TP_FNV_PRIME);
+  };
+
+  const mixU32 = (v) => {
+    mixByte(v);
+    mixByte(v >>> 8);
+    mixByte(v >>> 16);
+    mixByte(v >>> 24);
+  };
+
+  const mixOptionalF64 = (v) => {
+    if (v === undefined || typeof v !== 'number' || !Number.isFinite(v)) {
+      mixByte(0);
+      return;
+    }
+    mixByte(1);
+    const normalized = v === 0 ? 0 : v;
+    TP_HASH_DV.setFloat64(0, normalized, true);
+    mixU32(TP_HASH_DV.getUint32(0, true));
+    mixU32(TP_HASH_DV.getUint32(4, true));
+  };
+
+  mixU32(trackpoints.length);
+  for (let i = 0; i < trackpoints.length; i += 1) {
+    const tp = trackpoints[i] ?? {};
+    mixOptionalF64(tp.seq);
+    mixOptionalF64(tp.timestampMs);
+    mixOptionalF64(tp.lat);
+    mixOptionalF64(tp.lon);
+    mixOptionalF64(tp.elevationM);
+    mixOptionalF64(tp.cumDistanceM);
+    mixByte(tp.isPaused === undefined ? 0 : tp.isPaused ? 2 : 1);
+    mixOptionalF64(tp.hrBpm);
+    mixOptionalF64(tp.cadenceSpm);
+    mixOptionalF64(tp.stepIndex);
+  }
+
+  return (
+    (h1 >>> 0).toString(16).padStart(8, '0') +
+    (h2 >>> 0).toString(16).padStart(8, '0')
+  );
+}
+
 function extractDeviceId(req, parsedPayload) {
   const candidates = [
     req.headers['x-openrunner-device'],
@@ -759,6 +824,31 @@ export function createOpenRunnerHubServer(overrides = {}) {
       payload_json TEXT NOT NULL
     );
   `);
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS trackpoint_blobs (
+      hash TEXT PRIMARY KEY,
+      activity_id TEXT,
+      point_count INTEGER NOT NULL,
+      payload_json TEXT NOT NULL,
+      created_at TEXT NOT NULL
+    );
+  `);
+
+  const selectAllBlobHashesStmt = db.prepare(`
+    SELECT hash FROM trackpoint_blobs ORDER BY hash ASC
+  `);
+
+  const selectBlobByHashStmt = db.prepare(`
+    SELECT hash, activity_id, point_count, payload_json
+    FROM trackpoint_blobs
+    WHERE hash = ?
+    LIMIT 1
+  `);
+
+  const insertBlobIgnoreStmt = db.prepare(`
+    INSERT OR IGNORE INTO trackpoint_blobs (hash, activity_id, point_count, payload_json, created_at)
+    VALUES (?, ?, ?, ?, ?)
+  `);
 
   const selectLatestMetaStmt = db.prepare(`
     SELECT revision, created_at, device_id, sha256, size_bytes
@@ -866,6 +956,7 @@ export function createOpenRunnerHubServer(overrides = {}) {
       ok: true,
       service: SERVICE_NAME,
       version: SERVICE_VERSION,
+      syncProtocolVersion: 2,
       revision: latest ? Number(latest.revision) : 0,
       hasSyncToken: Boolean(config.syncToken),
       llmUpstreamConfigured: Boolean(config.llmUpstream),
@@ -874,6 +965,211 @@ export function createOpenRunnerHubServer(overrides = {}) {
       geminiDefaultModel: config.geminiDefaultModel,
       hasWeb: hasWebIndex(),
       apkFiles: listApkFilenames(),
+    });
+  }
+
+  function handleSyncTrackpointHashes(req, res) {
+    if (req.method !== 'GET' && req.method !== 'HEAD') {
+      sendMethodNotAllowed(res, ['GET', 'HEAD', 'OPTIONS']);
+      return;
+    }
+    if (!isAuthorized(req, config.syncToken)) {
+      sendUnauthorized(res, 'openRunner Sync');
+      return;
+    }
+    const rows = selectAllBlobHashesStmt.all();
+    const hashes = rows.map((row) => String(row.hash));
+    sendJson(res, 200, {
+      ok: true,
+      hashes,
+    });
+  }
+
+  async function handleSyncTrackpointUpload(req, res) {
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, ['POST', 'OPTIONS']);
+      return;
+    }
+    if (!isAuthorized(req, config.syncToken)) {
+      sendUnauthorized(res, 'openRunner Sync');
+      return;
+    }
+
+    let rawBuffer;
+    try {
+      rawBuffer = await readRequestBody(req, config.maxSnapshotBytes);
+    } catch (err) {
+      if (err?.code === 'PAYLOAD_TOO_LARGE') {
+        sendJson(
+          res,
+          413,
+          { ok: false, error: 'Payload Too Large', maxBytes: config.maxSnapshotBytes },
+          { Connection: 'close' },
+        );
+        return;
+      }
+      if (err?.code === 'REQUEST_ABORTED') {
+        return;
+      }
+      sendJson(res, 400, { ok: false, error: 'Bad Request', message: 'Failed to read request body' });
+      return;
+    }
+
+    let parsed;
+    try {
+      const rawText = rawBuffer.toString('utf8').replace(/^\uFEFF/, '').trim();
+      parsed = JSON.parse(rawText);
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Bad Request', message: 'Body must be valid JSON' });
+      return;
+    }
+
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.blobs)) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'Bad Request',
+        message: 'Expected { blobs: Array<{ hash: string; activityId?: string; points: unknown[] }> }',
+      });
+      return;
+    }
+
+    const entries = [];
+    for (let i = 0; i < parsed.blobs.length; i += 1) {
+      const item = parsed.blobs[i];
+      if (
+        !item ||
+        typeof item !== 'object' ||
+        typeof item.hash !== 'string' ||
+        item.hash.trim().length === 0 ||
+        !Array.isArray(item.points)
+      ) {
+        sendJson(res, 400, {
+          ok: false,
+          error: 'Bad Request',
+          message: `Invalid blob entry at index ${i}: non-empty string hash and points array required`,
+        });
+        return;
+      }
+      entries.push({
+        hash: item.hash.trim(),
+        activityId:
+          typeof item.activityId === 'string' && item.activityId.trim().length > 0
+            ? item.activityId.trim()
+            : null,
+        points: item.points,
+      });
+    }
+
+    const createdAt = new Date().toISOString();
+    let stored = 0;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      for (const entry of entries) {
+        const info = insertBlobIgnoreStmt.run(
+          entry.hash,
+          entry.activityId,
+          entry.points.length,
+          JSON.stringify(entry.points),
+          createdAt,
+        );
+        if (info && Number(info.changes) > 0) {
+          stored += 1;
+        }
+      }
+      db.exec('COMMIT');
+    } catch (err) {
+      try {
+        db.exec('ROLLBACK');
+      } catch {
+        // Ignore rollback failure
+      }
+      throw err;
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      stored,
+      totalRequested: entries.length,
+    });
+  }
+
+  async function handleSyncTrackpointFetch(req, res) {
+    if (req.method !== 'POST') {
+      sendMethodNotAllowed(res, ['POST', 'OPTIONS']);
+      return;
+    }
+    if (!isAuthorized(req, config.syncToken)) {
+      sendUnauthorized(res, 'openRunner Sync');
+      return;
+    }
+
+    let rawBuffer;
+    try {
+      rawBuffer = await readRequestBody(req, config.maxSnapshotBytes);
+    } catch (err) {
+      if (err?.code === 'PAYLOAD_TOO_LARGE') {
+        sendJson(
+          res,
+          413,
+          { ok: false, error: 'Payload Too Large', maxBytes: config.maxSnapshotBytes },
+          { Connection: 'close' },
+        );
+        return;
+      }
+      if (err?.code === 'REQUEST_ABORTED') {
+        return;
+      }
+      sendJson(res, 400, { ok: false, error: 'Bad Request', message: 'Failed to read request body' });
+      return;
+    }
+
+    let parsed;
+    try {
+      const rawText = rawBuffer.toString('utf8').replace(/^\uFEFF/, '').trim();
+      parsed = JSON.parse(rawText);
+    } catch {
+      sendJson(res, 400, { ok: false, error: 'Bad Request', message: 'Body must be valid JSON' });
+      return;
+    }
+
+    if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.hashes)) {
+      sendJson(res, 400, {
+        ok: false,
+        error: 'Bad Request',
+        message: 'Expected { hashes: string[] }',
+      });
+      return;
+    }
+
+    const uniqueHashes = [];
+    const seen = new Set();
+    for (const rawHash of parsed.hashes) {
+      if (typeof rawHash !== 'string') continue;
+      const trimmed = rawHash.trim();
+      if (!trimmed || seen.has(trimmed)) continue;
+      seen.add(trimmed);
+      uniqueHashes.push(trimmed);
+    }
+
+    const blobs = {};
+    const missingHashes = [];
+    for (const hash of uniqueHashes) {
+      const row = selectBlobByHashStmt.get(hash);
+      if (!row) {
+        missingHashes.push(hash);
+        continue;
+      }
+      try {
+        blobs[hash] = JSON.parse(row.payload_json);
+      } catch {
+        missingHashes.push(hash);
+      }
+    }
+
+    sendJson(res, 200, {
+      ok: true,
+      blobs,
+      missingHashes,
     });
   }
 
@@ -946,21 +1242,92 @@ export function createOpenRunnerHubServer(overrides = {}) {
         return;
       }
 
-      const payloadBuffer = Buffer.from(row.payload_json, 'utf8');
+      const isSlim = searchParams.get('slim') === '1';
+      let responseBuffer;
+      let responseSha;
+
+      if (isSlim) {
+        let slimPayloadText = row.payload_json;
+        try {
+          const parsedSnap = JSON.parse(row.payload_json);
+          const activities =
+            parsedSnap &&
+            typeof parsedSnap === 'object' &&
+            parsedSnap.data &&
+            typeof parsedSnap.data === 'object' &&
+            Array.isArray(parsedSnap.data.activities)
+              ? parsedSnap.data.activities
+              : null;
+          if (activities) {
+            const nowIso = new Date().toISOString();
+            const blobsToCache = [];
+            for (const act of activities) {
+              if (!act || typeof act !== 'object') continue;
+              if (Array.isArray(act.trackpoints) && act.trackpoints.length > 0) {
+                const hash =
+                  typeof act.trackpointsHash === 'string' && act.trackpointsHash.trim().length > 0
+                    ? act.trackpointsHash.trim()
+                    : computeTrackpointsHash(act.trackpoints);
+                if (hash) {
+                  blobsToCache.push({
+                    hash,
+                    activityId: typeof act.id === 'string' ? act.id : null,
+                    points: act.trackpoints,
+                  });
+                  act.trackpointsHash = hash;
+                }
+                act.trackpointCount = act.trackpoints.length;
+                delete act.trackpoints;
+              }
+            }
+            if (blobsToCache.length > 0) {
+              db.exec('BEGIN IMMEDIATE');
+              try {
+                for (const blob of blobsToCache) {
+                  insertBlobIgnoreStmt.run(
+                    blob.hash,
+                    blob.activityId,
+                    blob.points.length,
+                    JSON.stringify(blob.points),
+                    nowIso,
+                  );
+                }
+                db.exec('COMMIT');
+              } catch (err) {
+                try {
+                  db.exec('ROLLBACK');
+                } catch {
+                  // Ignore rollback failure
+                }
+                throw err;
+              }
+            }
+            slimPayloadText = JSON.stringify(parsedSnap);
+          }
+        } catch {
+          // If snapshot JSON cannot be transformed, fall back to stored payload
+        }
+        responseBuffer = Buffer.from(slimPayloadText, 'utf8');
+        responseSha = crypto.createHash('sha256').update(slimPayloadText, 'utf8').digest('hex');
+      } else {
+        responseBuffer = Buffer.from(row.payload_json, 'utf8');
+        responseSha = row.sha256;
+      }
+
       res.writeHead(200, {
         ...CORS_HEADERS,
         'Content-Type': 'application/json; charset=utf-8',
-        'Content-Length': payloadBuffer.length,
+        'Content-Length': responseBuffer.length,
         'Cache-Control': 'no-store',
         'X-OpenRunner-Revision': String(row.revision),
         'X-OpenRunner-Updated-At': row.created_at,
-        'X-OpenRunner-Sha256': row.sha256,
+        'X-OpenRunner-Sha256': responseSha,
       });
       if (req.method === 'HEAD') {
         res.end();
         return;
       }
-      res.end(payloadBuffer);
+      res.end(responseBuffer);
       return;
     }
 
@@ -1026,8 +1393,8 @@ export function createOpenRunnerHubServer(overrides = {}) {
 
     const updatedAt = new Date().toISOString();
     const deviceId = extractDeviceId(req, parsed);
-    const sizeBytes = Buffer.byteLength(rawText, 'utf8');
-    const sha256 = crypto.createHash('sha256').update(rawText, 'utf8').digest('hex');
+    const wireSizeBytes = Buffer.byteLength(rawText, 'utf8');
+    const wireSha256 = crypto.createHash('sha256').update(rawText, 'utf8').digest('hex');
 
     const forceOverwrite = String(req.headers['x-openrunner-force'] ?? '') === '1';
     const allowEmpty = String(req.headers['x-openrunner-allow-empty'] ?? '') === '1';
@@ -1045,7 +1412,10 @@ export function createOpenRunnerHubServer(overrides = {}) {
     let revision;
     let conflictMeta = null;
     let emptyWipeBlockedMeta = null;
+    let missingBlobs = null;
     let unchangedMeta = null;
+    let storedSizeBytes = wireSizeBytes;
+    let storedSha256 = wireSha256;
 
     db.exec('BEGIN IMMEDIATE');
     try {
@@ -1081,20 +1451,94 @@ export function createOpenRunnerHubServer(overrides = {}) {
       }
 
       if (!conflictMeta && !emptyWipeBlockedMeta) {
-        // 3. Identical Payload Deduplication (skip wasting a history revision)
-        if (latest && latest.sha256 === sha256) {
-          db.exec('ROLLBACK');
-          unchangedMeta = {
-            revision: Number(latest.revision),
-            updatedAt: latest.created_at,
-            sizeBytes: Number(latest.size_bytes),
-            sha256: latest.sha256,
-          };
-        } else {
-          const info = insertSnapshotStmt.run(updatedAt, deviceId, sha256, sizeBytes, rawText);
-          trimSnapshotsStmt.run(config.historyLimit);
-          db.exec('COMMIT');
-          revision = Number(info.lastInsertRowid);
+        // 3. Sync v2 Trackpoint Blob Caching & Hydration (zero silent trackpoint loss)
+        let storedText = rawText;
+        let didHydrateFromBlobs = false;
+        const activities =
+          parsed &&
+          typeof parsed === 'object' &&
+          parsed.data &&
+          typeof parsed.data === 'object' &&
+          Array.isArray(parsed.data.activities)
+            ? parsed.data.activities
+            : null;
+
+        if (activities) {
+          const missingSet = new Set();
+          for (const act of activities) {
+            if (!act || typeof act !== 'object') continue;
+            const hasInlinePoints = Array.isArray(act.trackpoints) && act.trackpoints.length > 0;
+            if (hasInlinePoints) {
+              const hash =
+                typeof act.trackpointsHash === 'string' && act.trackpointsHash.trim().length > 0
+                  ? act.trackpointsHash.trim()
+                  : computeTrackpointsHash(act.trackpoints);
+              if (hash) {
+                insertBlobIgnoreStmt.run(
+                  hash,
+                  typeof act.id === 'string' ? act.id : null,
+                  act.trackpoints.length,
+                  JSON.stringify(act.trackpoints),
+                  updatedAt,
+                );
+              }
+            } else if (
+              typeof act.trackpointsHash === 'string' &&
+              act.trackpointsHash.trim().length > 0
+            ) {
+              const hash = act.trackpointsHash.trim();
+              const blobRow = selectBlobByHashStmt.get(hash);
+              if (!blobRow) {
+                missingSet.add(hash);
+              } else {
+                try {
+                  const pts = JSON.parse(blobRow.payload_json);
+                  if (!Array.isArray(pts)) {
+                    missingSet.add(hash);
+                  } else {
+                    act.trackpoints = pts;
+                    act.trackpointCount = pts.length;
+                    didHydrateFromBlobs = true;
+                  }
+                } catch {
+                  missingSet.add(hash);
+                }
+              }
+            }
+          }
+
+          if (missingSet.size > 0) {
+            db.exec('ROLLBACK');
+            missingBlobs = Array.from(missingSet);
+          } else if (didHydrateFromBlobs) {
+            storedText = JSON.stringify(parsed);
+            storedSizeBytes = Buffer.byteLength(storedText, 'utf8');
+            storedSha256 = crypto.createHash('sha256').update(storedText, 'utf8').digest('hex');
+          }
+        }
+
+        if (!missingBlobs) {
+          // 4. Identical Payload Deduplication (skip wasting a history revision)
+          if (latest && latest.sha256 === storedSha256) {
+            db.exec('COMMIT');
+            unchangedMeta = {
+              revision: Number(latest.revision),
+              updatedAt: latest.created_at,
+              sizeBytes: wireSizeBytes,
+              sha256: wireSha256,
+            };
+          } else {
+            const info = insertSnapshotStmt.run(
+              updatedAt,
+              deviceId,
+              storedSha256,
+              storedSizeBytes,
+              storedText,
+            );
+            trimSnapshotsStmt.run(config.historyLimit);
+            db.exec('COMMIT');
+            revision = Number(info.lastInsertRowid);
+          }
         }
       }
     } catch (err) {
@@ -1112,6 +1556,16 @@ export function createOpenRunnerHubServer(overrides = {}) {
         error: 'Conflict',
         message: 'Remote revision changed',
         ...conflictMeta,
+      });
+      return;
+    }
+
+    if (missingBlobs) {
+      sendJson(res, 409, {
+        ok: false,
+        error: 'MissingTrackpointBlobs',
+        message: 'Referenced trackpoint blobs are missing on server',
+        missingHashes: missingBlobs,
       });
       return;
     }
@@ -1152,13 +1606,13 @@ export function createOpenRunnerHubServer(overrides = {}) {
         ok: true,
         revision,
         updatedAt,
-        sizeBytes,
-        sha256,
+        sizeBytes: wireSizeBytes,
+        sha256: wireSha256,
       },
       {
         'X-OpenRunner-Revision': String(revision),
         'X-OpenRunner-Updated-At': updatedAt,
-        'X-OpenRunner-Sha256': sha256,
+        'X-OpenRunner-Sha256': wireSha256,
       },
     );
   }
@@ -1626,6 +2080,9 @@ export function createOpenRunnerHubServer(overrides = {}) {
         syncStatus: '/api/sync/status',
         syncSnapshot: '/api/sync/snapshot',
         syncHistory: '/api/sync/history',
+        syncTrackpointHashes: '/api/sync/trackpoints/hashes',
+        syncTrackpointUpload: '/api/sync/trackpoints/upload',
+        syncTrackpointFetch: '/api/sync/trackpoints/fetch',
         llmProxy: '/v1/*',
         geminiProxy: '/gemini/*',
         downloads: '/downloads/',
@@ -1674,6 +2131,21 @@ export function createOpenRunnerHubServer(overrides = {}) {
 
       if (decodedPath === '/api/sync/history') {
         handleSyncHistory(req, res);
+        return;
+      }
+
+      if (decodedPath === '/api/sync/trackpoints/hashes') {
+        handleSyncTrackpointHashes(req, res);
+        return;
+      }
+
+      if (decodedPath === '/api/sync/trackpoints/upload') {
+        await handleSyncTrackpointUpload(req, res);
+        return;
+      }
+
+      if (decodedPath === '/api/sync/trackpoints/fetch') {
+        await handleSyncTrackpointFetch(req, res);
         return;
       }
 

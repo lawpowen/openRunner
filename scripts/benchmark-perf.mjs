@@ -46,7 +46,7 @@ const TP_COLUMNS = [
 ];
 
 function parseArgs(argv) {
-  const out = { scale: 'full', jsonOnly: false, repeats: undefined };
+  const out = { scale: 'full', jsonOnly: false, repeats: undefined, assertScaling: false };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--scale') {
@@ -55,10 +55,12 @@ function parseArgs(argv) {
       out.scale = a.slice('--scale='.length);
     } else if (a === '--json-only') {
       out.jsonOnly = true;
+    } else if (a === '--assert-scaling') {
+      out.assertScaling = true;
     } else if (a === '--repeats') {
       out.repeats = Number(argv[++i]);
     } else if (a === '--help' || a === '-h') {
-      console.log('Usage: node scripts/benchmark-perf.mjs [--scale small|full] [--json-only] [--repeats N]');
+      console.log('Usage: node scripts/benchmark-perf.mjs [--scale small|full] [--json-only] [--assert-scaling] [--repeats N]');
       process.exit(0);
     } else {
       console.error(`Unknown argument: ${a}`);
@@ -486,6 +488,45 @@ function main() {
   console.log('```json');
   console.log(JSON.stringify(summary, null, 2));
   console.log('```');
+
+  if (args.assertScaling) {
+    const target = results.find((r) => r.dataset === 'L') ?? results[results.length - 1];
+    const failures = [];
+    if (!target) {
+      failures.push('No benchmark dataset results produced.');
+    } else {
+      const keyedMs = target.a.keyedMs;
+      const summaryMs = target.b.summaryMs;
+      const keyedSpeedup = target.a.speedup;
+      const summaryVsFullScanSpeedup = target.a.fullScanMs / Math.max(summaryMs, 1e-6);
+
+      if (!(keyedMs <= 25)) {
+        failures.push(`keyed single-activity read (${fmtMs(keyedMs)}) exceeded 25 ms`);
+      }
+      if (!(summaryMs <= 25)) {
+        failures.push(`summary-only load (${fmtMs(summaryMs)}) exceeded 25 ms`);
+      }
+      if (!(keyedSpeedup >= 20)) {
+        failures.push(`keyed read speedup (${fmtX(keyedSpeedup)}) below 20x vs full trackpoint scan`);
+      }
+      if (!(summaryVsFullScanSpeedup >= 20)) {
+        failures.push(`summary-only load speedup (${fmtX(summaryVsFullScanSpeedup)}) below 20x vs full trackpoint scan`);
+      }
+    }
+    if (failures.length > 0) {
+      console.error(`\n[assert-scaling] FAILED on dataset ${target?.dataset ?? 'unknown'}:`);
+      for (const f of failures) {
+        console.error(`  - ${f}`);
+      }
+      process.exit(1);
+    }
+    if (!args.jsonOnly) {
+      const summaryVsFullScan = target.a.fullScanMs / Math.max(target.b.summaryMs, 1e-6);
+      console.log(
+        `\n[assert-scaling] PASSED (dataset ${target.dataset}): keyed=${fmtMs(target.a.keyedMs)} (${fmtX(target.a.speedup)}), summary=${fmtMs(target.b.summaryMs)} (${fmtX(summaryVsFullScan)} vs full scan).`,
+      );
+    }
+  }
 }
 
 main();

@@ -716,6 +716,8 @@ export class GpsPaceSmoother {
   private coastedDistM = 0;
   private coastActiveSec = 0;
   private distanceDebtM = 0;
+  private stationaryAnchorLat: number | null = null;
+  private stationaryAnchorLon: number | null = null;
 
   // GNSS Doppler & IMU cadence fusion state
   private hasSeenPositiveDoppler = false;
@@ -838,6 +840,8 @@ export class GpsPaceSmoother {
     this.coastedDistM = 0;
     this.coastActiveSec = 0;
     this.distanceDebtM = 0;
+    this.stationaryAnchorLat = null;
+    this.stationaryAnchorLon = null;
     this.coherentHighSpeedStreak = 0;
     this.paceConfidence = 'warming';
     this.turnStreakSign = 0;
@@ -943,6 +947,8 @@ export class GpsPaceSmoother {
       this.coastedDistM = 0;
       this.coastActiveSec = 0;
       this.distanceDebtM = 0;
+      this.stationaryAnchorLat = null;
+      this.stationaryAnchorLon = null;
       this.elapsedSec = Math.max(this.elapsedSec, (sample.timestampMs - this.startTimestampMs) / 1000);
       this.lastAccepted = sample;
       this.lastTimelineMs = Math.max(this.lastTimelineMs ?? 0, sample.timestampMs);
@@ -977,6 +983,8 @@ export class GpsPaceSmoother {
       this.coastedDistM = 0;
       this.coastActiveSec = 0;
       this.distanceDebtM = 0;
+      this.stationaryAnchorLat = null;
+      this.stationaryAnchorLon = null;
       this.reanchorEnuPosition(sample.lat, sample.lon, sample.accuracyM);
     }
 
@@ -1141,6 +1149,40 @@ export class GpsPaceSmoother {
       return this.buildRejectedUpdate('speed_spike', rawPosSpeedMps);
     }
 
+    // Stationary ZUPT lock check: near-zero Doppler speed with no stepping evidence and
+    // displacement from stationary anchor within max(6, accuracyM * 2.5) m.
+    const stationaryZuptCandidate =
+      !returningFromTunnelBridge &&
+      isFiniteNum(sample.speedMps) &&
+      sample.speedMps >= 0 &&
+      sample.speedMps <= 0.25 &&
+      sample.isStepping !== true &&
+      !(isFiniteNum(sample.cadenceSpm) && sample.cadenceSpm >= 100);
+    let stationaryZuptActive = false;
+    if (stationaryZuptCandidate) {
+      if (this.stationaryAnchorLat === null || this.stationaryAnchorLon === null) {
+        const anchor = this.enuToLatLon(this.kfEast, this.kfNorth);
+        this.stationaryAnchorLat = anchor.lat;
+        this.stationaryAnchorLon = anchor.lon;
+      }
+      const anchorDistM = haversineMeters(
+        this.stationaryAnchorLat,
+        this.stationaryAnchorLon,
+        sample.lat,
+        sample.lon,
+      );
+      const zuptRadiusM = Math.max(6, (sample.accuracyM ?? 6) * 2.5);
+      if (anchorDistM <= zuptRadiusM) {
+        stationaryZuptActive = true;
+      } else {
+        this.stationaryAnchorLat = null;
+        this.stationaryAnchorLon = null;
+      }
+    } else {
+      this.stationaryAnchorLat = null;
+      this.stationaryAnchorLon = null;
+    }
+
     // 2. Step 2D ENU Position+Velocity Kalman Filter (kills lateral zig-zag & multipath spikes!)
     const prevKfEast = this.kfEast;
     const prevKfNorth = this.kfNorth;
@@ -1152,15 +1194,27 @@ export class GpsPaceSmoother {
           kalmanPosSpeedMps: this.kalmanSpeed,
           zScore: 0,
         }
-      : this.stepEnuKalman(
-          sample.lat,
-          sample.lon,
-          gpsDtSec,
-          sample.accuracyM,
-          rawDistM,
-          activeMaxSpeedMps,
-          gen2 ? this.buildEnuGen2Options(deltaHeading, gyroConf, gpsDtSec, top4Cn0, sample.l5UsedCount, uTurnDampActive) : undefined,
-        );
+      : stationaryZuptActive
+        ? {
+            east: this.kfEast,
+            north: this.kfNorth,
+            filteredDistM: 0,
+            kalmanPosSpeedMps: 0,
+            zScore: 0,
+          }
+        : this.stepEnuKalman(
+            sample.lat,
+            sample.lon,
+            gpsDtSec,
+            sample.accuracyM,
+            rawDistM,
+            activeMaxSpeedMps,
+            gen2 ? this.buildEnuGen2Options(deltaHeading, gyroConf, gpsDtSec, top4Cn0, sample.l5UsedCount, uTurnDampActive) : undefined,
+          );
+    if (stationaryZuptActive) {
+      this.kfVEast = 0;
+      this.kfVNorth = 0;
+    }
     if (!returningFromTunnelBridge && arcFactor !== 1) {
       enuUpdate.filteredDistM *= arcFactor;
       enuUpdate.kalmanPosSpeedMps *= arcFactor;
@@ -1367,6 +1421,13 @@ export class GpsPaceSmoother {
       // Revert ENU position step so standing drift doesn't creep the track
       this.kfEast = prevKfEast;
       this.kfNorth = prevKfNorth;
+    } else if (stationaryZuptActive) {
+      measuredSpeedMps = 0;
+      effectiveDistM = 0;
+      this.kfEast = prevKfEast;
+      this.kfNorth = prevKfNorth;
+      this.kfVEast = 0;
+      this.kfVNorth = 0;
     } else if (activeCadence !== undefined && activeCadence >= 115) {
       const imuSpeed = this.strideCalibrator.predictSpeedMps(activeCadence, strideImpactG);
       if (imuSpeed !== undefined) {
@@ -1445,7 +1506,7 @@ export class GpsPaceSmoother {
     // 5. Advance Timeline & Auto-Pause State Machine
     // Use lag-free instantaneous indicator for auto-pause so 2D Kalman momentum never delays red-light pause
     const autoPauseSpeedCheck =
-      sample.isStepping === false
+      sample.isStepping === false || stationaryZuptActive
         ? 0
         : hasTrustedDoppler
           ? Math.min(rawDoppler!, measuredSpeedMps)
@@ -1844,6 +1905,8 @@ export class GpsPaceSmoother {
     this.coastedDistM = 0;
     this.coastActiveSec = 0;
     this.distanceDebtM = 0;
+    this.stationaryAnchorLat = null;
+    this.stationaryAnchorLon = null;
     this.hasSeenPositiveDoppler = false;
     this.coherentHighSpeedStreak = 0;
     this.strideCalibrator.reset();
