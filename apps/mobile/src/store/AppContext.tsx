@@ -851,9 +851,18 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
         loaded.prs.length === 0 &&
         loaded.shoes.length === 0;
 
-      if (launch.demo && (isFreshClean || untouchedDemo)) {
-        loaded = await repoResetToSeedData();
-        writeUiPrefs({ onboardingCompleted: true });
+      if (launch.demo) {
+        const targetLocale: Locale = launch.lang ?? loaded.profile.locale;
+        const seedId = loaded.plans[0]?.id;
+        const isSeedPlan =
+          loaded.plans.length === 1 &&
+          (seedId === 'plan-hm-sub92' || seedId === 'plan-hm-sub95');
+        const needsReseedForLang =
+          isSeedPlan && Boolean(launch.lang) && loaded.profile.locale !== launch.lang;
+        if (isFreshClean || untouchedDemo || needsReseedForLang) {
+          loaded = await repoResetToSeedData(targetLocale);
+          writeUiPrefs({ onboardingCompleted: true });
+        }
       }
       if (launch.lang && loaded.profile.locale !== launch.lang) {
         const nextProfile: AthleteProfile = {

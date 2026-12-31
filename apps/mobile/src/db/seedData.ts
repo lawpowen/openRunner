@@ -17,6 +17,8 @@ import type {
   UnitSystem,
 } from '@openrunner/core';
 
+import { localizeSeedStateZh } from './seedDataZh';
+
 export interface StoredTrainingPlan {
   id: string;
   status: 'draft' | 'active' | 'completed' | 'archived';
@@ -370,7 +372,10 @@ export function isUntouchedDemoState(state: AppStateSnapshot): boolean {
   return hasSeedPlan && onlySeedActivities;
 }
 
-export function createSeedState(referenceDate: Date = new Date()): AppStateSnapshot {
+export function createSeedState(
+  referenceDate: Date = new Date(),
+  locale: Locale = 'en',
+): AppStateSnapshot {
   const nowIso = referenceDate.toISOString();
   const todayIso = formatIsoDate(referenceDate);
   const thisMonday = getMondayOfWeek(referenceDate);
@@ -1588,7 +1593,7 @@ export function createSeedState(referenceDate: Date = new Date()): AppStateSnaps
     },
   ];
 
-  return {
+  const state: AppStateSnapshot = {
     profile,
     plans: [storedPlan],
     activities,
@@ -1598,4 +1603,5 @@ export function createSeedState(referenceDate: Date = new Date()): AppStateSnaps
     aiProviders,
     proposals,
   };
+  return locale === 'zh-CN' ? localizeSeedStateZh(state) : state;
 }

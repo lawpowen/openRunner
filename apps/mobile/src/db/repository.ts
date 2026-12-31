@@ -1712,9 +1712,9 @@ export async function resetToCleanState(
   return clean;
 }
 
-export async function resetToSeedData(): Promise<AppStateSnapshot> {
+export async function resetToSeedData(locale: Locale = 'en'): Promise<AppStateSnapshot> {
   await initDb();
-  const seeded = createSeedState();
+  const seeded = createSeedState(new Date(), locale);
 
   if (isWeb) {
     writeWebStore(seeded);
