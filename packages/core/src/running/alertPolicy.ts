@@ -121,6 +121,8 @@ export interface PaceAlertEvaluationInput {
   currentGapSecPerKm?: number;
   /** Suppress evaluation while paused */
   isPaused?: boolean;
+  /** Suppress evaluation when live GPS/pace confidence is warming or low */
+  isLowConfidence?: boolean;
 }
 
 function formatSpokenPace(secPerKm: number, unitSystem: UnitSystem): {
@@ -220,7 +222,7 @@ export class PaceAlertPolicy {
     const prevEvalMs = this.lastEvalMs;
     this.lastEvalMs = input.timestampMs;
 
-    if (input.isPaused || !input.targetPaceRangeSecPerKm) {
+    if (input.isPaused || input.isLowConfidence || !input.targetPaceRangeSecPerKm) {
       this.clearViolation();
       return null;
     }
@@ -866,6 +868,12 @@ export function buildCoachCueFromRunnerEvent(
 
     case 'km_split': {
       const pace = formatSpokenPace(event.splitPaceSecPerKm, unitSystem);
+      const secPerUnit =
+        unitSystem === 'imperial'
+          ? Math.round((event.splitPaceSecPerKm * METERS_PER_MILE) / 1000)
+          : Math.round(event.splitPaceSecPerKm);
+      const mins = Math.floor(secPerUnit / 60);
+      const secs = secPerUnit % 60;
       const unitEn = unitSystem === 'imperial' ? 'Mile' : 'Kilometer';
       const unitZh = unitSystem === 'imperial' ? '英里' : '公里';
       const bio = formatBiometricSuffix(biometrics);
@@ -882,8 +890,8 @@ export function buildCoachCueFromRunnerEvent(
           ...(bio.avgCadenceSpm !== undefined ? { avgCadenceSpm: bio.avgCadenceSpm } : {}),
         },
         text: {
-          en: `${unitEn} ${event.splitNumber}, pace ${pace.en}.${bio.en}`,
-          'zh-CN': `第${event.splitNumber}${unitZh}，配速${pace.zh}${bio.zh}。`,
+          en: `${unitEn} ${event.splitNumber} complete. Last ${unitEn.toLowerCase()} pace ${mins} ${secs === 0 ? 'flat' : secs}.${bio.en}`,
+          'zh-CN': `已完成第${event.splitNumber}${unitZh}，上一${unitZh}配速${mins}分${secs === 0 ? '整' : `${secs}秒`}${bio.zh}。`,
         },
         meta: {
           actualPaceSecPerKm: event.splitPaceSecPerKm,

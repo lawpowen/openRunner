@@ -15,12 +15,14 @@ import {
 import { Ionicons } from '@expo/vector-icons';
 import * as Location from 'expo-location';
 import {
+  alignTrackOvalTrajectory,
   BiometricAlertPolicy,
   buildCoachCueFromRunnerEvent,
   calculateGapSecPerKm,
   calculatePaceZonesFromThreshold,
   calculatePaceZonesFromVdot,
   computeActivityAverageGap,
+  computeElevationGainLoss,
   computeHrZoneForBpm,
   detectBestEfforts,
   evaluateNewPrs,
@@ -753,6 +755,8 @@ export function RunScreen({
   const lastFusionSessionRef = useRef<string>('');
   const latestFusionFrameRef = useRef<NativeFusionFrame | null>(null);
   const lastNativeFixMonoRef = useRef<number>(0);
+  const lastNativeFixWallMsRef = useRef<number>(0);
+  const lastPriorityCueWallMsRef = useRef<number>(0);
   const pendingDeltaHeadingRef = useRef<number>(0);
   const lastHandlingEndMsRef = useRef<number>(0);
   const baroSeenRef = useRef<boolean>(false);
@@ -1331,6 +1335,9 @@ export function RunScreen({
 
     // Offline bidirectional RTS trajectory reconstruction for real outdoor GPS runs
     let distanceAudit: ActivityDistanceAudit | undefined;
+    let finalElevationGainM = smootherState?.elevationGainM ?? 0;
+    let finalElevationLossM = smootherState?.elevationLossM ?? 0;
+    let reconciledLaps = snap.laps;
     if (!isTreadmill && !isSimulated && normalizedTrackpoints.length >= 4) {
       try {
         const rts = reconstructTrajectoryRts(normalizedTrackpoints, {
@@ -1348,6 +1355,33 @@ export function RunScreen({
         ) {
           normalizedTrackpoints = rts.trackpoints;
           totalDistanceMeters = rtsMeters;
+          const rtsElev = computeElevationGainLoss(
+            rts.smoothedElevationMeters,
+            baroSeenRef.current ? 2 : 4,
+          );
+          finalElevationGainM = rtsElev.gainMeters;
+          finalElevationLossM = rtsElev.lossMeters;
+          const trackAlign = alignTrackOvalTrajectory(normalizedTrackpoints);
+          if (trackAlign.applied) {
+            normalizedTrackpoints = trackAlign.trackpoints;
+          }
+          if (snap.laps.length > 0) {
+            const lapSum = snap.laps.reduce((acc, l) => acc + l.distanceMeters, 0);
+            if (lapSum > 0 && Math.abs(rtsMeters - lapSum) / lapSum > 0.01) {
+              const scale = rtsMeters / lapSum;
+              reconciledLaps = snap.laps.map((l) => {
+                const scaledDist = Math.round(l.distanceMeters * scale);
+                return {
+                  ...l,
+                  distanceMeters: scaledDist,
+                  avgPaceSecPerKm:
+                    scaledDist > 5 && l.movingSec > 0
+                      ? Math.round((l.movingSec / scaledDist) * 1000)
+                      : l.avgPaceSecPerKm,
+                };
+              });
+            }
+          }
           distanceAudit = {
             rawTrackMeters: rawLiveDistanceMeters,
             reconstructedMeters: rtsMeters,
@@ -1356,6 +1390,7 @@ export function RunScreen({
             confidence: Number.isFinite(rts.qualityScore)
               ? Math.max(0, Math.min(1, rts.qualityScore))
               : 0,
+            ...(trackAlign.applied ? { notes: ['track_oval_aligned'] } : {}),
           };
         } else if (Number.isFinite(rtsMeters)) {
           distanceAudit = {
@@ -1451,13 +1486,13 @@ export function RunScreen({
       distanceMeters: totalDistanceMeters,
       avgPaceSecPerKm,
       avgGapSecPerKm,
-      elevationGainMeters: smootherState?.elevationGainM ?? 0,
-      elevationLossMeters: smootherState?.elevationLossM ?? 0,
+      elevationGainMeters: finalElevationGainM,
+      elevationLossMeters: finalElevationLossM,
       avgHr: computedAvgHr,
       maxHr: computedMaxHr,
       avgCadenceSpm: computedAvgCadenceSpm,
       hrSource: bleHrCapturedRef.current ? 'ble_hr' : undefined,
-      laps: snap.laps,
+      laps: reconciledLaps,
       trackpoints: normalizedTrackpoints,
       linkedWorkout: activeWorkoutRef.current ?? undefined,
       linkedPlanId: activePlanIdRef.current,
@@ -1506,6 +1541,30 @@ export function RunScreen({
         void audioCoach.announceCountdown(urgent.secondsRemaining, snapshot.nextStep?.label);
       }
 
+      let shouldResetSplitSamples = false;
+
+      // Announce km splits BEFORE step_completed so split HR/cadence averages remain intact
+      // and splits at structured step boundaries (e.g. 2.00 km) are never silently dropped.
+      if (coachingRef.current.announceKmSplits !== false && !hasWorkoutComplete) {
+        for (const evt of events) {
+          if (evt.type !== 'km_split') continue;
+          const cue = buildCoachCueFromRunnerEvent(evt, unitSystemRef.current, {
+            avgHr: splitAvgHr,
+            hrZone: splitHrZone,
+            avgCadenceSpm: splitAvgCad,
+            announceHr: coachingRef.current.announceHrInSplits,
+            announceCadence: coachingRef.current.announceCadenceInSplits,
+          });
+          lastPriorityCueWallMsRef.current = Date.now();
+          void audioCoach.triggerHaptic('light');
+          void audioCoach.speak(cue.text[audioCoach.getEffectiveLocale()], {
+            interrupt: false,
+            type: unitSystemRef.current === 'imperial' ? 'mile_split' : 'km_split',
+          });
+          shouldResetSplitSamples = true;
+        }
+      }
+
       for (const evt of events) {
         if (evt.type === 'step_started') {
           biometricPolicyRef.current?.reset();
@@ -1518,6 +1577,7 @@ export function RunScreen({
             evt.label === 'Free Run' && audioCoach.getEffectiveLocale() === 'zh-CN'
               ? '自由跑'
               : evt.label;
+          lastPriorityCueWallMsRef.current = Date.now();
           void audioCoach.announceStepStart(spokenLabel, targetPaceText, evt.step?.audioCue);
 
           // Automatically track the new step's pace when Simulator is in "On Pace" mode
@@ -1548,24 +1608,13 @@ export function RunScreen({
               type: 'custom',
             });
           }
-          splitHrSamplesRef.current = [];
-          splitCadenceSamplesRef.current = [];
-        } else if (evt.type === 'km_split' && !hasStepStarted && !hasWorkoutComplete) {
-          const cue = buildCoachCueFromRunnerEvent(evt, unitSystemRef.current, {
-            avgHr: splitAvgHr,
-            hrZone: splitHrZone,
-            avgCadenceSpm: splitAvgCad,
-            announceHr: coachingRef.current.announceHrInSplits,
-            announceCadence: coachingRef.current.announceCadenceInSplits,
-          });
-          void audioCoach.triggerHaptic('light');
-          void audioCoach.speak(cue.text[audioCoach.getEffectiveLocale()], {
-            interrupt: false,
-            type: unitSystemRef.current === 'imperial' ? 'mile_split' : 'km_split',
-          });
-          splitHrSamplesRef.current = [];
-          splitCadenceSamplesRef.current = [];
+          shouldResetSplitSamples = true;
         }
+      }
+
+      if (shouldResetSplitSamples) {
+        splitHrSamplesRef.current = [];
+        splitCadenceSamplesRef.current = [];
       }
 
       if (hasWorkoutComplete) {
@@ -1609,6 +1658,7 @@ export function RunScreen({
       autoPauseEnabled: coachingSettings.autoPause,
       maxAccuracyM: runMode === 'gps_live' ? 45 : 25,
       softAccuracyM: 20,
+      elevationDeadbandM: runMode === 'gps_live' ? 4 : 2,
       smoothingProfile: coachingSettings.paceSmoothingProfile ?? 'balanced',
       paceDisplayRoundingSec: coachingSettings.paceDisplayRoundingSec ?? 1,
     });
@@ -1622,7 +1672,7 @@ export function RunScreen({
       graceWindowSec: 15,
       outOfZoneDurationSec: coachingSettings.outOfZoneDurationSec,
       cooldownSec: coachingSettings.alertCooldownSec,
-      toleranceSecPerKm: 5,
+      toleranceSecPerKm: runMode === 'gps_live' ? 8 : 5,
       useGapWhenAvailable: coachingSettings.useGapAlerts,
       unitSystem,
     });
@@ -1653,6 +1703,8 @@ export function RunScreen({
     lastFusionSessionRef.current = '';
     latestFusionFrameRef.current = null;
     lastNativeFixMonoRef.current = 0;
+    lastNativeFixWallMsRef.current = 0;
+    lastPriorityCueWallMsRef.current = 0;
     pendingDeltaHeadingRef.current = 0;
     lastHandlingEndMsRef.current = 0;
     baroSeenRef.current = false;
@@ -1818,12 +1870,32 @@ export function RunScreen({
 
     const handleGpsSample = (
       sample: TrackerGpsSample &
-        NativeFusionExtensions & { speedAccuracyMps?: number | null; replayWallMs?: number },
+        NativeFusionExtensions & {
+          speedAccuracyMps?: number | null;
+          replayWallMs?: number;
+          fixSource?: 'native_gnss' | 'expo_fused' | 'sim';
+        },
     ) => {
       const currentSmoother = smootherRef.current;
       const currentEngine = runnerEngineRef.current;
       const currentPolicy = alertPolicyRef.current;
       if (!currentSmoother || !currentEngine || !currentPolicy || isFinishingRef.current) return;
+
+      // Single authoritative GPS source: ignore lagged Expo FusedLocationProvider fixes while
+      // native 1 Hz GPS_PROVIDER is active (prevents ellipsoid/geoid altitude bounce & pace whipsaw)
+      if (!sample.simulated) {
+        const nowGateMs = Date.now();
+        if (
+          sample.fixSource === 'expo_fused' &&
+          lastNativeFixWallMsRef.current > 0 &&
+          nowGateMs - lastNativeFixWallMsRef.current <= 3500
+        ) {
+          return;
+        }
+        if (sample.fixSource === 'native_gnss' && typeof sample.replayWallMs !== 'number') {
+          lastNativeFixWallMsRef.current = nowGateMs;
+        }
+      }
 
       // Gyro heading increments accumulate across any fix dropped below so no rotation is lost
       const hasFusionHeading =
@@ -2131,25 +2203,34 @@ export function RunScreen({
           lastBioStepIndexRef.current = snap.currentStepIndex;
           biometricPolicyRef.current?.reset();
         }
+        const alertBasePace = livePaceReady
+          ? (update.alertPaceSecPerKm ?? heroDisplayPace ?? exactSmoothedPace)
+          : undefined;
+        const alertGapPace =
+          alertBasePace !== undefined && alertBasePace > 0 && !update.isPaused
+            ? Math.round(calculateGapSecPerKm(alertBasePace, update.gradePercent / 100))
+            : undefined;
+        const canInterruptSpeech = Date.now() - lastPriorityCueWallMsRef.current >= 6000;
         const cue = currentPolicy.evaluate({
           timestampMs: engineTickTs,
           stepIndex: snap.currentStepIndex,
           stepLabel: snap.currentStep?.label,
           stepElapsedSec: snap.stepMovingSec,
           targetPaceRangeSecPerKm: snap.currentStep?.resolvedPaceRangeSecPerKm,
-          currentPaceSecPerKm: exactSmoothedPace,
-          currentGapSecPerKm: liveGapSecPerKm,
+          currentPaceSecPerKm: alertBasePace,
+          currentGapSecPerKm: alertGapPace,
           isPaused: update.isPaused,
+          isLowConfidence: update.paceConfidence === 'low' || update.paceConfidence === 'warming',
         });
 
-        if (cue) {
+        if (cue && canInterruptSpeech) {
           const spoken = cue.text[audioCoach.getEffectiveLocale()];
           void audioCoach.triggerHaptic('warning');
           void audioCoach.speak(spoken, {
             interrupt: true,
             type: cue.type === 'too_fast' ? 'too_fast' : 'too_slow',
           });
-        } else {
+        } else if (canInterruptSpeech) {
           const targetHr = resolveTargetHrRange(
             snap.currentStep,
             activeWorkoutRef.current?.type,
@@ -2226,6 +2307,7 @@ export function RunScreen({
             speedAccuracyMps: fix.speedAccuracyMps,
             headingDeg: fix.headingDeg,
             simulated: false,
+            fixSource: 'native_gnss',
             monotonicMs: fix.monotonicMs,
             deltaHeadingRad: fix.deltaHeadingRad,
             yawRateRadPerSec: fix.yawRateRadPerSec,
@@ -2298,6 +2380,7 @@ export function RunScreen({
               speedAccuracyMps: frame.speedAccuracyMps,
               headingDeg: frame.headingDeg,
               simulated: false,
+              fixSource: 'native_gnss',
               monotonicMs: fixMono,
               deltaHeadingRad: batchDeltaHeading,
               yawRateRadPerSec: frame.yawRateRadPerSec,
@@ -2523,7 +2606,11 @@ export function RunScreen({
         distanceIntervalM: 0,
         simulatedPaceSecPerKm: initialPace,
         simulatedSpeedMultiplier: 1,
-        onSample: handleGpsSample,
+        onSample: (s) =>
+          handleGpsSample({
+            ...s,
+            fixSource: s.simulated ? 'sim' : 'expo_fused',
+          }),
         onError: (err) => {
           setGpsLaunchError(err.message);
         },

@@ -44,6 +44,7 @@ export function projectTrackpointsToSvg(
   width: number,
   height: number,
   padding = 12,
+  maxPoints = 900,
 ): ProjectedRouteResult | null {
   if (!trackpoints || trackpoints.length < 2) {
     return null;
@@ -62,8 +63,8 @@ export function projectTrackpointsToSvg(
   }
 
   // Downsample gently if very dense so SVG segments stay silky smooth
-  const maxPoints = 140;
-  const stride = Math.max(1, Math.floor(geoPoints.length / maxPoints));
+  const safeMaxPoints = Math.max(2, maxPoints);
+  const stride = Math.max(1, Math.floor(geoPoints.length / safeMaxPoints));
   const sampled: Array<TrackPoint & { lat: number; lon: number }> = [];
   for (let i = 0; i < geoPoints.length; i += stride) {
     const pt = geoPoints[i];
@@ -218,8 +219,15 @@ export function RouteSvg({
   );
 
   const projected = useMemo(
-    () => projectTrackpointsToSvg(trackpoints, width, height, padding),
-    [trackpoints, width, height, padding],
+    () =>
+      projectTrackpointsToSvg(
+        trackpoints,
+        width,
+        height,
+        padding,
+        colorMode === 'solid' ? 900 : 360,
+      ),
+    [trackpoints, width, height, padding, colorMode],
   );
 
   if (!projected) {

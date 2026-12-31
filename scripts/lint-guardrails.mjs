@@ -394,6 +394,55 @@ function isTextExt(filePath) {
   }
 }
 
+// 13. android-single-gps-and-accel-cadence
+{
+  const runSrc = readUtf8('apps/mobile/src/screens/RunScreen.tsx');
+  const ktPath =
+    'apps/mobile/modules/openrunner-run-service/android/src/main/java/dev/openrunner/app/runservice/OpenRunnerTelemetryManager.kt';
+  const ktSrc = readUtf8(ktPath);
+  const issues = [];
+  if (!runSrc.includes('lastNativeFixWallMsRef') || !runSrc.includes("sample.fixSource === 'expo_fused'")) {
+    issues.push('RunScreen missing single authoritative GPS exclusion for expo_fused');
+  }
+  if (!runSrc.includes('rts.smoothedElevationMeters')) {
+    issues.push('RunScreen finalizeRun must compute elevation gain/loss from rts.smoothedElevationMeters');
+  }
+  if (
+    !ktSrc.includes('lastAccelStepElapsedMs') ||
+    !ktSrc.includes('!accelRegistered || (nowElapsed - lastAccelStepElapsedMs) > 3000L')
+  ) {
+    issues.push('OpenRunnerTelemetryManager must keep 50 Hz accelerometer primary over TYPE_STEP_DETECTOR');
+  }
+  recordRule(
+    'android-single-gps-and-accel-cadence',
+    issues.length === 0,
+    issues.length === 0
+      ? 'single GPS source, RTS smoothed elevation & accel-primary cadence enforced'
+      : issues.join('; '),
+  );
+}
+
+// 14. route-svg-resolution-and-km-split-voice
+{
+  const routeSvgSrc = readUtf8('apps/mobile/src/components/stats/RouteSvg.tsx');
+  const runSrc = readUtf8('apps/mobile/src/screens/RunScreen.tsx');
+  const issues = [];
+  const maxPtsMatch = routeSvgSrc.match(/maxPoints\s*=\s*(\d+)/);
+  if (!maxPtsMatch || Number(maxPtsMatch[1]) < 400) {
+    issues.push(`RouteSvg default maxPoints must be >= 400 (got ${maxPtsMatch?.[1] ?? 'missing'})`);
+  }
+  if (/evt\.type\s*===\s*'km_split'\s*&&\s*!hasStepStarted/.test(runSrc)) {
+    issues.push('RunScreen must not suppress km_split voice announcements with !hasStepStarted');
+  }
+  recordRule(
+    'route-svg-resolution-and-km-split-voice',
+    issues.length === 0,
+    issues.length === 0
+      ? 'RouteSvg high-res track decimation & unconditional km_split announcements enforced'
+      : issues.join('; '),
+  );
+}
+
 const passed = results.filter((r) => r.ok).length;
 const failed = results.length - passed;
 console.log(`\nLint guardrails summary: ${passed}/${results.length} passed, ${failed} failed.`);

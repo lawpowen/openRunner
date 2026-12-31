@@ -447,3 +447,24 @@ test('v0.1.35 CarryModePreference UI/settings/AI wiring and native setter contra
   const aiSrc = readFileSync(resolve(import.meta.dirname, '../src/services/aiAgentTools.ts'), 'utf8');
   assert.ok(aiSrc.includes('coachPatch.carryMode = carry;'), 'update_app_settings must handle carryMode');
 });
+
+test('v0.1.36 single GPS source exclusion, RTS smoothed elevation, and accel-primary cadence contract', () => {
+  const runSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/RunScreen.tsx'), 'utf8');
+  assert.ok(runSrc.includes('lastNativeFixWallMsRef'), 'RunScreen must track native GPS freshness');
+  assert.ok(runSrc.includes("sample.fixSource === 'expo_fused'"), 'RunScreen must drop lagged expo_fused fixes when native GPS is active');
+  assert.ok(runSrc.includes('rts.smoothedElevationMeters'), 'RunScreen must compute final elevation gain/loss from RTS smoothed elevation');
+  assert.ok(runSrc.includes('elevationDeadbandM: runMode === \'gps_live\' ? 4 : 2'), 'RunScreen must use 4m deadband for live GPS elevation');
+
+  const ktSrc = readFileSync(
+    resolve(
+      import.meta.dirname,
+      '../modules/openrunner-run-service/android/src/main/java/dev/openrunner/app/runservice/OpenRunnerTelemetryManager.kt',
+    ),
+    'utf8',
+  );
+  assert.ok(
+    ktSrc.includes('lastAccelStepElapsedMs') &&
+      ktSrc.includes('!accelRegistered || (nowElapsed - lastAccelStepElapsedMs) > 3000L'),
+    'OpenRunnerTelemetryManager must use 50 Hz accelerometer as primary cadence source and TYPE_STEP_DETECTOR strictly as fallback',
+  );
+});

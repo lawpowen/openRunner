@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { calculateGapSecPerKm, computeActivityAverageGap } from '../src/pace/gap';
 import {
+  computeElevationGainLoss,
   type GpsSample,
   GpsPaceSmoother,
   chordToArcFactor,
@@ -13,6 +14,8 @@ import {
   STANDARD_GRAVITY_MPS2,
 } from '../src/running/imuKinematics';
 import { guardedHermiteArcLength, reconstructTrajectoryRts } from '../src/running/trajectoryReconstructor';
+import { alignTrackOvalTrajectory } from '../src/running/trackOvalAligner';
+import { buildCoachCueFromRunnerEvent, PaceAlertPolicy } from '../src/running/alertPolicy';
 import { WorkoutRunnerEngine } from '../src/running/workoutRunner';
 import type { ExpandedStep, TrackPoint } from '../src/types';
 
@@ -1093,5 +1096,223 @@ describe('v0.1.35 ZUPT anti-leak, handling transient gate, broadband impact & si
     expect(walkWin).not.toBeNull();
     expect(walkWin!.isStepping).toBe(true);
     expect(Math.abs(walkWin!.cadenceSpm - 110)).toBeLessThan(2);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 10. v0.1.36 regression: flat 400m track GPS elevation jitter & RTS smoothing
+// ---------------------------------------------------------------------------
+describe('v0.1.36 flat 400m track elevation jitter suppression', () => {
+  it('suppresses +/-3.5 m GPS altitude jitter on a flat 400 m track in both live smoother and RTS output', () => {
+    const { path } = ovalPath();
+    const sm = new GpsPaceSmoother({ elevationDeadbandM: 4 });
+    const r = rng(20261231);
+    const totalSec = 600;
+    for (let s = 0; s <= totalSec; s++) {
+      const p = path(s * 3.0);
+      const { lat, lon } = toLatLon(p.x, p.y);
+      sm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        elevationM: 31 + (r() * 2 - 1) * 3.5,
+        accuracyM: 4,
+      });
+    }
+    expect(sm.getState().elevationGainM).toBeLessThan(15);
+
+    const rts = reconstructTrajectoryRts(sm.getTrackPoints(), { elevationSource: 'gps' });
+    const rtsElev = computeElevationGainLoss(rts.smoothedElevationMeters, 4);
+    expect(rtsElev.gainMeters).toBeLessThan(10);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 11. v1.0.1 regression: live grade/alert stability, km_split at step boundary,
+//     and 400m stadium oval manifold alignment
+// ---------------------------------------------------------------------------
+describe('v1.0.1 flat-track live pace/alerts, km_split boundaries, and track oval aligner', () => {
+  it('keeps gradePercent at 0 and alertPaceSecPerKm stable under +/-2.5 m flat GPS altitude jitter, and suppresses low-confidence alerts', () => {
+    const { path } = ovalPath();
+    const sm = new GpsPaceSmoother({ smoothingProfile: 'balanced', elevationDeadbandM: 4 });
+    const policy = new PaceAlertPolicy({
+      graceWindowSec: 15,
+      outOfZoneDurationSec: 12,
+      cooldownSec: 45,
+      toleranceSecPerKm: 8,
+    });
+    const r = rng(20261232);
+    // Steady 5:33/km (3.0 m/s) for 400 s on a flat 400 m oval with +/-2.5 m GPS altitude jitter
+    let lastAlertPace: number | undefined;
+    let zeroGradeCount = 0;
+    let checkedCount = 0;
+    for (let s = 0; s <= 400; s++) {
+      const p = path(s * 3.0);
+      const { lat, lon } = toLatLon(p.x, p.y);
+      const u = sm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        elevationM: 31 + (r() * 2 - 1) * 2.5,
+        accuracyM: 4,
+        cadenceSpm: 173,
+        isStepping: true,
+      });
+      if (s >= 60) {
+        checkedCount++;
+        if (u.gradePercent === 0) zeroGradeCount++;
+        expect(Math.abs(u.gradePercent)).toBeLessThanOrEqual(3.5);
+        expect(u.alertPaceSecPerKm).toBeDefined();
+        expect(u.alertPaceSecPerKm!).toBeGreaterThan(290);
+        expect(u.alertPaceSecPerKm!).toBeLessThan(380);
+        if (lastAlertPace !== undefined) {
+          expect(Math.abs(u.alertPaceSecPerKm! - lastAlertPace)).toBeLessThan(12);
+        }
+        lastAlertPace = u.alertPaceSecPerKm;
+      }
+    }
+    expect(zeroGradeCount / checkedCount).toBeGreaterThanOrEqual(0.95);
+
+    // Low-confidence GPS glitch must NOT fire a false pace alert
+    for (let s = 0; s <= 40; s++) {
+      const cue = policy.evaluate({
+        timestampMs: T0 + s * 1000,
+        stepIndex: 0,
+        stepElapsedSec: s,
+        targetPaceRangeSecPerKm: [330, 350],
+        currentPaceSecPerKm: 220, // extreme fake spike
+        isPaused: false,
+        isLowConfidence: true,
+      });
+      expect(cue).toBeNull();
+    }
+  });
+
+  it('emits both km_split #2 and step_started at 2000 m boundary with natural bilingual phrasing', () => {
+    const steps: ExpandedStep[] = [
+      {
+        index: 0,
+        role: 'warmup',
+        label: '2 km 慢跑热身',
+        duration: { kind: 'distance', meters: 2000 },
+        paceSource: 'override',
+        resolvedPaceRangeSecPerKm: [375, 395],
+        estimatedDistanceMeters: 2000,
+        estimatedDurationSec: 770,
+      },
+      {
+        index: 1,
+        role: 'work',
+        label: '5 km 乳酸阈节奏跑',
+        duration: { kind: 'distance', meters: 5000 },
+        paceSource: 'override',
+        resolvedPaceRangeSecPerKm: [330, 350],
+        estimatedDistanceMeters: 5000,
+        estimatedDurationSec: 1700,
+      },
+    ];
+    const engine = new WorkoutRunnerEngine({ mode: 'gps', steps, splitDistanceMeters: 1000 });
+    engine.start(T0);
+
+    let boundaryEvents: ReturnType<WorkoutRunnerEngine['tick']> = [];
+    for (let s = 1; s <= 670; s++) {
+      const evts = engine.tick({
+        timestampMs: T0 + s * 1000,
+        deltaDistanceM: 3.0,
+        currentPaceSecPerKm: 333,
+      });
+      if (evts.some((e) => e.type === 'km_split' && e.splitNumber === 2)) {
+        boundaryEvents = evts;
+      }
+    }
+
+    const km2 = boundaryEvents.find((e) => e.type === 'km_split' && e.splitNumber === 2);
+    const stepStarted = boundaryEvents.find((e) => e.type === 'step_started');
+    expect(km2).toBeDefined();
+    expect(stepStarted).toBeDefined();
+
+    if (km2 && km2.type === 'km_split') {
+      const cue = buildCoachCueFromRunnerEvent(km2, 'metric');
+      expect(cue.text['zh-CN']).toMatch(/^已完成第2公里，上一公里配速/);
+      expect(cue.text.en).toMatch(/^Kilometer 2 complete\. Last kilometer pace /);
+    }
+  });
+
+  it('alignTrackOvalTrajectory tightens noisy 17-lap 400 m tracks and skips road/figure-8 routes', () => {
+    // 1. Noisy 17-lap 400 m track (+/-2.5 m radial scatter)
+    const { path } = ovalPath();
+    const r = rng(40017);
+    const trackPts: TrackPoint[] = [];
+    let cum = 0;
+    const totalSec = 2265;
+    for (let s = 0; s <= totalSec; s++) {
+      const d = s * 3.0;
+      const p = path(d);
+      const radialNoise = (r() * 2 - 1) * 2.5;
+      // Offset radially along approximate outward normal
+      const pNext = path(d + 1);
+      const tx = pNext.x - p.x;
+      const ty = pNext.y - p.y;
+      const tLen = Math.hypot(tx, ty) || 1;
+      const nx = -ty / tLen;
+      const ny = tx / tLen;
+      const { lat, lon } = toLatLon(p.x + nx * radialNoise, p.y + ny * radialNoise);
+      if (s > 0) cum += 3.0;
+      trackPts.push({
+        seq: s,
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        elevationM: 31,
+        accuracyM: 3,
+        cumDistanceM: cum,
+        isPaused: false,
+        hrBpm: 165,
+        cadenceSpm: 173,
+      });
+    }
+
+    const ovalRes = alignTrackOvalTrajectory(trackPts);
+    expect(ovalRes.applied).toBe(true);
+    expect(ovalRes.fit).toBeDefined();
+    expect(ovalRes.fit!.perimeterM).toBeGreaterThanOrEqual(390);
+    expect(ovalRes.fit!.perimeterM).toBeLessThanOrEqual(410);
+    expect(ovalRes.fit!.alignedP90RadialErrorM).toBeLessThan(0.6);
+    expect(ovalRes.trackpoints[ovalRes.trackpoints.length - 1]!.cumDistanceM).toBe(cum);
+    expect(ovalRes.trackpoints[100]!.hrBpm).toBe(165);
+
+    // 2. Point-to-point road run -> MUST NOT apply
+    const roadPts: TrackPoint[] = [];
+    for (let s = 0; s <= 600; s++) {
+      const { lat, lon } = toLatLon(s * 3.0, Math.sin(s * 0.01) * 20);
+      roadPts.push({
+        seq: s,
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        cumDistanceM: s * 3.0,
+        isPaused: false,
+      });
+    }
+    expect(alignTrackOvalTrajectory(roadPts).applied).toBe(false);
+
+    // 3. Figure-8 park loop -> MUST NOT apply
+    const fig8Pts: TrackPoint[] = [];
+    const totalFig8 = 800;
+    for (let s = 0; s <= totalFig8; s++) {
+      const theta = (s / 200) * 2 * Math.PI; // 4 full laps
+      const x = 60 * Math.sin(theta);
+      const y = 30 * Math.sin(2 * theta);
+      const { lat, lon } = toLatLon(x, y);
+      fig8Pts.push({
+        seq: s,
+        timestampMs: T0 + s * 1000,
+        lat,
+        lon,
+        cumDistanceM: s * 2.5,
+        isPaused: false,
+      });
+    }
+    expect(alignTrackOvalTrajectory(fig8Pts).applied).toBe(false);
   });
 });

@@ -205,8 +205,8 @@ describe('buildCoachCueFromRunnerEvent biometrics', () => {
 
   it('remains backwards-compatible when biometrics are omitted or disabled', () => {
     const plain = buildCoachCueFromRunnerEvent(splitEvent, 'metric');
-    expect(plain.text.en).toBe('Kilometer 1, pace 5 flat per kilometer.');
-    expect(plain.text['zh-CN']).toBe('第1公里，配速每公里5分0秒。');
+    expect(plain.text.en).toBe('Kilometer 1 complete. Last kilometer pace 5 flat.');
+    expect(plain.text['zh-CN']).toBe('已完成第1公里，上一公里配速5分整。');
 
     const disabled = buildCoachCueFromRunnerEvent(splitEvent, 'metric', {
       avgHr: 152,

@@ -25,9 +25,9 @@ interface ProfileDefaults {
 
 const SMOOTHING_PROFILES: Record<PaceSmoothingProfile, ProfileDefaults> = {
   steady: {
-    rollingWindowSec: 14,
-    kalmanQ: 0.06,
-    kalmanR: 1.4,
+    rollingWindowSec: 15,
+    kalmanQ: 0.05,
+    kalmanR: 1.5,
     medianWindowSize: 5,
     displayHysteresisSec: 2,
   },
@@ -36,7 +36,7 @@ const SMOOTHING_PROFILES: Record<PaceSmoothingProfile, ProfileDefaults> = {
     kalmanQ: 0.12,
     kalmanR: 1.0,
     medianWindowSize: 5,
-    displayHysteresisSec: 1,
+    displayHysteresisSec: 2,
   },
   responsive: {
     rollingWindowSec: 6,
@@ -324,6 +324,8 @@ export interface GpsSmootherUpdate {
   smoothedSpeedMps: number;
   /** Exact smoothed pace in sec/km */
   smoothedPaceSecPerKm?: number;
+  /** Calmer 15-second pace (sec/km) intended for voice pace alerts */
+  alertPaceSecPerKm?: number;
   /** Hysteresis-stabilized (and optionally 5s-quantized) pace for calm Hero HUD display */
   displayPaceSecPerKm?: number;
   /** Current pace confidence & sensor fusion health */
@@ -736,6 +738,8 @@ export class GpsPaceSmoother {
 
   // Elevation & grade tracking
   private elevationAnchorM: number | null = null;
+  private smoothedElevationM: number | null = null;
+  private lastElevTimestampMs: number | null = null;
   private elevationGainM = 0;
   private elevationLossM = 0;
   private elevationHistory: ElevationPoint[] = [];
@@ -823,6 +827,8 @@ export class GpsPaceSmoother {
     this.kalmanInitialized = false;
     this.smoothedSpeedMps = 0;
     this.lastDisplayPaceSecPerKm = undefined;
+    this.smoothedElevationM = null;
+    this.lastElevTimestampMs = null;
     this.lowSpeedAccumSec = 0;
     this.isPaused = false;
     this.imuBridgeActiveSec = 0;
@@ -1539,7 +1545,7 @@ export class GpsPaceSmoother {
     // 7. Elevation & Grade
     const resolvedElevationM = this.resolveElevationM(sample);
     if (resolvedElevationM !== undefined) {
-      this.updateElevation(resolvedElevationM, !this.isPaused);
+      this.updateElevation(resolvedElevationM, !this.isPaused, sample.timestampMs);
     }
 
     this.lastAccepted = sample;
@@ -1551,6 +1557,10 @@ export class GpsPaceSmoother {
       !this.isPaused && this.smoothedSpeedMps > 0.25
         ? Math.round(1000 / this.smoothedSpeedMps)
         : undefined;
+    const alertPaceSecPerKm = this.computeAlertPaceSecPerKm(
+      sample.timestampMs,
+      smoothedPaceSecPerKm,
+    );
     const displayPaceSecPerKm = this.computeDisplayPace(smoothedPaceSecPerKm);
 
     const { lat: smoothLat, lon: smoothLon } = this.enuToLatLon(this.kfEast, this.kfNorth);
@@ -1572,6 +1582,7 @@ export class GpsPaceSmoother {
       instantSpeedMps: measuredSpeedMps,
       smoothedSpeedMps: this.smoothedSpeedMps,
       smoothedPaceSecPerKm,
+      alertPaceSecPerKm,
       displayPaceSecPerKm,
       paceConfidence: this.paceConfidence,
       velocitySource: this.velocitySource,
@@ -1641,6 +1652,7 @@ export class GpsPaceSmoother {
 
     const smoothedPaceSecPerKm =
       this.smoothedSpeedMps > 0.25 ? Math.round(1000 / this.smoothedSpeedMps) : undefined;
+    const alertPaceSecPerKm = this.computeAlertPaceSecPerKm(timestampMs, smoothedPaceSecPerKm);
     const displayPaceSecPerKm = this.computeDisplayPace(smoothedPaceSecPerKm);
 
     return {
@@ -1653,6 +1665,7 @@ export class GpsPaceSmoother {
       instantSpeedMps: imuSpeed,
       smoothedSpeedMps: this.smoothedSpeedMps,
       smoothedPaceSecPerKm,
+      alertPaceSecPerKm,
       displayPaceSecPerKm,
       paceConfidence: 'imu_bridge',
       velocitySource: 'imu_cadence',
@@ -1738,6 +1751,7 @@ export class GpsPaceSmoother {
 
     const smoothedPaceSecPerKm =
       coastedSpeed > 0.25 ? Math.round(1000 / coastedSpeed) : undefined;
+    const alertPaceSecPerKm = this.computeAlertPaceSecPerKm(options.timestampMs, smoothedPaceSecPerKm);
     const displayPaceSecPerKm = this.computeDisplayPace(smoothedPaceSecPerKm);
     const paceConfidence: PaceConfidence = activeImuStep ? 'imu_bridge' : this.paceConfidence;
     const velocitySource: PaceVelocitySource = activeImuStep ? 'imu_cadence' : this.velocitySource;
@@ -1752,6 +1766,7 @@ export class GpsPaceSmoother {
       instantSpeedMps: coastedSpeed,
       smoothedSpeedMps: coastedSpeed,
       smoothedPaceSecPerKm,
+      alertPaceSecPerKm,
       displayPaceSecPerKm,
       paceConfidence,
       velocitySource,
@@ -1835,6 +1850,8 @@ export class GpsPaceSmoother {
     this.smoothedSpeedMps = 0;
     this.lastDisplayPaceSecPerKm = undefined;
     this.elevationAnchorM = null;
+    this.smoothedElevationM = null;
+    this.lastElevTimestampMs = null;
     this.elevationGainM = 0;
     this.elevationLossM = 0;
     this.elevationHistory = [];
@@ -1870,6 +1887,8 @@ export class GpsPaceSmoother {
           ? sample.elevationM - sample.baroRelativeAltM
           : (this.elevationAnchorM ?? 0) - sample.baroRelativeAltM;
         this.elevationAnchorM = null;
+        this.smoothedElevationM = null;
+        this.lastElevTimestampMs = null;
         this.elevationHistory = [];
         this.gradeInitialized = false;
       }
@@ -2183,22 +2202,25 @@ export class GpsPaceSmoother {
   ): number {
     this.rollingWindow.push({ timestampMs, dtSec, distM, kalmanSpeedMps });
 
-    const cutoffMs = timestampMs - this.rollingWindowSec * 1000;
+    const retainWindowSec = Math.max(this.rollingWindowSec, 15);
+    const retainCutoffMs = timestampMs - retainWindowSec * 1000;
     while (this.rollingWindow.length > 1) {
       const oldest = this.rollingWindow[0];
-      if (oldest && oldest.timestampMs < cutoffMs) {
+      if (oldest && oldest.timestampMs < retainCutoffMs) {
         this.rollingWindow.shift();
       } else {
         break;
       }
     }
 
-    // Exponentially weighted average of Kalman-filtered speed over the rolling window
+    // Exponentially weighted average of Kalman-filtered speed over the active rolling window
+    const smoothCutoffMs = timestampMs - this.rollingWindowSec * 1000;
     const tauMs = Math.max(1000, (this.rollingWindowSec * 1000) / 2);
     let weightedSpeedSum = 0;
     let totalWeight = 0;
 
     for (const entry of this.rollingWindow) {
+      if (entry.timestampMs < smoothCutoffMs) continue;
       const ageMs = Math.max(0, timestampMs - entry.timestampMs);
       const weight = entry.dtSec * Math.exp(-ageMs / tauMs);
       weightedSpeedSum += entry.kalmanSpeedMps * weight;
@@ -2209,6 +2231,31 @@ export class GpsPaceSmoother {
       return kalmanSpeedMps;
     }
     return weightedSpeedSum / totalWeight;
+  }
+
+  private computeAlertPaceSecPerKm(
+    timestampMs: number,
+    fallbackPaceSecPerKm?: number,
+  ): number | undefined {
+    if (this.isPaused || this.movingSec < 12 || this.rollingWindow.length === 0) {
+      return fallbackPaceSecPerKm;
+    }
+    const cutoffMs = timestampMs - 15_000;
+    let speedDtSum = 0;
+    let dtSum = 0;
+    for (const entry of this.rollingWindow) {
+      if (entry.timestampMs < cutoffMs) continue;
+      speedDtSum += entry.kalmanSpeedMps * entry.dtSec;
+      dtSum += entry.dtSec;
+    }
+    if (dtSum <= 0) {
+      return fallbackPaceSecPerKm;
+    }
+    const avgSpeed = speedDtSum / dtSum;
+    if (!Number.isFinite(avgSpeed) || avgSpeed <= 0.25) {
+      return fallbackPaceSecPerKm;
+    }
+    return Math.round(1000 / avgSpeed);
   }
 
   private computeDisplayPace(exactPaceSecPerKm?: number): number | undefined {
@@ -2266,7 +2313,25 @@ export class GpsPaceSmoother {
     return stride !== undefined ? Math.round(stride * 100) / 100 : undefined;
   }
 
-  private updateElevation(elevationM: number, isMoving: boolean): void {
+  private updateElevation(rawElevationM: number, isMoving: boolean, timestampMs?: number): void {
+    let elevationM = rawElevationM;
+    if (this.elevationSource === 'gps') {
+      if (this.smoothedElevationM === null) {
+        this.smoothedElevationM = rawElevationM;
+      } else {
+        const dtSec =
+          timestampMs !== undefined && this.lastElevTimestampMs !== null
+            ? clampNum((timestampMs - this.lastElevTimestampMs) / 1000, 0.25, 5)
+            : 1;
+        const alpha = 1 - Math.exp(-dtSec / 3.5);
+        this.smoothedElevationM += alpha * (rawElevationM - this.smoothedElevationM);
+      }
+      if (timestampMs !== undefined) {
+        this.lastElevTimestampMs = timestampMs;
+      }
+      elevationM = this.smoothedElevationM;
+    }
+
     if (this.elevationAnchorM === null) {
       this.elevationAnchorM = elevationM;
     } else if (isMoving) {
@@ -2289,15 +2354,21 @@ export class GpsPaceSmoother {
       elevationM,
     });
 
-    // Keep roughly 2x gradeWindowMeters of history, trimming older points beyond that
-    const maxSpanM = Math.max(this.gradeWindowMeters * 1.5, 40);
+    // Keep roughly 2x effective grade window of history so GPS mode has a stable 50 m+ baseline
+    const isGpsElev = this.elevationSource === 'gps';
+    const effectiveGradeWindowM = isGpsElev
+      ? Math.max(this.gradeWindowMeters, 50)
+      : this.gradeWindowMeters;
+    const verticalNoiseDeadbandM = isGpsElev ? 1.8 : 0.5;
+    const minDistSpanM = isGpsElev ? 15 : 10;
+    const maxSpanM = Math.max(effectiveGradeWindowM * 1.5, 40);
     while (this.elevationHistory.length > 2) {
       const first = this.elevationHistory[0];
       const second = this.elevationHistory[1];
       if (
         first &&
         second &&
-        this.cumDistanceM - second.cumDistanceM >= this.gradeWindowMeters &&
+        this.cumDistanceM - second.cumDistanceM >= effectiveGradeWindowM &&
         this.cumDistanceM - first.cumDistanceM > maxSpanM
       ) {
         this.elevationHistory.shift();
@@ -2306,29 +2377,65 @@ export class GpsPaceSmoother {
       }
     }
 
-    // Find reference point at least gradeWindowMeters behind (or oldest if span >= 10m)
-    let refPoint = this.elevationHistory[0];
+    // Find reference index at least effectiveGradeWindowM behind (or oldest)
+    let refIdx = 0;
     for (let i = this.elevationHistory.length - 2; i >= 0; i--) {
       const candidate = this.elevationHistory[i];
-      if (candidate && this.cumDistanceM - candidate.cumDistanceM >= this.gradeWindowMeters) {
-        refPoint = candidate;
+      if (candidate && this.cumDistanceM - candidate.cumDistanceM >= effectiveGradeWindowM) {
+        refIdx = i;
         break;
       }
     }
 
+    const refPoint = this.elevationHistory[refIdx];
     if (refPoint) {
-      const distSpanM = this.cumDistanceM - refPoint.cumDistanceM;
-      if (distSpanM >= 10) {
-        const rawGradePct = Math.max(
-          -45,
-          Math.min(45, ((elevationM - refPoint.elevationM) / distSpanM) * 100),
-        );
+      const winCount = this.elevationHistory.length - refIdx;
+      const fullSpanM = this.cumDistanceM - refPoint.cumDistanceM;
+      let slope: number | null = null;
+      let fittedRiseM = elevationM - refPoint.elevationM;
+
+      // In GPS-only mode, fit an OLS linear slope over the entire window to minimize variance
+      // from +/-2-3 m altitude jitter without blunting real sustained climbs.
+      if (isGpsElev && winCount >= 6) {
+        let sumD = 0;
+        let sumE = 0;
+        for (let i = refIdx; i < this.elevationHistory.length; i++) {
+          const pt = this.elevationHistory[i]!;
+          sumD += pt.cumDistanceM;
+          sumE += pt.elevationM;
+        }
+        const meanD = sumD / winCount;
+        const meanE = sumE / winCount;
+        let sDD = 0;
+        let sDE = 0;
+        for (let i = refIdx; i < this.elevationHistory.length; i++) {
+          const pt = this.elevationHistory[i]!;
+          const dd = pt.cumDistanceM - meanD;
+          sDD += dd * dd;
+          sDE += dd * (pt.elevationM - meanE);
+        }
+        if (sDD > 1e-6) {
+          slope = sDE / sDD;
+          fittedRiseM = slope * fullSpanM;
+        }
+      } else if (fullSpanM > 1e-6) {
+        slope = (elevationM - refPoint.elevationM) / fullSpanM;
+      }
+
+      if (slope !== null && fullSpanM >= minDistSpanM) {
+        const rawGradePct =
+          Math.abs(fittedRiseM) <= verticalNoiseDeadbandM
+            ? 0
+            : clampNum(slope * 100, -45, 45);
         if (!this.gradeInitialized) {
           this.gradePercent = rawGradePct;
           this.gradeInitialized = true;
         } else {
-          const alpha = 0.35;
+          const alpha = rawGradePct === 0 ? 0.5 : 0.35;
           this.gradePercent = this.gradePercent * (1 - alpha) + rawGradePct * alpha;
+          if (rawGradePct === 0 && Math.abs(this.gradePercent) < 0.25) {
+            this.gradePercent = 0;
+          }
         }
       }
     }

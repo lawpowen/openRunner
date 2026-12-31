@@ -11,6 +11,7 @@ import {
 import Svg, { Rect } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
 import {
+  alignTrackOvalTrajectory,
   escapeXml,
   formatDistance,
   formatDuration,
@@ -19,6 +20,7 @@ import {
   type ActivityRecord,
   type PersonalRecord,
   type ShoeRecord,
+  type TrackPoint,
   type UnitSystem,
 } from '@openrunner/core';
 import { useApp } from '../../store/AppContext';
@@ -64,6 +66,7 @@ interface MetricFlags {
 
 function buildStandaloneSvg(params: {
   activity: ActivityRecord;
+  trackpoints?: readonly TrackPoint[];
   template: ShareCardTemplate;
   inkPalette: InkPalette;
   metrics: MetricFlags;
@@ -71,7 +74,8 @@ function buildStandaloneSvg(params: {
   matchedPr?: PersonalRecord;
   shoe?: ShoeRecord;
 }): string {
-  const { activity, template, inkPalette, metrics, unitSystem, matchedPr, shoe } = params;
+  const { activity, trackpoints, template, inkPalette, metrics, unitSystem, matchedPr, shoe } = params;
+  const routeTrackpoints = trackpoints ?? activity.trackpoints;
   const distStr = formatDistance(activity.distanceMeters, unitSystem, 2);
   const paceStr = formatPace(activity.avgPaceSecPerKm, unitSystem);
   const durStr = formatDuration(activity.movingSec || activity.elapsedSec);
@@ -109,7 +113,7 @@ function buildStandaloneSvg(params: {
     const height = 560;
     const routeW = 540;
     const routeH = 290;
-    const projected = projectTrackpointsToSvg(activity.trackpoints, routeW, routeH, 24);
+    const projected = projectTrackpointsToSvg(routeTrackpoints, routeW, routeH, 24);
     const metaLine = [paceStr, durStr, ...extraInline].join(' · ');
 
     return [
@@ -171,7 +175,7 @@ function buildStandaloneSvg(params: {
   // 'card' template
   const width = 640;
   const height = 800;
-  const projected = projectTrackpointsToSvg(activity.trackpoints, 540, 300, 24);
+  const projected = projectTrackpointsToSvg(routeTrackpoints, 540, 300, 24);
   const secondaryCols: Array<{ label: string; value: string; color: string }> = [
     { label: 'TIME', value: durStr, color: '#F8FAFC' },
   ];
@@ -336,6 +340,10 @@ export function ShareRunCardModal({
     }
   }, [visible, initialVariant]);
 
+  const displayTrackpoints = useMemo(
+    () => alignTrackOvalTrajectory(activity?.trackpoints ?? []).trackpoints,
+    [activity?.id, activity?.trackpoints],
+  );
   const matchedPr = useMemo(
     () => (activity ? prs.find((p) => p.activityId === activity.id) : undefined),
     [prs, activity],
@@ -369,6 +377,7 @@ export function ShareRunCardModal({
             : { w: 640, h: 420 };
       const svg = buildStandaloneSvg({
         activity,
+        trackpoints: displayTrackpoints,
         template,
         inkPalette,
         metrics,
@@ -433,6 +442,7 @@ export function ShareRunCardModal({
 
     const svg = buildStandaloneSvg({
       activity,
+      trackpoints: displayTrackpoints,
       template,
       inkPalette,
       metrics,
@@ -708,7 +718,7 @@ export function ShareRunCardModal({
 
                 <View style={styles.darkRouteCanvas}>
                   <RouteSvg
-                    trackpoints={activity.trackpoints}
+                    trackpoints={displayTrackpoints}
                     width={290}
                     height={146}
                     padding={14}
@@ -764,7 +774,7 @@ export function ShareRunCardModal({
                 <SubtleGridBackdrop width={340} height={268} />
                 <View ref={cardCaptureRef} collapsable={false} style={styles.overlayContent}>
                   <RouteSvg
-                    trackpoints={activity.trackpoints}
+                    trackpoints={displayTrackpoints}
                     width={256}
                     height={128}
                     padding={12}

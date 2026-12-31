@@ -16,6 +16,7 @@ import { Ionicons } from '@expo/vector-icons';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import { InfoTipButton } from '../common/InfoTipButton';
 import {
+  alignTrackOvalTrajectory,
   buildKmSplitsFromTrackpoints,
   computeActivityAverageGap,
   computeRtss,
@@ -72,6 +73,10 @@ export function ActivityDetailModal({
       : insets.top;
   const isZh = locale === 'zh-CN';
   const activeShoes = useMemo(() => shoes.filter((s) => !s.isRetired), [shoes]);
+  const displayTrackpoints = useMemo(
+    () => alignTrackOvalTrajectory(activity?.trackpoints ?? []).trackpoints,
+    [activity?.id, activity?.trackpoints],
+  );
   const selectableShoes = useMemo(() => {
     const currentRetired = activity?.shoeId
       ? shoes.find((s) => s.id === activity.shoeId && s.isRetired)
@@ -507,7 +512,7 @@ export function ActivityDetailModal({
               ]}
             >
               <RouteSvg
-                trackpoints={activity.trackpoints}
+                trackpoints={displayTrackpoints}
                 width={mapWidth}
                 height={208}
                 padding={18}

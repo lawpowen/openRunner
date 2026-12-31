@@ -11,6 +11,29 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Bilingual Website & Localized Live Demo Content (`website/`, `apps/mobile/src/db/seedDataZh.ts`)**: Added an `EN | 中文` switcher to the landing page, Web URL launch parameters (`?demo=1&lang=en|zh-CN&skin=volt`), full Chinese localization for seeded demo training plans/workouts/activities/AI proposals, and refreshed 2x Retina `Volt` screenshots across all 5 tabs in both English and Chinese.
 
+## [1.0.1] - 2026-12-31
+
+### Fixed
+
+- **Single Authoritative GPS & Accelerometer-Primary Cadence (`RunScreen.tsx`, `OpenRunnerTelemetryManager.kt`)**:
+  - Dropped lagged `expo_fused` fixes while native 1 Hz `GPS_PROVIDER` is fresh (`<= 3500 ms`), eliminating dual-provider ellipsoid/geoid altitude bounce (`359 m` fake climb on a flat 400 m track) and distance/pace whipsaw.
+  - Promoted the 50 Hz 3D Butterworth accelerometer (with parabolic sub-sample peak interpolation) to primary cadence source; `TYPE_STEP_DETECTOR` is fallback-only when the accelerometer is unavailable or quiet (`> 3000 ms`), preventing Xiaomi Sensor-Hub quantized `75/150 spm` hijacking.
+  - Updated `finalizeRun()` to compute saved elevation gain/loss from `rts.smoothedElevationMeters` (`4 m` deadband without baro, `2 m` with baro) and proportionally reconcile `laps` to RTS reconstructed distance when diff `> 1%`.
+- **Live Pace Stability, OLS GPS Grade & Alert Confidence Gate (`paceSmoother.ts`, `alertPolicy.ts`, `RunScreen.tsx`)**:
+  - Added a calmer 15 s `alertPaceSecPerKm` dedicated to spoken pace alerts and tuned `balanced` display hysteresis to `2 s`.
+  - Upgraded GPS-only live grade calculation to a `50 m` ordinary least-squares (OLS) linear slope with a `1.8 m` fitted-rise deadband (`97.7%` exact `0%` under `±2.5 m` flat jitter while preserving real 5% climbs).
+  - Added `isLowConfidence` suppression and `8 s/km` outdoor GPS tolerance in `PaceAlertPolicy`, plus a `6 s` speech-interrupt guard so pace/HR alerts never cut off split or step announcements.
+- **Per-Kilometer Voice Split Announcements (`AppContext.tsx`, `SettingsScreen.tsx`, `RunScreen.tsx`, `alertPolicy.ts`)**:
+  - Added `announceKmSplits` toggle (default `true`) and improved bilingual split phrasing (`"已完成第2公里，上一公里配速6分29秒。"` / `"Kilometer 2 complete. Last kilometer pace 6 29."`).
+  - Removed `!hasStepStarted` suppression so `km_split` cues at structured step boundaries (e.g. `2.00 km` warmup -> threshold) always announce before `step_completed` clears split biometric samples.
+
+### Added
+
+- **400 m Track Inner-Lane Alignment & High-Res Route Rendering (`trackOvalAligner.ts`, `RouteSvg.tsx`, `ActivityDetailModal.tsx`, `ShareRunCardModal.tsx`)**:
+  - Raised `RouteSvg` default `maxPoints` from `140` to `900` (solid) / `360` (colored) to eliminate polygonal chord-cutting on multi-lap tracks.
+  - Added zero-dependency `alignTrackOvalTrajectory()` gated by `detectAndCalibrateRepeatedLoops` (`topology === 'oval'`, `>= 3` healthy laps, confidence `>= 0.78`, perimeter `370–460 m`, radial quality gates). Verified on real 17-lap track data: fitted `399.38 m` oval (`median 0.72 -> 0.11 m`, `p90 1.90 -> 0.29 m`) with zero distortion on road runs or figure-8 loops.
+- **Static Lint Guardrails (`scripts/lint-guardrails.mjs`)**: Added rules #13 (`android-single-gps-and-accel-cadence`) and #14 (`route-svg-resolution-and-km-split-voice`).
+
 ## [1.0.0] - 2026-12-31
 
 First stable public-ready release of **openRunner**, unifying all workspace packages at `v1.0.0` (Android `versionCode 10000`).

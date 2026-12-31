@@ -181,6 +181,8 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
   private var sessionSteps = 0
   private var lastStepElapsedMs = 0L
   private var lastHwStepElapsedMs = 0L
+  private var lastAccelStepElapsedMs = 0L
+  private var prevAccelEventMs = 0L
   private var hardwareStepDetectorAvailable = false
   private var hardwareStepDetectorFired = false
   private var cadenceSource = "none"
@@ -495,6 +497,8 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     sessionSteps = 0
     lastStepElapsedMs = 0L
     lastHwStepElapsedMs = 0L
+    lastAccelStepElapsedMs = 0L
+    prevAccelEventMs = 0L
     hardwareStepDetectorAvailable = false
     hardwareStepDetectorFired = false
     cadenceSource = "none"
@@ -578,6 +582,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
     pkPrev1 = 0.0
     pkPrev2 = 0.0
     pkArmed = true
+    prevAccelEventMs = 0L
   }
 
   private fun clearYawLocked() {
@@ -623,10 +628,14 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
             if (!started || myGen != generation) return
             hardwareStepDetectorFired = true
             lastHwStepElapsedMs = nowElapsed
-            cadenceSource = "hardware_step_detector"
-            // Use hardware SensorEvent.timestamp so HyperOS/MIUI batched steps aren't collapsed by debounce
-            val stepElapsedMs = resolveSensorEventElapsedMs(event.timestamp, nowElapsed)
-            recordStepLocked(stepElapsedMs)
+            // Pure fallback when 50 Hz 3D Butterworth accelerometer is unavailable or silent > 3s
+            // (prevents Xiaomi Sensor-Hub quantized 75/150 spm ticks from hijacking live cadence)
+            if (!accelRegistered || (nowElapsed - lastAccelStepElapsedMs) > 3000L) {
+              cadenceSource = "hardware_step_detector"
+              // Use hardware SensorEvent.timestamp so HyperOS/MIUI batched steps aren't collapsed by debounce
+              val stepElapsedMs = resolveSensorEventElapsedMs(event.timestamp, nowElapsed)
+              recordStepLocked(stepElapsedMs)
+            }
           }
         }
 
@@ -897,34 +906,39 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
       bpWarmup++
       pkPrev2 = pkPrev1
       pkPrev1 = y
+      prevAccelEventMs = eventMs
       return
     }
 
     pushRmsLocked(y * y, eventMs)
 
-    // Local maximum on the previous sample with zero-crossing re-arm + adaptive threshold + 235 ms refractory
+    // Local maximum on the previous sample with zero-crossing re-arm + parabolic sub-sample interpolation
     if (y < 0.0) {
       pkArmed = true
     }
     val threshold = max(PEAK_MIN_THRESHOLD_MPS2, 0.5 * 1.41421356 * verticalRmsMps2)
     if (pkArmed && pkPrev1 > pkPrev2 && pkPrev1 >= y && pkPrev1 > threshold) {
-      if (lastPeakEventMs == 0L || eventMs - lastPeakEventMs >= PEAK_REFRACTORY_MS) {
+      val denom = pkPrev2 - 2.0 * pkPrev1 + y
+      val offsetFrac = if (denom < -1e-9) ((0.5 * (pkPrev2 - y)) / denom).coerceIn(-0.5, 0.5) else 0.0
+      val stepDtMs = if (prevAccelEventMs > 0L && eventMs > prevAccelEventMs) (eventMs - prevAccelEventMs).toDouble() else dt * 1000.0
+      val interpEventMs = if (prevAccelEventMs > 0L) (prevAccelEventMs + (offsetFrac * stepDtMs)).toLong() else eventMs
+      if (lastPeakEventMs == 0L || interpEventMs - lastPeakEventMs >= PEAK_REFRACTORY_MS) {
         pkArmed = false
-        val interval = if (lastPeakEventMs > 0L) eventMs - lastPeakEventMs else 0L
-        lastPeakEventMs = eventMs
+        val interval = if (lastPeakEventMs > 0L) interpEventMs - lastPeakEventMs else 0L
+        lastPeakEventMs = interpEventMs
         if (interval in 240L..1500L) {
           pushSymmetryIntervalLocked(interval.toDouble())
         }
-        val hwActive = hardwareStepDetectorFired && (nowMs - lastHwStepElapsedMs) <= HW_STEP_QUIET_MS
-        if (!hwActive) {
-          cadenceSource = "accelerometer_imu"
-          val stepElapsedMs = resolveSensorEventElapsedMs(tsNs, nowMs)
-          recordStepLocked(stepElapsedMs)
-        }
+        // 50 Hz 3D Butterworth accelerometer is the primary cadence source
+        lastAccelStepElapsedMs = nowMs
+        cadenceSource = "accelerometer_imu"
+        val stepElapsedMs = resolveSensorEventElapsedMs(interpEventMs * 1_000_000L, nowMs)
+        recordStepLocked(stepElapsedMs)
       }
     }
     pkPrev2 = pkPrev1
     pkPrev1 = y
+    prevAccelEventMs = eventMs
   }
 
   /** Rate-aware 2nd-order Butterworth HP (1.25 Hz) + 4th-order Butterworth LP (4.3 Hz). */

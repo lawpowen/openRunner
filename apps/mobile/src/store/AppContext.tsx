@@ -120,6 +120,8 @@ export interface CoachingSettings {
   voiceName?: string;
   voiceRate: number;
   voicePitch: number;
+  /** Announce completed kilometer/mile split pace aloud */
+  announceKmSplits: boolean;
   /** Announce average/live heart rate + zone in per-km splits & step cues */
   announceHrInSplits: boolean;
   /** Announce average/live cadence in per-km splits & step cues */
@@ -149,6 +151,7 @@ const DEFAULT_COACHING_SETTINGS: CoachingSettings = {
   voiceLanguage: undefined,
   voiceRate: 1.0,
   voicePitch: 1.0,
+  announceKmSplits: true,
   announceHrInSplits: true,
   announceCadenceInSplits: true,
   hrZoneAlertEnabled: true,

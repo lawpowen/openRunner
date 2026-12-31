@@ -29,6 +29,7 @@ export * from './running/workoutRunner';
 export * from './running/alertPolicy';
 export * from './running/imuKinematics';
 export * from './running/trajectoryReconstructor';
+export * from './running/trackOvalAligner';
 export * from './formats/gpx';
 export * from './formats/tcxFit';
 export * from './formats/sensorMerge';

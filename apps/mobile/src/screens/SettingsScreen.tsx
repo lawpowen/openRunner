@@ -456,6 +456,32 @@ export function SettingsScreen(): React.ReactElement {
                 <Pressable
                   onPress={() =>
                     updateCoachingSettings({
+                      announceKmSplits: coachingSettings.announceKmSplits === false,
+                    })
+                  }
+                  accessibilityRole="switch"
+                  accessibilityState={{ checked: coachingSettings.announceKmSplits !== false }}
+                  style={styles.subInlineRow}
+                >
+                  <View style={{ flex: 1, paddingRight: 10 }}>
+                    <Text style={[styles.subLabel, { color: colors.textPrimary }]}>
+                      {isZh ? '每公里配速播报' : 'Per-km Split Pace Voice'}
+                    </Text>
+                    <Text style={[styles.subMetaLabel, { color: colors.textSecondary }]}>
+                      {isZh
+                        ? '每完成 1 公里自动语音播报上一公里配速'
+                        : 'Announce completed km split pace aloud'}
+                    </Text>
+                  </View>
+                  <ToggleSwitch
+                    interactive={false}
+                    value={coachingSettings.announceKmSplits !== false}
+                  />
+                </Pressable>
+
+                <Pressable
+                  onPress={() =>
+                    updateCoachingSettings({
                       announceHrInSplits: !coachingSettings.announceHrInSplits,
                     })
                   }
