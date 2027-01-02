@@ -1015,6 +1015,48 @@ function hashFileSha256(filePath) {
   });
 }
 
+function parseApkSemver(filename) {
+  const base = String(filename).replace(/\.apk$/i, '');
+  const match = /v(\d+)\.(\d+)\.(\d+)/i.exec(base);
+  if (!match) {
+    return null;
+  }
+  const rest = base.slice(match.index + match[0].length);
+  const preMatch = /^-(alpha|beta|rc|pre|dev)(?:[._-]?[0-9A-Za-z.]+)?/i.exec(rest);
+  return {
+    major: Number(match[1]),
+    minor: Number(match[2]),
+    patch: Number(match[3]),
+    prerelease: preMatch ? preMatch[0].slice(1).toLowerCase() : null,
+  };
+}
+
+function compareSemverPartsDesc(sa, sb) {
+  if (sa.major !== sb.major) return sb.major - sa.major;
+  if (sa.minor !== sb.minor) return sb.minor - sa.minor;
+  if (sa.patch !== sb.patch) return sb.patch - sa.patch;
+  if (sa.prerelease === null && sb.prerelease !== null) return -1;
+  if (sa.prerelease !== null && sb.prerelease === null) return 1;
+  if (sa.prerelease !== null && sb.prerelease !== null) {
+    return sb.prerelease.localeCompare(sa.prerelease, undefined, { numeric: true });
+  }
+  return 0;
+}
+
+function compareApkFilenamesDesc(a, b) {
+  const sa = parseApkSemver(a);
+  const sb = parseApkSemver(b);
+  if (sa && sb) {
+    const diff = compareSemverPartsDesc(sa, sb);
+    if (diff !== 0) return diff;
+  } else if (sa && !sb) {
+    return -1;
+  } else if (!sa && sb) {
+    return 1;
+  }
+  return b.localeCompare(a, undefined, { numeric: true });
+}
+
 function renderDownloadsHtml(apkEntries, hasSha256Sums) {
   const rows =
     apkEntries.length === 0
@@ -1024,13 +1066,17 @@ function renderDownloadsHtml(apkEntries, hasSha256Sums) {
         </div>`
       : `<ul class="list">
           ${apkEntries
-            .map((entry) => {
+            .map((entry, idx) => {
               const safeName = escapeHtml(entry.name);
               const href = `/downloads/${encodeURIComponent(entry.name)}`;
+              const latestBadge =
+                idx === 0 ? ' <span class="badge">Latest</span>' : '';
               return `<li class="card">
                 <div class="row">
                   <div class="meta">
-                    <a class="file-link" href="${href}" download="${safeName}">${safeName}</a>
+                    <div class="title-row">
+                      <a class="file-link" href="${href}" download="${safeName}">${safeName}</a>${latestBadge}
+                    </div>
                     <div class="sub">
                       <span title="${entry.size} bytes">${escapeHtml(formatBytes(entry.size))}</span>
                       <span>&middot;</span>
@@ -1101,8 +1147,20 @@ function renderDownloadsHtml(apkEntries, hasSha256Sums) {
       padding: 16px 18px;
     }
     .row { display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+    .title-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
     .file-link { color: var(--text); font-weight: 600; text-decoration: none; word-break: break-all; }
     .file-link:hover { text-decoration: underline; }
+    .badge {
+      display: inline-block;
+      padding: 2px 7px;
+      border-radius: 6px;
+      background: var(--accent);
+      color: var(--accent-ink);
+      font-size: 11px;
+      font-weight: 700;
+      line-height: 1.4;
+      white-space: nowrap;
+    }
     .sub { font-size: 0.85rem; color: var(--muted); display: flex; gap: 8px; margin-top: 2px; }
     .btn {
       display: inline-block;
@@ -1269,7 +1327,7 @@ export function createOpenRunnerHubServer(overrides = {}) {
       return entries
         .filter((entry) => entry.isFile() && entry.name.toLowerCase().endsWith('.apk'))
         .map((entry) => entry.name)
-        .sort((a, b) => a.localeCompare(b));
+        .sort(compareApkFilenamesDesc);
     } catch {
       return [];
     }
@@ -2915,10 +2973,28 @@ export function createOpenRunnerHubServer(overrides = {}) {
         entries.push({
           name,
           size: fileInfo.stat.size,
+          mtimeMs: fileInfo.stat.mtimeMs,
           updatedAt: fileInfo.stat.mtime.toISOString(),
           sha256,
         });
       }
+
+      entries.sort((a, b) => {
+        const sa = parseApkSemver(a.name);
+        const sb = parseApkSemver(b.name);
+        if (sa && sb) {
+          const semverDiff = compareSemverPartsDesc(sa, sb);
+          if (semverDiff !== 0) return semverDiff;
+        } else if (sa && !sb) {
+          return -1;
+        } else if (!sa && sb) {
+          return 1;
+        }
+        if (b.mtimeMs !== a.mtimeMs) {
+          return b.mtimeMs - a.mtimeMs;
+        }
+        return compareApkFilenamesDesc(a.name, b.name);
+      });
 
       const sumsFile = getRealFileInsideDir(config.downloadsDir, 'SHA256SUMS.txt');
       const hasSha256Sums = Boolean(sumsFile && !sumsFile.forbidden && sumsFile.stat.isFile());

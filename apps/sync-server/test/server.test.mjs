@@ -2364,3 +2364,81 @@ test('Sync Hub P2-3: proxy rejects GET/HEAD with body headers and cleans up stre
   }
 });
 
+test('APK downloads and /health sort newest semver first with Latest badge on first entry', async () => {
+  const dirs = makeTempDirs();
+  const filenames = [
+    'openRunner-v0.1.35-release.apk',
+    'openRunner-v1.2.1-release.apk',
+    'openRunner-v1.2.2-release.apk',
+    'openRunner-v1.10.0-release.apk',
+  ];
+  const expectedOrder = [
+    'openRunner-v1.10.0-release.apk',
+    'openRunner-v1.2.2-release.apk',
+    'openRunner-v1.2.1-release.apk',
+    'openRunner-v0.1.35-release.apk',
+  ];
+
+  // Deliberately give the OLDEST semver the NEWEST mtime to verify semver takes precedence
+  const baseTimeSec = Math.floor(Date.now() / 1000) - 3600;
+  filenames.forEach((name, idx) => {
+    const filePath = path.join(dirs.downloadsDir, name);
+    fs.writeFileSync(filePath, `APK-${name}`);
+    const mtime = baseTimeSec + (filenames.length - idx) * 60;
+    fs.utimesSync(filePath, mtime, mtime);
+  });
+
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+  });
+
+  try {
+    const { url } = await hub.listen();
+
+    // /health apkFiles sorted strictly newest-first by semver
+    const healthRes = await fetch(`${url}/health`);
+    assert.equal(healthRes.status, 200);
+    const healthJson = await healthRes.json();
+    assert.deepEqual(healthJson.apkFiles, expectedOrder);
+
+    // GET /downloads/ HTML lists APKs in strict newest-first order with Latest badge only on first entry
+    const listRes = await fetch(`${url}/downloads/`);
+    assert.equal(listRes.status, 200);
+    const html = await listRes.text();
+
+    const positions = expectedOrder.map((name) => {
+      const idx = html.indexOf(`download="${name}"`);
+      assert.ok(idx >= 0, `Expected ${name} link in /downloads/ HTML`);
+      return idx;
+    });
+    for (let i = 1; i < positions.length; i += 1) {
+      assert.ok(
+        positions[i - 1] < positions[i],
+        `Expected ${expectedOrder[i - 1]} before ${expectedOrder[i]} in /downloads/ HTML`,
+      );
+    }
+
+    const badgeMatches = html.match(/<span class="badge">Latest<\/span>/g) ?? [];
+    assert.equal(badgeMatches.length, 1, 'Expected exactly one Latest badge');
+
+    const firstCardStart = html.indexOf('<li class="card">');
+    const secondCardStart = html.indexOf('<li class="card">', firstCardStart + 1);
+    const firstCardHtml = html.slice(firstCardStart, secondCardStart);
+    assert.ok(
+      firstCardHtml.includes('openRunner-v1.10.0-release.apk'),
+      'First card should be openRunner-v1.10.0-release.apk',
+    );
+    assert.ok(
+      firstCardHtml.includes('<span class="badge">Latest</span>'),
+      'First card should carry Latest badge',
+    );
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
