@@ -2009,3 +2009,98 @@ test('Wave 4 Astra re-review fixes P0-5/P0-6/P0-7/P0-9/P0-10/P0-11/P0-12/P1-1/P1
     db.close();
   }
 });
+
+test('Wave 5 AI-vs-User UI parity: all 6 closed parity gaps + 2 UX polish fixes remain wired', () => {
+  const readSrc = (rel) => readFileSync(resolve(import.meta.dirname, rel), 'utf8');
+
+  // 1. WorkoutDetailModal: reschedule & replace_workout via previewPlanPatch
+  const workoutDetailSrc = readSrc('../src/components/plan/WorkoutDetailModal.tsx');
+  assert.ok(
+    workoutDetailSrc.includes('previewPlanPatch') &&
+      workoutDetailSrc.includes('reschedule') &&
+      workoutDetailSrc.includes('replace_workout'),
+    'WorkoutDetailModal.tsx must import previewPlanPatch and handle reschedule + replace_workout',
+  );
+
+  // 2. PlanScreen: clean toolbar without mechanical scale_week_volume (kept exclusive to AI Coach proposals)
+  const planScreenSrc = readSrc('../src/screens/PlanScreen.tsx');
+  assert.ok(
+    !planScreenSrc.includes('scale_week_volume') &&
+      !planScreenSrc.includes('simulateWeekLoadOutcome'),
+    'PlanScreen.tsx must keep clean toolbar without scale_week_volume or simulateWeekLoadOutcome',
+  );
+
+  // 3. StatsScreen: standalone manual run modal calling saveActivity
+  const statsScreenSrc = readSrc('../src/screens/StatsScreen.tsx');
+  assert.ok(
+    statsScreenSrc.includes('saveActivity') && statsScreenSrc.includes('<Modal'),
+    'StatsScreen.tsx must provide a standalone manual run modal calling saveActivity',
+  );
+
+  // 4. ActivityDetailModal: edit maxHr, rpe, notes, plannedWorkoutId, and date (startedAt)
+  const activityDetailSrc = readSrc('../src/components/stats/ActivityDetailModal.tsx');
+  for (const field of ['maxHr', 'rpe', 'notes', 'plannedWorkoutId', 'startedAt']) {
+    assert.ok(
+      activityDetailSrc.includes(field),
+      `ActivityDetailModal.tsx must support editing ${field}`,
+    );
+  }
+
+  // 5. PrHistoryModal: in-place PR editing via upsertPr
+  const prHistorySrc = readSrc('../src/components/stats/PrHistoryModal.tsx');
+  assert.ok(
+    prHistorySrc.includes('upsertPr'),
+    'PrHistoryModal.tsx must import and call upsertPr for in-place PR editing',
+  );
+
+  // 6. CoachContextModal: in-place runnerSummary & memory entry editing + local day keys
+  const coachContextSrc = readSrc('../src/components/ai/CoachContextModal.tsx');
+  assert.ok(
+    coachContextSrc.includes('runnerSummary') &&
+      coachContextSrc.includes('editingSummary') &&
+      coachContextSrc.includes('editingEntryId') &&
+      coachContextSrc.includes('create-outline') &&
+      coachContextSrc.includes('updateCoachMemory') &&
+      coachContextSrc.includes('toActivityDayKey('),
+    'CoachContextModal.tsx must support in-place runnerSummary & memory entry editing with toActivityDayKey',
+  );
+  assert.ok(
+    !coachContextSrc.includes('lastOrganizedAt.slice(0, 10)') &&
+      !coachContextSrc.includes('updatedAt.slice(0, 10)'),
+    'CoachContextModal.tsx must not use raw UTC .slice(0, 10) for memory dates',
+  );
+
+  // 7. SelfHostedSyncSection + repository.ts: pre-sync local rollback snapshot restore UI
+  const syncSectionSrc = readSrc('../src/components/settings/SelfHostedSyncSection.tsx');
+  assert.ok(
+    syncSectionSrc.includes('restoreLocalRollbackBackup') &&
+      syncSectionSrc.includes('getPreSyncRollbackBackupInfo') &&
+      syncSectionSrc.includes("confirmAdvanced === 'rollback'"),
+    'SelfHostedSyncSection.tsx must wire restoreLocalRollbackBackup + getPreSyncRollbackBackupInfo with two-step confirm',
+  );
+  assert.ok(
+    repoSrc.includes('export async function getPreSyncRollbackBackupInfo(') &&
+      repoSrc.includes('WEB_ROLLBACK_KEY') &&
+      repoSrc.includes('NATIVE_ROLLBACK_FILENAME'),
+    'repository.ts must export read-only getPreSyncRollbackBackupInfo helper',
+  );
+  assert.equal(
+    (repoSrc.match(/workout\.linkedActivityId = linkedActivityId \|\| undefined;/g) ?? []).length,
+    2,
+    'updateWorkoutStatus SQLite & Web helpers must normalize empty linkedActivityId string to undefined/NULL',
+  );
+
+  // 8. UX Polish: PostRunSummaryModal simulated-run-specific save notice
+  const postRunSrc = readSrc('../src/components/run/PostRunSummaryModal.tsx');
+  assert.ok(
+    postRunSrc.includes('isSimulated') && /模拟/.test(postRunSrc) && /simulated/i.test(postRunSrc),
+    'PostRunSummaryModal.tsx must show a simulated-run-specific save notice',
+  );
+
+  // 9. UX Polish: ShoeTrackerSection checkmark icon on selected workout-type chips
+  const shoeTrackerSrc = readSrc('../src/components/stats/ShoeTrackerSection.tsx');
+  assert.ok(
+    shoeTrackerSrc.includes('checkmark'),
+    'ShoeTrackerSection.tsx must show a checkmark icon on selected workout-type chips',
+  );
+});

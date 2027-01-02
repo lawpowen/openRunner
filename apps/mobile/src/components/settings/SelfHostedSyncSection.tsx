@@ -9,6 +9,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { useApp, useSyncStatus } from '../../store/AppContext';
+import { getPreSyncRollbackBackupInfo } from '../../db/repository';
 import { InfoTipButton } from '../common/InfoTipButton';
 import { ToggleSwitch } from '../common/ToggleSwitch';
 import {
@@ -27,7 +28,15 @@ export interface SelfHostedSyncSectionProps {
   hairlineColor?: string;
 }
 
-type SyncBusyAction = 'test' | 'sync' | 'push' | 'pull' | 'history' | 'restore_rev' | null;
+type SyncBusyAction =
+  | 'test'
+  | 'sync'
+  | 'push'
+  | 'pull'
+  | 'history'
+  | 'restore_rev'
+  | 'rollback'
+  | null;
 
 interface SyncFeedback {
   kind: 'success' | 'error';
@@ -61,6 +70,7 @@ export function SelfHostedSyncSection({
     triggerSyncNow,
     setAutoSyncEnabled,
     refreshSyncConfig,
+    restoreLocalRollbackBackup,
   } = useSyncStatus();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
@@ -81,7 +91,15 @@ export function SelfHostedSyncSection({
   const [confirmRestoreRev, setConfirmRestoreRev] = useState<number | null>(null);
 
   const [advancedOpen, setAdvancedOpen] = useState(false);
-  const [confirmAdvanced, setConfirmAdvanced] = useState<'push' | 'pull' | null>(null);
+  const [confirmAdvanced, setConfirmAdvanced] = useState<'push' | 'pull' | 'rollback' | null>(null);
+  const [rollbackInfo, setRollbackInfo] = useState<{ exists: boolean; sizeBytes?: number }>({
+    exists: false,
+  });
+
+  const refreshRollbackInfo = async (): Promise<void> => {
+    const info = await getPreSyncRollbackBackupInfo();
+    setRollbackInfo(info);
+  };
 
   useEffect(() => {
     let active = true;
@@ -90,10 +108,26 @@ export function SelfHostedSyncSection({
       setServerUrl(cfg.serverUrl);
       setToken(cfg.token);
     });
+    void getPreSyncRollbackBackupInfo().then((info) => {
+      if (!active) return;
+      setRollbackInfo(info);
+    });
     return () => {
       active = false;
     };
   }, []);
+
+  useEffect(() => {
+    if (!expanded) return;
+    let active = true;
+    void getPreSyncRollbackBackupInfo().then((info) => {
+      if (!active) return;
+      setRollbackInfo(info);
+    });
+    return () => {
+      active = false;
+    };
+  }, [expanded]);
 
   const persistInputs = async (): Promise<SyncConfig> => {
     const saved = await saveSyncConfig({
@@ -156,6 +190,7 @@ export function SelfHostedSyncSection({
         kind: result.ok ? 'success' : 'error',
         text: result.message,
       });
+      await refreshRollbackInfo();
       if (result.ok && historyOpen) {
         const rows = await getSyncHistory(undefined, locale).catch(() => historyList);
         setHistoryList(rows);
@@ -201,6 +236,7 @@ export function SelfHostedSyncSection({
       const cfg = await persistInputs();
       const restored = await restoreHistoricalRevision(revision, cfg);
       await refreshSyncConfig();
+      await refreshRollbackInfo();
       setConfirmRestoreRev(null);
       const sizeKb = Math.max(1, Math.round(restored.sizeBytes / 1024));
       setFeedback({
@@ -252,6 +288,7 @@ export function SelfHostedSyncSection({
       const cfg = await persistInputs();
       const pulled = await forcePullFromHub(cfg);
       await refreshSyncConfig();
+      await refreshRollbackInfo();
       setConfirmAdvanced(null);
       const sizeKb = Math.max(1, Math.round(pulled.sizeBytes / 1024));
       setFeedback({
@@ -260,6 +297,39 @@ export function SelfHostedSyncSection({
           ? `已拉取覆盖 #${pulled.revision}（${sizeKb} KB）`
           : `Pulled & restored #${pulled.revision} (${sizeKb} KB).`,
       });
+    } catch (err) {
+      setFeedback({
+        kind: 'error',
+        text: err instanceof Error ? err.message : String(err),
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  };
+
+  const handleRestoreRollbackBackup = async (): Promise<void> => {
+    setFeedback(null);
+    setBusyAction('rollback');
+    try {
+      const ok = await restoreLocalRollbackBackup();
+      await refreshRollbackInfo();
+      await refreshSyncConfig();
+      setConfirmAdvanced(null);
+      if (ok) {
+        setFeedback({
+          kind: 'success',
+          text: isZh
+            ? '已恢复同步前本地快照，已标记本地待同步。'
+            : 'Pre-sync local rollback snapshot restored. Marked pending sync.',
+        });
+      } else {
+        setFeedback({
+          kind: 'error',
+          text: isZh
+            ? '尚无同步前本地快照。'
+            : 'No pre-sync rollback snapshot yet.',
+        });
+      }
     } catch (err) {
       setFeedback({
         kind: 'error',
@@ -713,6 +783,75 @@ export function SelfHostedSyncSection({
                 </Pressable>
               </View>
 
+              <View
+                style={[
+                  styles.rollbackRow,
+                  { backgroundColor: colors.surface, borderRadius: blockRadius },
+                ]}
+              >
+                <View style={{ flex: 1, gap: 2 }}>
+                  <Text style={[styles.rollbackTitle, { color: colors.textPrimary }]}>
+                    {isZh ? '恢复同步前本地快照' : 'Restore Pre-Sync Backup'}
+                  </Text>
+                  <Text
+                    style={[
+                      styles.rollbackMeta,
+                      {
+                        color: colors.textMuted,
+                        fontFamily: rollbackInfo.exists ? typography.mono.fontFamily : undefined,
+                      },
+                    ]}
+                  >
+                    {rollbackInfo.exists
+                      ? rollbackInfo.sizeBytes
+                        ? isZh
+                          ? `本地快照已就绪 · ${Math.max(1, Math.round(rollbackInfo.sizeBytes / 1024))} KB`
+                          : `Local snapshot ready · ${Math.max(1, Math.round(rollbackInfo.sizeBytes / 1024))} KB`
+                        : isZh
+                          ? '本地快照已就绪'
+                          : 'Local snapshot ready'
+                      : isZh
+                        ? '尚无同步前本地快照'
+                        : 'No pre-sync rollback snapshot yet'}
+                  </Text>
+                </View>
+                <Pressable
+                  onPress={() =>
+                    setConfirmAdvanced(confirmAdvanced === 'rollback' ? null : 'rollback')
+                  }
+                  disabled={!rollbackInfo.exists || busyAction !== null}
+                  accessibilityRole="button"
+                  accessibilityLabel={
+                    isZh ? '恢复同步前本地快照' : 'Restore Pre-Sync Backup'
+                  }
+                  style={({ pressed }) => [
+                    styles.historyRestoreBtn,
+                    {
+                      backgroundColor:
+                        confirmAdvanced === 'rollback' ? colors.warning : colors.surfaceMuted,
+                      borderRadius: Math.max(4, blockRadius - 3),
+                      opacity: !rollbackInfo.exists || busyAction !== null ? 0.45 : pressed ? 0.72 : 1,
+                    },
+                  ]}
+                >
+                  <Text
+                    style={[
+                      styles.historyRestoreText,
+                      {
+                        color:
+                          confirmAdvanced === 'rollback'
+                            ? colors.textInverse
+                            : rollbackInfo.exists
+                              ? colors.textPrimary
+                              : colors.textMuted,
+                      },
+                    ]}
+                  >
+                    {isZh ? '恢复快照' : 'Restore'}
+                  </Text>
+                </Pressable>
+              </View>
+
               {confirmAdvanced ? (
                 <View
                   style={[
@@ -725,9 +864,13 @@ export function SelfHostedSyncSection({
                       ? isZh
                         ? '跳过冲突合并，直接用本机数据覆盖云端？'
                         : 'Skip merge and overwrite the cloud snapshot with this device?'
-                      : isZh
-                        ? '用云端最新快照覆盖本机（会先保留本地回滚备份）？'
-                        : 'Overwrite local database with latest cloud snapshot (local backup saved)?'}
+                      : confirmAdvanced === 'pull'
+                        ? isZh
+                          ? '用云端最新快照覆盖本机（会先保留本地回滚备份）？'
+                          : 'Overwrite local database with latest cloud snapshot (local backup saved)?'
+                        : isZh
+                          ? '确定用同步前保留的本地快照覆盖当前本机数据？恢复后将标记待同步。'
+                          : 'Restore the pre-sync local snapshot over current local data? Changes will be marked pending sync.'}
                   </Text>
                   <View style={styles.confirmActions}>
                     <Pressable
@@ -745,7 +888,8 @@ export function SelfHostedSyncSection({
                     <Pressable
                       onPress={() => {
                         if (confirmAdvanced === 'push') void handleForcePush();
-                        else void handleForcePull();
+                        else if (confirmAdvanced === 'pull') void handleForcePull();
+                        else void handleRestoreRollbackBackup();
                       }}
                       disabled={busyAction !== null}
                       style={[
@@ -753,7 +897,9 @@ export function SelfHostedSyncSection({
                         { backgroundColor: colors.warning, borderRadius: blockRadius },
                       ]}
                     >
-                      {busyAction === 'push' || busyAction === 'pull' ? (
+                      {busyAction === 'push' ||
+                      busyAction === 'pull' ||
+                      busyAction === 'rollback' ? (
                         <ActivityIndicator size="small" color={colors.textInverse} />
                       ) : (
                         <Text style={[styles.confirmBtnText, { color: colors.textInverse }]}>
@@ -761,9 +907,13 @@ export function SelfHostedSyncSection({
                             ? isZh
                               ? '确认推送'
                               : 'Confirm Push'
-                            : isZh
-                              ? '确认覆盖'
-                              : 'Confirm Pull'}
+                            : confirmAdvanced === 'pull'
+                              ? isZh
+                                ? '确认覆盖'
+                                : 'Confirm Pull'
+                              : isZh
+                                ? '确认恢复'
+                                : 'Confirm Restore'}
                         </Text>
                       )}
                     </Pressable>
@@ -962,6 +1112,24 @@ const styles = StyleSheet.create({
     fontSize: 11,
     lineHeight: 14,
     fontWeight: '500',
+  },
+  rollbackRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+  },
+  rollbackTitle: {
+    fontSize: 11.5,
+    lineHeight: 15,
+    fontWeight: '600',
+  },
+  rollbackMeta: {
+    fontSize: 10.5,
+    lineHeight: 14,
+    fontVariant: ['tabular-nums'],
   },
   confirmBar: {
     padding: 10,

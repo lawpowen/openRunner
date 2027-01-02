@@ -6,11 +6,15 @@ import {
   ScrollView,
   StyleSheet,
   Text,
+  TextInput,
   View,
 } from 'react-native';
 import Svg, { Circle, Defs, Line, LinearGradient, Path, Stop } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
+import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import {
+  STANDARD_DISTANCES,
+  calculateVdotFromRace,
   computePrProgression,
   formatDuration,
   formatPace,
@@ -20,6 +24,13 @@ import {
   type PersonalRecord,
 } from '@openrunner/core';
 import { useCoreApp } from '../../store/AppContext';
+import {
+  formatDigitsAsDuration,
+  formatDigitsAsIsoDate,
+  formatSecondsToDurationInput,
+  parseDurationInput,
+  parseIsoDateInput,
+} from '../../utils/digitTimeInput';
 
 export interface PrHistoryModalProps {
   visible: boolean;
@@ -65,7 +76,7 @@ export function PrHistoryModal({
   onOpenLogPr,
   onSelectActivity,
 }: PrHistoryModalProps): React.ReactElement {
-  const { prs, unitSystem, locale, theme, deletePr } = useCoreApp();
+  const { prs, unitSystem, locale, theme, upsertPr, deletePr } = useCoreApp();
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = theme.skinId === 'zine';
@@ -74,18 +85,109 @@ export function PrHistoryModal({
 
   const [activeCategory, setActiveCategory] = useState<DistanceCategory>(initialCategory);
   const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [editingPrId, setEditingPrId] = useState<string | null>(null);
+  const [editDuration, setEditDuration] = useState('');
+  const [editDate, setEditDate] = useState('');
+  const [editRaceName, setEditRaceName] = useState('');
+  const [editSource, setEditSource] = useState<PersonalRecord['source']>('manual_race');
+  const [editOriginalSource, setEditOriginalSource] = useState<PersonalRecord['source']>('manual_race');
+  const [editError, setEditError] = useState<string | null>(null);
+  const [savingEdit, setSavingEdit] = useState(false);
   const [chartWidth, setChartWidth] = useState(300);
 
   useEffect(() => {
     if (visible) {
       setActiveCategory(initialCategory);
       setConfirmDeleteId(null);
+      setEditingPrId(null);
+      setEditError(null);
+      setSavingEdit(false);
     }
   }, [visible, initialCategory]);
 
   useEffect(() => {
     setConfirmDeleteId(null);
+    setEditingPrId(null);
+    setEditError(null);
   }, [activeCategory]);
+
+  const startEditPr = (pr: PersonalRecord) => {
+    setConfirmDeleteId(null);
+    setEditingPrId(pr.id);
+    setEditDuration(formatSecondsToDurationInput(pr.durationSec));
+    setEditDate(toActivityDayKey(pr.achievedAt));
+    setEditRaceName(pr.raceName ?? '');
+    setEditSource(pr.source);
+    setEditOriginalSource(pr.source);
+    setEditError(null);
+  };
+
+  const cancelEditPr = () => {
+    setEditingPrId(null);
+    setEditError(null);
+  };
+
+  const handleSaveEditPr = async (pr: PersonalRecord) => {
+    if (savingEdit) return;
+    const durRes = parseDurationInput(editDuration);
+    if (!durRes.seconds) {
+      setEditError(
+        durRes.error === 'seconds_overflow' || durRes.error === 'minutes_overflow'
+          ? isZh
+            ? '分或秒需小于 60'
+            : 'Minutes and seconds must be under 60.'
+          : isZh
+            ? '请输入有效用时数字（如 2230 自动变为 22:30）'
+            : 'Enter valid duration digits (e.g. 2230 -> 22:30).',
+      );
+      return;
+    }
+    const distanceMeters = pr.distanceMeters || STANDARD_DISTANCES[pr.distanceCategory];
+    const avgPaceSecPerKm = Math.round(durRes.seconds / (distanceMeters / 1000));
+    if (avgPaceSecPerKm < 130 || avgPaceSecPerKm > 900) {
+      setEditError(
+        isZh ? '配速超出合理范围（2:10–15:00/km）' : 'Pace is out of range (2:10–15:00/km).',
+      );
+      return;
+    }
+    const dateRes = parseIsoDateInput(editDate);
+    if (!dateRes.isoDate) {
+      setEditError(
+        isZh
+          ? '请输入有效日期数字（如 20261018）'
+          : 'Enter valid date digits (e.g. 20261018).',
+      );
+      return;
+    }
+    const [y, m, d] = dateRes.isoDate.split('-').map(Number);
+    const achievedAt = new Date(y!, m! - 1, d!, 8, 0, 0).toISOString();
+    let estimatedVdot = pr.estimatedVdot;
+    try {
+      estimatedVdot = Math.round(calculateVdotFromRace(distanceMeters, durRes.seconds) * 10) / 10;
+    } catch {
+      estimatedVdot = pr.estimatedVdot;
+    }
+
+    setSavingEdit(true);
+    setEditError(null);
+    try {
+      await upsertPr({
+        ...pr,
+        distanceMeters,
+        durationSec: durRes.seconds,
+        avgPaceSecPerKm,
+        estimatedVdot,
+        achievedAt,
+        raceName: editRaceName.trim() || undefined,
+        source: editSource,
+      });
+      setEditingPrId(null);
+    } catch (err) {
+      setEditError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingEdit(false);
+    }
+  };
 
   const progression = useMemo(
     () => computePrProgression(prs, activeCategory),
@@ -167,7 +269,7 @@ export function PrHistoryModal({
       animationType="fade"
       onRequestClose={onClose}
     >
-      <View style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
+      <KeyboardSafeView isModal style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
         <Pressable style={StyleSheet.absoluteFill} onPress={onClose} />
 
         <View style={[surface.cardStyle, styles.sheet]}>
@@ -195,6 +297,7 @@ export function PrHistoryModal({
             style={styles.scroll}
             contentContainerStyle={styles.body}
             showsVerticalScrollIndicator={false}
+            keyboardShouldPersistTaps="handled"
           >
             {/* 4-Way Concentric Distance Switcher */}
             <View
@@ -417,10 +520,34 @@ export function PrHistoryModal({
                     const isBest = entry.pr.isAllTimeBest;
                     const isFirst = entry.chronologicalRank === 1;
                     const isConfirming = confirmDeleteId === entry.pr.id;
+                    const isEditing = editingPrId === entry.pr.id;
                     const showCustomNote = !getDefaultRacePlaceholder(
                       activeCategory,
                       entry.pr.raceName,
                     );
+                    const sourceOptions: PersonalRecord['source'][] =
+                      editOriginalSource === 'gps_auto' || editOriginalSource === 'imported_gpx'
+                        ? [editOriginalSource, 'manual_race', 'manual_training']
+                        : ['manual_race', 'manual_training'];
+                    const previewDur = isEditing ? parseDurationInput(editDuration).seconds : null;
+                    const previewDist =
+                      entry.pr.distanceMeters || STANDARD_DISTANCES[entry.pr.distanceCategory];
+                    const previewPace =
+                      previewDur && previewDist > 0
+                        ? Math.round(previewDur / (previewDist / 1000))
+                        : null;
+                    const previewVdot =
+                      previewDur && previewPace && previewPace >= 130 && previewPace <= 900
+                        ? (() => {
+                            try {
+                              return (
+                                Math.round(calculateVdotFromRace(previewDist, previewDur) * 10) / 10
+                              );
+                            } catch {
+                              return null;
+                            }
+                          })()
+                        : null;
 
                     return (
                       <View
@@ -432,7 +559,7 @@ export function PrHistoryModal({
                             : null,
                         ]}
                       >
-                        {/* Top line: rank badge + date + source | delete */}
+                        {/* Top line: rank badge + date + source | edit & delete */}
                         <View style={styles.timelineTopRow}>
                           <View style={styles.timelineMetaLeft}>
                             <View
@@ -482,34 +609,238 @@ export function PrHistoryModal({
                             </Text>
                           </View>
 
-                          {isConfirming ? (
-                            <Pressable
-                              onPress={() => {
-                                setConfirmDeleteId(null);
-                                void deletePr(entry.pr.id);
-                              }}
-                              style={[
-                                styles.confirmDelBtn,
-                                { backgroundColor: colors.dangerSoft, borderRadius: tagRadius },
-                              ]}
-                            >
-                              <Ionicons name="alert-circle-outline" size={12} color={colors.danger} />
-                              <Text style={[styles.confirmDelText, { color: colors.danger }]}>
-                                {isZh ? '确认删除' : 'Delete?'}
-                              </Text>
-                            </Pressable>
-                          ) : (
-                            <Pressable
-                              onPress={() => setConfirmDeleteId(entry.pr.id)}
-                              hitSlop={8}
-                              accessibilityRole="button"
-                              accessibilityLabel={isZh ? '删除记录' : 'Delete PR'}
-                              style={styles.delIconBtn}
-                            >
-                              <Ionicons name="trash-outline" size={15} color={colors.textMuted} />
-                            </Pressable>
-                          )}
+                          <View style={styles.rowActions}>
+                            {isConfirming ? (
+                              <Pressable
+                                onPress={() => {
+                                  setConfirmDeleteId(null);
+                                  void deletePr(entry.pr.id);
+                                }}
+                                style={[
+                                  styles.confirmDelBtn,
+                                  { backgroundColor: colors.dangerSoft, borderRadius: tagRadius },
+                                ]}
+                              >
+                                <Ionicons name="alert-circle-outline" size={12} color={colors.danger} />
+                                <Text style={[styles.confirmDelText, { color: colors.danger }]}>
+                                  {isZh ? '确认删除' : 'Delete?'}
+                                </Text>
+                              </Pressable>
+                            ) : (
+                              <>
+                                <Pressable
+                                  onPress={() =>
+                                    isEditing ? cancelEditPr() : startEditPr(entry.pr)
+                                  }
+                                  hitSlop={6}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={isZh ? '编辑记录' : 'Edit PR'}
+                                  style={styles.delIconBtn}
+                                >
+                                  <Ionicons
+                                    name={isEditing ? 'close-outline' : 'create-outline'}
+                                    size={15}
+                                    color={isEditing ? colors.accent : colors.textMuted}
+                                  />
+                                </Pressable>
+                                <Pressable
+                                  onPress={() => {
+                                    setEditingPrId(null);
+                                    setConfirmDeleteId(entry.pr.id);
+                                  }}
+                                  hitSlop={6}
+                                  accessibilityRole="button"
+                                  accessibilityLabel={isZh ? '删除记录' : 'Delete PR'}
+                                  style={styles.delIconBtn}
+                                >
+                                  <Ionicons name="trash-outline" size={15} color={colors.textMuted} />
+                                </Pressable>
+                              </>
+                            )}
+                          </View>
                         </View>
+
+                        {isEditing ? (
+                          <View
+                            style={[
+                              styles.inlineEditPanel,
+                              {
+                                backgroundColor: colors.surfaceMuted,
+                                borderRadius: trackRadius,
+                              },
+                            ]}
+                          >
+                            <View style={styles.inlineEditGrid}>
+                              <View style={styles.inlineEditField}>
+                                <Text style={[styles.editFieldLabel, { color: colors.textMuted }]}>
+                                  {isZh ? '用时（纯数字）' : 'Duration (digits)'}
+                                </Text>
+                                <TextInput
+                                  value={editDuration}
+                                  onChangeText={(txt) => {
+                                    setEditDuration(formatDigitsAsDuration(txt));
+                                    setEditError(null);
+                                  }}
+                                  keyboardType="number-pad"
+                                  placeholder="2230"
+                                  placeholderTextColor={colors.textMuted}
+                                  style={[
+                                    styles.editInput,
+                                    {
+                                      backgroundColor: colors.surface,
+                                      color: colors.textPrimary,
+                                      borderRadius: 8,
+                                      fontFamily: surface.numericFontFamily,
+                                    },
+                                  ]}
+                                />
+                              </View>
+                              <View style={styles.inlineEditField}>
+                                <Text style={[styles.editFieldLabel, { color: colors.textMuted }]}>
+                                  {isZh ? '日期（纯数字）' : 'Date (digits)'}
+                                </Text>
+                                <TextInput
+                                  value={editDate}
+                                  onChangeText={(txt) => {
+                                    setEditDate(formatDigitsAsIsoDate(txt));
+                                    setEditError(null);
+                                  }}
+                                  keyboardType="number-pad"
+                                  maxLength={10}
+                                  placeholder="20261018"
+                                  placeholderTextColor={colors.textMuted}
+                                  style={[
+                                    styles.editInput,
+                                    {
+                                      backgroundColor: colors.surface,
+                                      color: colors.textPrimary,
+                                      borderRadius: 8,
+                                      fontFamily: surface.numericFontFamily,
+                                    },
+                                  ]}
+                                />
+                              </View>
+                            </View>
+
+                            <View style={styles.inlineEditField}>
+                              <Text style={[styles.editFieldLabel, { color: colors.textMuted }]}>
+                                {isZh ? '赛事 / 备注名称' : 'Race / Event Name'}
+                              </Text>
+                              <TextInput
+                                value={editRaceName}
+                                onChangeText={setEditRaceName}
+                                placeholder={
+                                  isZh
+                                    ? `例如：上海半马`
+                                    : 'e.g. City Half Marathon'
+                                }
+                                placeholderTextColor={colors.textMuted}
+                                style={[
+                                  styles.editInput,
+                                  {
+                                    backgroundColor: colors.surface,
+                                    color: colors.textPrimary,
+                                    borderRadius: 8,
+                                  },
+                                ]}
+                              />
+                            </View>
+
+                            <View style={styles.editSourceRow}>
+                              {sourceOptions.map((srcOpt) => {
+                                const active = editSource === srcOpt;
+                                return (
+                                  <Pressable
+                                    key={srcOpt}
+                                    onPress={() => setEditSource(srcOpt)}
+                                    accessibilityRole="button"
+                                    accessibilityState={{ selected: active }}
+                                    style={[
+                                      styles.editSourceChip,
+                                      {
+                                        backgroundColor: active ? colors.accent : colors.surface,
+                                        borderRadius: 8,
+                                      },
+                                    ]}
+                                  >
+                                    {active ? (
+                                      <Ionicons
+                                        name="checkmark"
+                                        size={12}
+                                        color={colors.accentText}
+                                      />
+                                    ) : null}
+                                    <Text
+                                      style={[
+                                        styles.editSourceChipText,
+                                        {
+                                          color: active ? colors.accentText : colors.textSecondary,
+                                        },
+                                      ]}
+                                    >
+                                      {getShortSource(srcOpt, isZh)}
+                                    </Text>
+                                  </Pressable>
+                                );
+                              })}
+                            </View>
+
+                            {previewPace && previewVdot !== null ? (
+                              <Text style={[styles.editPreviewText, { color: colors.textSecondary }]}>
+                                {isZh ? '重算预览：' : 'Preview: '}
+                                {formatPace(previewPace, unitSystem)} · VDOT{' '}
+                                {previewVdot.toFixed(1)}
+                              </Text>
+                            ) : null}
+
+                            {editError ? (
+                              <Text style={[styles.editErrorText, { color: colors.danger }]}>
+                                {editError}
+                              </Text>
+                            ) : null}
+
+                            <View style={styles.inlineEditActions}>
+                              <Pressable
+                                onPress={cancelEditPr}
+                                disabled={savingEdit}
+                                style={[
+                                  styles.editActionBtn,
+                                  {
+                                    backgroundColor: colors.surface,
+                                    borderRadius: 8,
+                                  },
+                                ]}
+                              >
+                                <Text style={[styles.editActionText, { color: colors.textSecondary }]}>
+                                  {isZh ? '取消' : 'Cancel'}
+                                </Text>
+                              </Pressable>
+                              <Pressable
+                                onPress={() => void handleSaveEditPr(entry.pr)}
+                                disabled={savingEdit}
+                                style={[
+                                  styles.editActionBtn,
+                                  {
+                                    flex: 1,
+                                    backgroundColor: colors.accent,
+                                    borderRadius: 8,
+                                    opacity: savingEdit ? 0.65 : 1,
+                                  },
+                                ]}
+                              >
+                                <Text style={[styles.editActionText, { color: colors.accentText }]}>
+                                  {savingEdit
+                                    ? isZh
+                                      ? '保存中...'
+                                      : 'Saving...'
+                                    : isZh
+                                      ? '保存修改'
+                                      : 'Save Changes'}
+                                </Text>
+                              </Pressable>
+                            </View>
+                          </View>
+                        ) : null}
 
                         {/* Middle line: duration + pace + VDOT | jump to run */}
                         <View style={styles.timelineMidRow}>
@@ -635,7 +966,7 @@ export function PrHistoryModal({
             </Pressable>
           </View>
         </View>
-      </View>
+      </KeyboardSafeView>
     </Modal>
   );
 }
@@ -818,11 +1149,80 @@ const styles = StyleSheet.create({
     lineHeight: 14,
     fontVariant: ['tabular-nums'],
   },
+  rowActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
   delIconBtn: {
-    width: 32,
+    width: 30,
     height: 28,
     alignItems: 'center',
     justifyContent: 'center',
+  },
+  inlineEditPanel: {
+    padding: 10,
+    gap: 8,
+    marginTop: 4,
+    marginBottom: 4,
+  },
+  inlineEditGrid: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  inlineEditField: {
+    flex: 1,
+    gap: 4,
+  },
+  editFieldLabel: {
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: '600',
+  },
+  editInput: {
+    paddingHorizontal: 10,
+    paddingVertical: 7,
+    fontSize: 13,
+    fontVariant: ['tabular-nums'],
+  },
+  editSourceRow: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  editSourceChip: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 10,
+    height: 28,
+  },
+  editSourceChipText: {
+    fontSize: 11,
+    fontWeight: '600',
+  },
+  editPreviewText: {
+    fontSize: 11,
+    fontVariant: ['tabular-nums'],
+  },
+  editErrorText: {
+    fontSize: 11,
+    lineHeight: 15,
+  },
+  inlineEditActions: {
+    flexDirection: 'row',
+    gap: 8,
+    marginTop: 2,
+  },
+  editActionBtn: {
+    height: 34,
+    paddingHorizontal: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  editActionText: {
+    fontSize: 12,
+    fontWeight: '600',
   },
   confirmDelBtn: {
     flexDirection: 'row',

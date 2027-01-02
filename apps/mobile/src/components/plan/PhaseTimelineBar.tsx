@@ -614,6 +614,7 @@ export function PhaseTimelineBar({
             accessibilityLabel={pl(locale, 'Switch week', '切换训练周')}
           >
             <Text
+              numberOfLines={1}
               style={[
                 styles.weekCenterText,
                 { color: colors.textPrimary, fontFamily: numericFont },
@@ -656,6 +657,7 @@ export function PhaseTimelineBar({
             },
           ]}
           accessibilityRole="button"
+          accessibilityState={{ expanded: zonesExpanded }}
           accessibilityLabel={t('plan.paceZones')}
         >
           <Text
@@ -1205,6 +1207,7 @@ const styles = StyleSheet.create({
   weekStepperPill: {
     flexDirection: 'row',
     alignItems: 'center',
+    flexShrink: 1,
     paddingHorizontal: 4,
     paddingVertical: 3,
   },
@@ -1213,6 +1216,7 @@ const styles = StyleSheet.create({
     paddingVertical: 2,
     alignItems: 'center',
     justifyContent: 'center',
+    flexShrink: 0,
   },
   stepArrowDisabled: {
     opacity: 0.3,
@@ -1220,6 +1224,8 @@ const styles = StyleSheet.create({
   weekCenterBtn: {
     paddingHorizontal: 6,
     paddingVertical: 1,
+    flexShrink: 1,
+    minWidth: 0,
   },
   weekCenterText: {
     fontSize: 11,
@@ -1232,6 +1238,7 @@ const styles = StyleSheet.create({
     gap: 4,
     paddingHorizontal: 10,
     paddingVertical: 4,
+    flexShrink: 0,
   },
   zonesTriggerText: {
     fontSize: 11,

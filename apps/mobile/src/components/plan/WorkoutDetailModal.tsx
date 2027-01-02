@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   Modal,
   Pressable,
@@ -13,32 +13,44 @@ import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import type {
   ActivityRecord,
   ExpandedStep,
+  OpenRunnerPatchV1,
+  PaceZone,
   PaceZoneTable,
   PlannedWorkout,
   VariantChoice,
   WorkoutStatus,
   WorkoutStepNode,
+  WorkoutType,
 } from '@openrunner/core';
 import {
+  OpenRunnerPatchV1Schema,
+  computeWorkoutDate,
   expandWorkout,
   formatDistance,
   formatDuration,
   formatPace,
   formatPaceRange,
+  METERS_PER_KM,
+  METERS_PER_MILE,
+  previewPlanPatch,
 } from '@openrunner/core';
 import { useCoreApp, useTheme } from '../../store/AppContext';
 import {
+  formatDigitsAsIsoDate,
   formatDigitsAsPace,
   formatSecToPaceInput,
+  parseIsoDateInput,
   parsePaceInput,
 } from '../../utils/digitTimeInput';
 import { getWorkoutTypePaceZone } from '../../theme/tokens';
 import {
+  addDaysIsoLocal,
   formatShortDate,
   formatStepDuration,
   getStepPaceZone,
   getStepRoleLabel,
   getSurfaceLabel,
+  getTodayIso,
   getWeekdayLabel,
   getWorkoutStatusLabel,
   getWorkoutTypeLabel,
@@ -61,6 +73,54 @@ export interface WorkoutDetailModalProps {
 }
 
 const KM_PER_MILE = 1.609344;
+
+const REPLACE_WORKOUT_TYPE_OPTIONS: readonly WorkoutType[] = [
+  'easy',
+  'long',
+  'tempo',
+  'threshold',
+  'interval',
+  'race',
+  'cross_training',
+  'rest',
+];
+
+function getDefaultPaceZoneForWorkoutType(type: WorkoutType): PaceZone {
+  switch (type) {
+    case 'easy':
+    case 'long':
+    case 'recovery':
+    case 'strides':
+      return 'E';
+    case 'marathon_pace':
+    case 'race':
+    case 'progression':
+      return 'M';
+    case 'tempo':
+    case 'threshold':
+      return 'T';
+    case 'interval':
+    case 'repetition':
+    case 'fartlek':
+      return 'I';
+    case 'cross_training':
+    case 'rest':
+    default:
+      return 'FREE';
+  }
+}
+
+function findWorkoutWeekNumber(
+  weeks: ReadonlyArray<{ weekNumber: number; workouts: readonly PlannedWorkout[] }>,
+  workoutId: string,
+): number {
+  for (const w of weeks) {
+    if (w.workouts.some((wo) => wo.id === workoutId)) {
+      return w.weekNumber;
+    }
+  }
+  return weeks[0]?.weekNumber ?? 1;
+}
 
 function findAtomicStepPath(
   nodes: readonly WorkoutStepNode[],
@@ -163,12 +223,42 @@ export function WorkoutDetailModal({
   const [editError, setEditError] = useState<string | null>(null);
   const [savingStep, setSavingStep] = useState(false);
 
+  // Manual patch editor state (reschedule + replace_workout via previewPlanPatch)
+  const [patchPanelOpen, setPatchPanelOpen] = useState(false);
+  const [patchTab, setPatchTab] = useState<'reschedule' | 'replace'>('reschedule');
+  const [rescheduleDateInput, setRescheduleDateInput] = useState('');
+  const [replaceType, setReplaceType] = useState<WorkoutType>('easy');
+  const [replaceTitle, setReplaceTitle] = useState('');
+  const [replaceSummary, setReplaceSummary] = useState('');
+  const [replaceDistanceInput, setReplaceDistanceInput] = useState('');
+  const [replaceBaselineMeters, setReplaceBaselineMeters] = useState(0);
+  const [patchError, setPatchError] = useState<string | null>(null);
+  const [patchFeedback, setPatchFeedback] = useState<string | null>(null);
+  const [savingPatch, setSavingPatch] = useState(false);
+
+  const currentWorkoutDateIso = useMemo(() => {
+    if (!workout) return getTodayIso();
+    if (workout.date) return workout.date;
+    if (!activePlan) return getTodayIso();
+    const weekNum = findWorkoutWeekNumber(activePlan.plan.weeks, workout.id);
+    return computeWorkoutDate(activePlan.plan.meta.startDate, weekNum, workout.dayOfWeek);
+  }, [activePlan, workout]);
+
   useEffect(() => {
     if (!visible) {
       setEditingStepIndex(null);
       setEditError(null);
+      setPatchPanelOpen(false);
+      setPatchError(null);
+      setPatchFeedback(null);
     }
   }, [visible, workout?.id]);
+
+  useEffect(() => {
+    if (!visible || !workout) return;
+    setRescheduleDateInput(currentWorkoutDateIso);
+    setPatchError(null);
+  }, [visible, workout?.id, currentWorkoutDateIso]);
 
   if (!workout || !paceZones) {
     return null;
@@ -187,6 +277,268 @@ export function WorkoutDetailModal({
   const isCrossTraining = workout.type === 'cross_training';
   const typeToken = theme.colors.paceZones[getWorkoutTypePaceZone(workout.type)];
   const surfaceLabel = getSurfaceLabel(activeVariantObj.surface, locale);
+  const distDivisor = unitSystem === 'imperial' ? METERS_PER_MILE : METERS_PER_KM;
+  const distUnitLabel = unitSystem === 'imperial' ? 'mi' : 'km';
+
+  const hydratePatchInputs = () => {
+    const baseMeters =
+      expanded.totalEstimatedDistanceMeters > 0
+        ? expanded.totalEstimatedDistanceMeters
+        : (activeVariantObj.estimatedDistanceMeters ?? 0);
+    setRescheduleDateInput(currentWorkoutDateIso);
+    setReplaceType(workout.type);
+    setReplaceTitle(workout.primary.title);
+    setReplaceSummary(workout.primary.summary ?? '');
+    setReplaceBaselineMeters(baseMeters);
+    setReplaceDistanceInput(
+      workout.type !== 'rest' && baseMeters > 0
+        ? (baseMeters / distDivisor).toFixed(1)
+        : '',
+    );
+    setPatchError(null);
+  };
+
+  const handleTogglePatchPanel = () => {
+    if (!patchPanelOpen) {
+      hydratePatchInputs();
+      setPatchFeedback(null);
+    }
+    setPatchPanelOpen((prev) => !prev);
+  };
+
+  const handleNudgeRescheduleDate = (deltaDays: number) => {
+    const parsed = parseIsoDateInput(rescheduleDateInput);
+    const baseIso = parsed.isoDate ?? currentWorkoutDateIso;
+    setRescheduleDateInput(addDaysIsoLocal(baseIso, deltaDays));
+    setPatchError(null);
+    setPatchFeedback(null);
+  };
+
+  const applyAndSavePatch = async (
+    patch: OpenRunnerPatchV1,
+    successMessage: string,
+  ): Promise<void> => {
+    if (!activePlan) return;
+    const validated = OpenRunnerPatchV1Schema.safeParse(patch);
+    if (!validated.success) {
+      const firstIssue = validated.error.issues[0];
+      setPatchError(
+        firstIssue
+          ? `${firstIssue.path.join('.') || 'patch'}: ${firstIssue.message}`
+          : pl(locale, 'Invalid adjustment.', '调整参数未通过校验。'),
+      );
+      return;
+    }
+
+    const preview = previewPlanPatch(activePlan.plan, validated.data);
+    if (preview.errors.length > 0) {
+      setPatchError(preview.errors.join(' '));
+      return;
+    }
+
+    setSavingPatch(true);
+    setPatchError(null);
+    try {
+      await savePlan(
+        {
+          ...activePlan,
+          plan: preview.updatedPlan,
+          rawSourceJson: JSON.stringify(preview.updatedPlan, null, 2),
+          updatedAt: new Date().toISOString(),
+        },
+        { setActive: true },
+      );
+      setPatchFeedback(successMessage);
+      setPatchPanelOpen(false);
+    } catch (err) {
+      setPatchError(err instanceof Error ? err.message : String(err));
+    } finally {
+      setSavingPatch(false);
+    }
+  };
+
+  const handleSaveReschedule = async () => {
+    if (!activePlan) return;
+    const parsed = parseIsoDateInput(rescheduleDateInput);
+    if (!parsed.isoDate) {
+      setPatchError(
+        parsed.error === 'incomplete'
+          ? pl(locale, 'Enter full YYYY-MM-DD date digits.', '请输入完整的 8 位日期数字（如 20260503）。')
+          : pl(locale, 'Invalid calendar date.', '无效的日历日期，请重新输入。'),
+      );
+      return;
+    }
+    if (parsed.isoDate === currentWorkoutDateIso) {
+      setPatchError(
+        pl(locale, 'Select a different date to reschedule.', '请选择与当前不同的日期。'),
+      );
+      return;
+    }
+    const patch: OpenRunnerPatchV1 = {
+      schemaVersion: '1.0.0',
+      planId: activePlan.id,
+      rationale: 'Manual reschedule',
+      operations: [
+        {
+          op: 'reschedule',
+          workoutId: workout.id,
+          newDate: parsed.isoDate,
+        },
+      ],
+    };
+    await applyAndSavePatch(
+      patch,
+      pl(
+        locale,
+        `Rescheduled to ${parsed.isoDate}`,
+        `已改期至 ${parsed.isoDate}`,
+      ),
+    );
+  };
+
+  const handleSaveReplaceWorkout = async () => {
+    if (!activePlan) return;
+    const cleanTitle = replaceTitle.trim().slice(0, 100);
+    if (!cleanTitle) {
+      setPatchError(
+        pl(locale, 'Workout title is required.', '请输入课表标题。'),
+      );
+      return;
+    }
+    const cleanSummary = replaceSummary.trim().slice(0, 500);
+
+    let targetMeters: number | undefined;
+    if (replaceType !== 'rest') {
+      const rawDist = replaceDistanceInput.trim().replace(',', '.');
+      if (rawDist.length > 0) {
+        const parsedDist = Number(rawDist);
+        if (!Number.isFinite(parsedDist) || parsedDist <= 0 || parsedDist > 300) {
+          setPatchError(
+            pl(
+              locale,
+              `Enter a valid distance (0–300 ${distUnitLabel}).`,
+              `请输入有效目标距离（0–300 ${distUnitLabel}）。`,
+            ),
+          );
+          return;
+        }
+        targetMeters = Math.round(parsedDist * distDivisor);
+      }
+    }
+
+    const distanceChanged =
+      replaceType !== 'rest' &&
+      targetMeters !== undefined &&
+      Math.abs(targetMeters - replaceBaselineMeters) >= 50;
+    const shouldPreserveSteps =
+      replaceType !== 'rest' &&
+      workout.type !== 'rest' &&
+      !distanceChanged &&
+      workout.primary.steps.length > 0;
+
+    let nextSteps: WorkoutStepNode[];
+    let nextEstimatedMeters: number | undefined;
+    let nextEstimatedDurationSec: number | undefined;
+
+    if (replaceType === 'rest') {
+      nextSteps = [];
+      nextEstimatedMeters = 0;
+      nextEstimatedDurationSec = 0;
+    } else if (shouldPreserveSteps) {
+      nextSteps = workout.primary.steps;
+      nextEstimatedMeters = workout.primary.estimatedDistanceMeters;
+      nextEstimatedDurationSec = workout.primary.estimatedDurationSec;
+    } else if (targetMeters !== undefined && targetMeters >= 10) {
+      const paceZone = getDefaultPaceZoneForWorkoutType(replaceType);
+      nextSteps = [
+        {
+          kind: 'step',
+          role: 'work',
+          label: cleanTitle.slice(0, 80),
+          duration: { kind: 'distance', meters: targetMeters },
+          target: { paceZone },
+        },
+      ];
+      nextEstimatedMeters = targetMeters;
+      if (paceZone !== 'FREE') {
+        const range = paceZones.zones[paceZone];
+        const midPace = (range[0] + range[1]) / 2;
+        nextEstimatedDurationSec = Math.round((targetMeters / 1000) * midPace);
+      }
+    } else {
+      nextSteps = [
+        {
+          kind: 'step',
+          role: 'work',
+          label: cleanTitle.slice(0, 80),
+          duration: { kind: 'lap_button' },
+          target: { paceZone: getDefaultPaceZoneForWorkoutType(replaceType) },
+        },
+      ];
+    }
+
+    const nextPrimary: PlannedWorkout['primary'] = {
+      title: cleanTitle,
+      ...(cleanSummary.length > 0 ? { summary: cleanSummary } : {}),
+      ...(workout.primary.surface ? { surface: workout.primary.surface } : {}),
+      ...(nextEstimatedMeters !== undefined
+        ? { estimatedDistanceMeters: nextEstimatedMeters }
+        : {}),
+      ...(nextEstimatedDurationSec !== undefined
+        ? { estimatedDurationSec: nextEstimatedDurationSec }
+        : {}),
+      ...(workout.primary.recommendedShoe
+        ? { recommendedShoe: workout.primary.recommendedShoe }
+        : {}),
+      steps: nextSteps,
+    };
+
+    const nextStatus: WorkoutStatus =
+      workout.status === 'completed' ? 'completed' : 'modified';
+    const replacement: PlannedWorkout = {
+      id: workout.id,
+      dayOfWeek: workout.dayOfWeek,
+      date: currentWorkoutDateIso,
+      type: replaceType,
+      ...(replaceType === 'rest'
+        ? { estimatedTss: 0 }
+        : shouldPreserveSteps && workout.estimatedTss !== undefined
+          ? { estimatedTss: workout.estimatedTss }
+          : {}),
+      ...(workout.recommendedShoe
+        ? { recommendedShoe: workout.recommendedShoe }
+        : {}),
+      primary: nextPrimary,
+      ...(replaceType !== 'rest' && workout.alternative
+        ? { alternative: workout.alternative, activeVariant: 'A' as const }
+        : {}),
+      status: nextStatus,
+      ...(workout.linkedActivityId
+        ? { linkedActivityId: workout.linkedActivityId }
+        : {}),
+    };
+
+    const patch: OpenRunnerPatchV1 = {
+      schemaVersion: '1.0.0',
+      planId: activePlan.id,
+      rationale: 'Manual workout replacement',
+      operations: [
+        {
+          op: 'replace_workout',
+          workoutId: workout.id,
+          replacement,
+        },
+      ],
+    };
+    await applyAndSavePatch(
+      patch,
+      pl(locale, 'Workout updated', '课表已更新'),
+    );
+  };
+
+  const replaceTypeOptions: WorkoutType[] = REPLACE_WORKOUT_TYPE_OPTIONS.includes(workout.type)
+    ? [...REPLACE_WORKOUT_TYPE_OPTIONS]
+    : [workout.type, ...REPLACE_WORKOUT_TYPE_OPTIONS];
 
   const openStepPaceEditor = (step: ExpandedStep) => {
     setEditError(null);
@@ -1221,6 +1573,496 @@ export function WorkoutDetailModal({
               </View>
             </View>
 
+            {/* Collapsible Plan Parity Editor (Reschedule / Replace via OpenRunnerPatchV1) */}
+            {activePlan && (
+              <View style={styles.patchSection}>
+                <Pressable
+                  onPress={handleTogglePatchPanel}
+                  style={({ pressed }) => [
+                    styles.patchToggleRow,
+                    {
+                      backgroundColor: patchPanelOpen
+                        ? theme.colors.accentSoft
+                        : theme.colors.surfaceMuted,
+                      borderRadius: btnRadius,
+                      opacity: pressed ? 0.8 : 1,
+                    },
+                  ]}
+                  accessibilityRole="button"
+                  accessibilityState={{ expanded: patchPanelOpen }}
+                  accessibilityLabel={pl(locale, 'Edit & Reschedule', '调整课表')}
+                >
+                  <View style={styles.patchToggleLeft}>
+                    <Ionicons
+                      name="calendar-outline"
+                      size={15}
+                      color={patchPanelOpen ? theme.colors.accent : theme.colors.textSecondary}
+                    />
+                    <Text
+                      style={[
+                        theme.typography.captionStrong,
+                        {
+                          color:
+                            patchPanelOpen && theme.skinId !== 'zine'
+                              ? theme.colors.accent
+                              : theme.colors.textPrimary,
+                        },
+                      ]}
+                    >
+                      {pl(locale, 'Edit & Reschedule', '调整课表')}
+                    </Text>
+                    {patchFeedback && !patchPanelOpen ? (
+                      <View style={styles.patchFeedbackInline}>
+                        <Ionicons
+                          name="checkmark-circle"
+                          size={13}
+                          color={theme.colors.emerald}
+                        />
+                        <Text
+                          numberOfLines={1}
+                          style={[
+                            theme.typography.micro,
+                            { color: theme.colors.emerald, fontVariant: ['tabular-nums'] },
+                          ]}
+                        >
+                          {patchFeedback}
+                        </Text>
+                      </View>
+                    ) : null}
+                  </View>
+                  <Ionicons
+                    name={patchPanelOpen ? 'chevron-up' : 'chevron-down'}
+                    size={15}
+                    color={patchPanelOpen ? theme.colors.accent : theme.colors.textMuted}
+                  />
+                </Pressable>
+
+                {patchPanelOpen && (
+                  <View
+                    style={[
+                      styles.patchPanel,
+                      {
+                        backgroundColor: theme.colors.surfaceMuted,
+                        borderRadius: Math.max(8, btnRadius),
+                      },
+                    ]}
+                  >
+                    {/* Segmented Mode Tabs: Reschedule / Replace Workout */}
+                    <View
+                      style={[
+                        styles.patchTabsTrack,
+                        {
+                          backgroundColor: theme.colors.surface,
+                          borderRadius: btnRadius,
+                        },
+                      ]}
+                    >
+                      {(
+                        [
+                          {
+                            id: 'reschedule' as const,
+                            icon: 'calendar-number-outline' as const,
+                            label: pl(locale, 'Reschedule', '改期'),
+                          },
+                          {
+                            id: 'replace' as const,
+                            icon: 'swap-horizontal-outline' as const,
+                            label: pl(locale, 'Edit / Replace', '编辑/替换'),
+                          },
+                        ] as const
+                      ).map((tab) => {
+                        const active = patchTab === tab.id;
+                        return (
+                          <Pressable
+                            key={tab.id}
+                            onPress={() => {
+                              setPatchTab(tab.id);
+                              setPatchError(null);
+                            }}
+                            style={[
+                              styles.patchTabBtn,
+                              {
+                                backgroundColor: active ? theme.colors.accent : 'transparent',
+                                borderRadius: Math.max(4, btnRadius - 3),
+                              },
+                            ]}
+                          >
+                            <Ionicons
+                              name={tab.icon}
+                              size={13}
+                              color={active ? theme.colors.accentText : theme.colors.textSecondary}
+                            />
+                            <Text
+                              style={[
+                                theme.typography.captionStrong,
+                                {
+                                  color: active
+                                    ? theme.colors.accentText
+                                    : theme.colors.textSecondary,
+                                },
+                              ]}
+                            >
+                              {tab.label}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </View>
+
+                    {patchTab === 'reschedule' ? (
+                      <View style={styles.patchFormCol}>
+                        <View style={styles.patchMetaLine}>
+                          <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                            {pl(locale, 'CURRENT DATE', '当前日期')}
+                          </Text>
+                          <Text
+                            style={[
+                              theme.typography.monoStrong,
+                              { color: theme.colors.textPrimary, fontSize: 12 },
+                            ]}
+                          >
+                            {currentWorkoutDateIso} · {getWeekdayLabel(workout.dayOfWeek, t)}
+                          </Text>
+                        </View>
+
+                        {/* Quick Nudge Chips */}
+                        <View style={styles.nudgeChipsRow}>
+                          {(
+                            [
+                              { delta: -1, label: pl(locale, '-1 day', '-1天') },
+                              { delta: 1, label: pl(locale, '+1 day', '+1天') },
+                              { delta: 2, label: pl(locale, '+2 days', '+2天') },
+                            ] as const
+                          ).map((chip) => (
+                            <Pressable
+                              key={chip.delta}
+                              onPress={() => handleNudgeRescheduleDate(chip.delta)}
+                              style={({ pressed }) => [
+                                styles.patchChipBtn,
+                                {
+                                  backgroundColor: theme.colors.surface,
+                                  borderRadius: chipRadius,
+                                  opacity: pressed ? 0.75 : 1,
+                                },
+                              ]}
+                            >
+                              <Text
+                                style={[
+                                  theme.typography.captionStrong,
+                                  {
+                                    color: theme.colors.textPrimary,
+                                    fontVariant: ['tabular-nums'],
+                                  },
+                                ]}
+                              >
+                                {chip.label}
+                              </Text>
+                            </Pressable>
+                          ))}
+                        </View>
+
+                        {/* Digit-only Auto-Formatting ISO Date Input */}
+                        <View style={styles.patchInputGroup}>
+                          <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                            {pl(locale, 'NEW DATE (DIGITS AUTO-FORMAT)', '新日期（纯数字自动补横杠）')}
+                          </Text>
+                          <TextInput
+                            value={rescheduleDateInput}
+                            onChangeText={(txt) => {
+                              setRescheduleDateInput(formatDigitsAsIsoDate(txt));
+                              setPatchError(null);
+                            }}
+                            keyboardType="number-pad"
+                            maxLength={10}
+                            placeholder="2026-05-03"
+                            placeholderTextColor={theme.colors.textMuted}
+                            style={[
+                              styles.patchInput,
+                              {
+                                backgroundColor: theme.colors.surface,
+                                color: theme.colors.textPrimary,
+                                borderRadius: btnRadius,
+                                fontFamily: theme.typography.mono.fontFamily,
+                                fontVariant: ['tabular-nums'],
+                              },
+                            ]}
+                          />
+                        </View>
+
+                        {patchError ? (
+                          <View style={styles.patchErrorRow}>
+                            <Ionicons
+                              name="alert-circle-outline"
+                              size={14}
+                              color={theme.colors.danger}
+                            />
+                            <Text style={[theme.typography.caption, { color: theme.colors.danger, flex: 1 }]}>
+                              {patchError}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        <View style={styles.patchActionsRow}>
+                          <Pressable
+                            onPress={() => {
+                              setPatchPanelOpen(false);
+                              setPatchError(null);
+                            }}
+                            style={[
+                              styles.patchCancelBtn,
+                              {
+                                backgroundColor: theme.colors.surface,
+                                borderRadius: btnRadius,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                theme.typography.captionStrong,
+                                { color: theme.colors.textSecondary },
+                              ]}
+                            >
+                              {pl(locale, 'Cancel', '取消')}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            disabled={savingPatch}
+                            onPress={() => void handleSaveReschedule()}
+                            style={({ pressed }) => [
+                              styles.patchSaveBtn,
+                              {
+                                backgroundColor: pressed
+                                  ? theme.colors.accentPressed
+                                  : theme.colors.accent,
+                                borderRadius: btnRadius,
+                                opacity: savingPatch ? 0.6 : 1,
+                              },
+                            ]}
+                          >
+                            <Ionicons
+                              name="checkmark"
+                              size={14}
+                              color={theme.colors.accentText}
+                            />
+                            <Text
+                              style={[
+                                theme.typography.captionStrong,
+                                { color: theme.colors.accentText },
+                              ]}
+                            >
+                              {savingPatch
+                                ? pl(locale, 'Saving…', '保存中…')
+                                : pl(locale, 'Save Date', '保存改期')}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    ) : (
+                      <View style={styles.patchFormCol}>
+                        {/* Workout Type Selector */}
+                        <View style={styles.patchInputGroup}>
+                          <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                            {pl(locale, 'WORKOUT TYPE', '课表类型')}
+                          </Text>
+                          <View style={styles.typeChipsWrap}>
+                            {replaceTypeOptions.map((typeKey) => {
+                              const selected = replaceType === typeKey;
+                              return (
+                                <Pressable
+                                  key={typeKey}
+                                  onPress={() => {
+                                    setReplaceType(typeKey);
+                                    setPatchError(null);
+                                  }}
+                                  style={[
+                                    styles.typeChip,
+                                    {
+                                      backgroundColor: selected
+                                        ? theme.colors.accent
+                                        : theme.colors.surface,
+                                      borderRadius: chipRadius,
+                                    },
+                                  ]}
+                                >
+                                  <Text
+                                    style={[
+                                      theme.typography.micro,
+                                      {
+                                        color: selected
+                                          ? theme.colors.accentText
+                                          : theme.colors.textSecondary,
+                                        fontWeight: selected ? '700' : '600',
+                                      },
+                                    ]}
+                                  >
+                                    {getWorkoutTypeLabel(typeKey, t)}
+                                  </Text>
+                                </Pressable>
+                              );
+                            })}
+                          </View>
+                        </View>
+
+                        {/* Title Input */}
+                        <View style={styles.patchInputGroup}>
+                          <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                            {pl(locale, 'TITLE', '标题')}
+                          </Text>
+                          <TextInput
+                            value={replaceTitle}
+                            onChangeText={(txt) => {
+                              setReplaceTitle(txt);
+                              setPatchError(null);
+                            }}
+                            maxLength={100}
+                            placeholder={pl(locale, 'Workout title', '输入课表标题')}
+                            placeholderTextColor={theme.colors.textMuted}
+                            style={[
+                              styles.patchInput,
+                              {
+                                backgroundColor: theme.colors.surface,
+                                color: theme.colors.textPrimary,
+                                borderRadius: btnRadius,
+                              },
+                            ]}
+                          />
+                        </View>
+
+                        {/* Summary Input */}
+                        <View style={styles.patchInputGroup}>
+                          <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                            {pl(locale, 'SUMMARY (OPTIONAL)', '简介（选填）')}
+                          </Text>
+                          <TextInput
+                            value={replaceSummary}
+                            onChangeText={(txt) => {
+                              setReplaceSummary(txt);
+                              setPatchError(null);
+                            }}
+                            maxLength={500}
+                            multiline
+                            numberOfLines={2}
+                            placeholder={pl(locale, 'Brief workout note…', '输入课表说明…')}
+                            placeholderTextColor={theme.colors.textMuted}
+                            style={[
+                              styles.patchInput,
+                              styles.patchInputMultiline,
+                              {
+                                backgroundColor: theme.colors.surface,
+                                color: theme.colors.textPrimary,
+                                borderRadius: btnRadius,
+                              },
+                            ]}
+                          />
+                        </View>
+
+                        {/* Optional Target Distance (hidden when type === 'rest') */}
+                        {replaceType !== 'rest' && (
+                          <View style={styles.patchInputGroup}>
+                            <Text style={[theme.typography.micro, { color: theme.colors.textMuted }]}>
+                              {pl(
+                                locale,
+                                `TARGET DISTANCE (${distUnitLabel.toUpperCase()}, OPTIONAL)`,
+                                `目标距离（${distUnitLabel}，未改则保留原分段）`,
+                              )}
+                            </Text>
+                            <TextInput
+                              value={replaceDistanceInput}
+                              onChangeText={(txt) => {
+                                setReplaceDistanceInput(txt);
+                                setPatchError(null);
+                              }}
+                              keyboardType="decimal-pad"
+                              placeholder={distUnitLabel === 'mi' ? '5.0' : '8.0'}
+                              placeholderTextColor={theme.colors.textMuted}
+                              style={[
+                                styles.patchInput,
+                                {
+                                  backgroundColor: theme.colors.surface,
+                                  color: theme.colors.textPrimary,
+                                  borderRadius: btnRadius,
+                                  fontFamily: theme.typography.mono.fontFamily,
+                                  fontVariant: ['tabular-nums'],
+                                },
+                              ]}
+                            />
+                          </View>
+                        )}
+
+                        {patchError ? (
+                          <View style={styles.patchErrorRow}>
+                            <Ionicons
+                              name="alert-circle-outline"
+                              size={14}
+                              color={theme.colors.danger}
+                            />
+                            <Text style={[theme.typography.caption, { color: theme.colors.danger, flex: 1 }]}>
+                              {patchError}
+                            </Text>
+                          </View>
+                        ) : null}
+
+                        <View style={styles.patchActionsRow}>
+                          <Pressable
+                            onPress={() => {
+                              setPatchPanelOpen(false);
+                              setPatchError(null);
+                            }}
+                            style={[
+                              styles.patchCancelBtn,
+                              {
+                                backgroundColor: theme.colors.surface,
+                                borderRadius: btnRadius,
+                              },
+                            ]}
+                          >
+                            <Text
+                              style={[
+                                theme.typography.captionStrong,
+                                { color: theme.colors.textSecondary },
+                              ]}
+                            >
+                              {pl(locale, 'Cancel', '取消')}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            disabled={savingPatch}
+                            onPress={() => void handleSaveReplaceWorkout()}
+                            style={({ pressed }) => [
+                              styles.patchSaveBtn,
+                              {
+                                backgroundColor: pressed
+                                  ? theme.colors.accentPressed
+                                  : theme.colors.accent,
+                                borderRadius: btnRadius,
+                                opacity: savingPatch ? 0.6 : 1,
+                              },
+                            ]}
+                          >
+                            <Ionicons
+                              name="checkmark"
+                              size={14}
+                              color={theme.colors.accentText}
+                            />
+                            <Text
+                              style={[
+                                theme.typography.captionStrong,
+                                { color: theme.colors.accentText },
+                              ]}
+                            >
+                              {savingPatch
+                                ? pl(locale, 'Saving…', '保存中…')
+                                : pl(locale, 'Save Workout', '保存课表')}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    )}
+                  </View>
+                )}
+              </View>
+            )}
+
             {/* Summary & Surface */}
             {(activeVariantObj.summary || surfaceLabel) && (
               <View style={styles.summaryBlock}>
@@ -1696,6 +2538,114 @@ const styles = StyleSheet.create({
   telemetryDivider: {
     width: StyleSheet.hairlineWidth,
     height: 28,
+  },
+  patchSection: {
+    gap: 8,
+  },
+  patchToggleRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    gap: 8,
+  },
+  patchToggleLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+    flex: 1,
+    minWidth: 0,
+  },
+  patchFeedbackInline: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    flexShrink: 1,
+  },
+  patchPanel: {
+    padding: 12,
+    gap: 12,
+  },
+  patchTabsTrack: {
+    flexDirection: 'row',
+    padding: 3,
+    gap: 4,
+  },
+  patchTabBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 6,
+    paddingVertical: 7,
+    paddingHorizontal: 8,
+  },
+  patchFormCol: {
+    gap: 10,
+  },
+  patchMetaLine: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 8,
+  },
+  nudgeChipsRow: {
+    flexDirection: 'row',
+    gap: 8,
+  },
+  patchChipBtn: {
+    flex: 1,
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 8,
+    paddingHorizontal: 10,
+  },
+  patchInputGroup: {
+    gap: 4,
+  },
+  patchInput: {
+    paddingHorizontal: 12,
+    paddingVertical: 9,
+    fontSize: 13,
+  },
+  patchInputMultiline: {
+    minHeight: 54,
+    textAlignVertical: 'top',
+  },
+  typeChipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+  },
+  typeChip: {
+    paddingHorizontal: 10,
+    paddingVertical: 6,
+  },
+  patchErrorRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  patchActionsRow: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+    marginTop: 2,
+  },
+  patchCancelBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 9,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  patchSaveBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 4,
+    paddingHorizontal: 14,
+    paddingVertical: 9,
   },
   summaryBlock: {
     gap: 5,

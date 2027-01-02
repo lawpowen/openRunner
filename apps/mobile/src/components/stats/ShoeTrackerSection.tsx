@@ -723,14 +723,22 @@ export function ShoeTrackerSection(): React.ReactElement {
                     <Pressable
                       key={wt}
                       onPress={() => toggleWorkoutType(wt)}
+                      accessibilityRole="button"
+                      accessibilityState={{ selected }}
                       style={[
                         styles.selectableChip,
                         {
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
                           backgroundColor: selected ? colors.accent : colors.surfaceMuted,
                           borderRadius: 8,
                         },
                       ]}
                     >
+                      {selected ? (
+                        <Ionicons name="checkmark" size={13} color={colors.accentText} />
+                      ) : null}
                       <Text
                         style={[
                           typography.captionStrong,

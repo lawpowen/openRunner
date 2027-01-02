@@ -15,6 +15,7 @@ import {
   buildContextBudgetReport,
   buildFullAthleteDigest,
   formatFullDigestForPrompt,
+  toActivityDayKey,
   type CoachMemoryCategory,
 } from '@openrunner/core';
 import { useCoreApp } from '../../store/AppContext';
@@ -86,6 +87,11 @@ export function CoachContextModal({
   const [tab, setTab] = useState<ModalTab>('memory');
   const [newCategory, setNewCategory] = useState<CoachMemoryCategory>('goal');
   const [newContent, setNewContent] = useState('');
+  const [editingSummary, setEditingSummary] = useState(false);
+  const [summaryDraft, setSummaryDraft] = useState('');
+  const [editingEntryId, setEditingEntryId] = useState<string | null>(null);
+  const [editCategory, setEditCategory] = useState<CoachMemoryCategory>('goal');
+  const [editContent, setEditContent] = useState('');
   const [recalcBusy, setRecalcBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -180,6 +186,82 @@ export function CoachContextModal({
       entries: prev.entries.filter((e) => e.id !== id),
       updatedAt: new Date().toISOString(),
     }));
+    if (editingEntryId === id) {
+      setEditingEntryId(null);
+      setEditContent('');
+    }
+  };
+
+  const handleStartEditSummary = () => {
+    setSummaryDraft(memory.runnerSummary ?? '');
+    setEditingSummary(true);
+  };
+
+  const handleCancelEditSummary = () => {
+    setEditingSummary(false);
+    setSummaryDraft('');
+  };
+
+  const handleSaveSummary = async () => {
+    const trimmed = summaryDraft.trim();
+    const nowIso = new Date().toISOString();
+    await updateCoachMemory((prev) => ({
+      ...prev,
+      runnerSummary: trimmed || undefined,
+      updatedAt: nowIso,
+    }));
+    setEditingSummary(false);
+    setSummaryDraft('');
+    setNotice(isZh ? '已更新长期跑者画像' : 'Runner dossier updated');
+    setTimeout(() => setNotice(null), 2200);
+  };
+
+  const handleStartEditMemory = (entry: {
+    id: string;
+    category: CoachMemoryCategory;
+    content: string;
+  }) => {
+    setEditingEntryId(entry.id);
+    setEditCategory(entry.category);
+    setEditContent(entry.content);
+  };
+
+  const handleCancelEditMemory = () => {
+    setEditingEntryId(null);
+    setEditContent('');
+  };
+
+  const handleSaveEditMemory = async (id: string) => {
+    const trimmed = editContent.trim();
+    if (!trimmed) return;
+    const nowIso = new Date().toISOString();
+    await updateCoachMemory((prev) => ({
+      ...prev,
+      entries: prev.entries.map((e) =>
+        e.id === id
+          ? {
+              ...e,
+              category: editCategory,
+              content: trimmed,
+              source: 'user' as const,
+              updatedAt: nowIso,
+            }
+          : e,
+      ),
+      updatedAt: nowIso,
+    }));
+    setEditingEntryId(null);
+    setEditContent('');
+    setNotice(isZh ? '已更新记忆条目' : 'Memory entry updated');
+    setTimeout(() => setNotice(null), 2200);
+  };
+
+  const handleClose = () => {
+    setEditingSummary(false);
+    setSummaryDraft('');
+    setEditingEntryId(null);
+    setEditContent('');
+    onClose();
   };
 
   const handleRecalc = async () => {
@@ -219,7 +301,7 @@ export function CoachContextModal({
       visible={visible}
       transparent
       animationType="slide"
-      onRequestClose={onClose}
+      onRequestClose={handleClose}
     >
       <View style={[styles.backdrop, { backgroundColor: colors.overlay }]}>
         <KeyboardSafeView isModal style={styles.modalWrap}>
@@ -241,7 +323,7 @@ export function CoachContextModal({
                 {isZh ? '跑者记忆与上下文' : 'Memory & Context'}
               </Text>
               <Pressable
-                onPress={onClose}
+                onPress={handleClose}
                 hitSlop={8}
                 accessibilityRole="button"
                 accessibilityLabel={isZh ? '关闭' : 'Close'}
@@ -280,7 +362,11 @@ export function CoachContextModal({
                   return (
                     <Pressable
                       key={item.id}
-                      onPress={() => setTab(item.id)}
+                      onPress={() => {
+                        setEditingSummary(false);
+                        setEditingEntryId(null);
+                        setTab(item.id);
+                      }}
                       style={[
                         styles.segBtn,
                         {
@@ -333,30 +419,106 @@ export function CoachContextModal({
                       <Text style={[styles.blockLabel, { color: colors.textSecondary }]}>
                         {isZh ? '长期跑者画像' : 'RUNNER DOSSIER'}
                       </Text>
-                      {memory.lastOrganizedAt ? (
-                        <Text
-                          style={[
-                            styles.metaText,
-                            { color: colors.textMuted, fontFamily: numericFont },
-                          ]}
-                        >
-                          {memory.lastOrganizedAt.slice(0, 10)}
-                        </Text>
-                      ) : null}
+                      <View style={styles.blockHeaderRight}>
+                        {memory.lastOrganizedAt ? (
+                          <Text
+                            style={[
+                              styles.metaText,
+                              { color: colors.textMuted, fontFamily: numericFont },
+                            ]}
+                          >
+                            {toActivityDayKey(memory.lastOrganizedAt)}
+                          </Text>
+                        ) : null}
+                        {!editingSummary ? (
+                          <Pressable
+                            onPress={handleStartEditSummary}
+                            hitSlop={8}
+                            accessibilityRole="button"
+                            accessibilityLabel={isZh ? '编辑跑者画像' : 'Edit runner dossier'}
+                            style={({ pressed }) => [
+                              styles.inlineEditBtn,
+                              { opacity: pressed ? 0.65 : 1 },
+                            ]}
+                          >
+                            <Ionicons name="create-outline" size={13} color={colors.accent} />
+                            <Text style={[styles.inlineEditText, { color: colors.accent }]}>
+                              {isZh ? '编辑' : 'Edit'}
+                            </Text>
+                          </Pressable>
+                        ) : null}
+                      </View>
                     </View>
-                    <Text style={[styles.summaryText, { color: colors.textPrimary }]}>
-                      {memory.runnerSummary?.trim() ||
-                        (isZh
-                          ? '点击下方「AI 整理全部数据」，教练会分析全部跑步历史、PR 与负荷状态，并长期记住你的特征与偏好。'
-                          : 'Tap "AI Organize Data" to synthesize your full run history, PRs, and habits into persistent memory.')}
-                    </Text>
+                    {editingSummary ? (
+                      <View style={styles.inlineEditor}>
+                        <TextInput
+                          value={summaryDraft}
+                          onChangeText={setSummaryDraft}
+                          multiline
+                          autoFocus
+                          textAlignVertical="top"
+                          placeholder={
+                            isZh
+                              ? '描述你的跑步背景、目标赛事、伤病史或训练偏好…'
+                              : 'Describe your running background, goals, injuries, or preferences…'
+                          }
+                          placeholderTextColor={colors.textMuted}
+                          style={[
+                            styles.multilineInput,
+                            {
+                              backgroundColor: colors.surface,
+                              color: colors.textPrimary,
+                              borderRadius: controlRadius,
+                            },
+                          ]}
+                        />
+                        <View style={styles.inlineEditorActions}>
+                          <Pressable
+                            onPress={handleCancelEditSummary}
+                            style={({ pressed }) => [
+                              styles.inlineActionBtn,
+                              {
+                                backgroundColor: colors.surface,
+                                borderRadius: chipRadius,
+                                opacity: pressed ? 0.72 : 1,
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.inlineActionText, { color: colors.textSecondary }]}>
+                              {isZh ? '取消' : 'Cancel'}
+                            </Text>
+                          </Pressable>
+                          <Pressable
+                            onPress={() => void handleSaveSummary()}
+                            style={({ pressed }) => [
+                              styles.inlineActionBtn,
+                              {
+                                backgroundColor: pressed ? colors.accentPressed : colors.accent,
+                                borderRadius: chipRadius,
+                              },
+                            ]}
+                          >
+                            <Text style={[styles.inlineActionText, { color: colors.accentText }]}>
+                              {isZh ? '保存' : 'Save'}
+                            </Text>
+                          </Pressable>
+                        </View>
+                      </View>
+                    ) : (
+                      <Text style={[styles.summaryText, { color: colors.textPrimary }]}>
+                        {memory.runnerSummary?.trim() ||
+                          (isZh
+                            ? '点击下方「AI 整理全部数据」，教练会分析全部跑步历史、PR 与负荷状态，并长期记住你的特征与偏好。'
+                            : 'Tap "AI Organize Data" to synthesize your full run history, PRs, and habits into persistent memory.')}
+                      </Text>
+                    )}
                   </View>
 
                   {/* 2 Quick Actions */}
                   <View style={styles.actionRow}>
                     <Pressable
                       onPress={() => {
-                        onClose();
+                        handleClose();
                         onTriggerOrganize();
                       }}
                       style={({ pressed }) => [
@@ -481,44 +643,183 @@ export function CoachContextModal({
                         {isZh ? '暂无记忆条目' : 'No saved memory entries yet.'}
                       </Text>
                     ) : (
-                      memory.entries.map((entry, idx) => (
-                        <View
-                          key={entry.id}
-                          style={[
-                            styles.memRow,
-                            idx > 0
-                              ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: hairline }
-                              : null,
-                          ]}
-                        >
-                          <View style={[styles.catBadge, { backgroundColor: colors.surfaceMuted, borderRadius: 6 }]}>
-                            <Text style={[styles.catBadgeText, { color: colors.textSecondary }]}>
-                              {getCategoryLabel(entry.category, isZh)}
-                            </Text>
-                          </View>
-                          <View style={{ flex: 1, gap: 2 }}>
-                            <Text style={[styles.memText, { color: colors.textPrimary }]}>
-                              {entry.content}
-                            </Text>
-                            <Text
-                              style={[
-                                styles.metaText,
-                                { color: colors.textMuted, fontFamily: numericFont },
-                              ]}
-                            >
-                              {entry.source === 'ai' ? 'AI' : isZh ? '手动' : 'Manual'} ·{' '}
-                              {entry.updatedAt.slice(0, 10)}
-                            </Text>
-                          </View>
-                          <Pressable
-                            onPress={() => void handleRemoveMemory(entry.id)}
-                            hitSlop={8}
-                            style={{ padding: 4 }}
+                      memory.entries.map((entry, idx) => {
+                        const isEditing = editingEntryId === entry.id;
+                        return (
+                          <View
+                            key={entry.id}
+                            style={[
+                              styles.memRow,
+                              idx > 0
+                                ? { borderTopWidth: StyleSheet.hairlineWidth, borderTopColor: hairline }
+                                : null,
+                            ]}
                           >
-                            <Ionicons name="trash-outline" size={15} color={colors.textMuted} />
-                          </Pressable>
-                        </View>
-                      ))
+                            {isEditing ? (
+                              <View style={styles.memEditBlock}>
+                                <ScrollView
+                                  horizontal
+                                  showsHorizontalScrollIndicator={false}
+                                  contentContainerStyle={styles.chipRow}
+                                >
+                                  {CATEGORY_OPTIONS.map((opt) => {
+                                    const active = editCategory === opt.id;
+                                    return (
+                                      <Pressable
+                                        key={opt.id}
+                                        onPress={() => setEditCategory(opt.id)}
+                                        style={[
+                                          styles.catChip,
+                                          {
+                                            backgroundColor: active
+                                              ? colors.accentSoft
+                                              : colors.surfaceMuted,
+                                            borderRadius: chipRadius,
+                                          },
+                                        ]}
+                                      >
+                                        <Text
+                                          style={[
+                                            styles.catChipText,
+                                            {
+                                              color: active ? colors.accent : colors.textSecondary,
+                                              fontWeight: active ? '700' : '500',
+                                            },
+                                          ]}
+                                        >
+                                          {isZh ? opt.zh : opt.en}
+                                        </Text>
+                                      </Pressable>
+                                    );
+                                  })}
+                                </ScrollView>
+                                <TextInput
+                                  value={editContent}
+                                  onChangeText={setEditContent}
+                                  multiline
+                                  autoFocus
+                                  textAlignVertical="top"
+                                  style={[
+                                    styles.memEditInput,
+                                    {
+                                      backgroundColor: colors.surfaceMuted,
+                                      color: colors.textPrimary,
+                                      borderRadius: controlRadius,
+                                    },
+                                  ]}
+                                />
+                                <View style={styles.inlineEditorActions}>
+                                  <Pressable
+                                    onPress={handleCancelEditMemory}
+                                    style={({ pressed }) => [
+                                      styles.inlineActionBtn,
+                                      {
+                                        backgroundColor: colors.surfaceMuted,
+                                        borderRadius: chipRadius,
+                                        opacity: pressed ? 0.72 : 1,
+                                      },
+                                    ]}
+                                  >
+                                    <Text
+                                      style={[
+                                        styles.inlineActionText,
+                                        { color: colors.textSecondary },
+                                      ]}
+                                    >
+                                      {isZh ? '取消' : 'Cancel'}
+                                    </Text>
+                                  </Pressable>
+                                  <Pressable
+                                    onPress={() => void handleSaveEditMemory(entry.id)}
+                                    disabled={editContent.trim().length === 0}
+                                    style={({ pressed }) => [
+                                      styles.inlineActionBtn,
+                                      {
+                                        backgroundColor:
+                                          editContent.trim().length > 0
+                                            ? pressed
+                                              ? colors.accentPressed
+                                              : colors.accent
+                                            : colors.surfaceMuted,
+                                        borderRadius: chipRadius,
+                                      },
+                                    ]}
+                                  >
+                                    <Text
+                                      style={[
+                                        styles.inlineActionText,
+                                        {
+                                          color:
+                                            editContent.trim().length > 0
+                                              ? colors.accentText
+                                              : colors.textMuted,
+                                        },
+                                      ]}
+                                    >
+                                      {isZh ? '保存' : 'Save'}
+                                    </Text>
+                                  </Pressable>
+                                </View>
+                              </View>
+                            ) : (
+                              <>
+                                <View
+                                  style={[
+                                    styles.catBadge,
+                                    { backgroundColor: colors.surfaceMuted, borderRadius: 6 },
+                                  ]}
+                                >
+                                  <Text style={[styles.catBadgeText, { color: colors.textSecondary }]}>
+                                    {getCategoryLabel(entry.category, isZh)}
+                                  </Text>
+                                </View>
+                                <View style={{ flex: 1, gap: 2 }}>
+                                  <Text style={[styles.memText, { color: colors.textPrimary }]}>
+                                    {entry.content}
+                                  </Text>
+                                  <Text
+                                    style={[
+                                      styles.metaText,
+                                      { color: colors.textMuted, fontFamily: numericFont },
+                                    ]}
+                                  >
+                                    {entry.source === 'ai' ? 'AI' : isZh ? '手动' : 'Manual'} ·{' '}
+                                    {toActivityDayKey(entry.updatedAt)}
+                                  </Text>
+                                </View>
+                                <View style={styles.memRowActions}>
+                                  <Pressable
+                                    onPress={() => handleStartEditMemory(entry)}
+                                    hitSlop={8}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={isZh ? '编辑记忆条目' : 'Edit memory entry'}
+                                    style={{ padding: 4 }}
+                                  >
+                                    <Ionicons
+                                      name="create-outline"
+                                      size={15}
+                                      color={colors.textMuted}
+                                    />
+                                  </Pressable>
+                                  <Pressable
+                                    onPress={() => void handleRemoveMemory(entry.id)}
+                                    hitSlop={8}
+                                    accessibilityRole="button"
+                                    accessibilityLabel={isZh ? '删除记忆条目' : 'Delete memory entry'}
+                                    style={{ padding: 4 }}
+                                  >
+                                    <Ionicons
+                                      name="trash-outline"
+                                      size={15}
+                                      color={colors.textMuted}
+                                    />
+                                  </Pressable>
+                                </View>
+                              </>
+                            )}
+                          </View>
+                        );
+                      })
                     )}
                   </View>
                 </>
@@ -728,6 +1029,49 @@ const styles = StyleSheet.create({
     justifyContent: 'space-between',
     gap: 8,
   },
+  blockHeaderRight: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  inlineEditBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    paddingHorizontal: 4,
+    paddingVertical: 2,
+  },
+  inlineEditText: {
+    fontSize: 11,
+    lineHeight: 14,
+    fontWeight: '600',
+  },
+  inlineEditor: {
+    gap: 8,
+  },
+  multilineInput: {
+    minHeight: 72,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 12.5,
+    lineHeight: 18,
+  },
+  inlineEditorActions: {
+    flexDirection: 'row',
+    justifyContent: 'flex-end',
+    gap: 8,
+  },
+  inlineActionBtn: {
+    height: 30,
+    paddingHorizontal: 12,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  inlineActionText: {
+    fontSize: 11.5,
+    lineHeight: 14,
+    fontWeight: '600',
+  },
   blockLabel: {
     fontSize: 10,
     lineHeight: 14,
@@ -816,6 +1160,22 @@ const styles = StyleSheet.create({
     alignItems: 'flex-start',
     gap: 8,
     paddingVertical: 10,
+  },
+  memRowActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 2,
+  },
+  memEditBlock: {
+    flex: 1,
+    gap: 8,
+  },
+  memEditInput: {
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    fontSize: 12.5,
+    lineHeight: 18,
   },
   catBadge: {
     paddingHorizontal: 6,

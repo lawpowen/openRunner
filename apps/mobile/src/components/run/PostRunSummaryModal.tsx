@@ -1064,10 +1064,14 @@ export function PostRunSummaryModal({
             <View style={styles.savedFooterCol}>
               <View style={styles.savedNoticeRow}>
                 <Ionicons name="checkmark-circle" size={18} color={colors.emerald} />
-                <Text style={[typography.bodyStrong, { color: colors.emerald }]}>
-                  {locale === 'zh-CN'
-                    ? '已保存到本地记录并更新跑鞋与体能曲线！'
-                    : 'Activity saved! Shoe mileage & fitness curve updated.'}
+                <Text style={[typography.bodyStrong, { color: colors.emerald, flex: 1 }]}>
+                  {isSimulated
+                    ? locale === 'zh-CN'
+                      ? '模拟跑已保存（不计入 PR 与跑鞋里程）'
+                      : 'Simulated run saved (excluded from PRs & shoe mileage).'
+                    : locale === 'zh-CN'
+                      ? '已保存到本地记录并更新跑鞋与体能曲线！'
+                      : 'Activity saved! Shoe mileage & fitness curve updated.'}
                 </Text>
               </View>
               <View style={styles.footerBtnRow}>

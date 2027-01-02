@@ -133,6 +133,39 @@ export async function loadPreSyncRollbackBackup(): Promise<string | null> {
   }
 }
 
+export async function getPreSyncRollbackBackupInfo(): Promise<{
+  exists: boolean;
+  sizeBytes?: number;
+}> {
+  if (isWeb) {
+    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+      try {
+        const raw = globalThis.localStorage.getItem(WEB_ROLLBACK_KEY);
+        if (!raw || !raw.trim()) return { exists: false };
+        const sizeBytes =
+          typeof TextEncoder !== 'undefined'
+            ? new TextEncoder().encode(raw).byteLength
+            : raw.length;
+        return { exists: true, sizeBytes };
+      } catch {
+        return { exists: false };
+      }
+    }
+    return { exists: false };
+  }
+  try {
+    const file = new ExpoFile(Paths.document, NATIVE_ROLLBACK_FILENAME);
+    if (!file.exists) return { exists: false };
+    const sizeBytes =
+      typeof file.size === 'number' && Number.isFinite(file.size) && file.size > 0
+        ? file.size
+        : undefined;
+    return { exists: true, sizeBytes };
+  } catch {
+    return { exists: false };
+  }
+}
+
 const isWeb = Platform.OS === 'web';
 
 // Bucket runs / PRs / shoe baselines / recaps by the device's local calendar day
@@ -2430,7 +2463,7 @@ async function updateWorkoutStatusSqliteUnlocked(
   const { updated, found } = mutateWorkoutInPlan(targetPlan, workoutId, (workout) => {
     workout.status = status;
     if (linkedActivityId !== undefined) {
-      workout.linkedActivityId = linkedActivityId;
+      workout.linkedActivityId = linkedActivityId || undefined;
     }
   });
 
@@ -2451,7 +2484,7 @@ async function updateWorkoutStatusWebUnlocked(
   const { updated, found } = mutateWorkoutInPlan(targetPlan, workoutId, (workout) => {
     workout.status = status;
     if (linkedActivityId !== undefined) {
-      workout.linkedActivityId = linkedActivityId;
+      workout.linkedActivityId = linkedActivityId || undefined;
     }
   });
 

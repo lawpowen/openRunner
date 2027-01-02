@@ -598,7 +598,7 @@ export function PlanScreen({
           </View>
         ) : (
           <>
-            {/* 3. Skin-Exact Hero Volume Card + 1-Line Week Switcher & Zones Trigger */}
+            {/* 3. Skin-Exact Hero Volume Card + 1-Line Week Switcher & Zones Toolbar */}
             <PhaseTimelineBar
               activePlan={activePlan}
               selectedWeekNumber={selectedWeek.weekNumber}

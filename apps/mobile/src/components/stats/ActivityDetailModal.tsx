@@ -22,6 +22,7 @@ import {
   computeRtss,
   computeTrackpointsHash,
   computeTrimp,
+  computeWorkoutDate,
   estimateThresholdPaceFromVdot,
   formatDistance,
   formatDuration,
@@ -39,8 +40,10 @@ import {
 import { useCoreApp, useTheme } from '../../store/AppContext';
 import {
   formatDigitsAsDuration,
+  formatDigitsAsIsoDate,
   formatSecondsToDurationInput,
   parseDurationInput,
+  parseIsoDateInput,
 } from '../../utils/digitTimeInput';
 import { ElevationProfileSvg, RouteSvg, type RouteColorMode } from './RouteSvg';
 import {
@@ -73,12 +76,15 @@ export function ActivityDetailModal({
     profile,
     shoes,
     prs,
+    activePlan,
+    activities,
     unitSystem,
     locale,
     theme,
     t,
     saveActivity,
     deleteActivity,
+    updateWorkoutStatus,
     loadActivityTrackpoints,
   } = useCoreApp();
   const { colors, surface, typography } = theme;
@@ -163,10 +169,15 @@ export function ActivityDetailModal({
   const [exportingGpx, setExportingGpx] = useState(false);
   const [editingCalibration, setEditingCalibration] = useState(false);
   const [calTitle, setCalTitle] = useState('');
+  const [calDate, setCalDate] = useState('');
   const [calDist, setCalDist] = useState('');
   const [calDur, setCalDur] = useState('');
   const [calAvgHr, setCalAvgHr] = useState('');
+  const [calMaxHr, setCalMaxHr] = useState('');
   const [calCadence, setCalCadence] = useState('');
+  const [calRpe, setCalRpe] = useState<number | undefined>(undefined);
+  const [calNotes, setCalNotes] = useState('');
+  const [calPlannedWorkoutId, setCalPlannedWorkoutId] = useState<string | undefined>(undefined);
   const [calShoeId, setCalShoeId] = useState<string | undefined>(undefined);
   const [calError, setCalError] = useState<string | null>(null);
   const [savingCal, setSavingCal] = useState(false);
@@ -206,9 +217,58 @@ export function ActivityDetailModal({
     }
   };
 
+  const planWorkoutOptions = useMemo(() => {
+    if (!activePlan?.plan?.weeks) return [];
+    const anchorDay =
+      parseIsoDateInput(calDate).isoDate ??
+      (activity ? toActivityDayKey(activity.startedAt) : '');
+    const anchorMs = anchorDay ? Date.parse(`${anchorDay}T12:00:00Z`) : Number.NaN;
+    const flat: Array<{
+      id: string;
+      date: string;
+      title: string;
+      diffMs: number;
+    }> = [];
+    for (const week of activePlan.plan.weeks) {
+      for (const wo of week.workouts) {
+        if (wo.type === 'rest') continue;
+        const woDate =
+          wo.date ??
+          (activePlan.plan.meta.startDate
+            ? computeWorkoutDate(activePlan.plan.meta.startDate, week.weekNumber, wo.dayOfWeek)
+            : '');
+        const woMs = woDate ? Date.parse(`${woDate}T12:00:00Z`) : Number.NaN;
+        const diffMs =
+          Number.isFinite(anchorMs) && Number.isFinite(woMs)
+            ? Math.abs(woMs - anchorMs)
+            : Number.MAX_SAFE_INTEGER;
+        const shortTitle =
+          wo.primary?.title?.trim() ||
+          wo.type.toUpperCase();
+        flat.push({
+          id: wo.id,
+          date: woDate,
+          title: shortTitle,
+          diffMs,
+        });
+      }
+    }
+    flat.sort((a, b) => {
+      if (a.diffMs !== b.diffMs) return a.diffMs - b.diffMs;
+      return a.date.localeCompare(b.date);
+    });
+    const top = flat.slice(0, 20);
+    if (calPlannedWorkoutId && !top.some((item) => item.id === calPlannedWorkoutId)) {
+      const linked = flat.find((item) => item.id === calPlannedWorkoutId);
+      if (linked) top.unshift(linked);
+    }
+    return top;
+  }, [activePlan, activity, calDate, calPlannedWorkoutId]);
+
   const openCalibrationEditor = () => {
     if (!activity) return;
     setCalTitle(activity.title ?? '');
+    setCalDate(toActivityDayKey(activity.startedAt));
     const distUnit =
       unitSystem === 'imperial'
         ? activity.distanceMeters / 1609.344
@@ -216,7 +276,11 @@ export function ActivityDetailModal({
     setCalDist(distUnit > 0 ? distUnit.toFixed(2) : '');
     setCalDur(formatSecondsToDurationInput(activity.movingSec || activity.elapsedSec));
     setCalAvgHr(activity.avgHr ? String(activity.avgHr) : '');
+    setCalMaxHr(activity.maxHr ? String(activity.maxHr) : '');
     setCalCadence(activity.avgCadenceSpm ? String(activity.avgCadenceSpm) : '');
+    setCalRpe(activity.rpe);
+    setCalNotes(activity.notes ?? '');
+    setCalPlannedWorkoutId(activity.plannedWorkoutId);
     setCalShoeId(activity.shoeId);
     setCalError(null);
     setEditingCalibration(true);
@@ -257,6 +321,37 @@ export function ActivityDetailModal({
         ? Math.round((nextMovingSec / nextMeters) * 1000)
         : targetActivity.avgPaceSecPerKm;
 
+    const origDayKey = toActivityDayKey(targetActivity.startedAt);
+    let nextStartedAt = targetActivity.startedAt;
+    let nextEndedAt = targetActivity.endedAt;
+    const trimmedDate = calDate.trim();
+    if (trimmedDate.length > 0) {
+      const parsedDate = parseIsoDateInput(trimmedDate);
+      if (!parsedDate.isoDate) {
+        setCalError(
+          isZh
+            ? '请输入有效日期数字（如 20261230）'
+            : 'Enter valid date digits (e.g. 20261230).',
+        );
+        return;
+      }
+      if (parsedDate.isoDate !== origDayKey) {
+        const [y, m, d] = parsedDate.isoDate.split('-').map(Number);
+        const origDt = new Date(targetActivity.startedAt);
+        const hh = Number.isFinite(origDt.getTime()) ? origDt.getHours() : 8;
+        const mm = Number.isFinite(origDt.getTime()) ? origDt.getMinutes() : 0;
+        const ss = Number.isFinite(origDt.getTime()) ? origDt.getSeconds() : 0;
+        const shiftedStart = new Date(y!, m! - 1, d!, hh, mm, ss);
+        nextStartedAt = shiftedStart.toISOString();
+        nextEndedAt = new Date(shiftedStart.getTime() + nextElapsedSec * 1000).toISOString();
+      } else if (nextElapsedSec !== targetActivity.elapsedSec) {
+        const origStartMs = Date.parse(targetActivity.startedAt);
+        if (Number.isFinite(origStartMs)) {
+          nextEndedAt = new Date(origStartMs + nextElapsedSec * 1000).toISOString();
+        }
+      }
+    }
+
     const hrNum = Number(calAvgHr.replace(/\D/g, ''));
     const nextAvgHr =
       calAvgHr.trim().length === 0
@@ -264,6 +359,21 @@ export function ActivityDetailModal({
         : Number.isFinite(hrNum) && hrNum >= 40 && hrNum <= 240
           ? Math.round(hrNum)
           : targetActivity.avgHr;
+    const maxHrRaw = calMaxHr.replace(/\D/g, '');
+    const maxHrNum = Number(maxHrRaw);
+    if (
+      calMaxHr.trim().length > 0 &&
+      (!Number.isFinite(maxHrNum) || maxHrNum < 40 || maxHrNum > 240)
+    ) {
+      setCalError(
+        isZh
+          ? '最高心率需在 40–240 bpm 之间'
+          : 'Max HR must be between 40 and 240 bpm.',
+      );
+      return;
+    }
+    const nextMaxHr =
+      calMaxHr.trim().length === 0 ? undefined : Math.round(maxHrNum);
     const cadNum = Number(calCadence.replace(/\D/g, ''));
     const nextCadence =
       calCadence.trim().length === 0
@@ -271,6 +381,9 @@ export function ActivityDetailModal({
         : Number.isFinite(cadNum) && cadNum >= 100 && cadNum <= 250
           ? Math.round(cadNum)
           : targetActivity.avgCadenceSpm;
+    const nextNotes = calNotes.trim() || undefined;
+    const prevPlannedWorkoutId = targetActivity.plannedWorkoutId;
+    const nextPlannedWorkoutId = calPlannedWorkoutId;
 
     const distanceChanged = nextMeters !== targetActivity.distanceMeters;
     const durationChanged =
@@ -278,6 +391,7 @@ export function ActivityDetailModal({
 
     setSavingCal(true);
     setCalError(null);
+    let savedUpdatedAt: string | undefined;
     try {
       let sourceTrackpoints = resolvedTrackpoints;
       const needsRequiredTrackpoints =
@@ -370,16 +484,22 @@ export function ActivityDetailModal({
         return;
       }
 
-      await saveActivity({
+      const saved = await saveActivity({
         ...targetActivity,
         title: calTitle.trim() || targetActivity.title,
+        startedAt: nextStartedAt,
+        endedAt: nextEndedAt,
         distanceMeters: nextMeters,
         movingSec: nextMovingSec,
         elapsedSec: nextElapsedSec,
         avgPaceSecPerKm: nextPaceSecPerKm,
         avgGapSecPerKm: nextAvgGapSecPerKm,
         avgHr: nextAvgHr,
+        maxHr: nextMaxHr,
         avgCadenceSpm: nextCadence,
+        rpe: calRpe,
+        notes: nextNotes,
+        plannedWorkoutId: nextPlannedWorkoutId,
         shoeId: calShoeId,
         computedRtss: nextRtss,
         computedTrimp: nextTrimp,
@@ -389,15 +509,61 @@ export function ActivityDetailModal({
         trackpointsHash: nextTrackpointsHash,
         updatedAt: new Date().toISOString(),
       });
-      if (!isStillTarget()) {
+      savedUpdatedAt = saved.updatedAt;
+      if (activePlan && prevPlannedWorkoutId !== nextPlannedWorkoutId) {
+        if (nextPlannedWorkoutId) {
+          const existsNext = activePlan.plan.weeks.some((w) =>
+            w.workouts.some((wo) => wo.id === nextPlannedWorkoutId),
+          );
+          if (existsNext) {
+            await updateWorkoutStatus(activePlan.id, nextPlannedWorkoutId, 'completed', saved.id);
+          }
+        }
+        if (prevPlannedWorkoutId) {
+          const existsPrev = activePlan.plan.weeks.some((w) =>
+            w.workouts.some((wo) => wo.id === prevPlannedWorkoutId),
+          );
+          if (existsPrev) {
+            const replacement = activities
+              .filter((a) => a.id !== saved.id && a.plannedWorkoutId === prevPlannedWorkoutId)
+              .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+            if (replacement) {
+              await updateWorkoutStatus(activePlan.id, prevPlannedWorkoutId, 'completed', replacement.id);
+            } else {
+              await updateWorkoutStatus(activePlan.id, prevPlannedWorkoutId, 'planned', '');
+            }
+          }
+        }
+      }
+      const isStillSamePostSave = () =>
+        latestIdentityRef.current.visible &&
+        latestIdentityRef.current.id === targetId &&
+        (latestIdentityRef.current.updatedAt === targetUpdatedAt ||
+          (savedUpdatedAt !== undefined &&
+            latestIdentityRef.current.updatedAt === savedUpdatedAt));
+      if (!isStillSamePostSave()) {
         return;
       }
       setEditingCalibration(false);
       setExportNoticeIsError(false);
-      setExportNotice(isZh ? '已校准距离与配速' : 'Calibrated distance & pace');
+      setExportNotice(
+        distanceChanged || durationChanged
+          ? isZh
+            ? '已校准距离与配速'
+            : 'Calibrated distance & pace'
+          : isZh
+            ? '已保存活动修改'
+            : 'Changes saved',
+      );
       setTimeout(() => setExportNotice(null), 2400);
     } catch (err) {
-      if (isStillTarget()) {
+      if (
+        latestIdentityRef.current.visible &&
+        latestIdentityRef.current.id === targetId &&
+        (latestIdentityRef.current.updatedAt === targetUpdatedAt ||
+          (savedUpdatedAt !== undefined &&
+            latestIdentityRef.current.updatedAt === savedUpdatedAt))
+      ) {
         setCalError(err instanceof Error ? err.message : String(err));
       }
     } finally {
@@ -951,22 +1117,50 @@ export function ActivityDetailModal({
                   gap: 10,
                 }}
               >
-                <View style={{ gap: 4 }}>
-                  <Text style={[typography.micro, { color: colors.textMuted }]}>
-                    {isZh ? '活动标题' : 'Title'}
-                  </Text>
-                  <TextInput
-                    value={calTitle}
-                    onChangeText={setCalTitle}
-                    style={{
-                      backgroundColor: colors.surface,
-                      color: colors.textPrimary,
-                      borderRadius: 8,
-                      paddingHorizontal: 10,
-                      paddingVertical: 8,
-                      fontSize: 13,
-                    }}
-                  />
+                <View style={{ flexDirection: 'row', gap: 8 }}>
+                  <View style={{ flex: 1.35, gap: 4 }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh ? '活动标题' : 'Title'}
+                    </Text>
+                    <TextInput
+                      value={calTitle}
+                      onChangeText={setCalTitle}
+                      style={{
+                        backgroundColor: colors.surface,
+                        color: colors.textPrimary,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 13,
+                      }}
+                    />
+                  </View>
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh ? '日期（纯数字）' : 'Date (digits)'}
+                    </Text>
+                    <TextInput
+                      value={calDate}
+                      onChangeText={(txt) => {
+                        setCalDate(formatDigitsAsIsoDate(txt));
+                        setCalError(null);
+                      }}
+                      keyboardType="number-pad"
+                      maxLength={10}
+                      placeholder="20261230"
+                      placeholderTextColor={colors.textMuted}
+                      style={{
+                        backgroundColor: colors.surface,
+                        color: colors.textPrimary,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 13,
+                        fontFamily: typography.mono.fontFamily,
+                        fontVariant: ['tabular-nums'],
+                      }}
+                    />
+                  </View>
                 </View>
 
                 <View style={{ flexDirection: 'row', gap: 8 }}>
@@ -1029,7 +1223,10 @@ export function ActivityDetailModal({
                     </Text>
                     <TextInput
                       value={calAvgHr}
-                      onChangeText={(txt) => setCalAvgHr(txt.replace(/\D/g, '').slice(0, 3))}
+                      onChangeText={(txt) => {
+                        setCalAvgHr(txt.replace(/\D/g, '').slice(0, 3));
+                        setCalError(null);
+                      }}
                       keyboardType="number-pad"
                       placeholder="145"
                       placeholderTextColor={colors.textMuted}
@@ -1041,12 +1238,38 @@ export function ActivityDetailModal({
                         paddingVertical: 8,
                         fontSize: 14,
                         fontFamily: typography.mono.fontFamily,
+                        fontVariant: ['tabular-nums'],
                       }}
                     />
                   </View>
                   <View style={{ flex: 1, gap: 4 }}>
                     <Text style={[typography.micro, { color: colors.textMuted }]}>
-                      {isZh ? '平均步频 (spm)' : 'Cadence (spm)'}
+                      {isZh ? '最高心率 (bpm)' : 'Max HR (bpm)'}
+                    </Text>
+                    <TextInput
+                      value={calMaxHr}
+                      onChangeText={(txt) => {
+                        setCalMaxHr(txt.replace(/\D/g, '').slice(0, 3));
+                        setCalError(null);
+                      }}
+                      keyboardType="number-pad"
+                      placeholder="172"
+                      placeholderTextColor={colors.textMuted}
+                      style={{
+                        backgroundColor: colors.surface,
+                        color: colors.textPrimary,
+                        borderRadius: 8,
+                        paddingHorizontal: 10,
+                        paddingVertical: 8,
+                        fontSize: 14,
+                        fontFamily: typography.mono.fontFamily,
+                        fontVariant: ['tabular-nums'],
+                      }}
+                    />
+                  </View>
+                  <View style={{ flex: 1, gap: 4 }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh ? '步频 (spm)' : 'Cadence'}
                     </Text>
                     <TextInput
                       value={calCadence}
@@ -1062,9 +1285,157 @@ export function ActivityDetailModal({
                         paddingVertical: 8,
                         fontSize: 14,
                         fontFamily: typography.mono.fontFamily,
+                        fontVariant: ['tabular-nums'],
                       }}
                     />
                   </View>
+                </View>
+
+                <View style={{ gap: 4 }}>
+                  <View style={{ flexDirection: 'row', justifyContent: 'space-between', alignItems: 'center' }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh ? '体感 RPE（1–10，再次点击取消）' : 'RPE (1–10, tap again to clear)'}
+                    </Text>
+                    {calRpe !== undefined ? (
+                      <Text style={[typography.micro, { color: colors.accent, fontWeight: '700', fontVariant: ['tabular-nums'] }]}>
+                        {calRpe}/10
+                      </Text>
+                    ) : null}
+                  </View>
+                  <View style={{ flexDirection: 'row', gap: 4 }}>
+                    {[1, 2, 3, 4, 5, 6, 7, 8, 9, 10].map((val) => {
+                      const active = calRpe === val;
+                      return (
+                        <Pressable
+                          key={val}
+                          onPress={() => setCalRpe((prev) => (prev === val ? undefined : val))}
+                          accessibilityRole="button"
+                          accessibilityState={{ selected: active }}
+                          style={{
+                            flex: 1,
+                            height: 28,
+                            borderRadius: 6,
+                            alignItems: 'center',
+                            justifyContent: 'center',
+                            backgroundColor: active ? colors.accent : colors.surface,
+                          }}
+                        >
+                          <Text
+                            style={{
+                              fontSize: 11,
+                              fontWeight: active ? '700' : '500',
+                              fontVariant: ['tabular-nums'],
+                              color: active ? colors.accentText : colors.textSecondary,
+                            }}
+                          >
+                            {val}
+                          </Text>
+                        </Pressable>
+                      );
+                    })}
+                  </View>
+                </View>
+
+                {planWorkoutOptions.length > 0 ? (
+                  <View style={{ gap: 4 }}>
+                    <Text style={[typography.micro, { color: colors.textMuted }]}>
+                      {isZh ? '关联计划课表' : 'Linked Plan Workout'}
+                    </Text>
+                    <ScrollView
+                      horizontal
+                      showsHorizontalScrollIndicator={false}
+                      contentContainerStyle={{ gap: 6 }}
+                    >
+                      <Pressable
+                        onPress={() => setCalPlannedWorkoutId(undefined)}
+                        accessibilityRole="button"
+                        accessibilityState={{ selected: !calPlannedWorkoutId }}
+                        style={{
+                          flexDirection: 'row',
+                          alignItems: 'center',
+                          gap: 4,
+                          paddingHorizontal: 10,
+                          paddingVertical: 5,
+                          borderRadius: 8,
+                          backgroundColor: !calPlannedWorkoutId ? colors.accent : colors.surface,
+                        }}
+                      >
+                        {!calPlannedWorkoutId ? (
+                          <Ionicons name="checkmark" size={12} color={colors.accentText} />
+                        ) : null}
+                        <Text
+                          style={{
+                            fontSize: 11,
+                            fontWeight: '600',
+                            color: !calPlannedWorkoutId ? colors.accentText : colors.textSecondary,
+                          }}
+                        >
+                          {isZh ? '不关联' : 'None'}
+                        </Text>
+                      </Pressable>
+                      {planWorkoutOptions.map((wo) => {
+                        const active = calPlannedWorkoutId === wo.id;
+                        const shortDateLabel = wo.date.length >= 10 ? wo.date.slice(5) : wo.date;
+                        return (
+                          <Pressable
+                            key={wo.id}
+                            onPress={() => setCalPlannedWorkoutId(wo.id)}
+                            accessibilityRole="button"
+                            accessibilityState={{ selected: active }}
+                            style={{
+                              flexDirection: 'row',
+                              alignItems: 'center',
+                              gap: 4,
+                              paddingHorizontal: 10,
+                              paddingVertical: 5,
+                              borderRadius: 8,
+                              backgroundColor: active ? colors.accent : colors.surface,
+                            }}
+                          >
+                            {active ? (
+                              <Ionicons name="checkmark" size={12} color={colors.accentText} />
+                            ) : null}
+                            <Text
+                              numberOfLines={1}
+                              style={{
+                                fontSize: 11,
+                                fontWeight: '600',
+                                fontVariant: ['tabular-nums'],
+                                color: active ? colors.accentText : colors.textPrimary,
+                              }}
+                            >
+                              {shortDateLabel ? `${shortDateLabel} · ` : ''}
+                              {wo.title}
+                            </Text>
+                          </Pressable>
+                        );
+                      })}
+                    </ScrollView>
+                  </View>
+                ) : null}
+
+                <View style={{ gap: 4 }}>
+                  <Text style={[typography.micro, { color: colors.textMuted }]}>
+                    {isZh ? '训练备注' : 'Notes'}
+                  </Text>
+                  <TextInput
+                    value={calNotes}
+                    onChangeText={setCalNotes}
+                    multiline
+                    numberOfLines={3}
+                    placeholder={isZh ? '记录体感、天气、补给或路线情况...' : 'Notes on feel, weather, fueling...'}
+                    placeholderTextColor={colors.textMuted}
+                    style={{
+                      backgroundColor: colors.surface,
+                      color: colors.textPrimary,
+                      borderRadius: 8,
+                      paddingHorizontal: 10,
+                      paddingVertical: 8,
+                      minHeight: 62,
+                      textAlignVertical: 'top',
+                      fontSize: 13,
+                    }}
+                  />
                 </View>
 
                 {selectableShoes.length > 0 ? (
