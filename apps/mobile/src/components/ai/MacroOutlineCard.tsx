@@ -6,7 +6,7 @@ import {
   type MacroOutline,
   type PlanPhase,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 
 export interface MacroOutlineCardProps {
   outline: MacroOutline;
@@ -25,7 +25,7 @@ export function MacroOutlineCard({
   isExpanded = false,
   hasActivePlan = false,
 }: MacroOutlineCardProps): React.ReactElement {
-  const { theme, unitSystem, locale, t } = useApp();
+  const { theme, unitSystem, locale, t } = useCoreApp();
   const { colors, surface, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

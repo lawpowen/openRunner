@@ -5,6 +5,7 @@ import type {
   DailyFitnessMetric,
   Locale,
 } from '../../types';
+import { toActivityDayKey, toLocalIsoDate } from '../../utils/localDate';
 
 export type PmcMaturity =
   | 'uninitialized'
@@ -105,7 +106,7 @@ export function isValidRunActivity(
   referenceDateIso: string,
 ): boolean {
   if (!activity.startedAt || activity.startedAt.length < 10) return false;
-  const actDay = activity.startedAt.slice(0, 10);
+  const actDay = toActivityDayKey(activity.startedAt);
   const actMs = parseIsoDayUtc(actDay);
   const refMs = parseIsoDayUtc(referenceDateIso);
   if (actMs === null || refMs === null || actMs > refMs) return false;
@@ -143,7 +144,7 @@ function computeEfTrend(
   const aerobicSamples: Array<{ dateMs: number; ef: number }> = [];
 
   for (const act of validActivities) {
-    const dayMs = parseIsoDayUtc(act.startedAt.slice(0, 10));
+    const dayMs = parseIsoDayUtc(toActivityDayKey(act.startedAt));
     if (dayMs === null || dayMs < cutoffMs || dayMs > refMs) continue;
     if (!Number.isFinite(act.distanceMeters) || act.distanceMeters < 3000) continue;
     if (!Number.isFinite(act.movingSec) || act.movingSec < 900) continue;
@@ -226,8 +227,10 @@ export function diagnosePmcState(params: {
     'maxHr' | 'restingHr' | 'fitnessVdot' | 'thresholdPaceSecPerKm'
   >;
 }): PmcDiagnosticsSnapshot {
-  const refIso = (params.referenceDateIso ?? new Date().toISOString()).slice(0, 10);
-  const refMs = parseIsoDayUtc(refIso) ?? parseIsoDayUtc(new Date().toISOString().slice(0, 10))!;
+  const refIso = params.referenceDateIso
+    ? toActivityDayKey(params.referenceDateIso)
+    : toLocalIsoDate(new Date());
+  const refMs = parseIsoDayUtc(refIso) ?? parseIsoDayUtc(toLocalIsoDate(new Date()))!;
 
   const validActivities = params.activities.filter((a) =>
     isValidRunActivity(a, refIso),
@@ -236,7 +239,7 @@ export function diagnosePmcState(params: {
   let earliestMs: number | null = null;
   let earliestActivityDate: string | null = null;
   for (const act of validActivities) {
-    const dayStr = act.startedAt.slice(0, 10);
+    const dayStr = toActivityDayKey(act.startedAt);
     const ms = parseIsoDayUtc(dayStr);
     if (ms !== null && (earliestMs === null || ms < earliestMs)) {
       earliestMs = ms;

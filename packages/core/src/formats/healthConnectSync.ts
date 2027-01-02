@@ -116,7 +116,7 @@ export type HealthConnectProfileInput = Pick<
   'fitnessVdot' | 'thresholdPaceSecPerKm' | 'restingHr' | 'maxHr' | 'gender' | 'locale'
 >;
 
-const DEFAULT_RESTING_HR = 60;
+const DEFAULT_RESTING_HR = 50;
 const DEFAULT_MAX_HR = 190;
 const WINDOW_PAD_MS = 120_000;
 
@@ -274,6 +274,18 @@ function hasUsableHr(activity: ActivityRecord): boolean {
 
 function hasTrackpointHr(activity: ActivityRecord): boolean {
   return Boolean(activity.trackpoints?.some((tp) => tp.hrBpm !== undefined && tp.hrBpm > 0));
+}
+
+/**
+ * Returns true when an activity lacks usable HR or has trackpoints missing
+ * continuous point-level `hrBpm` samples (even when scalar `avgHr` is set).
+ * Shared by the Health Connect query stage and sync planner so both agree.
+ */
+export function activityNeedsPointLevelHr(activity: ActivityRecord): boolean {
+  return (
+    !hasUsableHr(activity) ||
+    ((activity.trackpoints?.length ?? 0) > 0 && !hasTrackpointHr(activity))
+  );
 }
 
 function countGeoPoints(activity: ActivityRecord): number {
@@ -707,9 +719,7 @@ export function planHealthConnectSyncBatch(
   // Step 1: Backfill existing phone runs missing HR from per-activity sample queries
   for (let i = 0; i < workingList.length; i++) {
     const existing = workingList[i]!;
-    const needsHr =
-      !hasUsableHr(existing) ||
-      ((existing.trackpoints?.length ?? 0) > 0 && !hasTrackpointHr(existing));
+    const needsHr = activityNeedsPointLevelHr(existing);
     if (!needsHr) {
       continue;
     }

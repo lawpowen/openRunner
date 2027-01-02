@@ -5,7 +5,12 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { createOpenRunnerHubServer as createRawOpenRunnerHubServer } from '../src/server.mjs';
+import {
+  createOpenRunnerHubServer as createRawOpenRunnerHubServer,
+  computeTrackpointsHash,
+  computeCanonicalSnapshotSha256,
+  pruneOrphanTrackpointBlobs,
+} from '../src/server.mjs';
 
 const WHATWG_BAD_PORTS = new Set([
   1, 7, 9, 11, 13, 15, 17, 19, 20, 21, 22, 23, 25, 37, 42, 43, 53, 69, 77, 79, 87, 95,
@@ -1151,7 +1156,7 @@ test('Sync Hub v2: blob upload/hashes/fetch, slim PUT -> full v1 GET parity, ?sl
     { seq: 0, timestampMs: 1700000000000, lat: 37.7749, lon: -122.4194, elevationM: 12.5, cumDistanceM: 0, isPaused: false, hrBpm: 140, cadenceSpm: 172 },
     { seq: 1, timestampMs: 1700000001000, lat: 37.775, lon: -122.4193, elevationM: 12.7, cumDistanceM: 14.2, isPaused: false, hrBpm: 142, cadenceSpm: 174 },
   ];
-  const hashA = 'hash-act-a-0001';
+  const hashA = computeTrackpointsHash(trackpointsA);
 
   try {
     const { url } = await hub.listen();
@@ -1360,6 +1365,1001 @@ test('Sync Hub v2: blob upload/hashes/fetch, slim PUT -> full v1 GET parity, ?sl
     assert.ok(hashesAfterV1.hashes.includes(actBSlim.trackpointsHash));
   } finally {
     await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync Hub v2 P0-5 & P2-9: hash mismatch/malformed rejection and poisoned blob self-heal across all 3 paths', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'p05-secret',
+  });
+
+  const authHeaders = {
+    Authorization: 'Bearer p05-secret',
+    'Content-Type': 'application/json',
+  };
+
+  const validPtsA = [
+    { seq: 0, timestampMs: 1700001000000, lat: 37.77, lon: -122.42, cumDistanceM: 0 },
+    { seq: 1, timestampMs: 1700001001000, lat: 37.771, lon: -122.421, cumDistanceM: 12.3 },
+  ];
+  const hashA = computeTrackpointsHash(validPtsA);
+
+  const validPtsB = [
+    { seq: 0, timestampMs: 1700002000000, lat: 40.71, lon: -74.0, cumDistanceM: 0 },
+    { seq: 1, timestampMs: 1700002001000, lat: 40.711, lon: -74.001, cumDistanceM: 15.0 },
+  ];
+  const hashB = computeTrackpointsHash(validPtsB);
+
+  const validPtsC = [
+    { seq: 0, timestampMs: 1700003000000, lat: 51.5, lon: -0.12, cumDistanceM: 0 },
+    { seq: 1, timestampMs: 1700003001000, lat: 51.501, lon: -0.121, cumDistanceM: 11.1 },
+  ];
+  const hashC = computeTrackpointsHash(validPtsC);
+
+  const poisonPts = [
+    { seq: 0, timestampMs: 1700009999000, lat: 0, lon: 0, cumDistanceM: 99999 },
+  ];
+
+  try {
+    const { url } = await hub.listen();
+
+    // P2-9: computeTrackpointsHash rejects malformed non-object entries like [null]
+    assert.throws(() => computeTrackpointsHash([null]), TypeError);
+    assert.throws(() => computeTrackpointsHash(['bad']), TypeError);
+
+    // Upload validation rejects hash mismatch, empty array, [null], primitives, missing required fields
+    const badPayloads = [
+      { blobs: [{ hash: 'deadbeefdeadbeef', points: validPtsA }], err: 'TrackpointHashMismatch' },
+      { blobs: [{ hash: hashA, points: [] }], err: 'InvalidTrackpoints' },
+      { blobs: [{ hash: hashA, points: [null] }], err: 'InvalidTrackpoints' },
+      { blobs: [{ hash: hashA, points: [42] }], err: 'InvalidTrackpoints' },
+      { blobs: [{ hash: hashA, points: [{ timestampMs: 'nope', cumDistanceM: 0 }] }], err: 'InvalidTrackpoints' },
+      { blobs: [{ hash: hashA, points: [{ timestampMs: 1000, cumDistanceM: null }] }], err: 'InvalidTrackpoints' },
+    ];
+    for (const { blobs, err } of badPayloads) {
+      const res = await fetch(`${url}/api/sync/trackpoints/upload`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ blobs }),
+      });
+      assert.equal(res.status, 400, `Expected 400 for ${err}`);
+      const json = await res.json();
+      assert.equal(json.error, err);
+    }
+
+    // Inline snapshot PUT also rejects malformed [null] and mismatched hash
+    const badInlineNull = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          plans: [],
+          activities: [{ id: 'act-bad', trackpoints: [null] }],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(badInlineNull.status, 400);
+
+    const badInlineHash = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          plans: [],
+          activities: [{ id: 'act-bad-h', trackpointsHash: '0000000000000000', trackpoints: validPtsA }],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(badInlineHash.status, 400);
+    assert.equal((await badInlineHash.json()).error, 'TrackpointHashMismatch');
+
+    // Simulate previously poisoned DB rows for hashA, hashB, hashC
+    const insertPoison = hub.db.prepare(
+      'INSERT INTO trackpoint_blobs (hash, activity_id, point_count, payload_json, created_at) VALUES (?, ?, ?, ?, ?)',
+    );
+    insertPoison.run(hashA, 'act-a', 1, JSON.stringify(poisonPts), '2026-01-01T00:00:00.000Z');
+    insertPoison.run(hashB, 'act-b', 1, JSON.stringify(poisonPts), '2026-01-01T00:00:00.000Z');
+    insertPoison.run(hashC, 'act-c', 1, JSON.stringify(poisonPts), '2026-01-01T00:00:00.000Z');
+
+    // Fetch refuses to serve poisoned blob A
+    const fetchPoison = await (
+      await fetch(`${url}/api/sync/trackpoints/fetch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ hashes: [hashA] }),
+      })
+    ).json();
+    assert.equal(fetchPoison.blobs[hashA], undefined);
+    assert.deepEqual(fetchPoison.missingHashes, [hashA]);
+
+    // Slim PUT referencing poisoned blob A refuses to commit (409 MissingTrackpointBlobs)
+    const slimPoisonPut = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          plans: [],
+          activities: [{ id: 'act-a', trackpointsHash: hashA, trackpointCount: 2 }],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(slimPoisonPut.status, 409);
+    assert.equal((await slimPoisonPut.json()).error, 'MissingTrackpointBlobs');
+
+    // Self-heal path 1: POST /api/sync/trackpoints/upload heals hashA
+    const healUpload = await fetch(`${url}/api/sync/trackpoints/upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ blobs: [{ hash: hashA, activityId: 'act-a', points: validPtsA }] }),
+    });
+    assert.equal(healUpload.status, 200);
+    assert.deepEqual(await healUpload.json(), { ok: true, stored: 1, totalRequested: 1, healed: 1 });
+
+    const fetchHealedA = await (
+      await fetch(`${url}/api/sync/trackpoints/fetch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ hashes: [hashA] }),
+      })
+    ).json();
+    assert.deepEqual(fetchHealedA.blobs[hashA], validPtsA);
+
+    // Self-heal path 2: inline PUT /api/sync/snapshot heals hashB
+    const healInlinePut = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          plans: [],
+          activities: [
+            { id: 'act-b', trackpointsHash: hashB, trackpoints: validPtsB },
+          ],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(healInlinePut.status, 200);
+    const fetchHealedB = await (
+      await fetch(`${url}/api/sync/trackpoints/fetch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ hashes: [hashB] }),
+      })
+    ).json();
+    assert.deepEqual(fetchHealedB.blobs[hashB], validPtsB);
+
+    // Self-heal path 3: GET /api/sync/snapshot?slim=1 heals hashC from legacy snapshot row
+    hub.db
+      .prepare('INSERT INTO sync_snapshots (created_at, device_id, sha256, size_bytes, payload_json) VALUES (?, ?, ?, ?, ?)')
+      .run(
+        '2026-01-02T00:00:00.000Z',
+        'legacy',
+        'legacy-sha',
+        10,
+        JSON.stringify({
+          backupVersion: '1.0.0',
+          data: {
+            plans: [],
+            activities: [
+              { id: 'act-c', trackpointsHash: hashC, trackpoints: validPtsC },
+              { id: 'act-bad-legacy', trackpointsHash: 'badbadbadbadbad0', trackpoints: validPtsA },
+            ],
+            prs: [],
+            shoes: [],
+          },
+        }),
+      );
+    const slimRes = await (
+      await fetch(`${url}/api/sync/snapshot?slim=1`, {
+        headers: { Authorization: 'Bearer p05-secret' },
+      })
+    ).json();
+    assert.equal(slimRes.data.activities[0].trackpoints, undefined);
+    assert.equal(slimRes.data.activities[0].trackpointsHash, hashC);
+    // Mismatched legacy activity is left un-stripped and NOT cached under the bad hash
+    assert.deepEqual(slimRes.data.activities[1].trackpoints, validPtsA);
+    const fetchHealedC = await (
+      await fetch(`${url}/api/sync/trackpoints/fetch`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ hashes: [hashC, 'badbadbadbadbad0'] }),
+      })
+    ).json();
+    assert.deepEqual(fetchHealedC.blobs[hashC], validPtsC);
+    assert.deepEqual(fetchHealedC.missingHashes, ['badbadbadbadbad0']);
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync Hub v2 P1-10: rejects inconsistent activity summaries with trackpointCount > 0 and no points/hash', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'p110-secret',
+  });
+  const authHeaders = {
+    Authorization: 'Bearer p110-secret',
+    'Content-Type': 'application/json',
+  };
+
+  try {
+    const { url } = await hub.listen();
+
+    // Missing both trackpoints and trackpointsHash while claiming count > 0 -> 400
+    const bad1 = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          plans: [],
+          activities: [{ id: 'act-missing', trackpointCount: 2000 }],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(bad1.status, 400);
+    assert.equal((await bad1.json()).error, 'InconsistentTrackpointSummary');
+
+    // Empty inline array while claiming count > 0 and no hash -> 400
+    const bad2 = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          plans: [],
+          activities: [{ id: 'act-empty-claim', trackpoints: [], trackpointCount: 5 }],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(bad2.status, 400);
+    assert.equal((await bad2.json()).error, 'InconsistentTrackpointSummary');
+
+    // Valid cleared track (trackpoints: [], trackpointCount: 0, no hash) -> 200
+    const okCleared = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          plans: [],
+          activities: [{ id: 'act-cleared', trackpoints: [], trackpointCount: 0 }],
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(okCleared.status, 200);
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync Hub v2 P1-12: fetch batch cap (400), cumulative byte budgets (413), and hashes pagination', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'p112-secret',
+    maxSnapshotBytes: 1800,
+  });
+  const authHeaders = {
+    Authorization: 'Bearer p112-secret',
+    'Content-Type': 'application/json',
+  };
+
+  function makePoints(seed, count = 8) {
+    return Array.from({ length: count }, (_, i) => ({
+      seq: i,
+      timestampMs: 1700000000000 + seed * 100000 + i * 1000,
+      lat: 37.77 + i * 0.0001,
+      lon: -122.41 - i * 0.0001,
+      cumDistanceM: i * 10,
+    }));
+  }
+
+  try {
+    const { url } = await hub.listen();
+
+    // 1. Fetch > 64 hashes -> 400
+    const tooManyHashes = Array.from({ length: 65 }, (_, i) => `h-${i}`);
+    const batchRes = await fetch(`${url}/api/sync/trackpoints/fetch`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ hashes: tooManyHashes }),
+    });
+    assert.equal(batchRes.status, 400);
+
+    // 2. Upload 3 individual blobs (~800 bytes each; each fits under 1800 byte limit)
+    const blobs = [1, 2, 3].map((seed) => {
+      const points = makePoints(seed, 8);
+      return { hash: computeTrackpointsHash(points), activityId: `act-${seed}`, points };
+    });
+    for (const blob of blobs) {
+      const up = await fetch(`${url}/api/sync/trackpoints/upload`, {
+        method: 'POST',
+        headers: authHeaders,
+        body: JSON.stringify({ blobs: [blob] }),
+      });
+      assert.equal(up.status, 200);
+    }
+
+    // 3. Fetching all 3 blobs together exceeds maxSnapshotBytes (1800) -> 413
+    const oversizeFetch = await fetch(`${url}/api/sync/trackpoints/fetch`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ hashes: blobs.map((b) => b.hash) }),
+    });
+    assert.equal(oversizeFetch.status, 413);
+
+    // 4. Slim PUT referencing all 3 blobs now succeeds (200, slim-at-rest);
+    //    GET ?slim=1 succeeds (200), while legacy full GET exceeds hydrated maxSnapshotBytes -> 413
+    const slimPut = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: {
+          plans: [],
+          activities: blobs.map((b) => ({
+            id: b.activityId,
+            trackpointsHash: b.hash,
+            trackpointCount: b.points.length,
+          })),
+          prs: [],
+          shoes: [],
+        },
+      }),
+    });
+    assert.equal(slimPut.status, 200);
+    const slimPutJson = await slimPut.json();
+    assert.equal(slimPutJson.revision, 1);
+
+    const slimGet = await fetch(`${url}/api/sync/snapshot?slim=1`, {
+      headers: { Authorization: 'Bearer p112-secret' },
+    });
+    assert.equal(slimGet.status, 200);
+    const slimGetJson = await slimGet.json();
+    assert.equal(slimGetJson.data.activities.length, 3);
+    for (const act of slimGetJson.data.activities) {
+      assert.equal(act.trackpoints, undefined);
+      assert.equal(act.trackpointCount, 8);
+    }
+
+    const fullGet = await fetch(`${url}/api/sync/snapshot`, {
+      headers: { Authorization: 'Bearer p112-secret' },
+    });
+    assert.equal(fullGet.status, 413);
+
+    const status = await (
+      await fetch(`${url}/api/sync/status`, { headers: { Authorization: 'Bearer p112-secret' } })
+    ).json();
+    assert.equal(status.revision, 1);
+
+    // 5. GET /api/sync/trackpoints/hashes pagination (?limit=&cursor=)
+    const badLimit = await fetch(`${url}/api/sync/trackpoints/hashes?limit=0`, {
+      headers: { Authorization: 'Bearer p112-secret' },
+    });
+    assert.equal(badLimit.status, 400);
+
+    const page1 = await (
+      await fetch(`${url}/api/sync/trackpoints/hashes?limit=2`, {
+        headers: { Authorization: 'Bearer p112-secret' },
+      })
+    ).json();
+    assert.equal(page1.ok, true);
+    assert.equal(page1.hashes.length, 2);
+    assert.equal(page1.nextCursor, page1.hashes[1]);
+
+    const page2 = await (
+      await fetch(
+        `${url}/api/sync/trackpoints/hashes?limit=2&cursor=${encodeURIComponent(page1.nextCursor)}`,
+        { headers: { Authorization: 'Bearer p112-secret' } },
+      )
+    ).json();
+    assert.equal(page2.ok, true);
+    assert.equal(page2.hashes.length, 1);
+    assert.equal(page2.nextCursor, undefined);
+
+    const expectedSorted = blobs.map((b) => b.hash).sort();
+    assert.deepEqual([...page1.hashes, ...page2.hashes], expectedSorted);
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync Hub v2 P1-14: orphan blob GC deletes expired unreferenced blobs on history trim while keeping live & grace-window blobs', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'p114-secret',
+    historyLimit: 5,
+    blobGcGraceMs: 25,
+  });
+  const authHeaders = {
+    Authorization: 'Bearer p114-secret',
+    'Content-Type': 'application/json',
+  };
+
+  const makeAct = (id, ts) => {
+    const trackpoints = [
+      { seq: 0, timestampMs: ts, lat: 37.77, lon: -122.41, cumDistanceM: 0 },
+      { seq: 1, timestampMs: ts + 1000, lat: 37.771, lon: -122.411, cumDistanceM: 10 },
+    ];
+    return {
+      id,
+      trackpoints,
+      trackpointsHash: computeTrackpointsHash(trackpoints),
+      trackpointCount: trackpoints.length,
+    };
+  };
+
+  try {
+    const { url } = await hub.listen();
+
+    const actRev1 = makeAct('act-rev1', 1700010000000);
+    const orphanOld = makeAct('orphan-old', 1700020000000);
+    const orphanFresh = makeAct('orphan-fresh', 1700030000000);
+    const keptActs = [2, 3, 4, 5, 6].map((n) => makeAct(`act-rev${n}`, 1700040000000 + n * 10000));
+
+    // Upload old orphan blob (never referenced)
+    await fetch(`${url}/api/sync/trackpoints/upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ blobs: [{ hash: orphanOld.trackpointsHash, points: orphanOld.trackpoints }] }),
+    });
+
+    // Rev 1 references actRev1
+    const r1 = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: authHeaders,
+      body: JSON.stringify({
+        backupVersion: '1.0.0',
+        data: { plans: [], activities: [actRev1], prs: [], shoes: [] },
+      }),
+    });
+    assert.equal(r1.status, 200);
+
+    // Wait past grace window (25ms)
+    await new Promise((resolve) => setTimeout(resolve, 60));
+
+    // Upload a fresh orphan blob just before history trim (must survive grace period)
+    await fetch(`${url}/api/sync/trackpoints/upload`, {
+      method: 'POST',
+      headers: authHeaders,
+      body: JSON.stringify({ blobs: [{ hash: orphanFresh.trackpointsHash, points: orphanFresh.trackpoints }] }),
+    });
+
+    // Push revs 2..6 so historyLimit=5 trims rev 1 and triggers automatic orphan blob GC
+    for (const act of keptActs) {
+      const res = await fetch(`${url}/api/sync/snapshot`, {
+        method: 'PUT',
+        headers: authHeaders,
+        body: JSON.stringify({
+          backupVersion: '1.0.0',
+          data: { plans: [], activities: [act], prs: [], shoes: [] },
+        }),
+      });
+      assert.equal(res.status, 200);
+    }
+
+    const hashesJson = await (
+      await fetch(`${url}/api/sync/trackpoints/hashes`, {
+        headers: { Authorization: 'Bearer p114-secret' },
+      })
+    ).json();
+    assert.equal(hashesJson.hashes.includes(actRev1.trackpointsHash), false, 'expired rev 1 blob should be pruned');
+    assert.equal(hashesJson.hashes.includes(orphanOld.trackpointsHash), false, 'expired orphan blob should be pruned');
+    assert.equal(hashesJson.hashes.includes(orphanFresh.trackpointsHash), true, 'fresh orphan within grace period must survive');
+    for (const act of keptActs) {
+      assert.equal(hashesJson.hashes.includes(act.trackpointsHash), true, `retained blob ${act.id} must survive`);
+    }
+
+    // Direct pruneOrphanTrackpointBlobs with graceMs=0 removes fresh orphan immediately
+    const prunedCount = pruneOrphanTrackpointBlobs(hub.db, 0, Date.now() + 1000);
+    assert.equal(prunedCount, 1);
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync Hub v2 P2-4 & P2-7: exportedAt dedup, consistent storedSha256, and two-pass ref-before-inline hydration', async () => {
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'p24-secret',
+  });
+  const authHeaders = {
+    Authorization: 'Bearer p24-secret',
+    'Content-Type': 'application/json',
+  };
+
+  const sharedPoints = [
+    { seq: 0, timestampMs: 1700050000000, lat: 37.7749, lon: -122.4194, cumDistanceM: 0 },
+    { seq: 1, timestampMs: 1700050001000, lat: 37.775, lon: -122.4193, cumDistanceM: 14.5 },
+  ];
+  const sharedHash = computeTrackpointsHash(sharedPoints);
+
+  try {
+    const { url } = await hub.listen();
+
+    // P2-7: Activity A references sharedHash BEFORE Activity B supplies inline points -> succeeds!
+    const snap1 = {
+      backupVersion: '1.0.0',
+      exportedAt: '2026-01-01T00:00:00.000Z',
+      data: {
+        plans: [],
+        activities: [
+          { id: 'act-ref-first', trackpointsHash: sharedHash, trackpointCount: 2 },
+          { id: 'act-inline-second', trackpointsHash: sharedHash, trackpoints: sharedPoints },
+        ],
+        prs: [],
+        shoes: [],
+      },
+    };
+    const put1Raw = JSON.stringify(snap1);
+    const put1 = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'X-OpenRunner-Expected-Revision': '0' },
+      body: put1Raw,
+    });
+    assert.equal(put1.status, 200);
+    const put1Json = await put1.json();
+    assert.equal(put1Json.revision, 1);
+    assert.equal(put1Json.sha256, crypto.createHash('sha256').update(put1Raw, 'utf8').digest('hex'));
+
+    // Verify Activity A was hydrated with full trackpoints
+    const fullGet = await fetch(`${url}/api/sync/snapshot`, {
+      headers: { Authorization: 'Bearer p24-secret' },
+    });
+    assert.equal(fullGet.status, 200);
+    const fullGetText = await fullGet.text();
+    const fullGetJson = JSON.parse(fullGetText);
+    assert.equal(put1Json.canonicalSha256, computeCanonicalSnapshotSha256(fullGetJson));
+    assert.deepEqual(fullGetJson.data.activities[0].trackpoints, sharedPoints);
+    assert.deepEqual(fullGetJson.data.activities[1].trackpoints, sharedPoints);
+    assert.equal(fullGet.headers.get('x-openrunner-stored-sha256'), put1Json.storedSha256);
+    assert.equal(
+      fullGet.headers.get('x-openrunner-sha256'),
+      crypto.createHash('sha256').update(fullGetText, 'utf8').digest('hex'),
+    );
+
+    // P2-4: Same data with a different exportedAt deduplicates (unchanged: true, rev stays 1)
+    const snap2SlimDiffTime = {
+      backupVersion: '1.0.0',
+      exportedAt: '2026-12-31T23:59:59.000Z',
+      data: {
+        plans: [],
+        activities: [
+          { id: 'act-ref-first', trackpointsHash: sharedHash, trackpointCount: 2 },
+          { id: 'act-inline-second', trackpointsHash: sharedHash, trackpointCount: 2 },
+        ],
+        prs: [],
+        shoes: [],
+      },
+    };
+    const put2Raw = JSON.stringify(snap2SlimDiffTime);
+    const put2 = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { ...authHeaders, 'X-OpenRunner-Expected-Revision': '1' },
+      body: put2Raw,
+    });
+    assert.equal(put2.status, 200);
+    const put2Json = await put2.json();
+    assert.equal(put2Json.unchanged, true);
+    assert.equal(put2Json.revision, 1);
+    assert.equal(put2Json.storedSha256, put1Json.storedSha256);
+    assert.equal(put2Json.canonicalSha256, put1Json.canonicalSha256);
+    assert.equal(put2Json.sha256, crypto.createHash('sha256').update(put2Raw, 'utf8').digest('hex'));
+
+    // Slim GET returns consistent X-OpenRunner-Stored-Sha256 while X-OpenRunner-Sha256 matches wire bytes
+    const slimGet = await fetch(`${url}/api/sync/snapshot?slim=1`, {
+      headers: { Authorization: 'Bearer p24-secret' },
+    });
+    const slimGetText = await slimGet.text();
+    assert.equal(slimGet.headers.get('x-openrunner-stored-sha256'), put1Json.storedSha256);
+    assert.equal(
+      slimGet.headers.get('x-openrunner-sha256'),
+      crypto.createHash('sha256').update(slimGetText, 'utf8').digest('hex'),
+    );
+
+    const status = await (
+      await fetch(`${url}/api/sync/status`, { headers: { Authorization: 'Bearer p24-secret' } })
+    ).json();
+    assert.equal(status.revision, 1);
+    assert.equal(status.sha256, put1Json.storedSha256);
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync Hub v2 P0-4 & P2-2: slim-at-rest storage, .iterate() GC, canonical hash parity, and GET ?slim=1 fast path', async () => {
+  const dirs = makeTempDirs();
+  const serverSrc = fs.readFileSync(
+    path.resolve(import.meta.dirname, '../src/server.mjs'),
+    'utf8',
+  );
+  assert.ok(
+    serverSrc.includes("db.prepare('SELECT payload_json FROM sync_snapshots').iterate()") &&
+      !serverSrc.includes("db.prepare('SELECT payload_json FROM sync_snapshots').all()"),
+    'pruneOrphanTrackpointBlobs must stream snapshots via .iterate() cursor',
+  );
+
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'p04-secret',
+  });
+  const pts = [
+    { seq: 0, timestampMs: 1700090000000, lat: 37.77, lon: -122.41, cumDistanceM: 0 },
+    { seq: 1, timestampMs: 1700090001000, lat: 37.7701, lon: -122.4101, cumDistanceM: 15 },
+  ];
+  const hash = computeTrackpointsHash(pts);
+
+  // Canonical SHA parity between full inline and slim hash-ref snapshots
+  const fullSnap = {
+    backupVersion: '1.0.0',
+    exportedAt: '2026-01-01T00:00:00.000Z',
+    data: { plans: [], activities: [{ id: 'a1', trackpoints: pts }], prs: [], shoes: [] },
+  };
+  const slimSnap = {
+    backupVersion: '1.0.0',
+    exportedAt: '2026-09-09T09:09:09.000Z',
+    data: {
+      plans: [],
+      activities: [{ id: 'a1', trackpointsHash: hash, trackpointCount: pts.length }],
+      prs: [],
+      shoes: [],
+    },
+  };
+  assert.equal(computeCanonicalSnapshotSha256(fullSnap), computeCanonicalSnapshotSha256(slimSnap));
+
+  try {
+    const { url } = await hub.listen();
+    const put = await fetch(`${url}/api/sync/snapshot`, {
+      method: 'PUT',
+      headers: { Authorization: 'Bearer p04-secret', 'Content-Type': 'application/json' },
+      body: JSON.stringify(fullSnap),
+    });
+    assert.equal(put.status, 200);
+    const putJson = await put.json();
+
+    // Verify stored row in SQLite is slim-at-rest (no inline trackpoints)
+    const { DatabaseSync } = await import('node:sqlite');
+    const db = new DatabaseSync(path.join(dirs.dataDir, 'openrunner-sync.db'), { readOnly: true });
+    try {
+      const row = db.prepare('SELECT payload_json, sha256 FROM sync_snapshots WHERE revision = 1').get();
+      const stored = JSON.parse(row.payload_json);
+      assert.equal(stored.data.activities[0].trackpoints, undefined);
+      assert.equal(stored.data.activities[0].trackpointsHash, hash);
+      assert.equal(stored.data.activities[0].trackpointCount, pts.length);
+
+      // P2-2: GET ?slim=1 fast path returns exact stored JSON & sha256 without re-serialization
+      const slimGet = await fetch(`${url}/api/sync/snapshot?slim=1`, {
+        headers: { Authorization: 'Bearer p04-secret' },
+      });
+      assert.equal(slimGet.status, 200);
+      const slimText = await slimGet.text();
+      assert.equal(slimText, row.payload_json);
+      assert.equal(slimGet.headers.get('x-openrunner-sha256'), row.sha256);
+      assert.equal(slimGet.headers.get('x-openrunner-stored-sha256'), putJson.storedSha256);
+    } finally {
+      db.close();
+    }
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync Hub P0-5: /v1/* falls back to syncToken auth, supports llmProxyPublic, and enforces maxLlmBodyBytes on /v1/* & /gemini/*', async () => {
+  const seenHeaders = [];
+  const upstream = http.createServer((req, res) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      seenHeaders.push({ url: req.url, auth: req.headers.authorization ?? null });
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ ok: true, bytes: Buffer.concat(chunks).length }));
+    });
+  });
+  await new Promise((resolve) => upstream.listen(0, '127.0.0.1', resolve));
+  const upstreamPort = upstream.address().port;
+  const upstreamUrl = `http://127.0.0.1:${upstreamPort}`;
+
+  const dirs1 = makeTempDirs();
+  const hubAuth = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs1.dataDir,
+    webDir: dirs1.webDir,
+    downloadsDir: dirs1.downloadsDir,
+    syncToken: 'hub-sync-secret',
+    llmUpstream: upstreamUrl,
+    geminiUpstream: upstreamUrl,
+    geminiApiKey: 'gem-key',
+    maxLlmBodyBytes: 64,
+  });
+
+  const dirs2 = makeTempDirs();
+  const hubPublic = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs2.dataDir,
+    webDir: dirs2.webDir,
+    downloadsDir: dirs2.downloadsDir,
+    syncToken: 'hub-sync-secret',
+    llmUpstream: upstreamUrl,
+    llmProxyPublic: true,
+    maxLlmBodyBytes: 64,
+  });
+
+  try {
+    const { url: authUrl } = await hubAuth.listen();
+    const { url: publicUrl } = await hubPublic.listen();
+
+    // 1. /v1/* rejects unauthenticated request when syncToken is set and llmApiKey is empty
+    const unauth = await fetch(`${authUrl}/v1/models`);
+    assert.equal(unauth.status, 401);
+
+    // 2. /v1/* accepts syncToken and strips Authorization header upstream
+    const authed = await fetch(`${authUrl}/v1/models`, {
+      headers: { Authorization: 'Bearer hub-sync-secret' },
+    });
+    assert.equal(authed.status, 200);
+    assert.equal(seenHeaders[seenHeaders.length - 1].auth, null);
+
+    // 3. /v1/* returns 413 over maxLlmBodyBytes
+    const bigBody = JSON.stringify({ prompt: 'x'.repeat(200) });
+    const llm413 = await fetch(`${authUrl}/v1/chat/completions`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer hub-sync-secret',
+        'Content-Type': 'application/json',
+      },
+      body: bigBody,
+    });
+    assert.equal(llm413.status, 413);
+
+    // 4. /gemini/* returns 413 over maxLlmBodyBytes
+    const gem413 = await fetch(`${authUrl}/gemini/v1beta/models/x:generateContent`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer hub-sync-secret',
+        'Content-Type': 'application/json',
+      },
+      body: bigBody,
+    });
+    assert.equal(gem413.status, 413);
+
+    // 5. llmProxyPublic: true allows unauthenticated /v1/*
+    const pubRes = await fetch(`${publicUrl}/v1/models`);
+    assert.equal(pubRes.status, 200);
+  } finally {
+    await hubAuth.close();
+    await hubPublic.close();
+    await new Promise((resolve) => upstream.close(resolve));
+    cleanupTempDir(dirs1.root);
+    cleanupTempDir(dirs2.root);
+  }
+});
+
+test('Sync Hub P1-1: computeTrackpointsHash canonicalizes missing/false isPaused identically', async () => {
+  const ptsUndefined = [
+    { seq: 0, timestampMs: 1700000000000, lat: 37.7749, lon: -122.4194, elevationM: 12, cumDistanceM: 0 },
+    { seq: 1, timestampMs: 1700000001000, lat: 37.775, lon: -122.4193, elevationM: 12.2, cumDistanceM: 10 },
+  ];
+  const ptsFalse = ptsUndefined.map((p) => ({ ...p, isPaused: false }));
+  const ptsTrue = ptsUndefined.map((p, idx) => ({ ...p, isPaused: idx === 1 }));
+
+  const hashUndefined = computeTrackpointsHash(ptsUndefined);
+  const hashFalse = computeTrackpointsHash(ptsFalse);
+  const hashTrue = computeTrackpointsHash(ptsTrue);
+
+  assert.equal(hashUndefined, hashFalse);
+  assert.notEqual(hashUndefined, hashTrue);
+
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'p11-secret',
+  });
+
+  try {
+    const { url } = await hub.listen();
+    const res = await fetch(`${url}/api/sync/trackpoints/upload`, {
+      method: 'POST',
+      headers: {
+        Authorization: 'Bearer p11-secret',
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify({
+        blobs: [{ hash: hashFalse, activityId: 'act-p11', points: ptsUndefined }],
+      }),
+    });
+    assert.equal(res.status, 200);
+    const json = await res.json();
+    assert.equal(json.stored, 1);
+  } finally {
+    await hub.close();
+    cleanupTempDir(dirs.root);
+  }
+});
+
+test('Sync Hub P2-3: proxy rejects GET/HEAD with body headers and cleans up streaming POST on upstream failure', async () => {
+  let upstreamHits = 0;
+  const upstream = http.createServer((req, res) => {
+    upstreamHits += 1;
+    // Destroy the upstream socket immediately on POST to simulate failure mid-upload/backpressure.
+    if (req.method === 'POST') {
+      req.once('data', () => {
+        req.socket.destroy();
+      });
+      return;
+    }
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true }));
+  });
+  const upstreamPort = await listenOnSafePort(upstream, '127.0.0.1');
+  const upstreamUrl = `http://127.0.0.1:${upstreamPort}`;
+
+  const dirs = makeTempDirs();
+  const hub = createOpenRunnerHubServer({
+    host: '127.0.0.1',
+    port: 0,
+    dataDir: dirs.dataDir,
+    webDir: dirs.webDir,
+    downloadsDir: dirs.downloadsDir,
+    syncToken: 'p23-secret',
+    llmUpstream: upstreamUrl,
+    geminiUpstream: upstreamUrl,
+    geminiApiKey: 'gem-p23',
+    maxLlmBodyBytes: 8 * 1024 * 1024,
+  });
+
+  const rawRequest = (port, { method, path, headers, bodyChunks = [] }) =>
+    new Promise((resolve, reject) => {
+      const req = http.request(
+        {
+          hostname: '127.0.0.1',
+          port,
+          method,
+          path,
+          headers,
+          timeout: 4000,
+        },
+        (res) => {
+          const chunks = [];
+          res.on('data', (c) => chunks.push(c));
+          res.on('end', () => {
+            resolve({
+              statusCode: res.statusCode,
+              body: Buffer.concat(chunks).toString('utf8'),
+            });
+          });
+        },
+      );
+      req.on('timeout', () => {
+        req.destroy(new Error('rawRequest timed out'));
+      });
+      req.on('error', reject);
+      for (const chunk of bodyChunks) {
+        req.write(chunk);
+      }
+      if (bodyChunks.length === 0) {
+        req.end();
+      }
+    });
+
+  try {
+    const { url } = await hub.listen();
+    const hubPort = Number(new URL(url).port);
+
+    // 1. GET/HEAD with Content-Length > 0 rejected with 400 without hitting upstream
+    const getWithCl = await rawRequest(hubPort, {
+      method: 'GET',
+      path: '/v1/models',
+      headers: {
+        Authorization: 'Bearer p23-secret',
+        'Content-Length': '5',
+      },
+      bodyChunks: ['hello'],
+    });
+    assert.equal(getWithCl.statusCode, 400);
+
+    const headWithCl = await rawRequest(hubPort, {
+      method: 'HEAD',
+      path: '/gemini/v1beta/models',
+      headers: {
+        Authorization: 'Bearer p23-secret',
+        'Content-Length': '5',
+      },
+      bodyChunks: ['hello'],
+    });
+    assert.equal(headWithCl.statusCode, 400);
+
+    // 2. GET with Transfer-Encoding: chunked rejected with 400 without hitting upstream
+    const getWithTe = await rawRequest(hubPort, {
+      method: 'GET',
+      path: '/v1/models',
+      headers: {
+        Authorization: 'Bearer p23-secret',
+        'Transfer-Encoding': 'chunked',
+      },
+    });
+    assert.equal(getWithTe.statusCode, 400);
+    assert.equal(upstreamHits, 0);
+
+    // 3. Streaming POST where upstream drops mid-upload must return 502 promptly (never hang)
+    const bigChunk = Buffer.alloc(128 * 1024, 'a');
+    const postRes = await rawRequest(hubPort, {
+      method: 'POST',
+      path: '/v1/chat/completions',
+      headers: {
+        Authorization: 'Bearer p23-secret',
+        'Content-Type': 'application/json',
+        'Content-Length': String(bigChunk.length * 8),
+      },
+      bodyChunks: [bigChunk, bigChunk],
+    }).catch((err) => ({ statusCode: 0, error: err.code || err.message }));
+    assert.ok(
+      postRes.statusCode === 502 || postRes.error === 'ECONNRESET' || postRes.error === 'EPIPE',
+      `Expected prompt 502 or socket close, got: ${JSON.stringify(postRes)}`,
+    );
+    assert.ok(upstreamHits >= 1);
+  } finally {
+    await hub.close();
+    await new Promise((resolve) => upstream.close(resolve));
     cleanupTempDir(dirs.root);
   }
 });

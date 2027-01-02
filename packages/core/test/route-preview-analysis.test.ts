@@ -3,6 +3,8 @@ import {
   CURRENT_ANALYSIS_VERSION,
   buildRoutePreview,
   computeCanonicalActivityAnalysis,
+  computeTrackpointsHash,
+  isValidTrackpointEntry,
   type ActivityRecord,
   type TrackPoint,
 } from '../src/index';
@@ -154,6 +156,51 @@ describe('buildRoutePreview', () => {
     expect(preview[preview.length - 1]!.lat).toBeCloseTo(marathon[marathon.length - 1]!.lat!, 5);
     expect(elapsedMs).toBeLessThan(20);
   });
+
+  it('unwraps longitude across the antimeridian (179.999 -> -179.999) while preserving original coordinates', () => {
+    const pts: TrackPoint[] = [];
+    const n = 20;
+    const t0 = Date.UTC(2026, 4, 3, 7, 0, 0);
+    for (let i = 0; i < n; i++) {
+      // Smoothly cross +179.999 -> -179.999 with a small genuine northern bend in the middle
+      const frac = i / (n - 1);
+      const rawLon = 179.999 + frac * 0.002;
+      const lon = rawLon > 180 ? rawLon - 360 : rawLon;
+      const lat = 10 + Math.sin(frac * Math.PI) * 0.001;
+      pts.push({
+        seq: i,
+        timestampMs: t0 + i * 1000,
+        lat,
+        lon,
+        cumDistanceM: i * 12,
+      });
+    }
+
+    const preview = buildRoutePreview(pts, 5);
+    expect(preview.length).toBeLessThanOrEqual(5);
+    expect(preview.length).toBeGreaterThanOrEqual(3);
+    expect(preview[0]!.lon).toBeCloseTo(179.999, 5);
+    expect(preview[preview.length - 1]!.lon).toBeCloseTo(-179.999, 5);
+    // The genuine latitude apex (~10.001) should be preserved (not drowned out by a 40,000 km wrap jump)
+    const maxLat = Math.max(...preview.map((p) => p.lat));
+    expect(maxLat).toBeCloseTo(10.001, 4);
+  });
+});
+
+describe('computeTrackpointsHash & isValidTrackpointEntry', () => {
+  it('validates trackpoint entries and throws TypeError on malformed entries like [null]', () => {
+    expect(isValidTrackpointEntry(null)).toBe(false);
+    expect(isValidTrackpointEntry(undefined)).toBe(false);
+    expect(isValidTrackpointEntry([])).toBe(false);
+    expect(isValidTrackpointEntry('bad')).toBe(false);
+    expect(isValidTrackpointEntry(42)).toBe(false);
+    expect(isValidTrackpointEntry({ seq: 0, timestampMs: 0, cumDistanceM: 0 })).toBe(true);
+
+    expect(() => computeTrackpointsHash([null as unknown as TrackPoint])).toThrow(TypeError);
+    expect(() => computeTrackpointsHash([undefined as unknown as TrackPoint])).toThrow(TypeError);
+    expect(() => computeTrackpointsHash(['bad' as unknown as TrackPoint])).toThrow(TypeError);
+    expect(() => computeTrackpointsHash([[] as unknown as TrackPoint])).toThrow(TypeError);
+  });
 });
 
 describe('computeCanonicalActivityAnalysis', () => {
@@ -274,6 +321,77 @@ describe('computeCanonicalActivityAnalysis', () => {
     expect(res.routePreview).toEqual(preview);
     expect(res.kmSplits).toEqual([]);
     expect(res.activity.trackpoints).toBeUndefined();
+    expect(res.activity.analysisVersion).toBeUndefined();
+
+    // Explicit historical analysisVersion on summary-only activity is preserved verbatim
+    const versioned = computeCanonicalActivityAnalysis({
+      ...summary,
+      analysisVersion: 0,
+    });
+    expect(versioned.activity.analysisVersion).toBe(0);
+  });
+
+  it('clears trackpointsHash, routePreview, kmSplits, and trackpointCount when loaded trackpoints is empty', () => {
+    const emptyLoaded: ActivityRecord = {
+      id: 'act-empty-loaded',
+      source: 'phone_gps',
+      startedAt: '2026-05-01T07:00:00.000Z',
+      endedAt: '2026-05-01T07:00:00.000Z',
+      elapsedSec: 0,
+      movingSec: 0,
+      distanceMeters: 0,
+      avgPaceSecPerKm: 0,
+      elevationGainMeters: 0,
+      elevationLossMeters: 0,
+      laps: [],
+      trackpoints: [],
+      trackpointsHash: 'deadbeefcafebabe',
+      routePreview: [{ lat: 31.23, lon: 121.47 }],
+      kmSplits: [
+        {
+          lapIndex: 0,
+          label: 'KM 1',
+          distanceMeters: 1000,
+          elapsedSec: 300,
+          movingSec: 300,
+          avgPaceSecPerKm: 300,
+        },
+      ],
+      trackpointCount: 123,
+    };
+
+    const res = computeCanonicalActivityAnalysis(emptyLoaded);
+    expect(res.activity.trackpointsHash).toBeUndefined();
+    expect(res.activity.routePreview).toEqual([]);
+    expect(res.routePreview).toEqual([]);
+    expect(res.activity.kmSplits).toEqual([]);
+    expect(res.kmSplits).toEqual([]);
+    expect(res.activity.trackpointCount).toBe(0);
+    expect(res.trackpointCount).toBe(0);
     expect(res.activity.analysisVersion).toBe(CURRENT_ANALYSIS_VERSION);
+  });
+
+  it('always recomputes trackpointsHash from loaded trackpoints instead of trusting stale hash', () => {
+    const pts = buildOvalTrack(100, 1);
+    const staleAct: ActivityRecord = {
+      id: 'act-stale-hash',
+      source: 'phone_gps',
+      startedAt: new Date(pts[0]!.timestampMs).toISOString(),
+      endedAt: new Date(pts[pts.length - 1]!.timestampMs).toISOString(),
+      elapsedSec: 99,
+      movingSec: 99,
+      distanceMeters: pts[pts.length - 1]!.cumDistanceM,
+      avgPaceSecPerKm: 250,
+      elevationGainMeters: 0,
+      elevationLossMeters: 0,
+      laps: [],
+      trackpoints: pts,
+      trackpointsHash: '0000000000000000',
+    };
+
+    const res = computeCanonicalActivityAnalysis(staleAct);
+    expect(res.activity.trackpointsHash).toBeDefined();
+    expect(res.activity.trackpointsHash).not.toBe('0000000000000000');
+    expect(res.activity.trackpointsHash).toBe(computeTrackpointsHash(res.activity.trackpoints));
   });
 });

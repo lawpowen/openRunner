@@ -1,7 +1,7 @@
 import React from 'react';
 import { ActivityIndicator, Pressable, StyleSheet, Text, View } from 'react-native';
 import type { OpenRunnerPatchV1, PlanDiffItem } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 
 export interface PlanDiffCardProps {
   patch: OpenRunnerPatchV1;
@@ -84,7 +84,7 @@ export function PlanDiffCard({
   onReject,
   applyLabel,
 }: PlanDiffCardProps): React.ReactElement {
-  const { theme, locale, t } = useApp();
+  const { theme, locale, t } = useCoreApp();
   const { colors, surface, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

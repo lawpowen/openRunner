@@ -9,7 +9,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useApp } from '../store/AppContext';
+import { useCoreApp } from '../store/AppContext';
 import { THEME_SKINS } from '../theme/tokens';
 import { ToggleSwitch } from '../components/common/ToggleSwitch';
 import { AthleteProfileCard } from '../components/settings/AthleteProfileCard';
@@ -60,7 +60,7 @@ export function SettingsScreen(): React.ReactElement {
     setSkinId,
     updateCoachingSettings,
     pullStravaNow,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

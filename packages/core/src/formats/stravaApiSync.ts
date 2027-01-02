@@ -58,7 +58,7 @@ export type StravaSyncProfileInput = Partial<
 >;
 
 const MAX_TRACKPOINTS = 3600;
-const DEFAULT_RESTING_HR = 60;
+const DEFAULT_RESTING_HR = 50;
 const DEFAULT_MAX_HR = 190;
 const STRAVA_RUN_TYPES = new Set(['run', 'trailrun', 'virtualrun', 'treadmill']);
 

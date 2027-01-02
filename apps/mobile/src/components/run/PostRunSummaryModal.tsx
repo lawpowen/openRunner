@@ -36,7 +36,7 @@ import {
   type PrEvaluationResult,
   type TrackPoint,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import { InfoTipButton } from '../common/InfoTipButton';
 import type { ThemeColors } from '../../theme/tokens';
@@ -67,6 +67,8 @@ export interface CompletedRunDraft {
   prEvaluation: PrEvaluationResult;
   /** Distance provenance (live smoother vs RTS-reconstructed) for outdoor GPS runs */
   distanceAudit?: ActivityDistanceAudit;
+  /** True when the run came from the built-in simulator rather than real sensors */
+  isSimulated?: boolean;
 }
 
 export interface PostRunSummaryModalProps {
@@ -121,7 +123,7 @@ export function PostRunSummaryModal({
     updateWorkoutStatus,
     upsertPr,
     updateProfile,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, spacing, typography, shadows, skinId } = theme;
   const insets = useSafeAreaInsets();
   const topSafePad =
@@ -185,7 +187,8 @@ export function PostRunSummaryModal({
   }, [draft, activeShoes, unitSystem, profile.fitnessVdot]);
 
   const isTreadmill = draft?.mode === 'treadmill';
-  const isSimulated = draft?.mode === 'sim_hills' || draft?.mode === 'sim_track';
+  const isSimulated =
+    Boolean(draft?.isSimulated) || draft?.mode === 'sim_hills' || draft?.mode === 'sim_track';
 
   const effectiveDistanceMeters = useMemo(() => {
     if (!draft) return 0;
@@ -281,7 +284,7 @@ export function PostRunSummaryModal({
               computeTrimp(
                 draft.movingSec,
                 resolvedAvgHr,
-                profile.restingHr ?? 55,
+                profile.restingHr ?? 50,
                 profile.maxHr ?? 190,
                 profile.gender === 'female'
                   ? 'female'
@@ -319,6 +322,7 @@ export function PostRunSummaryModal({
         trackpoints: !isTreadmill && draft.trackpoints.length > 0 ? draft.trackpoints : undefined,
         notes: notes.trim() || undefined,
         distanceAudit: !isTreadmill ? draft.distanceAudit : undefined,
+        isSimulated: isSimulated ? true : undefined,
       };
 
       const saved = await saveActivity(record);
@@ -341,7 +345,7 @@ export function PostRunSummaryModal({
             durationSec: Math.round(candidate.durationSec),
             avgPaceSecPerKm: Math.round(candidate.avgPaceSecPerKm),
             estimatedVdot: Math.round(candidate.estimatedVdot * 10) / 10,
-            achievedAt: draft.endedAt,
+            achievedAt: draft.startedAt,
             source: 'gps_auto',
             activityId: saved.id,
             isAllTimeBest: true,
@@ -379,7 +383,7 @@ export function PostRunSummaryModal({
     return <Modal visible={false} transparent animationType="none" />;
   }
 
-  const newPrs = draft.prEvaluation.newPrs;
+  const newPrs = isSimulated ? [] : draft.prEvaluation.newPrs;
   const primaryNewPr = newPrs[0];
   const hasPausedGap = Math.abs(draft.elapsedSec - draft.movingSec) >= 2;
   const prBadgeFg = isZine ? colors.textPrimary : colors.amber;

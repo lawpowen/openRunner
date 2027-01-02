@@ -26,7 +26,7 @@ import {
   type OpenRunnerPlanV1,
   type PlannedWorkout,
 } from '@openrunner/core';
-import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
+import { useCoreApp, useSyncStatus, type StoredTrainingPlan } from '../../store/AppContext';
 import {
   cancelAiChatRequest,
   createNewChatSession,
@@ -111,7 +111,6 @@ export function CoachChatPane({
     pendingProposals,
     coachingSettings,
     skinId,
-    syncState,
     savePlan,
     setActivePlan,
     toggleWorkoutVariant,
@@ -139,7 +138,8 @@ export function CoachChatPane({
     unitSystem,
     locale,
     t,
-  } = useApp();
+  } = useCoreApp();
+  const { syncState } = useSyncStatus();
   const { colors, surface } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

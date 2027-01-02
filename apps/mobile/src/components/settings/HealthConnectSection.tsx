@@ -8,7 +8,7 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { ToggleSwitch } from '../common/ToggleSwitch';
 import {
   getHealthConnectAvailability,
@@ -21,7 +21,6 @@ import {
 } from '../../services/healthConnect';
 import {
   getHealthConnectSyncMeta,
-  runHealthConnectSync,
   saveHealthConnectSyncMeta,
   type HealthConnectSyncMeta,
 } from '../../services/healthConnectSyncRunner';
@@ -54,17 +53,10 @@ export function HealthConnectSection({
   hairlineColor: hairlineProp,
 }: HealthConnectSectionProps): React.ReactElement {
   const {
-    activities,
-    profile,
-    prs,
-    shoes,
-    activePlan,
-    saveActivity,
-    updateWorkoutStatus,
-    upsertPr,
+    syncHealthConnectNow,
     theme,
     locale,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
@@ -168,23 +160,10 @@ export function HealthConnectSection({
     setFeedback(null);
     setBusy('sync');
     try {
-      const result = await runHealthConnectSync({
+      const result = await syncHealthConnectNow({
         days: 14,
         requestPermissionsIfMissing: true,
         silent: false,
-        locale,
-        callbacks: {
-          getState: async () => ({
-            activities,
-            profile,
-            prs,
-            shoes,
-            activePlan,
-          }),
-          saveActivity,
-          updateWorkoutStatus,
-          upsertPr,
-        },
       });
       await refreshStatus();
       setFeedback({

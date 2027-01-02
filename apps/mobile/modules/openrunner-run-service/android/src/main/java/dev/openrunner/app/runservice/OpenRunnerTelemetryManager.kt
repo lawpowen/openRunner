@@ -1376,7 +1376,7 @@ class OpenRunnerTelemetryManager(private val appContext: Context) {
             "timestampMs" to loc.time.toDouble(),
             "lat" to loc.latitude,
             "lon" to loc.longitude,
-            "elevationM" to (if (loc.hasAltitude()) loc.altitude else 0.0),
+            "elevationM" to (if (loc.hasAltitude()) loc.altitude else null),
             "accuracyM" to (if (loc.hasAccuracy()) loc.accuracy.toDouble() else 12.0),
             "speedMps" to nativeSpeedMps,
             "speedAccuracyMps" to nativeSpeedAccuracyMps,

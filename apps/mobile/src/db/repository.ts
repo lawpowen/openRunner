@@ -7,6 +7,7 @@ import {
   computeActivityAverageGap,
   computeFitnessCurve,
   computeTrackpointsHash,
+  computeWorkoutDate,
   CURRENT_ANALYSIS_VERSION,
   estimateRealisticFitnessAndRaces,
   computeRtss,
@@ -23,6 +24,7 @@ import {
   setDayBucketTimeZone,
   needsPrRescan,
   normalizePrAllTimeFlags,
+  parseOpenRunnerBackup,
   rescanActivityGpsPrs,
   readActivityFieldClocks,
   stampActivityFieldClocks,
@@ -53,12 +55,16 @@ import {
 import { CLEAR_ALL_TABLES_SQL } from './schemaSql';
 import { openOpenRunnerNativeDb, type NativeSqliteDb } from './sqliteDriver';
 import {
+  abortWebTrackpointsGeneration,
   clearWebTrackpoints,
   deleteWebTrackpoints,
   getWebTrackpoints,
   getWebTrackpointsBulk,
+  hasBrowserIndexedDb,
+  pruneWebTrackpointsExceptGeneration,
   putWebTrackpoints,
   putWebTrackpointsBulk,
+  stageWebTrackpointsGeneration,
 } from './webTrackpointStore';
 import {
   addDaysIso,
@@ -97,21 +103,14 @@ const NATIVE_ROLLBACK_FILENAME = 'openrunner-pre-sync-rollback.json';
 export async function savePreSyncRollbackBackup(jsonString: string): Promise<void> {
   if (!jsonString.trim()) return;
   if (isWeb) {
-    if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
-      try {
-        globalThis.localStorage.setItem(WEB_ROLLBACK_KEY, jsonString);
-      } catch {
-        // Ignore quota errors on rollback copy
-      }
+    if (typeof globalThis === 'undefined' || !('localStorage' in globalThis)) {
+      throw new Error('Cannot save pre-sync rollback backup: localStorage is unavailable.');
     }
+    globalThis.localStorage.setItem(WEB_ROLLBACK_KEY, jsonString);
     return;
   }
-  try {
-    const file = new ExpoFile(Paths.document, NATIVE_ROLLBACK_FILENAME);
-    file.write(jsonString);
-  } catch {
-    // Best effort only
-  }
+  const file = new ExpoFile(Paths.document, NATIVE_ROLLBACK_FILENAME);
+  file.write(jsonString);
 }
 
 export async function loadPreSyncRollbackBackup(): Promise<string | null> {
@@ -140,14 +139,54 @@ const isWeb = Platform.OS === 'web';
 // (a 07:30 run in UTC+8 is stored as 23:30Z of the previous UTC day).
 setDayBucketTimeZone('local');
 
-let initialized = false;
+let initDbPromise: Promise<void> | null = null;
 let webMemoryCache: AppStateSnapshot | null = null;
+let webActiveTrackpointGeneration: string | undefined;
+
+type PersistedWebState = AppStateSnapshot & {
+  activeTrackpointGeneration?: string;
+};
 
 // Bounded in-memory LRU cache for on-demand native trackpoint reads.
 const TRACKPOINT_CACHE_MAX_ENTRIES = 8;
 const TRACKPOINT_BULK_QUERY_CHUNK = 50;
 const trackpointLruCache = new Map<string, TrackPoint[]>();
 let trackpointCacheGeneration = 0;
+
+// Promise-chain serializer for Web read-modify-write mutations (prevents stale snapshot overwrites).
+let webMutationQueue: Promise<void> = Promise.resolve();
+
+function withWebMutationLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = webMutationQueue.then(fn, fn);
+  webMutationQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+// Repository-level async read/write barrier for Expo SQLite trackpoint access.
+// Prevents concurrent reads on the same connection from observing uncommitted
+// deletes/inserts inside db.withTransactionAsync.
+let trackpointReadWriteQueue: Promise<void> = Promise.resolve();
+
+function withTrackpointReadLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = trackpointReadWriteQueue.then(fn, fn);
+  trackpointReadWriteQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+function withTrackpointWriteLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = trackpointReadWriteQueue.then(fn, fn);
+  trackpointReadWriteQueue = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
 
 function cloneTrackpoints(points: readonly TrackPoint[]): TrackPoint[] {
   return points.map((p) => ({ ...p }));
@@ -242,10 +281,15 @@ function readWebStore(): AppStateSnapshot | null {
     try {
       const raw = globalThis.localStorage.getItem(WEB_STORAGE_KEY);
       if (raw) {
-        const parsed = JSON.parse(raw) as AppStateSnapshot;
+        const parsed = JSON.parse(raw) as PersistedWebState;
         if (parsed && parsed.profile && Array.isArray(parsed.plans)) {
-          webMemoryCache = parsed;
-          return cloneState(parsed);
+          const { activeTrackpointGeneration, ...snapshot } = parsed;
+          webActiveTrackpointGeneration =
+            typeof activeTrackpointGeneration === 'string' && activeTrackpointGeneration.trim().length > 0
+              ? activeTrackpointGeneration.trim()
+              : undefined;
+          webMemoryCache = snapshot;
+          return cloneState(snapshot);
         }
       }
     } catch {
@@ -255,31 +299,87 @@ function readWebStore(): AppStateSnapshot | null {
   return null;
 }
 
-function writeWebStore(state: AppStateSnapshot): void {
-  const summaryState = stripStateTrackpoints(state);
-  webMemoryCache = cloneState(summaryState);
-  if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
-    try {
-      globalThis.localStorage.setItem(WEB_STORAGE_KEY, JSON.stringify(webMemoryCache));
-    } catch {
-      // Ignore storage access/quota errors (summary-only payload stays tiny)
+function preserveExistingInlineTrackpoints(
+  candidate: AppStateSnapshot,
+  previous: AppStateSnapshot | null,
+): AppStateSnapshot {
+  if (!previous) return candidate;
+  const inlineById = new Map<string, TrackPoint[]>();
+  for (const act of previous.activities) {
+    if (Array.isArray(act.trackpoints)) {
+      inlineById.set(act.id, act.trackpoints);
     }
   }
+  if (inlineById.size === 0) return candidate;
+  let changed = false;
+  const nextActivities = candidate.activities.map((act) => {
+    if (act.trackpoints !== undefined) return act;
+    const savedInline = inlineById.get(act.id);
+    if (!savedInline) return act;
+    changed = true;
+    return { ...act, trackpoints: cloneTrackpoints(savedInline) };
+  });
+  return changed ? { ...candidate, activities: nextActivities } : candidate;
+}
+
+function writeWebStore(
+  state: AppStateSnapshot,
+  options?: {
+    throwOnError?: boolean;
+    trackpointGeneration?: string;
+    allowStripInlineTrackpoints?: boolean;
+  },
+): void {
+  const baseState = options?.allowStripInlineTrackpoints
+    ? stripStateTrackpoints(state)
+    : preserveExistingInlineTrackpoints(stripStateTrackpoints(state), webMemoryCache);
+  const nextGen =
+    options?.trackpointGeneration !== undefined
+      ? options.trackpointGeneration.trim() || undefined
+      : webActiveTrackpointGeneration;
+  const payload: PersistedWebState = nextGen
+    ? { ...baseState, activeTrackpointGeneration: nextGen }
+    : baseState;
+  const serialized = JSON.stringify(payload);
+  if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
+    try {
+      globalThis.localStorage.setItem(WEB_STORAGE_KEY, serialized);
+    } catch (error) {
+      if (options?.throwOnError) {
+        throw error;
+      }
+      // Ignore storage access/quota errors on best-effort writes
+    }
+  }
+  webMemoryCache = cloneState(baseState);
+  webActiveTrackpointGeneration = nextGen;
 }
 
 async function migrateLegacyWebTrackpoints(state: AppStateSnapshot): Promise<{
   state: AppStateSnapshot;
   migrated: boolean;
+  hasInlineTrackpoints?: boolean;
 }> {
   const hasInlineTrackpoints = state.activities.some((a) => Array.isArray(a.trackpoints));
   if (!hasInlineTrackpoints) {
-    return { state, migrated: false };
+    return { state, migrated: false, hasInlineTrackpoints: false };
   }
   const bulkEntries = state.activities
     .filter((a) => Array.isArray(a.trackpoints) && a.trackpoints.length > 0)
     .map((a) => ({ activityId: a.id, points: a.trackpoints! }));
   if (bulkEntries.length > 0) {
-    await putWebTrackpointsBulk(bulkEntries);
+    try {
+      const bulkResult = await putWebTrackpointsBulk(bulkEntries, {
+        requireDurable: true,
+        generation: webActiveTrackpointGeneration,
+      });
+      if (!bulkResult.durable) {
+        throw new Error('IndexedDB unavailable; cannot durably migrate legacy trackpoints.');
+      }
+    } catch {
+      // Preserve the original localStorage payload intact when durable IDB persistence is unavailable.
+      return { state, migrated: false, hasInlineTrackpoints: true };
+    }
   }
   const enriched = recomputeShoesAndFitness(state);
   const migratedActivities = enriched.activities.map((a) =>
@@ -298,8 +398,8 @@ async function migrateLegacyWebTrackpoints(state: AppStateSnapshot): Promise<{
     ...enriched,
     activities: migratedActivities,
   };
-  writeWebStore(migratedState);
-  return { state: migratedState, migrated: true };
+  writeWebStore(migratedState, { throwOnError: true, allowStripInlineTrackpoints: true });
+  return { state: migratedState, migrated: true, hasInlineTrackpoints: false };
 }
 
 async function getNativeDb(): Promise<NativeSqliteDb> {
@@ -386,7 +486,13 @@ function enrichActivityDerivedMetrics(
   ) {
     const restingHr = profile.restingHr ?? 50;
     const maxHr = profile.maxHr ?? 190;
-    const trimp = computeTrimp(durationSec, working.avgHr, restingHr, maxHr);
+    const sex =
+      profile.gender === 'female'
+        ? 'female'
+        : profile.gender === 'male'
+          ? 'male'
+          : 'unspecified';
+    const trimp = computeTrimp(durationSec, working.avgHr, restingHr, maxHr, sex);
     if (Number.isFinite(trimp) && trimp > 0) {
       computedTrimp = Math.round(trimp * 10) / 10;
     }
@@ -620,11 +726,16 @@ function areTrackpointsUnchanged(
 
 const TRACKPOINT_BATCH_SIZE = 60; // 60 * 14 = 840 params (< 999 SQLITE_MAX_VARIABLE_NUMBER)
 
+function isActivityDerivedPrSource(source: PersonalRecord['source']): boolean {
+  return source === 'gps_auto' || source === 'imported_gpx';
+}
+
 async function replaceActivityBestEffortsSqlite(
   db: SQLite.SQLiteDatabase,
   activity: ActivityRecord,
 ): Promise<void> {
   await db.runAsync('DELETE FROM activity_best_efforts WHERE activity_id = ?', activity.id);
+  if (activity.isSimulated === true) return;
   const pts = activity.trackpoints;
   if (!pts || pts.length < 2) return;
   const reconciledPts =
@@ -685,50 +796,10 @@ async function upsertActivitySqlite(
       ? JSON.stringify(activity.kmSplits)
       : null;
   const trackpointsHash = writingTrackpoints
-    ? (activity.trackpointsHash ?? computeTrackpointsHash(pts) ?? null)
+    ? (computeTrackpointsHash(pts) ?? null)
     : activity.trackpointsHash ?? null;
 
-  await db.runAsync(
-    `INSERT INTO activities (
-      id, planned_workout_id, shoe_id, source, hr_source, external_id, title,
-      started_at, ended_at, elapsed_sec, moving_sec, distance_meters,
-      avg_pace_sec_per_km, avg_gap_sec_per_km, elevation_gain_meters, elevation_loss_meters,
-      avg_hr, max_hr, avg_cadence_spm, rpe, computed_rtss, computed_trimp,
-      laps_json, notes, field_updated_at_json, route_preview_json, trackpoint_count,
-      analysis_version, km_splits_json, trackpoints_hash, updated_at, created_at
-    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-    ON CONFLICT(id) DO UPDATE SET
-      planned_workout_id = excluded.planned_workout_id,
-      shoe_id = excluded.shoe_id,
-      source = excluded.source,
-      hr_source = excluded.hr_source,
-      external_id = excluded.external_id,
-      title = excluded.title,
-      started_at = excluded.started_at,
-      ended_at = excluded.ended_at,
-      elapsed_sec = excluded.elapsed_sec,
-      moving_sec = excluded.moving_sec,
-      distance_meters = excluded.distance_meters,
-      avg_pace_sec_per_km = excluded.avg_pace_sec_per_km,
-      avg_gap_sec_per_km = excluded.avg_gap_sec_per_km,
-      elevation_gain_meters = excluded.elevation_gain_meters,
-      elevation_loss_meters = excluded.elevation_loss_meters,
-      avg_hr = excluded.avg_hr,
-      max_hr = excluded.max_hr,
-      avg_cadence_spm = excluded.avg_cadence_spm,
-      rpe = excluded.rpe,
-      computed_rtss = excluded.computed_rtss,
-      computed_trimp = excluded.computed_trimp,
-      laps_json = excluded.laps_json,
-      notes = excluded.notes,
-      field_updated_at_json = COALESCE(excluded.field_updated_at_json, activities.field_updated_at_json),
-      route_preview_json = COALESCE(excluded.route_preview_json, activities.route_preview_json),
-      trackpoint_count = COALESCE(excluded.trackpoint_count, activities.trackpoint_count),
-      analysis_version = COALESCE(excluded.analysis_version, activities.analysis_version),
-      km_splits_json = COALESCE(excluded.km_splits_json, activities.km_splits_json),
-      trackpoints_hash = COALESCE(excluded.trackpoints_hash, activities.trackpoints_hash),
-      updated_at = excluded.updated_at,
-      created_at = excluded.created_at`,
+  const upsertParams: Array<string | number | null> = [
     activity.id,
     activity.plannedWorkoutId ?? null,
     activity.shoeId ?? null,
@@ -759,8 +830,105 @@ async function upsertActivitySqlite(
     analysisVersion,
     kmSplitsJson,
     trackpointsHash,
+    activity.isSimulated ? 1 : 0,
     activity.updatedAt ?? null,
     activity.startedAt,
+  ];
+
+  // Summary-only / skipTrackpoints updates keep COALESCE so omitted metadata columns survive.
+  // Explicit trackpoint writes (including clearing to []) overwrite all derived metadata columns
+  // directly so clearing trackpoints resets trackpoints_hash to NULL instead of keeping a stale hash.
+  if (!writingTrackpoints) {
+    await db.runAsync(
+      `INSERT INTO activities (
+        id, planned_workout_id, shoe_id, source, hr_source, external_id, title,
+        started_at, ended_at, elapsed_sec, moving_sec, distance_meters,
+        avg_pace_sec_per_km, avg_gap_sec_per_km, elevation_gain_meters, elevation_loss_meters,
+        avg_hr, max_hr, avg_cadence_spm, rpe, computed_rtss, computed_trimp,
+        laps_json, notes, field_updated_at_json, route_preview_json, trackpoint_count,
+        analysis_version, km_splits_json, trackpoints_hash, is_simulated, updated_at, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        planned_workout_id = excluded.planned_workout_id,
+        shoe_id = excluded.shoe_id,
+        source = excluded.source,
+        hr_source = excluded.hr_source,
+        external_id = excluded.external_id,
+        title = excluded.title,
+        started_at = excluded.started_at,
+        ended_at = excluded.ended_at,
+        elapsed_sec = excluded.elapsed_sec,
+        moving_sec = excluded.moving_sec,
+        distance_meters = excluded.distance_meters,
+        avg_pace_sec_per_km = excluded.avg_pace_sec_per_km,
+        avg_gap_sec_per_km = excluded.avg_gap_sec_per_km,
+        elevation_gain_meters = excluded.elevation_gain_meters,
+        elevation_loss_meters = excluded.elevation_loss_meters,
+        avg_hr = excluded.avg_hr,
+        max_hr = excluded.max_hr,
+        avg_cadence_spm = excluded.avg_cadence_spm,
+        rpe = excluded.rpe,
+        computed_rtss = excluded.computed_rtss,
+        computed_trimp = excluded.computed_trimp,
+        laps_json = excluded.laps_json,
+        notes = excluded.notes,
+        field_updated_at_json = COALESCE(excluded.field_updated_at_json, activities.field_updated_at_json),
+        route_preview_json = COALESCE(excluded.route_preview_json, activities.route_preview_json),
+        trackpoint_count = COALESCE(excluded.trackpoint_count, activities.trackpoint_count),
+        analysis_version = COALESCE(excluded.analysis_version, activities.analysis_version),
+        km_splits_json = COALESCE(excluded.km_splits_json, activities.km_splits_json),
+        trackpoints_hash = COALESCE(excluded.trackpoints_hash, activities.trackpoints_hash),
+        is_simulated = excluded.is_simulated,
+        updated_at = excluded.updated_at,
+        created_at = excluded.created_at`,
+      ...upsertParams,
+    );
+    return;
+  }
+
+  await db.runAsync(
+    `INSERT INTO activities (
+      id, planned_workout_id, shoe_id, source, hr_source, external_id, title,
+      started_at, ended_at, elapsed_sec, moving_sec, distance_meters,
+      avg_pace_sec_per_km, avg_gap_sec_per_km, elevation_gain_meters, elevation_loss_meters,
+      avg_hr, max_hr, avg_cadence_spm, rpe, computed_rtss, computed_trimp,
+      laps_json, notes, field_updated_at_json, route_preview_json, trackpoint_count,
+      analysis_version, km_splits_json, trackpoints_hash, is_simulated, updated_at, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    ON CONFLICT(id) DO UPDATE SET
+      planned_workout_id = excluded.planned_workout_id,
+      shoe_id = excluded.shoe_id,
+      source = excluded.source,
+      hr_source = excluded.hr_source,
+      external_id = excluded.external_id,
+      title = excluded.title,
+      started_at = excluded.started_at,
+      ended_at = excluded.ended_at,
+      elapsed_sec = excluded.elapsed_sec,
+      moving_sec = excluded.moving_sec,
+      distance_meters = excluded.distance_meters,
+      avg_pace_sec_per_km = excluded.avg_pace_sec_per_km,
+      avg_gap_sec_per_km = excluded.avg_gap_sec_per_km,
+      elevation_gain_meters = excluded.elevation_gain_meters,
+      elevation_loss_meters = excluded.elevation_loss_meters,
+      avg_hr = excluded.avg_hr,
+      max_hr = excluded.max_hr,
+      avg_cadence_spm = excluded.avg_cadence_spm,
+      rpe = excluded.rpe,
+      computed_rtss = excluded.computed_rtss,
+      computed_trimp = excluded.computed_trimp,
+      laps_json = excluded.laps_json,
+      notes = excluded.notes,
+      field_updated_at_json = COALESCE(excluded.field_updated_at_json, activities.field_updated_at_json),
+      route_preview_json = excluded.route_preview_json,
+      trackpoint_count = excluded.trackpoint_count,
+      analysis_version = excluded.analysis_version,
+      km_splits_json = excluded.km_splits_json,
+      trackpoints_hash = excluded.trackpoints_hash,
+      is_simulated = excluded.is_simulated,
+      updated_at = excluded.updated_at,
+      created_at = excluded.created_at`,
+    ...upsertParams,
   );
 
   if (writingTrackpoints) {
@@ -899,7 +1067,7 @@ async function upsertPlanSqlite(db: SQLite.SQLiteDatabase, stored: StoredTrainin
 
   for (const week of plan.weeks) {
     const weekRowId = `${stored.id}:wk-${week.weekNumber}`;
-    const weekStartDate = addDaysIso(plan.meta.startDate, (week.weekNumber - 1) * 7);
+    const weekStartDate = computeWorkoutDate(plan.meta.startDate, week.weekNumber, 1);
     await db.runAsync(
       `INSERT INTO plan_weeks (
         id, plan_id, phase_id, week_number, start_date,
@@ -918,7 +1086,7 @@ async function upsertPlanSqlite(db: SQLite.SQLiteDatabase, stored: StoredTrainin
 
     for (const workout of week.workouts) {
       const scheduledDate =
-        workout.date ?? addDaysIso(plan.meta.startDate, (week.weekNumber - 1) * 7 + (workout.dayOfWeek - 1));
+        workout.date ?? computeWorkoutDate(plan.meta.startDate, week.weekNumber, workout.dayOfWeek);
       const activeVariant: VariantChoice = workout.activeVariant ?? 'A';
       const activeObj = activeVariant === 'B' && workout.alternative ? workout.alternative : workout.primary;
 
@@ -1125,6 +1293,8 @@ interface ActivityRow {
   km_splits_json?: string | null;
   /** Deterministic content hash of trackpoints (added by migrateActivityColumns). */
   trackpoints_hash?: string | null;
+  /** Simulation provenance flag (added by migrateActivityColumns). */
+  is_simulated?: number | null;
 }
 
 interface BestEffortRow {
@@ -1240,6 +1410,7 @@ const ACTIVITY_MIGRATION_COLUMNS: Array<{ name: string; sqlType: string }> = [
   { name: 'analysis_version', sqlType: 'INTEGER' },
   { name: 'km_splits_json', sqlType: 'TEXT' },
   { name: 'trackpoints_hash', sqlType: 'TEXT' },
+  { name: 'is_simulated', sqlType: 'INTEGER NOT NULL DEFAULT 0' },
   { name: 'updated_at', sqlType: 'TEXT' },
 ];
 
@@ -1371,6 +1542,7 @@ function mapActivityRow(row: ActivityRow, trackpoints?: TrackPoint[]): ActivityR
     ...(typeof row.analysis_version === 'number' ? { analysisVersion: row.analysis_version } : {}),
     ...(parsedKmSplits !== undefined ? { kmSplits: parsedKmSplits } : {}),
     ...(row.trackpoints_hash ? { trackpointsHash: row.trackpoints_hash } : {}),
+    ...(row.is_simulated === 1 ? { isSimulated: true } : {}),
     notes: row.notes ?? undefined,
     updatedAt: row.updated_at ?? undefined,
   };
@@ -1399,24 +1571,67 @@ function hydrateStoredPlan(row: PlanRow, workoutRows: WorkoutRow[]): StoredTrain
   for (const w of workoutRows) {
     workoutRowById.set(`${w.plan_id}::${w.id}`, w);
   }
-  for (const week of parsedPlan.weeks) {
+  const weekRanges = parsedPlan.weeks.map((week) => {
+    const start = computeWorkoutDate(parsedPlan.meta.startDate, week.weekNumber, 1);
+    const end = computeWorkoutDate(parsedPlan.meta.startDate, week.weekNumber, 7);
+    return { week, start, end };
+  });
+  const relocations: Array<{
+    fromWeek: OpenRunnerPlanV1['weeks'][number];
+    toWeek: OpenRunnerPlanV1['weeks'][number];
+    workout: PlannedWorkout;
+  }> = [];
+  const dirtyWeeks = new Set<OpenRunnerPlanV1['weeks'][number]>();
+
+  for (const { week, start, end } of weekRanges) {
     for (const workout of week.workouts) {
       const dbWorkout = workoutRowById.get(`${row.id}::${workout.id}`);
-      if (dbWorkout) {
-        workout.activeVariant = (dbWorkout.active_variant === 'B' ? 'B' : 'A') as VariantChoice;
-        workout.status = dbWorkout.status as WorkoutStatus;
-        workout.linkedActivityId = dbWorkout.linked_activity_id ?? undefined;
-        workout.date = dbWorkout.scheduled_date;
-        workout.primary = safeJsonParse<WorkoutVariant>(dbWorkout.variant_a_json, workout.primary);
-        if (dbWorkout.variant_b_json) {
-          workout.alternative = safeJsonParse<WorkoutVariant>(
-            dbWorkout.variant_b_json,
-            workout.alternative as WorkoutVariant,
-          );
+      if (!dbWorkout) continue;
+      workout.activeVariant = (dbWorkout.active_variant === 'B' ? 'B' : 'A') as VariantChoice;
+      workout.status = dbWorkout.status as WorkoutStatus;
+      workout.linkedActivityId = dbWorkout.linked_activity_id ?? undefined;
+      workout.dayOfWeek = dbWorkout.day_of_week;
+      workout.date = dbWorkout.scheduled_date;
+      workout.primary = safeJsonParse<WorkoutVariant>(dbWorkout.variant_a_json, workout.primary);
+      if (dbWorkout.variant_b_json) {
+        workout.alternative = safeJsonParse<WorkoutVariant>(
+          dbWorkout.variant_b_json,
+          workout.alternative as WorkoutVariant,
+        );
+      }
+      const scheduledDate = dbWorkout.scheduled_date;
+      if (scheduledDate && /^\d{4}-\d{2}-\d{2}$/.test(scheduledDate)) {
+        if (scheduledDate < start || scheduledDate > end) {
+          const target = weekRanges.find((r) => scheduledDate >= r.start && scheduledDate <= r.end);
+          if (target && target.week !== week) {
+            relocations.push({ fromWeek: week, toWeek: target.week, workout });
+          } else {
+            dirtyWeeks.add(week);
+          }
+        } else {
+          dirtyWeeks.add(week);
         }
       }
     }
   }
+
+  for (const { fromWeek, toWeek, workout } of relocations) {
+    const idx = fromWeek.workouts.indexOf(workout);
+    if (idx >= 0) {
+      fromWeek.workouts.splice(idx, 1);
+      toWeek.workouts.push(workout);
+      dirtyWeeks.add(fromWeek);
+      dirtyWeeks.add(toWeek);
+    }
+  }
+
+  for (const week of dirtyWeeks) {
+    week.workouts.sort((a, b) => {
+      const dateCmp = (a.date ?? '').localeCompare(b.date ?? '');
+      return dateCmp !== 0 ? dateCmp : a.dayOfWeek - b.dayOfWeek;
+    });
+  }
+
   return {
     id: row.id,
     status: row.status as StoredTrainingPlan['status'],
@@ -1513,15 +1728,34 @@ async function loadSummaryActivitiesFromSqlite(
   return activityRows.map((row) => mapActivityRow(row));
 }
 
-async function loadStateFromSqlite(
+interface LoadedSqliteSnapshot {
+  state: AppStateSnapshot;
+  healedFullUpdates: ActivityRecord[];
+  healedMetaUpdates: ActivityRecord[];
+  healedIds: string[];
+  needsBackfill: boolean;
+  backfillState: AppStateSnapshot | null;
+  backfillPrevActMap: Map<string, ActivityRecord> | null;
+  backfillChangedWithTracks: string[];
+}
+
+async function readConsistentSqliteStateUnlocked(
   db: SQLite.SQLiteDatabase,
-  includeTrackpoints = false,
-): Promise<AppStateSnapshot> {
+  includeTrackpoints: boolean,
+): Promise<LoadedSqliteSnapshot> {
   const profileRow = await db.getFirstAsync<ProfileRow>('SELECT * FROM athlete_profiles LIMIT 1');
   if (!profileRow) {
-    const clean = createCleanState();
-    await persistFullStateToSqlite(db, clean);
-    return clean;
+    // Read path must NEVER auto-seed or write destructively; only initDb() seeds an empty DB.
+    return {
+      state: createCleanState(),
+      healedFullUpdates: [],
+      healedMetaUpdates: [],
+      healedIds: [],
+      needsBackfill: false,
+      backfillState: null,
+      backfillPrevActMap: null,
+      backfillChangedWithTracks: [],
+    };
   }
 
   const profile: AthleteProfile = {
@@ -1573,21 +1807,29 @@ async function loadStateFromSqlite(
     mapActivityRow(row, includeTrackpoints ? tpByActivity.get(row.id) ?? [] : undefined),
   );
 
-  // One-time self-healing migration ONLY for legacy rows where trackpoint_count IS NULL.
-  // Once populated, every subsequent summary-only launch reads 0 rows from activity_trackpoints.
+  // One-time self-healing migration for legacy rows where trackpoint_count IS NULL,
+  // v1.1.0 -> v1.2.0 rows with trackpoints missing trackpoints_hash / km_splits_json,
+  // or (when includeTrackpoints) canonical hash mismatches after isPaused canonicalization.
   const legacyIndices: number[] = [];
   for (let i = 0; i < activityRows.length; i++) {
     const row = activityRows[i]!;
-    if (row.trackpoint_count === null || row.trackpoint_count === undefined) {
+    const missingMeta =
+      row.trackpoint_count === null ||
+      row.trackpoint_count === undefined ||
+      ((row.trackpoint_count ?? 0) > 0 && (!row.trackpoints_hash || !row.km_splits_json));
+    const hashMismatch =
+      includeTrackpoints &&
+      (row.trackpoint_count ?? 0) > 0 &&
+      computeTrackpointsHash(tpByActivity.get(row.id) ?? []) !== (row.trackpoints_hash ?? undefined);
+    if (missingMeta || hashMismatch) {
       legacyIndices.push(i);
     }
   }
 
+  const healedFullUpdates: ActivityRecord[] = [];
+  const healedMetaUpdates: ActivityRecord[] = [];
+  const healedIds: string[] = [];
   if (legacyIndices.length > 0) {
-    const healedFullUpdates: ActivityRecord[] = [];
-    const healedMetaUpdates: ActivityRecord[] = [];
-    const healedIds: string[] = [];
-
     for (const idx of legacyIndices) {
       const row = activityRows[idx]!;
       const baseAct = activities[idx]!;
@@ -1606,42 +1848,6 @@ async function loadStateFromSqlite(
       }
       healedIds.push(row.id);
       activities[idx] = includeTrackpoints ? enriched : stripTrackpointsSummary(enriched);
-    }
-
-    for (const id of healedIds) {
-      invalidateTrackpointCache(id);
-    }
-    await db.withTransactionAsync(async () => {
-      for (const act of healedFullUpdates) {
-        await upsertActivitySqlite(db, act);
-      }
-      for (const act of healedMetaUpdates) {
-        await db.runAsync(
-          `UPDATE activities
-             SET route_preview_json = ?,
-                 trackpoint_count = ?,
-                 analysis_version = ?,
-                 km_splits_json = ?,
-                 trackpoints_hash = ?,
-                 avg_gap_sec_per_km = ?,
-                 computed_rtss = ?,
-                 computed_trimp = ?
-           WHERE id = ?`,
-          JSON.stringify(act.routePreview ?? []),
-          act.trackpointCount ?? 0,
-          act.analysisVersion ?? CURRENT_ANALYSIS_VERSION,
-          JSON.stringify(act.kmSplits ?? []),
-          act.trackpointsHash ?? null,
-          act.avgGapSecPerKm ?? null,
-          act.computedRtss ?? null,
-          act.computedTrimp ?? null,
-          act.id,
-        );
-        await replaceActivityBestEffortsSqlite(db, act);
-      }
-    });
-    for (const id of healedIds) {
-      invalidateTrackpointCache(id);
     }
   }
 
@@ -1706,7 +1912,16 @@ async function loadStateFromSqlite(
           sanitizeActivityElevation(a).changed)),
   );
   if (!needsBackfill) {
-    return baseState;
+    return {
+      state: baseState,
+      healedFullUpdates,
+      healedMetaUpdates,
+      healedIds,
+      needsBackfill: false,
+      backfillState: null,
+      backfillPrevActMap: null,
+      backfillChangedWithTracks: [],
+    };
   }
   const prevActMap = new Map(activities.map((a) => [a.id, a]));
   const enriched = recomputeShoesAndFitness(baseState);
@@ -1717,22 +1932,105 @@ async function loadStateFromSqlite(
       changedWithTracks.push(act.id);
     }
   }
-  for (const id of changedWithTracks) {
-    invalidateTrackpointCache(id);
-  }
-  await db.withTransactionAsync(async () => {
-    for (const act of enriched.activities) {
-      const prev = prevActMap.get(act.id);
-      if (prev !== act) {
-        await upsertActivitySqlite(db, act, { skipTrackpoints: !includeTrackpoints });
+  return {
+    state: enriched,
+    healedFullUpdates,
+    healedMetaUpdates,
+    healedIds,
+    needsBackfill: true,
+    backfillState: enriched,
+    backfillPrevActMap: prevActMap,
+    backfillChangedWithTracks: changedWithTracks,
+  };
+}
+
+/** Unlocked snapshot read for callers already holding `withTrackpointWriteLock`. */
+async function loadStateFromSqliteUnlocked(
+  db: SQLite.SQLiteDatabase,
+  includeTrackpoints = false,
+): Promise<AppStateSnapshot> {
+  const snapshot = await readConsistentSqliteStateUnlocked(db, includeTrackpoints);
+  return snapshot.state;
+}
+
+async function loadStateFromSqlite(
+  db: SQLite.SQLiteDatabase,
+  includeTrackpoints = false,
+): Promise<AppStateSnapshot> {
+  const snapshot = await withTrackpointReadLock(() =>
+    readConsistentSqliteStateUnlocked(db, includeTrackpoints),
+  );
+
+  if (snapshot.healedIds.length > 0) {
+    await withTrackpointWriteLock(async () => {
+      for (const id of snapshot.healedIds) {
+        invalidateTrackpointCache(id);
       }
-    }
-    await replaceDailyFitnessSqlite(db, enriched.dailyFitness);
-  });
-  for (const id of changedWithTracks) {
-    invalidateTrackpointCache(id);
+      try {
+        await db.withTransactionAsync(async () => {
+          for (const act of snapshot.healedFullUpdates) {
+            await upsertActivitySqlite(db, act);
+          }
+          for (const act of snapshot.healedMetaUpdates) {
+            await db.runAsync(
+              `UPDATE activities
+                 SET route_preview_json = ?,
+                     trackpoint_count = ?,
+                     analysis_version = ?,
+                     km_splits_json = ?,
+                     trackpoints_hash = ?,
+                     avg_gap_sec_per_km = ?,
+                     computed_rtss = ?,
+                     computed_trimp = ?
+               WHERE id = ?`,
+              JSON.stringify(act.routePreview ?? []),
+              act.trackpointCount ?? 0,
+              act.analysisVersion ?? CURRENT_ANALYSIS_VERSION,
+              JSON.stringify(act.kmSplits ?? []),
+              act.trackpointsHash ?? null,
+              act.avgGapSecPerKm ?? null,
+              act.computedRtss ?? null,
+              act.computedTrimp ?? null,
+              act.id,
+            );
+            await replaceActivityBestEffortsSqlite(db, act);
+          }
+        });
+      } finally {
+        for (const id of snapshot.healedIds) {
+          invalidateTrackpointCache(id);
+        }
+      }
+    });
   }
-  return enriched;
+
+  if (snapshot.needsBackfill && snapshot.backfillState && snapshot.backfillPrevActMap) {
+    const enriched = snapshot.backfillState;
+    const prevActMap = snapshot.backfillPrevActMap;
+    const changedWithTracks = snapshot.backfillChangedWithTracks;
+    await withTrackpointWriteLock(async () => {
+      for (const id of changedWithTracks) {
+        invalidateTrackpointCache(id);
+      }
+      try {
+        await db.withTransactionAsync(async () => {
+          for (const act of enriched.activities) {
+            const prev = prevActMap.get(act.id);
+            if (prev !== act) {
+              await upsertActivitySqlite(db, act, { skipTrackpoints: !includeTrackpoints });
+            }
+          }
+          await replaceDailyFitnessSqlite(db, enriched.dailyFitness);
+        });
+      } finally {
+        for (const id of changedWithTracks) {
+          invalidateTrackpointCache(id);
+        }
+      }
+    });
+  }
+
+  return snapshot.state;
 }
 
 function mutateWorkoutInPlan(
@@ -1761,47 +2059,78 @@ function mutateWorkoutInPlan(
 // Public Cross-Platform Repository API
 // ============================================================================
 
-export async function initDb(): Promise<void> {
-  if (initialized) return;
+export function initDb(): Promise<void> {
+  if (initDbPromise) return initDbPromise;
 
-  if (isWeb) {
-    const existing = readWebStore();
-    if (!existing) {
-      const clean = createCleanState();
-      writeWebStore(clean);
-    } else {
-      await migrateLegacyWebTrackpoints(existing);
+  const run = (async () => {
+    if (isWeb) {
+      const existing = readWebStore();
+      if (!existing) {
+        const clean = createCleanState();
+        writeWebStore(clean);
+      } else {
+        await migrateLegacyWebTrackpoints(existing);
+      }
+      return;
     }
-    initialized = true;
-    return;
-  }
 
-  const db = await getNativeDb();
-  await migrateShoeColumns(db);
-  await migrateActivityColumns(db);
-  await db.execAsync(`
-    CREATE TABLE IF NOT EXISTS activity_best_efforts (
-      activity_id TEXT NOT NULL,
-      distance_category TEXT NOT NULL,
-      distance_meters REAL NOT NULL,
-      duration_sec INTEGER NOT NULL,
-      avg_pace_sec_per_km INTEGER NOT NULL,
-      estimated_vdot REAL NOT NULL,
-      achieved_at TEXT NOT NULL,
-      PRIMARY KEY (activity_id, distance_category),
-      FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE
+    const db = await getNativeDb();
+    await migrateShoeColumns(db);
+    await migrateActivityColumns(db);
+    await db.execAsync(`
+      CREATE TABLE IF NOT EXISTS activity_best_efforts (
+        activity_id TEXT NOT NULL,
+        distance_category TEXT NOT NULL,
+        distance_meters REAL NOT NULL,
+        duration_sec INTEGER NOT NULL,
+        avg_pace_sec_per_km INTEGER NOT NULL,
+        estimated_vdot REAL NOT NULL,
+        achieved_at TEXT NOT NULL,
+        PRIMARY KEY (activity_id, distance_category),
+        FOREIGN KEY (activity_id) REFERENCES activities(id) ON DELETE CASCADE
+      );
+      CREATE INDEX IF NOT EXISTS idx_best_efforts_rank
+        ON activity_best_efforts (distance_category, duration_sec ASC);
+      CREATE TABLE IF NOT EXISTS sync_meta (
+        key TEXT PRIMARY KEY,
+        value TEXT NOT NULL
+      );
+    `);
+    const countRow = await db.getFirstAsync<{ count: number }>(
+      'SELECT COUNT(*) as count FROM athlete_profiles',
     );
-    CREATE INDEX IF NOT EXISTS idx_best_efforts_rank
-      ON activity_best_efforts (distance_category, duration_sec ASC);
-  `);
-  const countRow = await db.getFirstAsync<{ count: number }>(
-    'SELECT COUNT(*) as count FROM athlete_profiles',
+    if (!countRow || countRow.count === 0) {
+      const clean = createCleanState();
+      await withTrackpointWriteLock(async () => {
+        invalidateTrackpointCache();
+        try {
+          await persistFullStateToSqlite(db, clean);
+        } finally {
+          invalidateTrackpointCache();
+        }
+      });
+    }
+  })();
+
+  initDbPromise = run;
+  run.catch(() => {
+    if (initDbPromise === run) {
+      initDbPromise = null;
+    }
+  });
+  return run;
+}
+
+export async function getNativeMutationGen(): Promise<number> {
+  if (isWeb) return 0;
+  await initDb();
+  const db = await getNativeDb();
+  const row = await db.getFirstAsync<{ value: string }>(
+    `SELECT value FROM sync_meta WHERE key = 'native_mutation_gen' LIMIT 1`,
   );
-  if (!countRow || countRow.count === 0) {
-    const clean = createCleanState();
-    await persistFullStateToSqlite(db, clean);
-  }
-  initialized = true;
+  if (!row) return 0;
+  const parsed = Number.parseInt(row.value, 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
 }
 
 export interface LoadAppStateOptions {
@@ -1812,15 +2141,17 @@ export interface LoadAppStateOptions {
 export async function getActivityTrackpoints(activityId: string): Promise<TrackPoint[]> {
   await initDb();
   if (isWeb) {
-    return getWebTrackpoints(activityId);
+    return getWebTrackpoints(activityId, webActiveTrackpointGeneration);
   }
-  const cached = getCachedTrackpoints(activityId);
-  if (cached !== undefined) return cached;
-  const cacheGen = trackpointCacheGeneration;
-  const db = await getNativeDb();
-  const points = await queryActivityTrackpointsSqlite(db, activityId);
-  setCachedTrackpoints(activityId, points, cacheGen);
-  return cloneTrackpoints(points);
+  return withTrackpointReadLock(async () => {
+    const cached = getCachedTrackpoints(activityId);
+    if (cached !== undefined) return cached;
+    const cacheGen = trackpointCacheGeneration;
+    const db = await getNativeDb();
+    const points = await queryActivityTrackpointsSqlite(db, activityId);
+    setCachedTrackpoints(activityId, points, cacheGen);
+    return cloneTrackpoints(points);
+  });
 }
 
 export async function getActivitiesTrackpointsMap(
@@ -1831,10 +2162,12 @@ export async function getActivitiesTrackpointsMap(
   const result = new Map<string, TrackPoint[]>();
   if (uniqueIds.length === 0) return result;
   if (isWeb) {
-    return getWebTrackpointsBulk(uniqueIds);
+    return getWebTrackpointsBulk(uniqueIds, webActiveTrackpointGeneration);
   }
-  const db = await getNativeDb();
-  return queryActivitiesTrackpointsMapSqlite(db, uniqueIds);
+  return withTrackpointReadLock(async () => {
+    const db = await getNativeDb();
+    return queryActivitiesTrackpointsMapSqlite(db, uniqueIds);
+  });
 }
 
 export async function loadAppState(
@@ -1848,7 +2181,9 @@ export async function loadAppState(
     if (existing) {
       const migration = await migrateLegacyWebTrackpoints(existing);
       summaryState = migration.state;
-      if (!migration.migrated) {
+      // Only rewrite localStorage when legacy inline trackpoints are already safely migrated;
+      // otherwise leave the original durable payload untouched.
+      if (!migration.migrated && !migration.hasInlineTrackpoints) {
         const reconciledShoes = reconcileShoesWithActivities(
           summaryState.shoes,
           summaryState.activities,
@@ -1860,22 +2195,42 @@ export async function loadAppState(
           (a) =>
             (a.computedRtss === undefined && a.avgPaceSecPerKm > 0 && (a.movingSec > 0 || a.elapsedSec > 0)) ||
             (a.computedTrimp === undefined && a.avgHr !== undefined && a.avgHr > 0) ||
-            a.trackpointCount === undefined,
+            a.trackpointCount === undefined ||
+            ((a.trackpointCount ?? 0) > 0 && (!a.trackpointsHash || !a.kmSplits)),
         );
         if (needsBackfill) {
+          const idsNeedingTrackMeta = summaryState.activities
+            .filter((a) => (a.trackpointCount ?? 0) > 0 && (!a.trackpointsHash || !a.kmSplits))
+            .map((a) => a.id);
+          const metaTracksMap =
+            idsNeedingTrackMeta.length > 0
+              ? await getWebTrackpointsBulk(idsNeedingTrackMeta, webActiveTrackpointGeneration)
+              : new Map<string, TrackPoint[]>();
           const enriched = recomputeShoesAndFitness(summaryState);
           summaryState = stripStateTrackpoints({
             ...enriched,
-            activities: enriched.activities.map((a) =>
-              a.trackpointCount === undefined
-                ? {
-                    ...a,
-                    routePreview: a.routePreview ?? [],
-                    trackpointCount: 0,
-                    analysisVersion: CURRENT_ANALYSIS_VERSION,
-                  }
-                : a,
-            ),
+            activities: enriched.activities.map((a) => {
+              if (a.trackpointCount === undefined) {
+                return {
+                  ...a,
+                  routePreview: a.routePreview ?? [],
+                  trackpointCount: 0,
+                  analysisVersion: CURRENT_ANALYSIS_VERSION,
+                };
+              }
+              if ((a.trackpointCount ?? 0) > 0 && (!a.trackpointsHash || !a.kmSplits)) {
+                const pts = metaTracksMap.get(a.id) ?? [];
+                if (pts.length > 0) {
+                  return stampPreviewMetadata({ ...a, trackpoints: pts });
+                }
+                return {
+                  ...a,
+                  trackpointCount: 0,
+                  kmSplits: a.kmSplits ?? [],
+                };
+              }
+              return a;
+            }),
           });
           writeWebStore(summaryState);
         } else if (shoeStale) {
@@ -1892,12 +2247,18 @@ export async function loadAppState(
       return cloneState(stripStateTrackpoints(summaryState));
     }
 
-    const tracksMap = await getWebTrackpointsBulk(summaryState.activities.map((a) => a.id));
+    const tracksMap = await getWebTrackpointsBulk(
+      summaryState.activities.map((a) => a.id),
+      webActiveTrackpointGeneration,
+    );
     return {
       ...cloneState(summaryState),
       activities: summaryState.activities.map((a) => ({
         ...cloneState(a),
-        trackpoints: tracksMap.get(a.id) ?? [],
+        trackpoints:
+          Array.isArray(a.trackpoints) && (tracksMap.get(a.id)?.length ?? 0) === 0
+            ? cloneTrackpoints(a.trackpoints)
+            : tracksMap.get(a.id) ?? [],
       })),
     };
   }
@@ -1913,91 +2274,109 @@ export async function saveProfile(profile: AthleteProfile): Promise<AthleteProfi
   };
 
   if (isWeb) {
-    const state = await loadAppState();
-    state.profile = updated;
-    writeWebStore(state);
-    return updated;
+    return withWebMutationLock(async () => {
+      const state = await loadAppState();
+      state.profile = updated;
+      writeWebStore(state, { throwOnError: true });
+      return updated;
+    });
   }
 
   const db = await getNativeDb();
-  await upsertProfileSqlite(db, updated);
-  await recordSyncChangelogSqlite(db, 'athlete_profile', updated.id, 'upsert', updated);
+  await withTrackpointWriteLock(async () => {
+    await upsertProfileSqlite(db, updated);
+    await recordSyncChangelogSqlite(db, 'athlete_profile', updated.id, 'upsert', updated);
+  });
   return updated;
 }
 
-export async function savePlan(
+function buildMissingPlanShoes(
+  plan: OpenRunnerPlanV1,
+  existingShoes: ShoeRecord[],
+  nowIso: string,
+): ShoeRecord[] {
+  const planShoes = extractPlanShoeSpecs(plan);
+  const knownShoes: ShoeRecord[] = [...existingShoes];
+  const created: ShoeRecord[] = [];
+  for (let i = 0; i < planShoes.length; i += 1) {
+    const spec = planShoes[i]!;
+    const trimmedName = spec.name.trim();
+    if (!trimmedName) continue;
+    // Never modify or overwrite an existing shoe matched by normalized name
+    if (resolveShoeIdByName(knownShoes, trimmedName)) continue;
+    const key = trimmedName.toLowerCase();
+    const slug = key.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'shoe';
+    const newShoe: ShoeRecord = {
+      id: `shoe-auto-${slug}-${Date.now()}-${i}`,
+      name: trimmedName,
+      brand: spec.brand?.trim() || undefined,
+      initialDistanceMeters: Math.max(0, Math.round(spec.initialDistanceMeters ?? 0)),
+      loggedDistanceMeters: 0,
+      maxDistanceMeters: Math.max(1000, Math.round(spec.maxDistanceMeters ?? 600_000)),
+      defaultForTypes: spec.defaultForTypes ?? [],
+      isRetired: false,
+      updatedAt: nowIso,
+      createdAt: nowIso,
+    };
+    knownShoes.push(newShoe);
+    created.push(newShoe);
+  }
+  return created;
+}
+
+function normalizePlanForSave(
   storedPlan: StoredTrainingPlan,
+  nowIso: string,
   options?: { setActive?: boolean },
-): Promise<StoredTrainingPlan> {
-  await initDb();
-  const nowIso = new Date().toISOString();
-  const normalized: StoredTrainingPlan = {
+): StoredTrainingPlan {
+  return {
     ...storedPlan,
     status: options?.setActive ? 'active' : storedPlan.status,
     rawSourceJson: JSON.stringify(storedPlan.plan, null, 2),
     createdAt: storedPlan.createdAt || nowIso,
     updatedAt: nowIso,
   };
+}
 
-  const planShoes = extractPlanShoeSpecs(normalized.plan);
-
-  const buildMissingShoes = (existingShoes: ShoeRecord[]): ShoeRecord[] => {
-    const knownShoes: ShoeRecord[] = [...existingShoes];
-    const created: ShoeRecord[] = [];
-    for (let i = 0; i < planShoes.length; i += 1) {
-      const spec = planShoes[i]!;
-      const trimmedName = spec.name.trim();
-      if (!trimmedName) continue;
-      // Never modify or overwrite an existing shoe matched by normalized name
-      if (resolveShoeIdByName(knownShoes, trimmedName)) continue;
-      const key = trimmedName.toLowerCase();
-      const slug = key.replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'shoe';
-      const newShoe: ShoeRecord = {
-        id: `shoe-auto-${slug}-${Date.now()}-${i}`,
-        name: trimmedName,
-        brand: spec.brand?.trim() || undefined,
-        initialDistanceMeters: Math.max(0, Math.round(spec.initialDistanceMeters ?? 0)),
-        loggedDistanceMeters: 0,
-        maxDistanceMeters: Math.max(1000, Math.round(spec.maxDistanceMeters ?? 600_000)),
-        defaultForTypes: spec.defaultForTypes ?? [],
-        isRetired: false,
-        updatedAt: nowIso,
-        createdAt: nowIso,
-      };
-      knownShoes.push(newShoe);
-      created.push(newShoe);
-    }
-    return created;
-  };
-
-  if (isWeb) {
-    const state = await loadAppState();
-    const plans = state.plans.map((p) =>
-      options?.setActive && p.id !== normalized.id && p.status === 'active'
-        ? { ...p, status: 'archived' as const, updatedAt: nowIso }
-        : p,
-    );
-    const idx = plans.findIndex((p) => p.id === normalized.id);
-    if (idx >= 0) {
-      plans[idx] = normalized;
-    } else {
-      plans.unshift(normalized);
-    }
-    state.plans = plans;
-    const autoShoes = buildMissingShoes(state.shoes);
-    if (autoShoes.length > 0) {
-      state.shoes = [...autoShoes, ...state.shoes];
-    }
-    writeWebStore(state);
-    return normalized;
+async function savePlanWebUnlocked(
+  storedPlan: StoredTrainingPlan,
+  options?: { setActive?: boolean },
+): Promise<StoredTrainingPlan> {
+  const nowIso = new Date().toISOString();
+  const normalized = normalizePlanForSave(storedPlan, nowIso, options);
+  const state = await loadAppState();
+  const plans = state.plans.map((p) =>
+    options?.setActive && p.id !== normalized.id && p.status === 'active'
+      ? { ...p, status: 'archived' as const, updatedAt: nowIso }
+      : p,
+  );
+  const idx = plans.findIndex((p) => p.id === normalized.id);
+  if (idx >= 0) {
+    plans[idx] = normalized;
+  } else {
+    plans.unshift(normalized);
   }
+  state.plans = plans;
+  const autoShoes = buildMissingPlanShoes(normalized.plan, state.shoes, nowIso);
+  if (autoShoes.length > 0) {
+    state.shoes = [...autoShoes, ...state.shoes];
+  }
+  writeWebStore(state, { throwOnError: true });
+  return normalized;
+}
 
-  const db = await getNativeDb();
+async function savePlanSqliteUnlocked(
+  db: SQLite.SQLiteDatabase,
+  storedPlan: StoredTrainingPlan,
+  options?: { setActive?: boolean; inTransaction?: boolean },
+): Promise<StoredTrainingPlan> {
+  const nowIso = new Date().toISOString();
+  const normalized = normalizePlanForSave(storedPlan, nowIso, options);
   const existingShoeRows = await db.getAllAsync<ShoeRow>('SELECT * FROM shoes');
   const existingShoes: ShoeRecord[] = existingShoeRows.map(mapShoeRow);
-  const autoShoes = buildMissingShoes(existingShoes);
+  const autoShoes = buildMissingPlanShoes(normalized.plan, existingShoes, nowIso);
 
-  await db.withTransactionAsync(async () => {
+  const runWrites = async () => {
     if (options?.setActive) {
       await db.runAsync(
         `UPDATE training_plans SET status = 'archived', updated_at = ? WHERE id != ? AND status = 'active'`,
@@ -2014,52 +2393,38 @@ export async function savePlan(
       id: normalized.id,
       title: normalized.plan.meta.title,
     });
-  });
+  };
+
+  if (options?.inTransaction) {
+    await runWrites();
+  } else {
+    await db.withTransactionAsync(runWrites);
+  }
   return normalized;
 }
 
-export async function toggleWorkoutVariant(
-  planId: string,
-  workoutId: string,
-  variant?: VariantChoice,
-): Promise<StoredTrainingPlan | null> {
+export async function savePlan(
+  storedPlan: StoredTrainingPlan,
+  options?: { setActive?: boolean },
+): Promise<StoredTrainingPlan> {
   await initDb();
-  let targetPlan: StoredTrainingPlan | null = null;
   if (isWeb) {
-    const state = await loadAppState();
-    targetPlan = state.plans.find((p) => p.id === planId) ?? null;
-  } else {
-    const db = await getNativeDb();
-    targetPlan = await loadPlanByIdSqlite(db, planId);
+    return withWebMutationLock(() => savePlanWebUnlocked(storedPlan, options));
   }
-  if (!targetPlan) return null;
 
-  const { updated, found } = mutateWorkoutInPlan(targetPlan, workoutId, (workout) => {
-    const nextVariant: VariantChoice =
-      variant ?? (workout.activeVariant === 'B' ? 'A' : workout.alternative ? 'B' : 'A');
-    workout.activeVariant = nextVariant;
-  });
-
-  if (!found) return null;
-  await savePlan(updated);
-  return updated;
+  const db = await getNativeDb();
+  return withTrackpointWriteLock(() => savePlanSqliteUnlocked(db, storedPlan, options));
 }
 
-export async function updateWorkoutStatus(
+async function updateWorkoutStatusSqliteUnlocked(
+  db: SQLite.SQLiteDatabase,
   planId: string,
   workoutId: string,
   status: WorkoutStatus,
   linkedActivityId?: string,
+  options?: { inTransaction?: boolean },
 ): Promise<StoredTrainingPlan | null> {
-  await initDb();
-  let targetPlan: StoredTrainingPlan | null = null;
-  if (isWeb) {
-    const state = await loadAppState();
-    targetPlan = state.plans.find((p) => p.id === planId) ?? null;
-  } else {
-    const db = await getNativeDb();
-    targetPlan = await loadPlanByIdSqlite(db, planId);
-  }
+  const targetPlan = await loadPlanByIdSqlite(db, planId);
   if (!targetPlan) return null;
 
   const { updated, found } = mutateWorkoutInPlan(targetPlan, workoutId, (workout) => {
@@ -2070,39 +2435,154 @@ export async function updateWorkoutStatus(
   });
 
   if (!found) return null;
-  await savePlan(updated);
+  return savePlanSqliteUnlocked(db, updated, { inTransaction: options?.inTransaction });
+}
+
+async function updateWorkoutStatusWebUnlocked(
+  planId: string,
+  workoutId: string,
+  status: WorkoutStatus,
+  linkedActivityId?: string,
+): Promise<StoredTrainingPlan | null> {
+  const state = await loadAppState();
+  const targetPlan = state.plans.find((p) => p.id === planId) ?? null;
+  if (!targetPlan) return null;
+
+  const { updated, found } = mutateWorkoutInPlan(targetPlan, workoutId, (workout) => {
+    workout.status = status;
+    if (linkedActivityId !== undefined) {
+      workout.linkedActivityId = linkedActivityId;
+    }
+  });
+
+  if (!found) return null;
+  await savePlanWebUnlocked(updated);
   return updated;
 }
 
-export async function saveActivityWithState(
-  activity: ActivityRecord,
-): Promise<{ activity: ActivityRecord; state: AppStateSnapshot }> {
+export async function toggleWorkoutVariant(
+  planId: string,
+  workoutId: string,
+  variant?: VariantChoice,
+): Promise<StoredTrainingPlan | null> {
   await initDb();
-  const state = await loadAppState();
+  if (isWeb) {
+    return withWebMutationLock(async () => {
+      const state = await loadAppState();
+      const targetPlan = state.plans.find((p) => p.id === planId) ?? null;
+      if (!targetPlan) return null;
+      const { updated, found } = mutateWorkoutInPlan(targetPlan, workoutId, (workout) => {
+        const nextVariant: VariantChoice =
+          variant ?? (workout.activeVariant === 'B' ? 'A' : workout.alternative ? 'B' : 'A');
+        workout.activeVariant = nextVariant;
+      });
+      if (!found) return null;
+      await savePlanWebUnlocked(updated);
+      return updated;
+    });
+  }
+
+  const db = await getNativeDb();
+  return withTrackpointWriteLock(async () => {
+    const targetPlan = await loadPlanByIdSqlite(db, planId);
+    if (!targetPlan) return null;
+
+    const { updated, found } = mutateWorkoutInPlan(targetPlan, workoutId, (workout) => {
+      const nextVariant: VariantChoice =
+        variant ?? (workout.activeVariant === 'B' ? 'A' : workout.alternative ? 'B' : 'A');
+      workout.activeVariant = nextVariant;
+    });
+
+    if (!found) return null;
+    return savePlanSqliteUnlocked(db, updated);
+  });
+}
+
+export async function updateWorkoutStatus(
+  planId: string,
+  workoutId: string,
+  status: WorkoutStatus,
+  linkedActivityId?: string,
+): Promise<StoredTrainingPlan | null> {
+  await initDb();
+  if (isWeb) {
+    return withWebMutationLock(() =>
+      updateWorkoutStatusWebUnlocked(planId, workoutId, status, linkedActivityId),
+    );
+  }
+
+  const db = await getNativeDb();
+  return withTrackpointWriteLock(() =>
+    updateWorkoutStatusSqliteUnlocked(db, planId, workoutId, status, linkedActivityId),
+  );
+}
+
+async function saveActivityWithStateCore(
+  activity: ActivityRecord,
+  context:
+    | { mode: 'web' }
+    | { mode: 'native'; db: NativeSqliteDb },
+): Promise<{ activity: ActivityRecord; state: AppStateSnapshot }> {
+  const isWebMode = context.mode === 'web';
+  const state = isWebMode
+    ? await loadAppState()
+    : await loadStateFromSqliteUnlocked(context.db, false);
   const rawExisting = state.activities.find((a) => a.id === activity.id);
   let existingActivity = rawExisting;
+  const trackpointsProvidedByCaller = activity.trackpoints !== undefined;
+  const distanceChanged =
+    rawExisting !== undefined && rawExisting.distanceMeters !== activity.distanceMeters;
+  const timingOrDistanceChanged =
+    rawExisting !== undefined &&
+    (distanceChanged ||
+      rawExisting.movingSec !== activity.movingSec ||
+      rawExisting.elapsedSec !== activity.elapsedSec);
+  const needsDerivedRefresh = timingOrDistanceChanged && !trackpointsProvidedByCaller;
 
-  // On summary-only loads (native SQLite or web IndexedDB), hydrate ONLY this activity's
-  // trackpoints when the caller provides trackpoints so field-clock HR diffing and
-  // skipTrackpoints remain exact.
+  // Hydrate ONLY this activity's trackpoints when:
+  //  (a) the caller provided trackpoints (for field-clock HR diffing & skipTrackpoints), OR
+  //  (b) distance/duration changed on a summary-only edit so canonical splits, routePreview,
+  //      trackpointsHash, and activity_best_efforts stay consistent.
+  let hydratedTrackpoints: TrackPoint[] | undefined;
   if (
     rawExisting !== undefined &&
-    activity.trackpoints !== undefined &&
-    rawExisting.trackpoints === undefined
+    rawExisting.trackpoints === undefined &&
+    (trackpointsProvidedByCaller || needsDerivedRefresh)
   ) {
-    const existingTracks = await getActivityTrackpoints(rawExisting.id);
-    existingActivity = { ...rawExisting, trackpoints: existingTracks };
+    hydratedTrackpoints = isWebMode
+      ? await getWebTrackpoints(rawExisting.id, webActiveTrackpointGeneration)
+      : await queryActivityTrackpointsSqlite(context.db, rawExisting.id);
+    existingActivity = { ...rawExisting, trackpoints: hydratedTrackpoints };
   }
 
   const nowIso = new Date().toISOString();
   // Stamp per-field-group edit clocks (shoe/RPE/notes vs watch HR) for field-level sync merge.
   // `stampActivityFieldClocks` also advances `updatedAt` monotonically whenever any group changes.
+  const incomingWithProvenance: ActivityRecord = {
+    ...activity,
+    ...(activity.isSimulated !== undefined
+      ? { isSimulated: activity.isSimulated }
+      : rawExisting?.isSimulated !== undefined
+        ? { isSimulated: rawExisting.isSimulated }
+        : {}),
+    updatedAt: activity.updatedAt ?? nowIso,
+  };
   const stampedActivity: ActivityRecord = stampActivityFieldClocks(
-    existingActivity,
-    { ...activity, updatedAt: activity.updatedAt ?? nowIso },
+    needsDerivedRefresh ? rawExisting : existingActivity,
+    incomingWithProvenance,
     nowIso,
   );
-  const enrichedBase = enrichActivityDerivedMetrics(stampedActivity, state.profile);
+  const activityForEnrich: ActivityRecord = needsDerivedRefresh
+    ? {
+        ...stampedActivity,
+        trackpoints: hydratedTrackpoints ?? rawExisting?.trackpoints ?? [],
+      }
+    : stampedActivity;
+  const enrichedBase = enrichActivityDerivedMetrics(
+    activityForEnrich,
+    state.profile,
+    needsDerivedRefresh,
+  );
   const preservedSummaryMeta: ActivityRecord =
     enrichedBase.trackpoints === undefined && rawExisting !== undefined
       ? {
@@ -2127,9 +2607,12 @@ export async function saveActivityWithState(
         : preservedSummaryMeta;
 
   const skipTrackpoints =
-    enrichedActivity.trackpoints === undefined ||
+    !trackpointsProvidedByCaller ||
     (existingActivity !== undefined &&
       areTrackpointsUnchanged(existingActivity.trackpoints, enrichedActivity.trackpoints));
+  // P1-8: Refresh indexed best efforts whenever trackpoints are rewritten OR authoritative
+  // distance/timing changes (even when caller passed unchanged trackpoints).
+  const shouldRefreshBestEfforts = !skipTrackpoints || needsDerivedRefresh || distanceChanged;
 
   const idx = state.activities.findIndex((a) => a.id === enrichedActivity.id);
   if (idx >= 0) {
@@ -2139,16 +2622,30 @@ export async function saveActivityWithState(
   }
   state.activities.sort((a, b) => b.startedAt.localeCompare(a.startedAt));
 
-  // Distance calibration invalidates GPS-derived PRs of this activity: drop & re-scan.
+  // Distance calibration or simulation-flag change invalidates activity-linked derived PRs.
   let prRescan: ReturnType<typeof rescanActivityGpsPrs> | null = null;
-  if (existingActivity !== undefined && needsPrRescan(state.prs, existingActivity, enrichedActivity)) {
+  const needsLinkedDerivedPrRescan = state.prs.some(
+    (pr) =>
+      pr.activityId === enrichedActivity.id &&
+      isActivityDerivedPrSource(pr.source) &&
+      (enrichedActivity.isSimulated === true || pr.distanceMeters > enrichedActivity.distanceMeters),
+  );
+  if (
+    existingActivity !== undefined &&
+    (needsPrRescan(state.prs, existingActivity, enrichedActivity) || needsLinkedDerivedPrRescan)
+  ) {
     const enrichedForRescan: ActivityRecord =
       enrichedActivity.trackpoints !== undefined
         ? enrichedActivity
-        : { ...enrichedActivity, trackpoints: await getActivityTrackpoints(enrichedActivity.id) };
+        : {
+            ...enrichedActivity,
+            trackpoints: isWebMode
+              ? await getWebTrackpoints(enrichedActivity.id, webActiveTrackpointGeneration)
+              : await queryActivityTrackpointsSqlite(context.db, enrichedActivity.id),
+          };
 
     const linkedGpsPrs = state.prs.filter(
-      (pr) => pr.activityId === enrichedActivity.id && pr.source === 'gps_auto',
+      (pr) => pr.activityId === enrichedActivity.id && isActivityDerivedPrSource(pr.source),
     );
     let candidateActivities: ActivityRecord[] = [];
     if (linkedGpsPrs.length > 0) {
@@ -2156,10 +2653,19 @@ export async function saveActivityWithState(
       const candidates = state.activities.filter(
         (a) =>
           a.id !== enrichedActivity.id &&
+          !a.isSimulated &&
           a.distanceMeters >= minAffectedMeters &&
           (a.trackpointCount === undefined || a.trackpointCount >= 2),
       );
-      const tracksMap = await getActivitiesTrackpointsMap(candidates.map((c) => c.id));
+      const tracksMap = isWebMode
+        ? await getWebTrackpointsBulk(
+            candidates.map((c) => c.id),
+            webActiveTrackpointGeneration,
+          )
+        : await queryActivitiesTrackpointsMapSqlite(
+            context.db,
+            candidates.map((c) => c.id),
+          );
       candidateActivities = candidates.map((c) => ({
         ...c,
         trackpoints: tracksMap.get(c.id) ?? [],
@@ -2177,19 +2683,26 @@ export async function saveActivityWithState(
     state.prs = prRescan.prs;
   }
 
+  const prevShoeById = new Map(state.shoes.map((s) => [s.id, s]));
   const recomputed = recomputeShoesAndFitness(state);
+  const returnedActivity = needsDerivedRefresh
+    ? stripTrackpointsSummary(enrichedActivity)
+    : enrichedActivity;
 
-  if (isWeb) {
+  if (isWebMode) {
     if (!skipTrackpoints && enrichedActivity.trackpoints !== undefined) {
-      await putWebTrackpoints(enrichedActivity.id, enrichedActivity.trackpoints);
+      await putWebTrackpoints(enrichedActivity.id, enrichedActivity.trackpoints, {
+        requireDurable: hasBrowserIndexedDb(),
+        generation: webActiveTrackpointGeneration,
+      });
     }
-    writeWebStore(recomputed);
+    writeWebStore(recomputed, { throwOnError: true });
     if (enrichedActivity.plannedWorkoutId) {
       const owningIdx = recomputed.plans.findIndex((p) =>
         p.plan.weeks.some((w) => w.workouts.some((wo) => wo.id === enrichedActivity.plannedWorkoutId)),
       );
       if (owningIdx >= 0) {
-        const updatedPlan = await updateWorkoutStatus(
+        const updatedPlan = await updateWorkoutStatusWebUnlocked(
           recomputed.plans[owningIdx]!.id,
           enrichedActivity.plannedWorkoutId,
           'completed',
@@ -2200,58 +2713,97 @@ export async function saveActivityWithState(
         }
       }
     }
-    return { activity: enrichedActivity, state: stripStateTrackpoints(recomputed) };
+    return { activity: returnedActivity, state: stripStateTrackpoints(recomputed) };
   }
 
-  const db = await getNativeDb();
+  const db = context.db;
+  let linkedPlanIdx = -1;
+  let linkedPlanUpdated: StoredTrainingPlan | null = null;
   if (!skipTrackpoints) {
     invalidateTrackpointCache(enrichedActivity.id);
   }
-  await db.withTransactionAsync(async () => {
-    await upsertActivitySqlite(db, enrichedActivity, { skipTrackpoints });
-    if (prsChanged) {
-      await db.runAsync(
-        `DELETE FROM personal_records WHERE activity_id = ? AND source = 'gps_auto'`,
-        enrichedActivity.id,
-      );
-      for (const pr of recomputed.prs) {
-        await upsertPrSqlite(db, pr);
+  try {
+    await db.withTransactionAsync(async () => {
+      await upsertActivitySqlite(db, enrichedActivity, { skipTrackpoints });
+      if (skipTrackpoints && shouldRefreshBestEfforts) {
+        await replaceActivityBestEffortsSqlite(db, enrichedActivity);
       }
-      for (const removedId of prRescan!.removedIds) {
-        await recordSyncChangelogSqlite(db, 'personal_record', removedId, 'delete', { id: removedId });
+      if (prsChanged) {
+        await db.runAsync(
+          `DELETE FROM personal_records WHERE activity_id = ? AND source IN ('gps_auto', 'imported_gpx')`,
+          enrichedActivity.id,
+        );
+        for (const pr of recomputed.prs) {
+          await upsertPrSqlite(db, pr);
+        }
+        for (const removedId of prRescan!.removedIds) {
+          await recordSyncChangelogSqlite(db, 'personal_record', removedId, 'delete', { id: removedId });
+        }
       }
-    }
-    for (const shoe of recomputed.shoes) {
-      await upsertShoeSqlite(db, shoe);
-    }
-    await replaceDailyFitnessSqlite(db, recomputed.dailyFitness);
-    await recordSyncChangelogSqlite(db, 'activity', enrichedActivity.id, 'upsert', {
-      id: enrichedActivity.id,
-      distanceMeters: enrichedActivity.distanceMeters,
+      // P0-10: Update only shoes whose freshly recomputed mileage changed (all computed in-lock).
+      for (const shoe of recomputed.shoes) {
+        const prevShoe = prevShoeById.get(shoe.id);
+        if (!prevShoe || prevShoe.loggedDistanceMeters !== shoe.loggedDistanceMeters) {
+          await upsertShoeSqlite(db, shoe);
+        }
+      }
+      await replaceDailyFitnessSqlite(db, recomputed.dailyFitness);
+      await recordSyncChangelogSqlite(db, 'activity', enrichedActivity.id, 'upsert', {
+        id: enrichedActivity.id,
+        distanceMeters: enrichedActivity.distanceMeters,
+      });
+      if (enrichedActivity.plannedWorkoutId) {
+        const owningIdx = recomputed.plans.findIndex((p) =>
+          p.plan.weeks.some((w) => w.workouts.some((wo) => wo.id === enrichedActivity.plannedWorkoutId)),
+        );
+        if (owningIdx >= 0) {
+          const updatedPlan = await updateWorkoutStatusSqliteUnlocked(
+            db,
+            recomputed.plans[owningIdx]!.id,
+            enrichedActivity.plannedWorkoutId,
+            'completed',
+            enrichedActivity.id,
+            { inTransaction: true },
+          );
+          if (updatedPlan) {
+            linkedPlanIdx = owningIdx;
+            linkedPlanUpdated = updatedPlan;
+          }
+        }
+      }
     });
-  });
-
-  if (!skipTrackpoints) {
-    invalidateTrackpointCache(enrichedActivity.id);
-  }
-
-  if (enrichedActivity.plannedWorkoutId) {
-    const owningIdx = recomputed.plans.findIndex((p) =>
-      p.plan.weeks.some((w) => w.workouts.some((wo) => wo.id === enrichedActivity.plannedWorkoutId)),
-    );
-    if (owningIdx >= 0) {
-      const updatedPlan = await updateWorkoutStatus(
-        recomputed.plans[owningIdx]!.id,
-        enrichedActivity.plannedWorkoutId,
-        'completed',
-        enrichedActivity.id,
-      );
-      if (updatedPlan) {
-        recomputed.plans[owningIdx] = updatedPlan;
-      }
+  } finally {
+    if (!skipTrackpoints) {
+      invalidateTrackpointCache(enrichedActivity.id);
     }
   }
-  return { activity: enrichedActivity, state: stripStateTrackpoints(recomputed) };
+
+  if (linkedPlanIdx >= 0 && linkedPlanUpdated) {
+    recomputed.plans[linkedPlanIdx] = linkedPlanUpdated;
+  }
+  return { activity: returnedActivity, state: stripStateTrackpoints(recomputed) };
+}
+
+async function saveActivityWithStateUnlocked(
+  activity: ActivityRecord,
+): Promise<{ activity: ActivityRecord; state: AppStateSnapshot }> {
+  if (isWeb) {
+    return saveActivityWithStateCore(activity, { mode: 'web' });
+  }
+  const db = await getNativeDb();
+  return withTrackpointWriteLock(() =>
+    saveActivityWithStateCore(activity, { mode: 'native', db }),
+  );
+}
+
+export async function saveActivityWithState(
+  activity: ActivityRecord,
+): Promise<{ activity: ActivityRecord; state: AppStateSnapshot }> {
+  await initDb();
+  if (isWeb) {
+    return withWebMutationLock(() => saveActivityWithStateUnlocked(activity));
+  }
+  return saveActivityWithStateUnlocked(activity);
 }
 
 export async function saveActivity(activity: ActivityRecord): Promise<ActivityRecord> {
@@ -2264,118 +2816,132 @@ export async function mergeActivitySensors(
   payload: SensorMergePayload,
 ): Promise<ActivityRecord | null> {
   await initDb();
-  const state = await loadAppState();
-  const existing = state.activities.find((a) => a.id === activityId);
-  if (!existing) return null;
+  const buildMerged = (existing: ActivityRecord): ActivityRecord => {
+    const nextAvgHr = payload.avgHr ?? existing.avgHr;
+    const nextComputedTrimp =
+      payload.computedTrimp !== undefined && payload.computedTrimp > 0
+        ? payload.computedTrimp
+        : payload.avgHr !== undefined && payload.avgHr !== existing.avgHr
+          ? undefined
+          : existing.computedTrimp;
 
-  const nextAvgHr = payload.avgHr ?? existing.avgHr;
-  const nextComputedTrimp =
-    payload.computedTrimp !== undefined && payload.computedTrimp > 0
-      ? payload.computedTrimp
-      : payload.avgHr !== undefined && payload.avgHr !== existing.avgHr
-        ? undefined
-        : existing.computedTrimp;
-
-  const merged: ActivityRecord = {
-    ...existing,
-    hrSource: payload.hrSource,
-    avgHr: nextAvgHr,
-    maxHr: payload.maxHr ?? existing.maxHr,
-    avgCadenceSpm: payload.avgCadenceSpm ?? existing.avgCadenceSpm,
-    computedTrimp: nextComputedTrimp,
-    laps: payload.laps ?? existing.laps,
-    trackpoints: payload.trackpoints ?? existing.trackpoints,
-    updatedAt: new Date().toISOString(),
+    return {
+      ...existing,
+      hrSource: payload.hrSource,
+      avgHr: nextAvgHr,
+      maxHr: payload.maxHr ?? existing.maxHr,
+      avgCadenceSpm: payload.avgCadenceSpm ?? existing.avgCadenceSpm,
+      computedTrimp: nextComputedTrimp,
+      laps: payload.laps ?? existing.laps,
+      trackpoints: payload.trackpoints ?? existing.trackpoints,
+      updatedAt: new Date().toISOString(),
+    };
   };
 
-  return await saveActivity(merged);
+  if (isWeb) {
+    return withWebMutationLock(async () => {
+      const state = await loadAppState();
+      const existing = state.activities.find((a) => a.id === activityId);
+      if (!existing) return null;
+      const { activity: saved } = await saveActivityWithStateCore(buildMerged(existing), {
+        mode: 'web',
+      });
+      return saved;
+    });
+  }
+
+  const db = await getNativeDb();
+  return withTrackpointWriteLock(async () => {
+    const state = await loadStateFromSqliteUnlocked(db, false);
+    const existing = state.activities.find((a) => a.id === activityId);
+    if (!existing) return null;
+    const { activity: saved } = await saveActivityWithStateCore(buildMerged(existing), {
+      mode: 'native',
+      db,
+    });
+    return saved;
+  });
 }
 
 export async function upsertPr(pr: PersonalRecord): Promise<PersonalRecord> {
   await initDb();
   if (isWeb) {
-    const state = await loadAppState();
-    const idx = state.prs.findIndex((item) => item.id === pr.id);
-    if (idx >= 0) {
-      state.prs[idx] = pr;
-    } else {
-      state.prs.unshift(pr);
-    }
-    const normalizedList = normalizePrAllTimeFlags(state.prs);
-    const savedPr = normalizedList.find((item) => item.id === pr.id) ?? pr;
-    state.prs = normalizedList;
-    writeWebStore(state);
-    return savedPr;
+    return withWebMutationLock(async () => {
+      const state = await loadAppState();
+      const idx = state.prs.findIndex((item) => item.id === pr.id);
+      if (idx >= 0) {
+        state.prs[idx] = pr;
+      } else {
+        state.prs.unshift(pr);
+      }
+      const normalizedList = normalizePrAllTimeFlags(state.prs);
+      const savedPr = normalizedList.find((item) => item.id === pr.id) ?? pr;
+      state.prs = normalizedList;
+      writeWebStore(state, { throwOnError: true });
+      return savedPr;
+    });
   }
 
   const db = await getNativeDb();
-  const currentPrs = await loadPrsFromSqlite(db);
-  const idx = currentPrs.findIndex((item) => item.id === pr.id);
-  if (idx >= 0) {
-    currentPrs[idx] = pr;
-  } else {
-    currentPrs.unshift(pr);
-  }
-  const normalizedList = normalizePrAllTimeFlags(currentPrs);
-  const savedPr = normalizedList.find((item) => item.id === pr.id) ?? pr;
-
-  await db.withTransactionAsync(async () => {
-    for (const item of normalizedList) {
-      await upsertPrSqlite(db, item);
+  return withTrackpointWriteLock(async () => {
+    const currentPrs = await loadPrsFromSqlite(db);
+    const idx = currentPrs.findIndex((item) => item.id === pr.id);
+    if (idx >= 0) {
+      currentPrs[idx] = pr;
+    } else {
+      currentPrs.unshift(pr);
     }
-    await recordSyncChangelogSqlite(db, 'personal_record', savedPr.id, 'upsert', savedPr);
+    const normalizedList = normalizePrAllTimeFlags(currentPrs);
+    const savedPr = normalizedList.find((item) => item.id === pr.id) ?? pr;
+
+    await db.withTransactionAsync(async () => {
+      for (const item of normalizedList) {
+        await upsertPrSqlite(db, item);
+      }
+      await recordSyncChangelogSqlite(db, 'personal_record', savedPr.id, 'upsert', savedPr);
+    });
+    return savedPr;
   });
-  return savedPr;
 }
 
 export async function deletePr(prId: string): Promise<boolean> {
   await initDb();
   if (isWeb) {
-    const state = await loadAppState();
-    const exists = state.prs.some((item) => item.id === prId);
-    if (!exists) return false;
-    state.prs = normalizePrAllTimeFlags(state.prs.filter((item) => item.id !== prId));
-    writeWebStore(state);
-    return true;
+    return withWebMutationLock(async () => {
+      const state = await loadAppState();
+      const exists = state.prs.some((item) => item.id === prId);
+      if (!exists) return false;
+      state.prs = normalizePrAllTimeFlags(state.prs.filter((item) => item.id !== prId));
+      writeWebStore(state, { throwOnError: true });
+      return true;
+    });
   }
 
   const db = await getNativeDb();
-  const currentPrs = await loadPrsFromSqlite(db);
-  if (!currentPrs.some((item) => item.id === prId)) return false;
+  return withTrackpointWriteLock(async () => {
+    const currentPrs = await loadPrsFromSqlite(db);
+    if (!currentPrs.some((item) => item.id === prId)) return false;
 
-  const normalizedList = normalizePrAllTimeFlags(currentPrs.filter((item) => item.id !== prId));
-  await db.withTransactionAsync(async () => {
-    await db.runAsync('DELETE FROM personal_records WHERE id = ?', prId);
-    for (const item of normalizedList) {
-      await upsertPrSqlite(db, item);
-    }
-    await recordSyncChangelogSqlite(db, 'personal_record', prId, 'delete', { id: prId });
+    const normalizedList = normalizePrAllTimeFlags(currentPrs.filter((item) => item.id !== prId));
+    await db.withTransactionAsync(async () => {
+      await db.runAsync('DELETE FROM personal_records WHERE id = ?', prId);
+      for (const item of normalizedList) {
+        await upsertPrSqlite(db, item);
+      }
+      await recordSyncChangelogSqlite(db, 'personal_record', prId, 'delete', { id: prId });
+    });
+    return true;
   });
-  return true;
 }
 
-export async function saveShoe(shoe: ShoeRecord): Promise<ShoeRecord> {
-  await initDb();
+async function saveShoeSqliteUnlocked(
+  db: SQLite.SQLiteDatabase,
+  shoe: ShoeRecord,
+): Promise<ShoeRecord> {
   const stampedShoe: ShoeRecord = {
     ...shoe,
     updatedAt: new Date().toISOString(),
   };
-
-  if (isWeb) {
-    const state = await loadAppState();
-    const idx = state.shoes.findIndex((s) => s.id === stampedShoe.id);
-    if (idx >= 0) {
-      state.shoes[idx] = stampedShoe;
-    } else {
-      state.shoes.unshift(stampedShoe);
-    }
-    const recomputed = recomputeShoesAndFitness(state);
-    const savedShoe = recomputed.shoes.find((s) => s.id === stampedShoe.id) ?? stampedShoe;
-    writeWebStore(recomputed);
-    return savedShoe;
-  }
-
-  const db = await getNativeDb();
   const shoeRows = await db.getAllAsync<ShoeRow>('SELECT * FROM shoes ORDER BY is_retired ASC, created_at DESC');
   const shoes = shoeRows.map(mapShoeRow);
   const idx = shoes.findIndex((s) => s.id === stampedShoe.id);
@@ -2393,25 +2959,63 @@ export async function saveShoe(shoe: ShoeRecord): Promise<ShoeRecord> {
   return savedShoe;
 }
 
-export async function retireShoe(shoeId: string, isRetired = true): Promise<ShoeRecord | null> {
-  await initDb();
-  let existing: ShoeRecord | null = null;
-  if (isWeb) {
-    const state = await loadAppState();
-    existing = state.shoes.find((s) => s.id === shoeId) ?? null;
-  } else {
-    const db = await getNativeDb();
-    const row = await db.getFirstAsync<ShoeRow>('SELECT * FROM shoes WHERE id = ? LIMIT 1', shoeId);
-    existing = row ? mapShoeRow(row) : null;
-  }
-  if (!existing) return null;
-
-  const updated: ShoeRecord = {
-    ...existing,
-    isRetired,
+async function saveShoeWebUnlocked(shoe: ShoeRecord): Promise<ShoeRecord> {
+  const stampedShoe: ShoeRecord = {
+    ...shoe,
     updatedAt: new Date().toISOString(),
   };
-  return saveShoe(updated);
+  const state = await loadAppState();
+  const idx = state.shoes.findIndex((s) => s.id === stampedShoe.id);
+  if (idx >= 0) {
+    state.shoes[idx] = stampedShoe;
+  } else {
+    state.shoes.unshift(stampedShoe);
+  }
+  const recomputed = recomputeShoesAndFitness(state);
+  const savedShoe = recomputed.shoes.find((s) => s.id === stampedShoe.id) ?? stampedShoe;
+  writeWebStore(recomputed, { throwOnError: true });
+  return savedShoe;
+}
+
+export async function saveShoe(shoe: ShoeRecord): Promise<ShoeRecord> {
+  await initDb();
+  if (isWeb) {
+    return withWebMutationLock(() => saveShoeWebUnlocked(shoe));
+  }
+
+  const db = await getNativeDb();
+  return withTrackpointWriteLock(() => saveShoeSqliteUnlocked(db, shoe));
+}
+
+export async function retireShoe(shoeId: string, isRetired = true): Promise<ShoeRecord | null> {
+  await initDb();
+  if (isWeb) {
+    return withWebMutationLock(async () => {
+      const state = await loadAppState();
+      const existing = state.shoes.find((s) => s.id === shoeId) ?? null;
+      if (!existing) return null;
+      const updated: ShoeRecord = {
+        ...existing,
+        isRetired,
+        updatedAt: new Date().toISOString(),
+      };
+      return saveShoeWebUnlocked(updated);
+    });
+  }
+
+  const db = await getNativeDb();
+  return withTrackpointWriteLock(async () => {
+    const row = await db.getFirstAsync<ShoeRow>('SELECT * FROM shoes WHERE id = ? LIMIT 1', shoeId);
+    const existing = row ? mapShoeRow(row) : null;
+    if (!existing) return null;
+
+    const updated: ShoeRecord = {
+      ...existing,
+      isRetired,
+      updatedAt: new Date().toISOString(),
+    };
+    return saveShoeSqliteUnlocked(db, updated);
+  });
 }
 
 export async function saveAiProvider(provider: AiProviderConfig): Promise<AiProviderConfig> {
@@ -2423,24 +3027,28 @@ export async function saveAiProvider(provider: AiProviderConfig): Promise<AiProv
   };
 
   if (isWeb) {
-    const state = await loadAppState();
-    const providers = state.aiProviders.map((p) =>
-      sanitized.isDefault ? { ...p, isDefault: false } : p,
-    );
-    const idx = providers.findIndex((p) => p.id === sanitized.id);
-    if (idx >= 0) {
-      providers[idx] = sanitized;
-    } else {
-      providers.push(sanitized);
-    }
-    state.aiProviders = providers;
-    writeWebStore(state);
-    return sanitized;
+    return withWebMutationLock(async () => {
+      const state = await loadAppState();
+      const providers = state.aiProviders.map((p) =>
+        sanitized.isDefault ? { ...p, isDefault: false } : p,
+      );
+      const idx = providers.findIndex((p) => p.id === sanitized.id);
+      if (idx >= 0) {
+        providers[idx] = sanitized;
+      } else {
+        providers.push(sanitized);
+      }
+      state.aiProviders = providers;
+      writeWebStore(state, { throwOnError: true });
+      return sanitized;
+    });
   }
 
   const db = await getNativeDb();
-  await db.withTransactionAsync(async () => {
-    await upsertAiProviderSqlite(db, sanitized);
+  await withTrackpointWriteLock(async () => {
+    await db.withTransactionAsync(async () => {
+      await upsertAiProviderSqlite(db, sanitized);
+    });
   });
   return sanitized;
 }
@@ -2448,32 +3056,46 @@ export async function saveAiProvider(provider: AiProviderConfig): Promise<AiProv
 export async function deleteAiProvider(providerId: string): Promise<void> {
   await initDb();
   if (isWeb) {
-    const state = await loadAppState();
-    state.aiProviders = state.aiProviders.filter((p) => p.id !== providerId);
-    writeWebStore(state);
-    return;
+    return withWebMutationLock(async () => {
+      const state = await loadAppState();
+      state.aiProviders = state.aiProviders.filter((p) => p.id !== providerId);
+      writeWebStore(state, { throwOnError: true });
+    });
   }
   const db = await getNativeDb();
-  await db.runAsync('DELETE FROM ai_providers WHERE id = ?', providerId);
+  await withTrackpointWriteLock(async () => {
+    await db.runAsync('DELETE FROM ai_providers WHERE id = ?', providerId);
+  });
+}
+
+async function saveProposalSqliteUnlocked(
+  db: SQLite.SQLiteDatabase,
+  proposal: AiProposal,
+): Promise<AiProposal> {
+  await upsertProposalSqlite(db, proposal);
+  return proposal;
+}
+
+async function saveProposalWebUnlocked(proposal: AiProposal): Promise<AiProposal> {
+  const state = await loadAppState();
+  const idx = state.proposals.findIndex((p) => p.id === proposal.id);
+  if (idx >= 0) {
+    state.proposals[idx] = proposal;
+  } else {
+    state.proposals.unshift(proposal);
+  }
+  writeWebStore(state, { throwOnError: true });
+  return proposal;
 }
 
 export async function saveProposal(proposal: AiProposal): Promise<AiProposal> {
   await initDb();
   if (isWeb) {
-    const state = await loadAppState();
-    const idx = state.proposals.findIndex((p) => p.id === proposal.id);
-    if (idx >= 0) {
-      state.proposals[idx] = proposal;
-    } else {
-      state.proposals.unshift(proposal);
-    }
-    writeWebStore(state);
-    return proposal;
+    return withWebMutationLock(() => saveProposalWebUnlocked(proposal));
   }
 
   const db = await getNativeDb();
-  await upsertProposalSqlite(db, proposal);
-  return proposal;
+  return withTrackpointWriteLock(() => saveProposalSqliteUnlocked(db, proposal));
 }
 
 export async function resolveProposal(
@@ -2481,17 +3103,28 @@ export async function resolveProposal(
   status: 'applied' | 'rejected' | 'reverted',
 ): Promise<AiProposal | null> {
   await initDb();
-  let existing: AiProposal | null = null;
   if (isWeb) {
-    const state = await loadAppState();
-    existing = state.proposals.find((p) => p.id === proposalId) ?? null;
-  } else {
-    const db = await getNativeDb();
+    return withWebMutationLock(async () => {
+      const state = await loadAppState();
+      const existing = state.proposals.find((p) => p.id === proposalId) ?? null;
+      if (!existing) return null;
+      const resolved: AiProposal = {
+        ...existing,
+        status,
+        resolvedAt: new Date().toISOString(),
+      };
+      await saveProposalWebUnlocked(resolved);
+      return resolved;
+    });
+  }
+
+  const db = await getNativeDb();
+  return withTrackpointWriteLock(async () => {
     const row = await db.getFirstAsync<ProposalRow>(
       'SELECT * FROM ai_proposals WHERE id = ? LIMIT 1',
       proposalId,
     );
-    existing = row
+    const existing = row
       ? {
           id: row.id,
           origin: row.origin as AiProposal['origin'],
@@ -2504,17 +3137,16 @@ export async function resolveProposal(
           resolvedAt: row.resolved_at ?? undefined,
         }
       : null;
-  }
-  if (!existing) return null;
+    if (!existing) return null;
 
-  const resolved: AiProposal = {
-    ...existing,
-    status,
-    resolvedAt: new Date().toISOString(),
-  };
+    const resolved: AiProposal = {
+      ...existing,
+      status,
+      resolvedAt: new Date().toISOString(),
+    };
 
-  await saveProposal(resolved);
-  return resolved;
+    return saveProposalSqliteUnlocked(db, resolved);
+  });
 }
 
 export async function resetToCleanState(
@@ -2522,338 +3154,491 @@ export async function resetToCleanState(
 ): Promise<AppStateSnapshot> {
   await initDb();
   const clean = createCleanState(options);
-  invalidateTrackpointCache();
 
   if (isWeb) {
-    await clearWebTrackpoints();
-    writeWebStore(clean);
-    return cloneState(stripStateTrackpoints(clean));
+    return withWebMutationLock(async () => {
+      invalidateTrackpointCache();
+      await clearWebTrackpoints();
+      writeWebStore(clean, {
+        throwOnError: true,
+        trackpointGeneration: '',
+        allowStripInlineTrackpoints: true,
+      });
+      return cloneState(stripStateTrackpoints(clean));
+    });
   }
 
   const db = await getNativeDb();
-  await persistFullStateToSqlite(db, clean);
-  invalidateTrackpointCache();
+  await withTrackpointWriteLock(async () => {
+    invalidateTrackpointCache();
+    try {
+      await persistFullStateToSqlite(db, clean);
+    } finally {
+      invalidateTrackpointCache();
+    }
+  });
   return clean;
 }
 
 export async function resetToSeedData(locale: Locale = 'en'): Promise<AppStateSnapshot> {
   await initDb();
   const seeded = createSeedState(new Date(), locale);
-  invalidateTrackpointCache();
 
   if (isWeb) {
-    await clearWebTrackpoints();
-    const seedEntries = seeded.activities
-      .filter((a) => a.trackpoints !== undefined && a.trackpoints.length > 0)
-      .map((a) => ({ activityId: a.id, points: a.trackpoints! }));
-    if (seedEntries.length > 0) {
-      await putWebTrackpointsBulk(seedEntries);
-    }
-    const stampedSeed: AppStateSnapshot = {
-      ...seeded,
-      activities: seeded.activities.map((a) =>
-        a.trackpoints !== undefined ? stampPreviewMetadata(a) : a,
-      ),
-    };
-    writeWebStore(stampedSeed);
-    return cloneState(stripStateTrackpoints(stampedSeed));
+    return withWebMutationLock(async () => {
+      invalidateTrackpointCache();
+      const seedEntries = seeded.activities
+        .filter((a) => a.trackpoints !== undefined && a.trackpoints.length > 0)
+        .map((a) => ({ activityId: a.id, points: a.trackpoints! }));
+      const staged = await stageWebTrackpointsGeneration(seedEntries, {
+        requireDurable: hasBrowserIndexedDb(),
+      });
+      const stampedSeed: AppStateSnapshot = {
+        ...seeded,
+        activities: seeded.activities.map((a) =>
+          a.trackpoints !== undefined ? stampPreviewMetadata(a) : a,
+        ),
+      };
+      try {
+        writeWebStore(stampedSeed, {
+          throwOnError: true,
+          trackpointGeneration: staged.generation,
+          allowStripInlineTrackpoints: true,
+        });
+      } catch (error) {
+        try {
+          await abortWebTrackpointsGeneration(staged.generation);
+        } catch {
+          // Best-effort staged cleanup; rethrow the original commit error.
+        }
+        throw error;
+      }
+      try {
+        await pruneWebTrackpointsExceptGeneration(staged.generation);
+      } catch {
+        // New generation is already committed; stale keys can be pruned on next restore.
+      }
+      return cloneState(stripStateTrackpoints(stampedSeed));
+    });
   }
 
   const db = await getNativeDb();
-  await persistFullStateToSqlite(db, seeded);
-  invalidateTrackpointCache();
+  await withTrackpointWriteLock(async () => {
+    invalidateTrackpointCache();
+    try {
+      await persistFullStateToSqlite(db, seeded);
+    } finally {
+      invalidateTrackpointCache();
+    }
+  });
   return seeded;
+}
+
+interface PrPromotionCandidate {
+  activityId: string;
+  distanceCategory: DistanceCategory;
+  distanceMeters: number;
+  durationSec: number;
+  avgPaceSecPerKm: number;
+  estimatedVdot: number;
+  achievedAt: string;
+}
+
+function applyRunnerUpPrPromotions(
+  remainingPrs: ReadonlyArray<PersonalRecord>,
+  affectedCategories: ReadonlyArray<DistanceCategory>,
+  bestEffortByCategory: ReadonlyMap<DistanceCategory, PrPromotionCandidate>,
+  stamp: number = Date.now(),
+): { prs: PersonalRecord[]; promotedPrs: PersonalRecord[] } {
+  const nextPrs = [...remainingPrs];
+  const promotedPrs: PersonalRecord[] = [];
+  for (let i = 0; i < affectedCategories.length; i += 1) {
+    const category = affectedCategories[i]!;
+    const bestEffort = bestEffortByCategory.get(category);
+    if (!bestEffort) continue;
+
+    const fastestRemaining = nextPrs
+      .filter((pr) => pr.distanceCategory === category)
+      .sort((a, b) => a.durationSec - b.durationSec)[0];
+    if (fastestRemaining && fastestRemaining.durationSec <= bestEffort.durationSec) {
+      continue;
+    }
+    const alreadyTracked = nextPrs.some(
+      (pr) =>
+        pr.distanceCategory === category &&
+        pr.activityId === bestEffort.activityId &&
+        Math.abs(pr.durationSec - bestEffort.durationSec) <= 2,
+    );
+    if (alreadyTracked) continue;
+
+    const promoted: PersonalRecord = {
+      id: `pr-promo-${bestEffort.activityId}-${category}-${stamp}-${i}`,
+      distanceCategory: category,
+      distanceMeters: bestEffort.distanceMeters,
+      durationSec: bestEffort.durationSec,
+      avgPaceSecPerKm: bestEffort.avgPaceSecPerKm,
+      estimatedVdot: bestEffort.estimatedVdot,
+      achievedAt: bestEffort.achievedAt,
+      source: 'gps_auto',
+      activityId: bestEffort.activityId,
+      isAllTimeBest: true,
+    };
+    nextPrs.unshift(promoted);
+    promotedPrs.push(promoted);
+  }
+  return {
+    prs: normalizePrAllTimeFlags(nextPrs),
+    promotedPrs,
+  };
+}
+
+function validateFullBackupActivitiesIntegrity(activities: ReadonlyArray<ActivityRecord>): void {
+  for (const act of activities) {
+    const claimedCount = typeof act.trackpointCount === 'number' ? act.trackpointCount : 0;
+    const claimedHash =
+      typeof act.trackpointsHash === 'string' && act.trackpointsHash.trim().length > 0
+        ? act.trackpointsHash.trim()
+        : '';
+    if (claimedCount > 0) {
+      if (!Array.isArray(act.trackpoints) || act.trackpoints.length !== claimedCount) {
+        throw new Error(
+          `Incomplete backup: activity ${act.id} missing trackpoints (expected ${claimedCount}, got ${Array.isArray(act.trackpoints) ? act.trackpoints.length : 'none'}).`,
+        );
+      }
+    }
+    if (claimedHash.length > 0) {
+      if (!Array.isArray(act.trackpoints)) {
+        throw new Error(
+          `Incomplete backup: activity ${act.id} missing trackpoints for hash verification (expected hash ${claimedHash}).`,
+        );
+      }
+      const computedHash = computeTrackpointsHash(act.trackpoints);
+      if (computedHash !== claimedHash) {
+        throw new Error(
+          `Corrupted backup: activity ${act.id} trackpointsHash mismatch (expected ${claimedHash}, computed ${computedHash ?? 'null'}).`,
+        );
+      }
+    }
+  }
 }
 
 export async function deleteActivity(activityId: string): Promise<boolean> {
   await initDb();
-  const state = await loadAppState();
-  const exists = state.activities.some((a) => a.id === activityId);
-  if (!exists) return false;
+  const runDeleteWithState = async (
+    context: { mode: 'web' } | { mode: 'native'; db: NativeSqliteDb },
+  ): Promise<boolean> => {
+    const isWebMode = context.mode === 'web';
+    const state = isWebMode
+      ? await loadAppState()
+      : await loadStateFromSqliteUnlocked(context.db, false);
+    const exists = state.activities.some((a) => a.id === activityId);
+    if (!exists) return false;
 
-  const remaining = state.activities.filter((a) => a.id !== activityId);
-  const nowIso = new Date().toISOString();
-  const cleanedPlans = state.plans.map((sp) => {
-    let changed = false;
-    const nextWeeks = sp.plan.weeks.map((week) => ({
-      ...week,
-      workouts: week.workouts.map((wo) => {
-        if (wo.linkedActivityId === activityId) {
-          changed = true;
-          const replacement = remaining
-            .filter((a) => a.plannedWorkoutId === wo.id)
-            .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
-          if (replacement) {
-            return { ...wo, linkedActivityId: replacement.id, status: 'completed' as WorkoutStatus };
+    const remaining = state.activities.filter((a) => a.id !== activityId);
+    const nowIso = new Date().toISOString();
+    const cleanedPlans = state.plans.map((sp) => {
+      let changed = false;
+      const nextWeeks = sp.plan.weeks.map((week) => ({
+        ...week,
+        workouts: week.workouts.map((wo) => {
+          if (wo.linkedActivityId === activityId) {
+            changed = true;
+            const replacement = remaining
+              .filter((a) => a.plannedWorkoutId === wo.id)
+              .sort((a, b) => b.startedAt.localeCompare(a.startedAt))[0];
+            if (replacement) {
+              return { ...wo, linkedActivityId: replacement.id, status: 'completed' as WorkoutStatus };
+            }
+            return { ...wo, linkedActivityId: undefined, status: 'planned' as WorkoutStatus };
           }
-          return { ...wo, linkedActivityId: undefined, status: 'planned' as WorkoutStatus };
-        }
-        return wo;
-      }),
-    }));
-    if (!changed) return sp;
-    const nextPlan: OpenRunnerPlanV1 = { ...sp.plan, weeks: nextWeeks };
-    return {
-      ...sp,
-      plan: nextPlan,
-      rawSourceJson: JSON.stringify(nextPlan, null, 2),
-      updatedAt: nowIso,
-    };
-  });
+          return wo;
+        }),
+      }));
+      if (!changed) return sp;
+      const nextPlan: OpenRunnerPlanV1 = { ...sp.plan, weeks: nextWeeks };
+      return {
+        ...sp,
+        plan: nextPlan,
+        rawSourceJson: JSON.stringify(nextPlan, null, 2),
+        updatedAt: nowIso,
+      };
+    });
 
-  const recomputed = recomputeShoesAndFitness({
-    ...state,
-    activities: remaining,
-    plans: cleanedPlans,
-  });
+    const ownedGpsPrs = state.prs.filter(
+      (pr) => pr.activityId === activityId && isActivityDerivedPrSource(pr.source),
+    );
+    const affectedCategories = Array.from(
+      new Set(ownedGpsPrs.map((pr) => pr.distanceCategory)),
+    );
+    const ownedGpsPrIds = new Set(ownedGpsPrs.map((pr) => pr.id));
+    const remainingPrs = ownedGpsPrs.length > 0
+      ? state.prs.filter((pr) => !ownedGpsPrIds.has(pr.id))
+      : state.prs;
+
+    const recomputed = recomputeShoesAndFitness({
+      ...state,
+      activities: remaining,
+      plans: cleanedPlans,
+      prs: remainingPrs,
+    });
+
+    if (isWebMode) {
+      if (ownedGpsPrs.length > 0 && affectedCategories.length > 0) {
+        const affectedSet = new Set<DistanceCategory>(affectedCategories);
+        const minAffectedMeters = Math.min(...ownedGpsPrs.map((pr) => pr.distanceMeters));
+        const candidates = remaining.filter(
+          (a) =>
+            !a.isSimulated &&
+            a.distanceMeters >= minAffectedMeters &&
+            (a.trackpointCount === undefined || a.trackpointCount >= 2),
+        );
+        const tracksMap = await getWebTrackpointsBulk(
+          candidates.map((c) => c.id),
+          webActiveTrackpointGeneration,
+        );
+        const bestEffortByCategory = new Map<DistanceCategory, PrPromotionCandidate>();
+        for (const candAct of candidates) {
+          const pts = tracksMap.get(candAct.id) ?? [];
+          if (pts.length < 2) continue;
+          const reconciledPts =
+            candAct.distanceMeters > 0
+              ? reconcileTrackpointsToDistance(pts, candAct.distanceMeters)
+              : pts;
+          const efforts = detectBestEfforts(reconciledPts).filter(
+            (cand) => !(candAct.distanceMeters > 0 && cand.distanceMeters > candAct.distanceMeters),
+          );
+          for (const effort of efforts) {
+            if (!affectedSet.has(effort.distanceCategory)) continue;
+            const durationSec = Math.round(effort.durationSec);
+            const prevBest = bestEffortByCategory.get(effort.distanceCategory);
+            if (!prevBest || durationSec < prevBest.durationSec) {
+              bestEffortByCategory.set(effort.distanceCategory, {
+                activityId: candAct.id,
+                distanceCategory: effort.distanceCategory,
+                distanceMeters: effort.distanceMeters,
+                durationSec,
+                avgPaceSecPerKm: Math.round(effort.avgPaceSecPerKm),
+                estimatedVdot: Math.round(effort.estimatedVdot * 10) / 10,
+                achievedAt: candAct.startedAt,
+              });
+            }
+          }
+        }
+        const { prs: normalizedPrs } = applyRunnerUpPrPromotions(
+          remainingPrs,
+          affectedCategories,
+          bestEffortByCategory,
+        );
+        recomputed.prs = normalizedPrs;
+      }
+      await deleteWebTrackpoints(activityId, webActiveTrackpointGeneration);
+      writeWebStore(recomputed, { throwOnError: true });
+      return true;
+    }
+
+    const db = context.db;
+    invalidateTrackpointCache(activityId);
+    try {
+      await db.withTransactionAsync(async () => {
+        await db.runAsync('DELETE FROM activities WHERE id = ?', activityId);
+        if (ownedGpsPrs.length > 0) {
+          const delPlaceholders = ownedGpsPrs.map(() => '?').join(', ');
+          await db.runAsync(
+            `DELETE FROM personal_records WHERE id IN (${delPlaceholders})`,
+            ...ownedGpsPrs.map((pr) => pr.id),
+          );
+          for (const pr of ownedGpsPrs) {
+            await recordSyncChangelogSqlite(db, 'personal_record', pr.id, 'delete', { id: pr.id });
+          }
+
+          const bestEffortByCategory = new Map<DistanceCategory, PrPromotionCandidate>();
+          for (const category of affectedCategories) {
+            const bestEffort = await db.getFirstAsync<BestEffortRow>(
+              `SELECT e.activity_id, e.distance_category, e.distance_meters, e.duration_sec,
+                      e.avg_pace_sec_per_km, e.estimated_vdot, e.achieved_at
+                 FROM activity_best_efforts e
+                 INNER JOIN activities a ON a.id = e.activity_id
+                WHERE e.distance_category = ?
+                  AND e.activity_id != ?
+                  AND COALESCE(a.is_simulated, 0) = 0
+                ORDER BY e.duration_sec ASC
+                LIMIT 1`,
+              category,
+              activityId,
+            );
+            if (!bestEffort) continue;
+            bestEffortByCategory.set(category, {
+              activityId: bestEffort.activity_id,
+              distanceCategory: category,
+              distanceMeters: bestEffort.distance_meters,
+              durationSec: bestEffort.duration_sec,
+              avgPaceSecPerKm: bestEffort.avg_pace_sec_per_km,
+              estimatedVdot: bestEffort.estimated_vdot,
+              achievedAt: bestEffort.achieved_at,
+            });
+          }
+
+          const { prs: normalizedPrs, promotedPrs } = applyRunnerUpPrPromotions(
+            remainingPrs,
+            affectedCategories,
+            bestEffortByCategory,
+          );
+          const affectedSet = new Set<DistanceCategory>(affectedCategories);
+          for (const pr of normalizedPrs) {
+            if (affectedSet.has(pr.distanceCategory)) {
+              await upsertPrSqlite(db, pr);
+            }
+          }
+          for (const promoted of promotedPrs) {
+            await recordSyncChangelogSqlite(db, 'personal_record', promoted.id, 'upsert', promoted);
+          }
+        }
+        for (const sp of cleanedPlans) {
+          if (sp.updatedAt === nowIso) {
+            await upsertPlanSqlite(db, sp);
+          }
+        }
+        for (const shoe of recomputed.shoes) {
+          await upsertShoeSqlite(db, shoe);
+        }
+        await replaceDailyFitnessSqlite(db, recomputed.dailyFitness);
+        await recordSyncChangelogSqlite(db, 'activity', activityId, 'delete', { id: activityId });
+      });
+    } finally {
+      invalidateTrackpointCache(activityId);
+    }
+    return true;
+  };
 
   if (isWeb) {
-    await deleteWebTrackpoints(activityId);
-    writeWebStore(recomputed);
-    return true;
+    return withWebMutationLock(() => runDeleteWithState({ mode: 'web' }));
   }
-
-  const ownedGpsPrs = state.prs.filter(
-    (pr) => pr.activityId === activityId && pr.source === 'gps_auto',
-  );
-  const affectedCategories = Array.from(
-    new Set(ownedGpsPrs.map((pr) => pr.distanceCategory)),
-  );
-  const ownedGpsPrIds = new Set(ownedGpsPrs.map((pr) => pr.id));
-  const remainingPrs = ownedGpsPrs.length > 0
-    ? state.prs.filter((pr) => !ownedGpsPrIds.has(pr.id))
-    : state.prs;
-
   const db = await getNativeDb();
-  invalidateTrackpointCache(activityId);
-  await db.withTransactionAsync(async () => {
-    await db.runAsync('DELETE FROM activities WHERE id = ?', activityId);
-    if (ownedGpsPrs.length > 0) {
-      const delPlaceholders = ownedGpsPrs.map(() => '?').join(', ');
-      await db.runAsync(
-        `DELETE FROM personal_records WHERE id IN (${delPlaceholders})`,
-        ...ownedGpsPrs.map((pr) => pr.id),
-      );
-      for (const pr of ownedGpsPrs) {
-        await recordSyncChangelogSqlite(db, 'personal_record', pr.id, 'delete', { id: pr.id });
-      }
-
-      const nextPrs = [...remainingPrs];
-      const promotedPrs: PersonalRecord[] = [];
-      const stamp = Date.now();
-      for (let i = 0; i < affectedCategories.length; i += 1) {
-        const category = affectedCategories[i]!;
-        const bestEffort = await db.getFirstAsync<BestEffortRow>(
-          `SELECT activity_id, distance_category, distance_meters, duration_sec,
-                  avg_pace_sec_per_km, estimated_vdot, achieved_at
-             FROM activity_best_efforts
-            WHERE distance_category = ?
-              AND activity_id != ?
-            ORDER BY duration_sec ASC
-            LIMIT 1`,
-          category,
-          activityId,
-        );
-        if (!bestEffort) continue;
-
-        const fastestRemaining = nextPrs
-          .filter((pr) => pr.distanceCategory === category)
-          .sort((a, b) => a.durationSec - b.durationSec)[0];
-        if (fastestRemaining && fastestRemaining.durationSec <= bestEffort.duration_sec) {
-          continue;
-        }
-        const alreadyTracked = nextPrs.some(
-          (pr) =>
-            pr.distanceCategory === category &&
-            pr.activityId === bestEffort.activity_id &&
-            Math.abs(pr.durationSec - bestEffort.duration_sec) <= 2,
-        );
-        if (alreadyTracked) continue;
-
-        const promoted: PersonalRecord = {
-          id: `pr-promo-${bestEffort.activity_id}-${category}-${stamp}-${i}`,
-          distanceCategory: category,
-          distanceMeters: bestEffort.distance_meters,
-          durationSec: bestEffort.duration_sec,
-          avgPaceSecPerKm: bestEffort.avg_pace_sec_per_km,
-          estimatedVdot: bestEffort.estimated_vdot,
-          achievedAt: bestEffort.achieved_at,
-          source: 'gps_auto',
-          activityId: bestEffort.activity_id,
-          isAllTimeBest: true,
-        };
-        nextPrs.unshift(promoted);
-        promotedPrs.push(promoted);
-      }
-
-      const normalizedPrs = normalizePrAllTimeFlags(nextPrs);
-      const affectedSet = new Set<DistanceCategory>(affectedCategories);
-      for (const pr of normalizedPrs) {
-        if (affectedSet.has(pr.distanceCategory)) {
-          await upsertPrSqlite(db, pr);
-        }
-      }
-      for (const promoted of promotedPrs) {
-        await recordSyncChangelogSqlite(db, 'personal_record', promoted.id, 'upsert', promoted);
-      }
-    }
-    for (const sp of cleanedPlans) {
-      if (sp.updatedAt === nowIso) {
-        await upsertPlanSqlite(db, sp);
-      }
-    }
-    for (const shoe of recomputed.shoes) {
-      await upsertShoeSqlite(db, shoe);
-    }
-    await replaceDailyFitnessSqlite(db, recomputed.dailyFitness);
-    await recordSyncChangelogSqlite(db, 'activity', activityId, 'delete', { id: activityId });
-  });
-  invalidateTrackpointCache(activityId);
-  return true;
+  return withTrackpointWriteLock(() => runDeleteWithState({ mode: 'native', db }));
 }
 
 export async function recalculateAllMetrics(
   options: RecalculateMetricsOptions = {},
 ): Promise<{ state: AppStateSnapshot; report: RecalculateMetricsReport }> {
   await initDb();
-  const forceActivityLoad = options.forceActivityLoad ?? true;
-  const shouldRecomputeFitness = options.recomputeFitnessCurve ?? true;
-  const shouldRecomputeShoes = options.recomputeShoes ?? true;
-  const shouldRescanPrs = options.rescanPrs ?? true;
-  const shouldCalibrateVdot = Boolean(options.calibrateVdot);
-  const current = await loadAppState({ includeTrackpoints: forceActivityLoad || shouldRescanPrs });
+  const runRecalcWithState = async (
+    context: { mode: 'web' } | { mode: 'native'; db: NativeSqliteDb },
+  ): Promise<{ state: AppStateSnapshot; report: RecalculateMetricsReport }> => {
+    const isWebMode = context.mode === 'web';
+    const forceActivityLoad = options.forceActivityLoad ?? true;
+    const shouldRecomputeFitness = options.recomputeFitnessCurve ?? true;
+    const shouldRecomputeShoes = options.recomputeShoes ?? true;
+    const shouldRescanPrs = options.rescanPrs ?? true;
+    const shouldCalibrateVdot = Boolean(options.calibrateVdot);
+    const current = isWebMode
+      ? await loadAppState({ includeTrackpoints: forceActivityLoad || shouldRescanPrs })
+      : await loadStateFromSqliteUnlocked(context.db, forceActivityLoad || shouldRescanPrs);
 
-  const prevLatestFit = current.dailyFitness[current.dailyFitness.length - 1];
-  const before = {
-    vdot: current.profile.fitnessVdot,
-    thresholdPaceSecPerKm: current.profile.thresholdPaceSecPerKm,
-    ctl: prevLatestFit?.ctl ?? 0,
-    atl: prevLatestFit?.atl ?? 0,
-    tsb: prevLatestFit?.tsb ?? 0,
-  };
-
-  let nextProfile = current.profile;
-  let calibratedVdot = false;
-  if (shouldCalibrateVdot) {
-    const forecast = estimateRealisticFitnessAndRaces({
-      prs: current.prs,
-      activities: current.activities,
-      anchorVdot: current.profile.fitnessVdot,
-      maxHr: current.profile.maxHr,
-      dailyFitness: current.dailyFitness,
-    });
-    const rawTarget =
-      typeof options.targetVdot === 'number' &&
-      Number.isFinite(options.targetVdot) &&
-      options.targetVdot >= 20 &&
-      options.targetVdot <= 90
-        ? options.targetVdot
-        : forecast.effectiveVdot;
-    const roundedTarget = Math.round(rawTarget * 10) / 10;
-    nextProfile = {
-      ...current.profile,
-      fitnessVdot: roundedTarget,
-      thresholdPaceSecPerKm: estimateThresholdPaceFromVdot(roundedTarget),
-      updatedAt: new Date().toISOString(),
+    const prevLatestFit = current.dailyFitness[current.dailyFitness.length - 1];
+    const before = {
+      vdot: current.profile.fitnessVdot,
+      thresholdPaceSecPerKm: current.profile.thresholdPaceSecPerKm,
+      ctl: prevLatestFit?.ctl ?? 0,
+      atl: prevLatestFit?.atl ?? 0,
+      tsb: prevLatestFit?.tsb ?? 0,
     };
-    calibratedVdot = true;
-  }
 
-  let nextPrs = [...current.prs];
-  let newPrsAdded = 0;
-  if (shouldRescanPrs) {
-    const bestByCat: Partial<Record<DistanceCategory, PersonalRecord>> = {};
-    for (const pr of nextPrs) {
-      const existing = bestByCat[pr.distanceCategory];
-      if (!existing || pr.durationSec < existing.durationSec) {
-        bestByCat[pr.distanceCategory] = pr;
+    let nextProfile = current.profile;
+    let calibratedVdot = false;
+    if (shouldCalibrateVdot) {
+      const forecast = estimateRealisticFitnessAndRaces({
+        prs: current.prs,
+        activities: current.activities,
+        anchorVdot: current.profile.fitnessVdot,
+        maxHr: current.profile.maxHr,
+        dailyFitness: current.dailyFitness,
+      });
+      const rawTarget =
+        typeof options.targetVdot === 'number' &&
+        Number.isFinite(options.targetVdot) &&
+        options.targetVdot >= 20 &&
+        options.targetVdot <= 90
+          ? options.targetVdot
+          : forecast.effectiveVdot;
+      const roundedTarget = Math.round(rawTarget * 10) / 10;
+      nextProfile = {
+        ...current.profile,
+        fitnessVdot: roundedTarget,
+        thresholdPaceSecPerKm: estimateThresholdPaceFromVdot(roundedTarget),
+        updatedAt: new Date().toISOString(),
+      };
+      calibratedVdot = true;
+    }
+
+    let nextPrs = [...current.prs];
+    let newPrsAdded = 0;
+    if (shouldRescanPrs) {
+      const bestByCat: Partial<Record<DistanceCategory, PersonalRecord>> = {};
+      for (const pr of nextPrs) {
+        const existing = bestByCat[pr.distanceCategory];
+        if (!existing || pr.durationSec < existing.durationSec) {
+          bestByCat[pr.distanceCategory] = pr;
+        }
       }
-    }
-    const sortedActs = [...current.activities].sort((a, b) =>
-      a.startedAt.localeCompare(b.startedAt),
-    );
-    for (const act of sortedActs) {
-      if (!act.trackpoints || act.trackpoints.length < 2) continue;
-      const candidates = detectBestEfforts(act.trackpoints);
-      if (candidates.length === 0) continue;
-      const evalRes = evaluateNewPrs(candidates, bestByCat, nextProfile.fitnessVdot);
-      for (const cand of evalRes.newPrs) {
-        const duplicate = nextPrs.some(
-          (p) =>
-            p.distanceCategory === cand.distanceCategory &&
-            p.activityId === act.id &&
-            Math.abs(p.durationSec - Math.round(cand.durationSec)) <= 2,
-        );
-        if (duplicate) continue;
-        const created: PersonalRecord = {
-          id: `pr-recalc-${cand.distanceCategory}-${Date.now()}-${newPrsAdded}`,
-          distanceCategory: cand.distanceCategory,
-          distanceMeters: cand.distanceMeters,
-          durationSec: Math.round(cand.durationSec),
-          avgPaceSecPerKm: Math.round(cand.avgPaceSecPerKm),
-          estimatedVdot: Math.round(cand.estimatedVdot * 10) / 10,
-          achievedAt: act.startedAt,
-          source: 'gps_auto',
-          activityId: act.id,
-          isAllTimeBest: true,
-        };
-        nextPrs.unshift(created);
-        bestByCat[cand.distanceCategory] = created;
-        newPrsAdded += 1;
-      }
-    }
-    nextPrs = normalizePrAllTimeFlags(nextPrs);
-  }
-
-  const prevActMap = new Map(current.activities.map((a) => [a.id, a]));
-  const workingState: AppStateSnapshot = {
-    ...current,
-    profile: nextProfile,
-    prs: nextPrs,
-  };
-  const recomputed = recomputeShoesAndFitness(workingState, forceActivityLoad);
-
-  const finalState: AppStateSnapshot = {
-    ...recomputed,
-    activities: forceActivityLoad ? recomputed.activities : current.activities,
-    shoes: shouldRecomputeShoes ? recomputed.shoes : current.shoes,
-    dailyFitness: shouldRecomputeFitness ? recomputed.dailyFitness : current.dailyFitness,
-  };
-
-  let updatedActivities = 0;
-  const elevationUpdatedIds = new Set<string>();
-  for (const act of finalState.activities) {
-    const prev = prevActMap.get(act.id);
-    const elevationOrTrackChanged = Boolean(
-      prev &&
-        (prev.elevationGainMeters !== act.elevationGainMeters ||
-          prev.elevationLossMeters !== act.elevationLossMeters ||
-          prev.laps !== act.laps ||
-          prev.trackpoints !== act.trackpoints),
-    );
-    if (elevationOrTrackChanged) {
-      elevationUpdatedIds.add(act.id);
-    }
-    if (
-      !prev ||
-      elevationOrTrackChanged ||
-      prev.avgGapSecPerKm !== act.avgGapSecPerKm ||
-      prev.computedRtss !== act.computedRtss ||
-      prev.computedTrimp !== act.computedTrimp
-    ) {
-      updatedActivities += 1;
-    }
-  }
-
-  if (isWeb) {
-    if (forceActivityLoad && elevationUpdatedIds.size > 0) {
-      await putWebTrackpointsBulk(
-        finalState.activities
-          .filter((a) => elevationUpdatedIds.has(a.id) && a.trackpoints !== undefined)
-          .map((a) => ({ activityId: a.id, points: a.trackpoints! })),
+      const sortedActs = [...current.activities].sort((a, b) =>
+        a.startedAt.localeCompare(b.startedAt),
       );
+      for (const act of sortedActs) {
+        if (act.isSimulated === true) continue;
+        if (!act.trackpoints || act.trackpoints.length < 2) continue;
+        const ptsForPr =
+          act.distanceMeters > 0
+            ? reconcileTrackpointsToDistance(act.trackpoints, act.distanceMeters)
+            : act.trackpoints;
+        const candidates = detectBestEfforts(ptsForPr).filter(
+          (cand) => !(act.distanceMeters > 0 && cand.distanceMeters > act.distanceMeters),
+        );
+        if (candidates.length === 0) continue;
+        const evalRes = evaluateNewPrs(candidates, bestByCat, nextProfile.fitnessVdot);
+        for (const cand of evalRes.newPrs) {
+          const duplicate = nextPrs.some(
+            (p) =>
+              p.distanceCategory === cand.distanceCategory &&
+              p.activityId === act.id &&
+              Math.abs(p.durationSec - Math.round(cand.durationSec)) <= 2,
+          );
+          if (duplicate) continue;
+          const created: PersonalRecord = {
+            id: `pr-recalc-${cand.distanceCategory}-${Date.now()}-${newPrsAdded}`,
+            distanceCategory: cand.distanceCategory,
+            distanceMeters: cand.distanceMeters,
+            durationSec: Math.round(cand.durationSec),
+            avgPaceSecPerKm: Math.round(cand.avgPaceSecPerKm),
+            estimatedVdot: Math.round(cand.estimatedVdot * 10) / 10,
+            achievedAt: act.startedAt,
+            source: 'gps_auto',
+            activityId: act.id,
+            isAllTimeBest: true,
+          };
+          nextPrs.unshift(created);
+          bestByCat[cand.distanceCategory] = created;
+          newPrsAdded += 1;
+        }
+      }
+      nextPrs = normalizePrAllTimeFlags(nextPrs);
     }
-    const stampedWebState: AppStateSnapshot = forceActivityLoad
+
+    const prevActMap = new Map(current.activities.map((a) => [a.id, a]));
+    const workingState: AppStateSnapshot = {
+      ...current,
+      profile: nextProfile,
+      prs: nextPrs,
+    };
+    const recomputed = recomputeShoesAndFitness(workingState, forceActivityLoad);
+
+    const finalState: AppStateSnapshot = {
+      ...recomputed,
+      activities: forceActivityLoad ? recomputed.activities : current.activities,
+      shoes: shouldRecomputeShoes ? recomputed.shoes : current.shoes,
+      dailyFitness: shouldRecomputeFitness ? recomputed.dailyFitness : current.dailyFitness,
+    };
+
+    const stampedFinalState: AppStateSnapshot = forceActivityLoad
       ? {
           ...finalState,
           activities: finalState.activities.map((a) =>
@@ -2861,81 +3646,145 @@ export async function recalculateAllMetrics(
           ),
         }
       : finalState;
-    writeWebStore(stampedWebState);
-  } else {
-    const db = await getNativeDb();
-    if (forceActivityLoad && elevationUpdatedIds.size > 0) {
-      invalidateTrackpointCache();
-    }
-    await db.withTransactionAsync(async () => {
-      if (calibratedVdot) {
-        await upsertProfileSqlite(db, finalState.profile);
+
+    let updatedActivities = 0;
+    const elevationUpdatedIds = new Set<string>();
+    for (const act of stampedFinalState.activities) {
+      const prev = prevActMap.get(act.id);
+      const elevationOrTrackChanged = Boolean(
+        prev &&
+          (prev.elevationGainMeters !== act.elevationGainMeters ||
+            prev.elevationLossMeters !== act.elevationLossMeters ||
+            prev.laps !== act.laps ||
+            prev.trackpoints !== act.trackpoints),
+      );
+      if (elevationOrTrackChanged) {
+        elevationUpdatedIds.add(act.id);
       }
-      if (forceActivityLoad) {
-        for (const act of finalState.activities) {
-          if (elevationUpdatedIds.has(act.id)) {
-            await upsertActivitySqlite(db, stampPreviewMetadata(act));
-          } else {
-            const stamped = act.trackpoints !== undefined ? stampPreviewMetadata(act) : act;
-            await db.runAsync(
-              `UPDATE activities
-                 SET avg_gap_sec_per_km = ?,
-                     computed_rtss = ?,
-                     computed_trimp = ?,
-                     km_splits_json = COALESCE(?, km_splits_json),
-                     trackpoints_hash = COALESCE(?, trackpoints_hash)
-               WHERE id = ?`,
-              stamped.avgGapSecPerKm ?? null,
-              stamped.computedRtss ?? null,
-              stamped.computedTrimp ?? null,
-              stamped.kmSplits !== undefined ? JSON.stringify(stamped.kmSplits) : null,
-              stamped.trackpointsHash ?? null,
-              stamped.id,
-            );
-            if (stamped.trackpoints !== undefined) {
-              await replaceActivityBestEffortsSqlite(db, stamped);
+      if (
+        !prev ||
+        elevationOrTrackChanged ||
+        prev.avgGapSecPerKm !== act.avgGapSecPerKm ||
+        prev.computedRtss !== act.computedRtss ||
+        prev.computedTrimp !== act.computedTrimp
+      ) {
+        updatedActivities += 1;
+      }
+    }
+
+    if (isWebMode) {
+      if (forceActivityLoad && elevationUpdatedIds.size > 0) {
+        await putWebTrackpointsBulk(
+          stampedFinalState.activities
+            .filter((a) => elevationUpdatedIds.has(a.id) && a.trackpoints !== undefined)
+            .map((a) => ({ activityId: a.id, points: a.trackpoints! })),
+          {
+            requireDurable: hasBrowserIndexedDb(),
+            generation: webActiveTrackpointGeneration,
+          },
+        );
+      }
+      writeWebStore(stampedFinalState, { throwOnError: true });
+    } else {
+      const db = context.db;
+      const shouldInvalidateCache = forceActivityLoad && elevationUpdatedIds.size > 0;
+      if (shouldInvalidateCache) {
+        invalidateTrackpointCache();
+      }
+      try {
+        await db.withTransactionAsync(async () => {
+          if (calibratedVdot) {
+            await upsertProfileSqlite(db, stampedFinalState.profile);
+          }
+          if (forceActivityLoad) {
+            for (const act of stampedFinalState.activities) {
+              if (elevationUpdatedIds.has(act.id)) {
+                await upsertActivitySqlite(db, act);
+              } else if (act.trackpoints !== undefined) {
+                await db.runAsync(
+                  `UPDATE activities
+                     SET avg_gap_sec_per_km = ?,
+                         computed_rtss = ?,
+                         computed_trimp = ?,
+                         route_preview_json = ?,
+                         trackpoint_count = ?,
+                         analysis_version = ?,
+                         km_splits_json = ?,
+                         trackpoints_hash = ?
+                   WHERE id = ?`,
+                  act.avgGapSecPerKm ?? null,
+                  act.computedRtss ?? null,
+                  act.computedTrimp ?? null,
+                  JSON.stringify(act.routePreview ?? []),
+                  act.trackpointCount ?? 0,
+                  act.analysisVersion ?? CURRENT_ANALYSIS_VERSION,
+                  JSON.stringify(act.kmSplits ?? []),
+                  act.trackpointsHash ?? null,
+                  act.id,
+                );
+                await replaceActivityBestEffortsSqlite(db, act);
+              } else {
+                await db.runAsync(
+                  `UPDATE activities
+                     SET avg_gap_sec_per_km = ?,
+                         computed_rtss = ?,
+                         computed_trimp = ?
+                   WHERE id = ?`,
+                  act.avgGapSecPerKm ?? null,
+                  act.computedRtss ?? null,
+                  act.computedTrimp ?? null,
+                  act.id,
+                );
+              }
             }
           }
+          if (shouldRecomputeShoes) {
+            for (const shoe of stampedFinalState.shoes) {
+              await upsertShoeSqlite(db, shoe);
+            }
+          }
+          if (shouldRescanPrs && newPrsAdded > 0) {
+            for (const pr of stampedFinalState.prs) {
+              await upsertPrSqlite(db, pr);
+            }
+          }
+          if (shouldRecomputeFitness) {
+            await replaceDailyFitnessSqlite(db, stampedFinalState.dailyFitness);
+          }
+        });
+      } finally {
+        if (shouldInvalidateCache) {
+          invalidateTrackpointCache();
         }
       }
-      if (shouldRecomputeShoes) {
-        for (const shoe of finalState.shoes) {
-          await upsertShoeSqlite(db, shoe);
-        }
-      }
-      if (shouldRescanPrs && newPrsAdded > 0) {
-        for (const pr of finalState.prs) {
-          await upsertPrSqlite(db, pr);
-        }
-      }
-      if (shouldRecomputeFitness) {
-        await replaceDailyFitnessSqlite(db, finalState.dailyFitness);
-      }
-    });
-    if (forceActivityLoad && elevationUpdatedIds.size > 0) {
-      invalidateTrackpointCache();
     }
-  }
 
-  const afterLatestFit = finalState.dailyFitness[finalState.dailyFitness.length - 1];
-  const report: RecalculateMetricsReport = {
-    updatedActivities,
-    recomputedShoes: shouldRecomputeShoes ? finalState.shoes.length : 0,
-    fitnessDays: finalState.dailyFitness.length,
-    newPrsAdded,
-    calibratedVdot,
-    before,
-    after: {
-      vdot: finalState.profile.fitnessVdot,
-      thresholdPaceSecPerKm: finalState.profile.thresholdPaceSecPerKm,
-      ctl: afterLatestFit?.ctl ?? 0,
-      atl: afterLatestFit?.atl ?? 0,
-      tsb: afterLatestFit?.tsb ?? 0,
-    },
+    const afterLatestFit =
+      stampedFinalState.dailyFitness[stampedFinalState.dailyFitness.length - 1];
+    const report: RecalculateMetricsReport = {
+      updatedActivities,
+      recomputedShoes: shouldRecomputeShoes ? stampedFinalState.shoes.length : 0,
+      fitnessDays: stampedFinalState.dailyFitness.length,
+      newPrsAdded,
+      calibratedVdot,
+      before,
+      after: {
+        vdot: stampedFinalState.profile.fitnessVdot,
+        thresholdPaceSecPerKm: stampedFinalState.profile.thresholdPaceSecPerKm,
+        ctl: afterLatestFit?.ctl ?? 0,
+        atl: afterLatestFit?.atl ?? 0,
+        tsb: afterLatestFit?.tsb ?? 0,
+      },
+    };
+
+    return { state: stripStateTrackpoints(stampedFinalState), report };
   };
 
-  const returnedState = stripStateTrackpoints(finalState);
-  return { state: returnedState, report };
+  if (isWeb) {
+    return withWebMutationLock(() => runRecalcWithState({ mode: 'web' }));
+  }
+  const db = await getNativeDb();
+  return withTrackpointWriteLock(() => runRecalcWithState({ mode: 'native', db }));
 }
 
 export async function exportFullJsonBackup(): Promise<string> {
@@ -2955,26 +3804,85 @@ export async function exportFullJsonBackup(): Promise<string> {
 
 export async function importFullJsonBackup(jsonString: string): Promise<AppStateSnapshot> {
   await initDb();
+  const cleaned = jsonString.replace(/^\uFEFF/, '').trim();
   let parsed: unknown;
   try {
-    parsed = JSON.parse(jsonString);
+    parsed = JSON.parse(cleaned);
   } catch (error) {
     throw new Error(`Invalid backup JSON: ${error instanceof Error ? error.message : String(error)}`);
   }
 
-  const record = parsed as Partial<FullJsonBackup> & Partial<AppStateSnapshot>;
-  const data = (record.data ?? record) as Partial<AppStateSnapshot>;
+  const record = parsed as Partial<FullJsonBackup> &
+    Partial<AppStateSnapshot> & { format?: unknown };
+  let data: Partial<AppStateSnapshot>;
 
-  if (!data || !data.profile || !Array.isArray(data.plans) || !Array.isArray(data.activities)) {
-    throw new Error('Backup JSON is missing required openRunner fields (profile, plans, activities).');
+  if (record && record.format === 'openrunner-backup') {
+    const strictParsed = parseOpenRunnerBackup(cleaned, {
+      strictChecksum: true,
+      strictCollections: true,
+    });
+    if (!strictParsed.ok) {
+      throw new Error(`Invalid backup: ${strictParsed.errors.join('; ')}`);
+    }
+    const b = strictParsed.bundle.data;
+    if (!b.profile) {
+      throw new Error('Backup JSON is missing required openRunner field (profile).');
+    }
+    const nowIso = new Date().toISOString();
+    const restoredPlans: StoredTrainingPlan[] =
+      b.planRecords && b.planRecords.length > 0
+        ? b.planRecords.map((r) => ({
+            id: r.id,
+            status: r.status,
+            plan: r.plan,
+            rawSourceJson: JSON.stringify(r.plan, null, 2),
+            createdAt: r.createdAt ?? nowIso,
+            updatedAt: r.updatedAt ?? nowIso,
+          }))
+        : b.plans.map((p, i) => ({
+            id: `plan-restored-${i + 1}`,
+            status: i === 0 ? 'active' : 'archived',
+            plan: p,
+            rawSourceJson: JSON.stringify(p, null, 2),
+            createdAt: nowIso,
+            updatedAt: nowIso,
+          }));
+    data = {
+      profile: b.profile,
+      plans: restoredPlans,
+      activities: b.activities,
+      prs: b.personalRecords,
+      shoes: b.shoes,
+      dailyFitness: b.dailyFitnessMetrics ?? [],
+      aiProviders: b.aiProviders ?? [],
+      proposals: b.proposals ?? [],
+    };
+  } else {
+    data = (record.data ?? record) as Partial<AppStateSnapshot>;
   }
+
+  if (
+    !data ||
+    !data.profile ||
+    !Array.isArray(data.plans) ||
+    !Array.isArray(data.activities) ||
+    !Array.isArray(data.prs) ||
+    !Array.isArray(data.shoes)
+  ) {
+    throw new Error(
+      'Backup JSON is missing required openRunner fields (profile, plans, activities, prs, shoes).',
+    );
+  }
+
+  // Integrity guard (P0-7): validate exact trackpoint counts and hashes before any destructive clear/replace.
+  validateFullBackupActivitiesIntegrity(data.activities);
 
   const rawNormalized: AppStateSnapshot = recomputeShoesAndFitness({
     profile: data.profile,
     plans: data.plans,
     activities: data.activities,
-    prs: normalizePrAllTimeFlags(Array.isArray(data.prs) ? data.prs : []),
-    shoes: Array.isArray(data.shoes) ? data.shoes : [],
+    prs: normalizePrAllTimeFlags(data.prs),
+    shoes: data.shoes,
     dailyFitness: Array.isArray(data.dailyFitness) ? data.dailyFitness : [],
     aiProviders: sanitizeAiProvidersForSync(
       Array.isArray(data.aiProviders) ? data.aiProviders : [],
@@ -2997,22 +3905,46 @@ export async function importFullJsonBackup(jsonString: string): Promise<AppState
     ),
   };
 
-  invalidateTrackpointCache();
-
   if (isWeb) {
-    await clearWebTrackpoints();
-    const tpEntries = normalized.activities
-      .filter((a) => a.trackpoints !== undefined && a.trackpoints.length > 0)
-      .map((a) => ({ activityId: a.id, points: a.trackpoints! }));
-    if (tpEntries.length > 0) {
-      await putWebTrackpointsBulk(tpEntries);
-    }
-    writeWebStore(normalized);
-    return cloneState(stripStateTrackpoints(normalized));
+    return withWebMutationLock(async () => {
+      invalidateTrackpointCache();
+      const tpEntries = normalized.activities
+        .filter((a) => a.trackpoints !== undefined && a.trackpoints.length > 0)
+        .map((a) => ({ activityId: a.id, points: a.trackpoints! }));
+      const staged = await stageWebTrackpointsGeneration(tpEntries, {
+        requireDurable: hasBrowserIndexedDb(),
+      });
+      try {
+        writeWebStore(normalized, {
+          throwOnError: true,
+          trackpointGeneration: staged.generation,
+          allowStripInlineTrackpoints: true,
+        });
+      } catch (error) {
+        try {
+          await abortWebTrackpointsGeneration(staged.generation);
+        } catch {
+          // Best-effort cleanup of staged entries; rethrow original commit failure.
+        }
+        throw error;
+      }
+      try {
+        await pruneWebTrackpointsExceptGeneration(staged.generation);
+      } catch {
+        // Committed generation is already live; old generation entries can be pruned later.
+      }
+      return cloneState(stripStateTrackpoints(normalized));
+    });
   }
 
   const db = await getNativeDb();
-  await persistFullStateToSqlite(db, normalized);
-  invalidateTrackpointCache();
+  await withTrackpointWriteLock(async () => {
+    invalidateTrackpointCache();
+    try {
+      await persistFullStateToSqlite(db, normalized);
+    } finally {
+      invalidateTrackpointCache();
+    }
+  });
   return stripStateTrackpoints(normalized);
 }

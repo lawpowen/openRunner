@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { InfoTipButton } from '../common/InfoTipButton';
 import { ToggleSwitch } from '../common/ToggleSwitch';
 
@@ -13,7 +13,7 @@ export function AndroidGeminiSection({
   embedded = true,
   hairlineColor: hairlineProp,
 }: AndroidGeminiSectionProps): React.ReactElement {
-  const { profile, updateProfile, theme, locale } = useApp();
+  const { profile, updateProfile, theme, locale } = useCoreApp();
   const { colors, surface, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

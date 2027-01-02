@@ -19,7 +19,7 @@ import {
   formatDuration,
   parseAndRepairPlanJson,
 } from '@openrunner/core';
-import { useApp, useTheme, type StoredTrainingPlan } from '../../store/AppContext';
+import { useCoreApp, useTheme, type StoredTrainingPlan } from '../../store/AppContext';
 import {
   buildSampleImportPlanJson,
   formatShortDate,
@@ -38,7 +38,7 @@ export function QuickJsonImportModal({
   onClose,
   onImported,
 }: QuickJsonImportModalProps): React.ReactElement {
-  const { savePlan, shoes, unitSystem, locale, t } = useApp();
+  const { savePlan, shoes, unitSystem, locale, t } = useCoreApp();
   const { theme } = useTheme();
 
   const [rawJson, setRawJson] = useState('');

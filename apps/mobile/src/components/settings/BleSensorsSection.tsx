@@ -9,7 +9,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import { computeHrZoneForBpm } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import {
   clearSavedBleSensor,
   connectBleSensor,
@@ -56,7 +56,7 @@ export function BleSensorsSection({
   embedded = true,
   hairlineColor: hairlineProp,
 }: BleSensorsSectionProps): React.ReactElement {
-  const { profile, theme, locale } = useApp();
+  const { profile, theme, locale } = useCoreApp();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

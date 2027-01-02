@@ -31,9 +31,11 @@ import {
   mergeIntoExistingActivity,
   parseOpenRunnerBackup,
   parseStravaArchiveZip,
+  reconcileTrackpointsToDistance,
   resolveImportedActivityShoeId,
   sanitizeAndroidShareMimeType,
   serializeActivityToGpx,
+  toActivityDayKey,
   type ActivityRecord,
   type DistanceCategory,
   type PersonalRecord,
@@ -44,7 +46,7 @@ import {
   readPickedAssetBytes,
   readPickedAssetText,
 } from '../../services/activityFileImport';
-import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
+import { useCoreApp, type StoredTrainingPlan } from '../../store/AppContext';
 import { formatIsoDate } from '../../db/seedData';
 
 function triggerWebDownload(
@@ -123,7 +125,7 @@ function buildRunsCsvSummary(runs: ActivityRecord[], unitSystem: 'metric' | 'imp
   const rows = runs.map((act) => {
     const safeTitle = `"${(act.title ?? 'Run').replace(/"/g, '""')}"`;
     return [
-      act.startedAt.slice(0, 10),
+      toActivityDayKey(act.startedAt),
       safeTitle,
       formatDistance(act.distanceMeters, unitSystem, 2),
       formatDuration(act.movingSec || act.elapsedSec),
@@ -148,6 +150,8 @@ export function DataMigrationSection(): React.ReactElement {
     proposals,
     dailyFitness,
     saveActivity,
+    loadActivityTrackpoints,
+    loadActivitiesTrackpointsMap,
     saveShoe,
     upsertPr,
     updateWorkoutStatus,
@@ -161,7 +165,7 @@ export function DataMigrationSection(): React.ReactElement {
     unitSystem,
     locale,
     t,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
@@ -200,7 +204,13 @@ export function DataMigrationSection(): React.ReactElement {
     if (!activity.trackpoints || activity.trackpoints.length < 2) {
       return 0;
     }
-    const candidates = detectBestEfforts(activity.trackpoints);
+    const reconciledTrackpoints = reconcileTrackpointsToDistance(
+      activity.trackpoints,
+      activity.distanceMeters,
+    );
+    const candidates = detectBestEfforts(reconciledTrackpoints).filter(
+      (cand) => cand.distanceMeters <= activity.distanceMeters,
+    );
     if (candidates.length === 0) return 0;
 
     const evalRes = evaluateNewPrs(candidates, runningPrMap, profile.fitnessVdot);
@@ -306,7 +316,14 @@ export function DataMigrationSection(): React.ReactElement {
           const matchedWo = existingMatch.plannedWorkoutId
             ? allWorkouts.find((w) => w.id === existingMatch.plannedWorkoutId)
             : undefined;
-          const { merged, changed } = mergeIntoExistingActivity(existingMatch, act, {
+          let hydratedExisting = existingMatch;
+          if (!existingMatch.trackpoints && (existingMatch.trackpointCount ?? 0) > 0) {
+            const loadedTps = await loadActivityTrackpoints(existingMatch.id);
+            if (loadedTps.length > 0) {
+              hydratedExisting = { ...existingMatch, trackpoints: loadedTps };
+            }
+          }
+          const { merged, changed } = mergeIntoExistingActivity(hydratedExisting, act, {
             shoes,
             matchedWorkout: matchedWo,
           });
@@ -547,8 +564,33 @@ export function DataMigrationSection(): React.ReactElement {
       throw new Error(isZh ? '备份内容为空。' : 'Backup JSON is empty.');
     }
 
-    const coreParsed = parseOpenRunnerBackup(trimmed);
-    if (coreParsed.ok) {
+    let rawEnvelope: unknown;
+    try {
+      rawEnvelope = JSON.parse(trimmed.replace(/^\uFEFF/, ''));
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      throw new Error(isZh ? `备份 JSON 格式无效：${msg}` : `Invalid backup JSON syntax: ${msg}`);
+    }
+
+    const isCoreEnvelope =
+      rawEnvelope !== null &&
+      typeof rawEnvelope === 'object' &&
+      (rawEnvelope as Record<string, unknown>).format === 'openrunner-backup';
+
+    if (isCoreEnvelope) {
+      const coreParsed = parseOpenRunnerBackup(trimmed, {
+        strictChecksum: true,
+        strictCollections: true,
+      });
+      if (!coreParsed.ok) {
+        const detail = coreParsed.errors.join('; ');
+        throw new Error(
+          isZh
+            ? `备份完整性校验失败，已中止恢复：${detail}`
+            : `Backup validation failed; restore aborted: ${detail}`,
+        );
+      }
+
       const b = coreParsed.bundle.data;
       const nowIso = new Date().toISOString();
       const restoredPlans: StoredTrainingPlan[] =
@@ -797,11 +839,41 @@ export function DataMigrationSection(): React.ReactElement {
           isZh ? '当前暂无可导出的跑步记录。' : 'No recorded runs available to export yet.',
         );
       }
-      const runsWithGps = activities.filter(
+      const candidateGpsRuns = activities.filter(
         (a) =>
-          Array.isArray(a.trackpoints) &&
-          a.trackpoints.some((tp) => tp.lat !== undefined && tp.lon !== undefined),
+          (a.trackpointCount ?? 0) > 0 ||
+          (a.routePreview?.length ?? 0) > 0 ||
+          (Array.isArray(a.trackpoints) &&
+            a.trackpoints.some((tp) => tp.lat !== undefined && tp.lon !== undefined)),
       );
+      const missingIds = candidateGpsRuns
+        .filter((a) => !Array.isArray(a.trackpoints) || a.trackpoints.length === 0)
+        .map((a) => a.id);
+      const tpMap =
+        missingIds.length > 0
+          ? await loadActivitiesTrackpointsMap(missingIds)
+          : new Map();
+      const runsWithGps = candidateGpsRuns
+        .map((a) => {
+          const hydratedTps =
+            Array.isArray(a.trackpoints) && a.trackpoints.length > 0
+              ? a.trackpoints
+              : tpMap.get(a.id);
+          return hydratedTps && hydratedTps.length > 0
+            ? { ...a, trackpoints: hydratedTps }
+            : a;
+        })
+        .filter(
+          (a) =>
+            Array.isArray(a.trackpoints) &&
+            a.trackpoints.some(
+              (tp) =>
+                tp.lat !== undefined &&
+                tp.lon !== undefined &&
+                Number.isFinite(tp.lat) &&
+                Number.isFinite(tp.lon),
+            ),
+        );
       const todayStamp = formatIsoDate(new Date());
 
       if (runsWithGps.length > 0) {

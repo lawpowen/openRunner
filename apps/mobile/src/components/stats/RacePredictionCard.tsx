@@ -9,13 +9,13 @@ import {
   type DistanceCategory,
   type RaceReadinessTier,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 
 const FORECAST_ORDER: readonly DistanceCategory[] = ['5K', '10K', 'HM', 'FM'];
 
 export function RacePredictionCard(): React.ReactElement {
   const { prs, activities, profile, dailyFitness, unitSystem, locale, theme, updateProfile } =
-    useApp();
+    useCoreApp();
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = theme.skinId === 'zine';

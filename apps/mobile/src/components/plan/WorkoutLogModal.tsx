@@ -37,7 +37,7 @@ import {
   type PaceZoneTable,
   type PlannedWorkout,
 } from '@openrunner/core';
-import { useApp, useTheme } from '../../store/AppContext';
+import { useCoreApp, useTheme } from '../../store/AppContext';
 import { parsePickedActivityAsset } from '../../services/activityFileImport';
 import {
   formatDigitsAsDuration,
@@ -86,8 +86,9 @@ export function WorkoutLogModal({
     unitSystem,
     locale,
     saveActivity,
+    loadActivityTrackpoints,
     updateWorkoutStatus,
-  } = useApp();
+  } = useCoreApp();
   const { theme } = useTheme();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
@@ -345,33 +346,57 @@ export function WorkoutLogModal({
             ? Math.round(cadNum)
             : linkedActivity?.avgCadenceSpm;
 
-      const dateBase = workout.date && /^\d{4}-\d{2}-\d{2}/.test(workout.date)
-        ? workout.date.slice(0, 10)
-        : new Date().toISOString().slice(0, 10);
-      const startMs = Date.parse(`${dateBase}T08:00:00.000Z`);
-      const startedAt = new Date(startMs).toISOString();
+      const now = new Date();
+      const dateMatch = workout.date ? /^(\d{4})-(\d{2})-(\d{2})/.exec(workout.date) : null;
+      const startDate = dateMatch
+        ? new Date(Number(dateMatch[1]), Number(dateMatch[2]) - 1, Number(dateMatch[3]), 8, 0, 0)
+        : new Date(now.getFullYear(), now.getMonth(), now.getDate(), 8, 0, 0);
+      const startMs = startDate.getTime();
+      const startedAt = startDate.toISOString();
       const endedAt = new Date(startMs + resolvedPreview.elapsedSec * 1000).toISOString();
 
       // Always update an existing linked activity instead of creating a duplicate manual_* record
       const reuseId = linkedActivity ? linkedActivity.id : `manual_${workout.id}_${Date.now()}`;
       const isUpdatingExistingNonManual = Boolean(linkedActivity && linkedActivity.source !== 'manual');
+      // Trackpoints can exist on a manual activity (e.g. Health Connect enrichment),
+      // so hydrate and preserve sensor data independently of activity.source.
+      const hasExistingTrackpointData = Boolean(
+        linkedActivity &&
+          ((linkedActivity.trackpoints?.length ?? 0) > 0 ||
+            (linkedActivity.trackpointCount ?? 0) > 0),
+      );
+      const preserveLinkedMetadata = isUpdatingExistingNonManual || hasExistingTrackpointData;
+
+      let hydratedLinkedTrackpoints = linkedActivity?.trackpoints;
+      if (
+        hasExistingTrackpointData &&
+        (!hydratedLinkedTrackpoints || hydratedLinkedTrackpoints.length === 0) &&
+        (linkedActivity!.trackpointCount ?? 0) > 0
+      ) {
+        const loaded = await loadActivityTrackpoints(linkedActivity!.id);
+        if (loaded.length > 0) {
+          hydratedLinkedTrackpoints = loaded;
+        }
+      }
 
       const hasTracks = Boolean(
-        isUpdatingExistingNonManual &&
-          linkedActivity!.trackpoints &&
-          linkedActivity!.trackpoints.length >= 2,
+        hydratedLinkedTrackpoints && hydratedLinkedTrackpoints.length >= 2,
       );
       const nextTrackpoints = hasTracks
-        ? reconcileTrackpointsToDistance(linkedActivity!.trackpoints!, resolvedPreview.meters)
-        : isUpdatingExistingNonManual
-          ? linkedActivity!.trackpoints
-          : [];
+        ? reconcileTrackpointsToDistance(hydratedLinkedTrackpoints!, resolvedPreview.meters)
+        : hasExistingTrackpointData
+          ? hydratedLinkedTrackpoints && hydratedLinkedTrackpoints.length > 0
+            ? hydratedLinkedTrackpoints
+            : undefined
+          : isUpdatingExistingNonManual
+            ? hydratedLinkedTrackpoints
+            : [];
       const nextGapRaw =
         hasTracks && nextTrackpoints ? computeActivityAverageGap(nextTrackpoints) : null;
       const nextAvgGapSecPerKm =
         nextGapRaw !== null
           ? Math.round(nextGapRaw)
-          : isUpdatingExistingNonManual
+          : preserveLinkedMetadata
             ? linkedActivity!.avgGapSecPerKm
             : undefined;
       const canRebuildKmLaps =
@@ -381,7 +406,7 @@ export function WorkoutLogModal({
           linkedActivity!.laps.every((l) => /^KM\s+\d+/i.test(l.label)));
       const nextLaps = canRebuildKmLaps
         ? buildKmSplitsFromTrackpoints(nextTrackpoints!)
-        : isUpdatingExistingNonManual && (linkedActivity!.laps?.length ?? 0) > 0
+        : preserveLinkedMetadata && (linkedActivity!.laps?.length ?? 0) > 0
           ? linkedActivity!.laps
           : [
               {
@@ -424,21 +449,21 @@ export function WorkoutLogModal({
         id: reuseId,
         plannedWorkoutId: workout.id,
         shoeId: selectedShoeId,
-        source: isUpdatingExistingNonManual ? linkedActivity!.source : 'manual',
-        hrSource: isUpdatingExistingNonManual ? linkedActivity!.hrSource : undefined,
-        externalId: isUpdatingExistingNonManual ? linkedActivity!.externalId : undefined,
+        source: linkedActivity ? linkedActivity.source : 'manual',
+        hrSource: preserveLinkedMetadata ? linkedActivity!.hrSource : undefined,
+        externalId: preserveLinkedMetadata ? linkedActivity!.externalId : undefined,
         title: linkedActivity?.title || activeVariantObj.title,
-        startedAt: isUpdatingExistingNonManual ? linkedActivity!.startedAt : startedAt,
-        endedAt: isUpdatingExistingNonManual ? linkedActivity!.endedAt : endedAt,
+        startedAt: preserveLinkedMetadata ? linkedActivity!.startedAt : startedAt,
+        endedAt: preserveLinkedMetadata ? linkedActivity!.endedAt : endedAt,
         elapsedSec: resolvedPreview.elapsedSec,
         movingSec: resolvedPreview.elapsedSec,
         distanceMeters: resolvedPreview.meters,
         avgPaceSecPerKm: resolvedPreview.avgPaceSecPerKm,
         avgGapSecPerKm: nextAvgGapSecPerKm,
-        elevationGainMeters: isUpdatingExistingNonManual ? linkedActivity!.elevationGainMeters : 0,
-        elevationLossMeters: isUpdatingExistingNonManual ? linkedActivity!.elevationLossMeters : 0,
+        elevationGainMeters: preserveLinkedMetadata ? linkedActivity!.elevationGainMeters : 0,
+        elevationLossMeters: preserveLinkedMetadata ? linkedActivity!.elevationLossMeters : 0,
         avgHr,
-        maxHr: avgHr !== undefined && isUpdatingExistingNonManual ? linkedActivity!.maxHr : undefined,
+        maxHr: avgHr !== undefined && preserveLinkedMetadata ? linkedActivity!.maxHr : undefined,
         avgCadenceSpm,
         rpe,
         computedRtss: nextRtss,
@@ -528,7 +553,14 @@ export function WorkoutLogModal({
         (linkedActivity.source === 'manual' ||
           findMatchingExistingActivity(primary, [linkedActivity]) !== null)
       ) {
-        const { merged } = mergeIntoExistingActivity(linkedActivity, primary, {
+        let hydratedLinked = linkedActivity;
+        if (!linkedActivity.trackpoints && (linkedActivity.trackpointCount ?? 0) > 0) {
+          const loadedTps = await loadActivityTrackpoints(linkedActivity.id);
+          if (loadedTps.length > 0) {
+            hydratedLinked = { ...linkedActivity, trackpoints: loadedTps };
+          }
+        }
+        const { merged } = mergeIntoExistingActivity(hydratedLinked, primary, {
           shoes,
           matchedWorkout: workout,
         });

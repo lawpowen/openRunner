@@ -41,6 +41,24 @@ def openRunnerHasReleaseSigning = Boolean.valueOf(
     (openRunnerStorePassword != null && !openRunnerStorePassword.trim().isEmpty()) &&
     (openRunnerKeyAlias != null && !openRunnerKeyAlias.trim().isEmpty())
 )
+def openRunnerAnySigningInput = Boolean.valueOf(
+    openRunnerSigningFile.exists() ||
+    System.getenv("OPENRUNNER_UPLOAD_STORE_FILE") != null ||
+    System.getenv("OPENRUNNER_UPLOAD_STORE_PASSWORD") != null ||
+    System.getenv("OPENRUNNER_UPLOAD_KEY_ALIAS") != null
+)
+def openRunnerAllowUnsigned = System.getenv("OPENRUNNER_ALLOW_UNSIGNED_RELEASE") == "1"
+def openRunnerAllowDebugRelease = System.getenv("OPENRUNNER_ALLOW_DEBUG_RELEASE_SIGNING") == "1"
+if (openRunnerAnySigningInput && !openRunnerHasReleaseSigning && !openRunnerAllowUnsigned && !openRunnerAllowDebugRelease) {
+    gradle.taskGraph.whenReady { taskGraph ->
+        if (taskGraph.allTasks.any { it.name.toLowerCase().contains("release") }) {
+            throw new GradleException(
+                "Incomplete Android release signing configuration: expected non-empty storeFile, storePassword, and keyAlias. " +
+                "Set OPENRUNNER_ALLOW_UNSIGNED_RELEASE=1 only for intentional unsigned test builds."
+            )
+        }
+    }
+}
 
 android {
     signingConfigs {
@@ -65,7 +83,7 @@ android {
         release {
             if (openRunnerHasReleaseSigning) {
                 signingConfig signingConfigs.release
-            } else if (System.getenv("OPENRUNNER_ALLOW_DEBUG_RELEASE_SIGNING") == "1") {
+            } else if (openRunnerAllowDebugRelease) {
                 signingConfig signingConfigs.debug
             } else {
                 signingConfig null
@@ -121,6 +139,23 @@ val openRunnerHasReleaseSigning =
     !openRunnerStoreFile.isNullOrBlank() &&
     !openRunnerStorePassword.isNullOrBlank() &&
     !openRunnerKeyAlias.isNullOrBlank()
+val openRunnerAnySigningInput =
+    openRunnerSigningFile.exists() ||
+    System.getenv("OPENRUNNER_UPLOAD_STORE_FILE") != null ||
+    System.getenv("OPENRUNNER_UPLOAD_STORE_PASSWORD") != null ||
+    System.getenv("OPENRUNNER_UPLOAD_KEY_ALIAS") != null
+val openRunnerAllowUnsigned = System.getenv("OPENRUNNER_ALLOW_UNSIGNED_RELEASE") == "1"
+val openRunnerAllowDebugRelease = System.getenv("OPENRUNNER_ALLOW_DEBUG_RELEASE_SIGNING") == "1"
+if (openRunnerAnySigningInput && !openRunnerHasReleaseSigning && !openRunnerAllowUnsigned && !openRunnerAllowDebugRelease) {
+    gradle.taskGraph.whenReady {
+        if (allTasks.any { it.name.lowercase().contains("release") }) {
+            throw org.gradle.api.GradleException(
+                "Incomplete Android release signing configuration: expected non-empty storeFile, storePassword, and keyAlias. " +
+                "Set OPENRUNNER_ALLOW_UNSIGNED_RELEASE=1 only for intentional unsigned test builds."
+            )
+        }
+    }
+}
 
 android {
     signingConfigs {
@@ -144,7 +179,7 @@ android {
         getByName("release") {
             signingConfig = when {
                 openRunnerHasReleaseSigning -> signingConfigs.getByName("openRunnerRelease")
-                System.getenv("OPENRUNNER_ALLOW_DEBUG_RELEASE_SIGNING") == "1" -> signingConfigs.getByName("debug")
+                openRunnerAllowDebugRelease -> signingConfigs.getByName("debug")
                 else -> null
             }
         }

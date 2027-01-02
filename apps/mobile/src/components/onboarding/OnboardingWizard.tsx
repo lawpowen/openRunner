@@ -26,7 +26,7 @@ import {
   type ShoeRecord,
   type UnitSystem,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { THEME_SKINS } from '../../theme/tokens';
 import {
   isLocalNetworkUrl,
@@ -36,7 +36,6 @@ import {
 } from '../../services/aiClient';
 import {
   checkSyncServerHealth,
-  pullSyncSnapshot,
   saveSyncConfig,
 } from '../../services/syncClient';
 import { formatIsoDateLocal, parseRaceTimeString } from '../stats/statsHelpers';
@@ -126,9 +125,10 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
     upsertPr,
     saveShoe,
     saveAiProvider,
-    importFullJsonBackup,
+    forcePullFromHub,
+    refreshSyncConfig,
     completeOnboarding,
-  } = useApp();
+  } = useCoreApp();
 
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
@@ -260,8 +260,10 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
     setSyncBusy('test');
     setSyncFeedback(null);
     try {
-      const saved = await saveSyncConfig({ serverUrl: syncUrl, token: syncToken });
-      const res = await checkSyncServerHealth(saved, locale);
+      const res = await checkSyncServerHealth(
+        { serverUrl: syncUrl.trim(), token: syncToken.trim() },
+        locale,
+      );
       setSyncFeedback({
         kind: res.ok ? 'success' : 'error',
         text: res.message,
@@ -288,8 +290,8 @@ export function OnboardingWizard({ onFinished }: OnboardingWizardProps): React.R
     setSyncFeedback(null);
     try {
       const saved = await saveSyncConfig({ serverUrl: syncUrl, token: syncToken });
-      const pulled = await pullSyncSnapshot(saved, locale);
-      await importFullJsonBackup(pulled.snapshotJson);
+      await forcePullFromHub(saved);
+      await refreshSyncConfig();
       await completeOnboarding();
       onFinished('plan');
     } catch (err) {

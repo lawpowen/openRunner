@@ -17,6 +17,7 @@ import type {
   UnitSystem,
 } from '@openrunner/core';
 
+import { toActivityDayKey } from '@openrunner/core';
 import { localizeSeedStateZh } from './seedDataZh';
 
 export interface StoredTrainingPlan {
@@ -260,7 +261,7 @@ export function computeDailyFitnessSeries(
   const byDate = new Map<string, { distanceMeters: number; load: number }>();
 
   for (const act of activities) {
-    const dateKey = act.startedAt.slice(0, 10);
+    const dateKey = toActivityDayKey(act.startedAt);
     const existing = byDate.get(dateKey) ?? { distanceMeters: 0, load: 0 };
     const load = act.computedTrimp ?? act.computedRtss ?? Math.round((act.movingSec / 3600) * 65);
     existing.distanceMeters += act.distanceMeters;

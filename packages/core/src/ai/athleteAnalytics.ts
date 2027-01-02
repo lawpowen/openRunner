@@ -119,6 +119,12 @@ function formatUtcDate(ms: number): string {
   ).padStart(2, '0')}`;
 }
 
+function ymdToDayOrdinal(ymd: string): number | null {
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(ymd);
+  if (!m) return null;
+  return Math.floor(Date.UTC(Number(m[1]), Number(m[2]) - 1, Number(m[3])) / MS_PER_DAY);
+}
+
 function getIsoMondayUtc(dateIso: string): string {
   const m = /^(\d{4})-(\d{2})-(\d{2})/.exec(dateIso);
   if (!m) return dateIso.slice(0, 10);
@@ -185,7 +191,7 @@ export function buildFullAthleteDigest(params: {
 }): FullAthleteDigest {
   const { profile, prs, activities, dailyFitness, shoes } = params;
   const refIso = toActivityDayKey(params.referenceDateIso ?? new Date());
-  const refMs = Date.parse(`${refIso}T23:59:59.999Z`);
+  const refOrdinal = ymdToDayOrdinal(refIso);
   const safeVdot =
     Number.isFinite(profile.fitnessVdot) && profile.fitnessVdot >= 20
       ? profile.fitnessVdot
@@ -203,8 +209,6 @@ export function buildFullAthleteDigest(params: {
   let missingHrRuns = 0;
   let unassignedShoeRuns = 0;
   let staleMetricsRuns = 0;
-  const cutoff42d = refMs - 42 * MS_PER_DAY;
-  const cutoff28d = refMs - 28 * MS_PER_DAY;
   let runsLast28d = 0;
 
   const weekBuckets = new Map<
@@ -224,12 +228,17 @@ export function buildFullAthleteDigest(params: {
     totalMovingSec += moving;
     if (meters > longestAllTimeM) longestAllTimeM = meters;
 
-    const actMs = parseDateMs(act.startedAt);
-    if (actMs >= cutoff42d && meters > longest42dM) {
-      longest42dM = meters;
-    }
-    if (actMs >= cutoff28d) {
-      runsLast28d += 1;
+    const actDayKey = toActivityDayKey(act.startedAt);
+    const actOrdinal = ymdToDayOrdinal(actDayKey);
+    const isFutureDay = refOrdinal !== null && actOrdinal !== null && actOrdinal > refOrdinal;
+    const daysAgo = refOrdinal !== null && actOrdinal !== null ? refOrdinal - actOrdinal : null;
+    if (daysAgo !== null && !isFutureDay) {
+      if (daysAgo < 42 && meters > longest42dM) {
+        longest42dM = meters;
+      }
+      if (daysAgo < 28) {
+        runsLast28d += 1;
+      }
     }
 
     if (!act.avgHr || act.avgHr <= 0) {
@@ -264,7 +273,7 @@ export function buildFullAthleteDigest(params: {
     }
     weekBuckets.set(wkKey, wb);
 
-    const monthKey = act.startedAt.slice(0, 7);
+    const monthKey = toActivityDayKey(act.startedAt).slice(0, 7);
     const mb = monthBuckets.get(monthKey) ?? { runs: 0, meters: 0 };
     mb.runs += 1;
     mb.meters += meters;

@@ -12,6 +12,7 @@ import {
   previewPlanPatch,
   resolveShoeIdByName,
   simulateWeekLoadOutcome,
+  toActivityDayKey,
   type ActivityRecord,
   type AgentToolCall,
   type AiProposal,
@@ -128,6 +129,15 @@ const VALID_SKINS = new Set<ThemeSkinId>([
 const VALID_MEMORY_CATEGORIES = new Set<CoachMemoryCategory>([
   'goal', 'preference', 'injury', 'lifestyle', 'insight', 'data_summary',
 ]);
+
+function normalizeLocalCivilIso(raw: string, hour = 8): string {
+  const trimmed = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) {
+    const [y, m, d] = trimmed.split('-').map(Number);
+    return new Date(y!, (m ?? 1) - 1, d ?? 1, hour, 0, 0).toISOString();
+  }
+  return trimmed;
+}
 
 const RACE_DISTANCES_M: Record<DistanceCategory, number> = {
   '5K': 5000,
@@ -317,7 +327,7 @@ export async function executeAgentTool(
         const offset = Math.max(0, Math.round(asNum(args.offset) ?? 0));
 
         const filtered = state.activities.filter((act) => {
-          const day = act.startedAt.slice(0, 10);
+          const day = toActivityDayKey(act.startedAt);
           if (startDate && day < startDate) return false;
           if (endDate && day > endDate) return false;
           const km = act.distanceMeters / 1000;
@@ -337,7 +347,7 @@ export async function executeAgentTool(
         ) / 10;
         const page = filtered.slice(offset, offset + limit).map((a) => ({
           id: a.id,
-          date: a.startedAt.slice(0, 10),
+          date: toActivityDayKey(a.startedAt),
           title: a.title ?? 'Run',
           distanceKm: Math.round((a.distanceMeters / 1000) * 100) / 100,
           movingSec: a.movingSec,
@@ -375,13 +385,13 @@ export async function executeAgentTool(
         return {
           ok: true,
           status: 'ok',
-          summary: `${act.startedAt.slice(0, 10)} · ${(act.distanceMeters / 1000).toFixed(2)} km`,
+          summary: `${toActivityDayKey(act.startedAt)} · ${(act.distanceMeters / 1000).toFixed(2)} km`,
           payload: {
             ok: true,
             activity: {
               ...act,
               trackpoints: undefined,
-              trackpointCount: act.trackpoints?.length ?? 0,
+              trackpointCount: act.trackpointCount ?? act.trackpoints?.length ?? 0,
               shoeName: shoe?.name,
             },
           },
@@ -737,7 +747,9 @@ export async function executeAgentTool(
           const updated: ActivityRecord = {
             ...existing,
             title: asStr(args.title) ?? existing.title,
-            startedAt: asStr(args.startedAt) ?? existing.startedAt,
+            startedAt: asStr(args.startedAt)
+              ? normalizeLocalCivilIso(asStr(args.startedAt)!, 8)
+              : existing.startedAt,
             distanceMeters: nextMeters,
             movingSec: nextDur,
             elapsedSec: Math.max(nextDur, existing.elapsedSec === existing.movingSec ? nextDur : existing.elapsedSec),
@@ -775,9 +787,7 @@ export async function executeAgentTool(
           };
         }
         const startedAtRaw = asStr(args.startedAt) ?? new Date().toISOString();
-        const startedAt = /^\d{4}-\d{2}-\d{2}$/.test(startedAtRaw)
-          ? `${startedAtRaw}T07:00:00.000Z`
-          : startedAtRaw;
+        const startedAt = normalizeLocalCivilIso(startedAtRaw, 8);
         const endedMs = (Date.parse(startedAt) || Date.now()) + Math.round(durSec) * 1000;
         const srcRaw = asStr(args.source);
         const source =
@@ -835,9 +845,7 @@ export async function executeAgentTool(
         }
         const distM = RACE_DISTANCES_M[cat];
         const achievedAtRaw = asStr(args.achievedAt) ?? formatIsoDate(new Date());
-        const achievedAt = /^\d{4}-\d{2}-\d{2}$/.test(achievedAtRaw)
-          ? `${achievedAtRaw}T08:00:00.000Z`
-          : achievedAtRaw;
+        const achievedAt = normalizeLocalCivilIso(achievedAtRaw, 8);
         const vdot = Math.round(calculateVdotFromRace(distM, durSec) * 10) / 10;
         const srcRaw = asStr(args.source);
         const source: PersonalRecord['source'] =
@@ -1471,7 +1479,7 @@ export async function executeAgentTool(
         const summary =
           action === 'delete_activity'
             ? targetRun
-              ? `${targetRun.startedAt.slice(0, 10)} · ${targetRun.title ?? 'Run'} (${(targetRun.distanceMeters / 1000).toFixed(2)} km)`
+              ? `${toActivityDayKey(targetRun.startedAt)} · ${targetRun.title ?? 'Run'} (${(targetRun.distanceMeters / 1000).toFixed(2)} km)`
               : activityId ?? ''
             : action === 'reset_all_data'
               ? isZh ? '将清空所有计划、跑步、PR 与跑鞋' : 'Erases all plans, runs, PRs, and shoes'

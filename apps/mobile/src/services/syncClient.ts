@@ -1,6 +1,6 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
-import { sha256Hex, type Locale, type TrackPoint } from '@openrunner/core';
+import { computeTrackpointsHash, sha256Hex, type Locale, type TrackPoint } from '@openrunner/core';
 
 export interface SyncConfig {
   serverUrl: string;
@@ -10,6 +10,8 @@ export interface SyncConfig {
   lastSyncAt?: string;
   lastRevision?: number;
   lastSyncedSha256?: string;
+  lastSyncedServerUrl?: string;
+  lastSyncedNativeMutationGen?: number;
   pendingPush?: boolean;
 }
 
@@ -73,6 +75,7 @@ export interface PushSyncOptions {
 export interface PullSyncOptions {
   revision?: number;
   slim?: boolean;
+  persistMeta?: boolean;
 }
 
 export interface TrackpointBlobUploadEntry {
@@ -91,6 +94,70 @@ export interface TrackpointBlobFetchResult {
   ok: true;
   blobs: Record<string, TrackPoint[]>;
   missingHashes: string[];
+}
+
+export class SyncPayloadTooLargeError extends Error {
+  public readonly statusCode = 413;
+
+  constructor(message: string) {
+    super(message);
+    this.name = 'SyncPayloadTooLargeError';
+  }
+}
+
+export const MAX_TRACKPOINT_UPLOAD_BATCH_BYTES = 1.5 * 1024 * 1024;
+export const MAX_TRACKPOINT_UPLOAD_BATCH_BLOBS = 16;
+export const MAX_TRACKPOINT_FETCH_BATCH_HASHES = 32;
+
+function estimateUtf8ByteLength(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
+
+function verifyFetchedTrackpointBlob(
+  hash: string,
+  points: unknown,
+  isZh: boolean,
+): TrackPoint[] {
+  if (!Array.isArray(points) || points.length === 0) {
+    throw new Error(
+      isZh
+        ? `轨迹数据块完整性校验失败：${hash} 为空或格式无效。`
+        : `Trackpoint blob integrity check failed: "${hash}" is empty or invalid.`,
+    );
+  }
+  let computed: string | undefined;
+  try {
+    computed = computeTrackpointsHash(points as TrackPoint[]);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      isZh
+        ? `轨迹数据块完整性校验失败：${hash} 含非法点 (${detail})。`
+        : `Trackpoint blob integrity check failed for "${hash}": malformed point (${detail}).`,
+    );
+  }
+  if (!computed || computed !== hash) {
+    throw new Error(
+      isZh
+        ? `轨迹数据块哈希不匹配：期望 ${hash}，实际 ${computed ?? 'undefined'}。`
+        : `Trackpoint blob hash mismatch: expected "${hash}", got "${computed ?? 'undefined'}".`,
+    );
+  }
+  return points as TrackPoint[];
 }
 
 export class SyncMissingBlobsError extends Error {
@@ -137,6 +204,8 @@ interface StoredSyncMeta {
   lastSyncAt?: string;
   lastRevision?: number;
   lastSyncedSha256?: string;
+  lastSyncedServerUrl?: string;
+  lastSyncedNativeMutationGen?: number;
   pendingPush?: boolean;
 }
 
@@ -244,34 +313,26 @@ async function writeStorageValue(
 ): Promise<void> {
   if (Platform.OS === 'web') {
     if (typeof globalThis !== 'undefined' && 'localStorage' in globalThis) {
-      try {
-        if (value) {
-          globalThis.localStorage.setItem(webKey, value);
-        } else {
-          globalThis.localStorage.removeItem(webKey);
-        }
-      } catch {
-        // Fallback to in-memory cache
+      if (value) {
+        globalThis.localStorage.setItem(webKey, value);
+      } else {
+        globalThis.localStorage.removeItem(webKey);
       }
+      return;
     }
-    return;
+    throw new Error(`localStorage is unavailable; failed to persist ${webKey}`);
   }
 
-  try {
-    if (value) {
-      await SecureStore.setItemAsync(secureKey, value, {
-        keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
-      });
-    } else {
-      await SecureStore.deleteItemAsync(secureKey);
-    }
-  } catch {
-    // Fallback to in-memory cache on unsupported simulators
+  if (value) {
+    await SecureStore.setItemAsync(secureKey, value, {
+      keychainAccessible: SecureStore.AFTER_FIRST_UNLOCK_THIS_DEVICE_ONLY,
+    });
+  } else {
+    await SecureStore.deleteItemAsync(secureKey);
   }
 }
 
 async function persistConfig(next: SyncConfig): Promise<SyncConfig> {
-  memoryConfigCache = next;
   const metaPayload: StoredSyncMeta = {
     serverUrl: next.serverUrl,
     autoSyncEnabled: next.autoSyncEnabled,
@@ -279,6 +340,10 @@ async function persistConfig(next: SyncConfig): Promise<SyncConfig> {
     ...(next.lastSyncAt ? { lastSyncAt: next.lastSyncAt } : {}),
     ...(next.lastRevision !== undefined ? { lastRevision: next.lastRevision } : {}),
     ...(next.lastSyncedSha256 ? { lastSyncedSha256: next.lastSyncedSha256 } : {}),
+    ...(next.lastSyncedServerUrl ? { lastSyncedServerUrl: next.lastSyncedServerUrl } : {}),
+    ...(next.lastSyncedNativeMutationGen !== undefined
+      ? { lastSyncedNativeMutationGen: next.lastSyncedNativeMutationGen }
+      : {}),
     ...(next.pendingPush !== undefined ? { pendingPush: next.pendingPush } : {}),
   };
 
@@ -287,6 +352,7 @@ async function persistConfig(next: SyncConfig): Promise<SyncConfig> {
     writeStorageValue(SECURE_TOKEN_KEY, WEB_TOKEN_KEY, next.token),
   ]);
 
+  memoryConfigCache = next;
   return { ...next };
 }
 
@@ -316,6 +382,16 @@ export async function getSyncConfig(): Promise<SyncConfig> {
             : undefined,
         lastSyncedSha256:
           typeof parsed.lastSyncedSha256 === 'string' ? parsed.lastSyncedSha256 : undefined,
+        lastSyncedServerUrl:
+          typeof parsed.lastSyncedServerUrl === 'string' && parsed.lastSyncedServerUrl.trim()
+            ? parsed.lastSyncedServerUrl.trim()
+            : undefined,
+        lastSyncedNativeMutationGen:
+          typeof parsed.lastSyncedNativeMutationGen === 'number' &&
+          Number.isFinite(parsed.lastSyncedNativeMutationGen) &&
+          parsed.lastSyncedNativeMutationGen >= 0
+            ? Math.floor(parsed.lastSyncedNativeMutationGen)
+            : undefined,
         pendingPush: typeof parsed.pendingPush === 'boolean' ? parsed.pendingPush : false,
       };
     } catch {
@@ -336,14 +412,28 @@ export async function getSyncConfig(): Promise<SyncConfig> {
     lastSyncAt: meta.lastSyncAt,
     lastRevision: meta.lastRevision,
     lastSyncedSha256: meta.lastSyncedSha256,
+    lastSyncedServerUrl: meta.lastSyncedServerUrl,
+    lastSyncedNativeMutationGen: meta.lastSyncedNativeMutationGen,
     pendingPush: meta.pendingPush ?? false,
   };
   memoryConfigCache = config;
 
   if (generatedDevice && rawMeta) {
-    void persistConfig(config);
+    void persistConfig(config).catch(() => {
+      // Best-effort device ID backfill on initial read
+    });
   }
   return { ...config };
+}
+
+function safeNormalizeSyncEndpoint(rawUrl?: string): string {
+  const trimmed = (rawUrl ?? '').trim();
+  if (!trimmed) return '';
+  try {
+    return normalizeSyncServerUrl(trimmed);
+  } catch {
+    return trimmed;
+  }
 }
 
 export async function saveSyncConfig(patch: Partial<SyncConfig>): Promise<SyncConfig> {
@@ -356,19 +446,58 @@ export async function saveSyncConfig(patch: Partial<SyncConfig>): Promise<SyncCo
       : existing.serverUrl;
   const nextToken = patch.token !== undefined ? patch.token.trim() : existing.token;
 
+  const prevSyncedEndpoint = safeNormalizeSyncEndpoint(
+    existing.lastSyncedServerUrl ?? existing.serverUrl,
+  );
+  const nextEndpoint = safeNormalizeSyncEndpoint(nextUrl);
+  const patchSyncedEndpoint =
+    patch.lastSyncedServerUrl !== undefined
+      ? safeNormalizeSyncEndpoint(patch.lastSyncedServerUrl)
+      : undefined;
+  const endpointChanged =
+    patch.serverUrl !== undefined &&
+    Boolean(prevSyncedEndpoint || nextEndpoint) &&
+    nextEndpoint !== prevSyncedEndpoint;
+  const hasMatchingPatchSyncedEndpoint =
+    patchSyncedEndpoint !== undefined &&
+    patchSyncedEndpoint.length > 0 &&
+    patchSyncedEndpoint === nextEndpoint;
+
+  const hasOwn = (key: keyof SyncConfig) => Object.prototype.hasOwnProperty.call(patch, key);
+
+  const shouldResetEndpointMeta = endpointChanged && !hasMatchingPatchSyncedEndpoint;
+
   const next: SyncConfig = {
     serverUrl: nextUrl,
     token: nextToken,
     autoSyncEnabled:
       patch.autoSyncEnabled !== undefined ? patch.autoSyncEnabled : existing.autoSyncEnabled,
     deviceId: patch.deviceId?.trim() || existing.deviceId || generateDeviceId(),
-    lastSyncAt: patch.lastSyncAt !== undefined ? patch.lastSyncAt : existing.lastSyncAt,
-    lastRevision:
-      patch.lastRevision !== undefined ? patch.lastRevision : existing.lastRevision,
-    lastSyncedSha256:
-      patch.lastSyncedSha256 !== undefined
+    lastSyncAt: shouldResetEndpointMeta
+      ? undefined
+      : hasOwn('lastSyncAt')
+        ? patch.lastSyncAt
+        : existing.lastSyncAt,
+    lastRevision: shouldResetEndpointMeta
+      ? undefined
+      : hasOwn('lastRevision')
+        ? patch.lastRevision
+        : existing.lastRevision,
+    lastSyncedSha256: shouldResetEndpointMeta
+      ? undefined
+      : hasOwn('lastSyncedSha256')
         ? patch.lastSyncedSha256
         : existing.lastSyncedSha256,
+    lastSyncedServerUrl: shouldResetEndpointMeta
+      ? undefined
+      : hasOwn('lastSyncedServerUrl')
+        ? patch.lastSyncedServerUrl
+        : existing.lastSyncedServerUrl,
+    lastSyncedNativeMutationGen: shouldResetEndpointMeta
+      ? undefined
+      : hasOwn('lastSyncedNativeMutationGen')
+        ? patch.lastSyncedNativeMutationGen
+        : existing.lastSyncedNativeMutationGen,
     pendingPush:
       patch.pendingPush !== undefined ? patch.pendingPush : existing.pendingPush,
   };
@@ -765,6 +894,7 @@ export async function pushSyncSnapshot(
     lastSyncAt: updatedAt,
     lastRevision: revision,
     lastSyncedSha256: sha256,
+    lastSyncedServerUrl: baseUrl,
     pendingPush: false,
   });
 
@@ -870,13 +1000,14 @@ export async function pullSyncSnapshot(
   const updatedAt = res.headers.get('X-OpenRunner-Updated-At') ?? undefined;
   const sha256 = shaHeader ?? computedSha;
 
-  if (!options.revision) {
+  if (!options.revision && options.persistMeta !== false) {
     await saveSyncConfig({
       serverUrl: baseUrl,
       token,
       lastSyncAt: new Date().toISOString(),
       ...(revision > 0 ? { lastRevision: revision } : {}),
       lastSyncedSha256: sha256,
+      lastSyncedServerUrl: baseUrl,
       pendingPush: false,
     });
   }
@@ -922,43 +1053,62 @@ export async function fetchRemoteTrackpointHashes(
 ): Promise<string[]> {
   const isZh = locale === 'zh-CN';
   const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
-  const res = await fetchWithTimeout(
-    `${baseUrl}/api/sync/trackpoints/hashes`,
-    {
-      method: 'GET',
-      headers: buildAuthHeaders(token, { Accept: 'application/json' }),
-    },
-    DEFAULT_HEALTH_TIMEOUT_MS,
-  );
-  if (res.status === 401) {
-    throw new Error(
-      isZh
-        ? '鉴权失败 (401)：请检查访问令牌。'
-        : 'Unauthorized (401): check your Sync Bearer Token.',
+  const collected = new Set<string>();
+  const seenCursors = new Set<string>();
+  let cursor: string | undefined;
+
+  for (let page = 0; page < 20; page += 1) {
+    const qs = cursor ? `?cursor=${encodeURIComponent(cursor)}` : '';
+    const res = await fetchWithTimeout(
+      `${baseUrl}/api/sync/trackpoints/hashes${qs}`,
+      {
+        method: 'GET',
+        headers: buildAuthHeaders(token, { Accept: 'application/json' }),
+      },
+      DEFAULT_HEALTH_TIMEOUT_MS,
     );
+    if (res.status === 401) {
+      throw new Error(
+        isZh
+          ? '鉴权失败 (401)：请检查访问令牌。'
+          : 'Unauthorized (401): check your Sync Bearer Token.',
+      );
+    }
+    if (!res.ok) {
+      const detail = await readErrorSummary(res);
+      throw new Error(
+        isZh ? `拉取轨迹索引失败 (${res.status})：${detail}` : `Fetch hashes failed (${res.status}): ${detail}`,
+      );
+    }
+    const json = (await res.json()) as { hashes?: unknown; nextCursor?: unknown };
+    if (Array.isArray(json.hashes)) {
+      for (const h of json.hashes) {
+        if (typeof h === 'string' && h.length > 0) {
+          collected.add(h);
+        }
+      }
+    }
+    const nextCursor =
+      typeof json.nextCursor === 'string' && json.nextCursor.length > 0
+        ? json.nextCursor
+        : undefined;
+    if (!nextCursor || seenCursors.has(nextCursor)) {
+      break;
+    }
+    seenCursors.add(nextCursor);
+    cursor = nextCursor;
   }
-  if (!res.ok) {
-    const detail = await readErrorSummary(res);
-    throw new Error(
-      isZh ? `拉取轨迹索引失败 (${res.status})：${detail}` : `Fetch hashes failed (${res.status}): ${detail}`,
-    );
-  }
-  const json = (await res.json()) as { hashes?: unknown };
-  return Array.isArray(json.hashes)
-    ? json.hashes.filter((h): h is string => typeof h === 'string' && h.length > 0)
-    : [];
+
+  return Array.from(collected);
 }
 
-export async function uploadTrackpointBlobs(
-  blobs: TrackpointBlobUploadEntry[],
-  overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
-  locale: Locale = 'en',
-): Promise<TrackpointBlobUploadResult> {
-  if (blobs.length === 0) {
-    return { ok: true, stored: 0, totalRequested: 0 };
-  }
-  const isZh = locale === 'zh-CN';
-  const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
+async function postTrackpointBlobBatch(
+  batch: TrackpointBlobUploadEntry[],
+  body: string,
+  baseUrl: string,
+  token: string,
+  isZh: boolean,
+): Promise<{ stored: number; totalRequested: number }> {
   const res = await fetchWithTimeout(
     `${baseUrl}/api/sync/trackpoints/upload`,
     {
@@ -967,7 +1117,7 @@ export async function uploadTrackpointBlobs(
         'Content-Type': 'application/json; charset=utf-8',
         Accept: 'application/json',
       }),
-      body: JSON.stringify({ blobs }),
+      body,
     },
     DEFAULT_TRANSFER_TIMEOUT_MS,
   );
@@ -979,7 +1129,7 @@ export async function uploadTrackpointBlobs(
     );
   }
   if (res.status === 413) {
-    throw new Error(
+    throw new SyncPayloadTooLargeError(
       isZh
         ? '轨迹数据块超出服务端体积上限 (413)。'
         : 'Trackpoint blob batch exceeds server size limit (413).',
@@ -993,9 +1143,103 @@ export async function uploadTrackpointBlobs(
   }
   const json = (await res.json()) as Partial<TrackpointBlobUploadResult>;
   return {
-    ok: true,
     stored: typeof json.stored === 'number' ? json.stored : 0,
-    totalRequested: typeof json.totalRequested === 'number' ? json.totalRequested : blobs.length,
+    totalRequested: typeof json.totalRequested === 'number' ? json.totalRequested : batch.length,
+  };
+}
+
+export async function uploadTrackpointBlobs(
+  blobs: TrackpointBlobUploadEntry[],
+  overrideConfig?: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  locale: Locale = 'en',
+): Promise<TrackpointBlobUploadResult> {
+  if (blobs.length === 0) {
+    return { ok: true, stored: 0, totalRequested: 0 };
+  }
+  const isZh = locale === 'zh-CN';
+  const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
+
+  // Deduplicate input by hash and pack into bounded byte/count batches.
+  const uniqueBlobs: TrackpointBlobUploadEntry[] = [];
+  const seenInputHashes = new Set<string>();
+  for (const entry of blobs) {
+    if (!entry.hash || seenInputHashes.has(entry.hash)) continue;
+    seenInputHashes.add(entry.hash);
+    uniqueBlobs.push(entry);
+  }
+
+  const queue: TrackpointBlobUploadEntry[][] = [];
+  let currentBatch: TrackpointBlobUploadEntry[] = [];
+  let currentBytes = 12; // '{"blobs":[]}'.length
+  for (const entry of uniqueBlobs) {
+    const entryBytes = estimateUtf8ByteLength(JSON.stringify(entry)) + 1;
+    const singleRequestBytes = 12 + entryBytes;
+    if (singleRequestBytes > MAX_TRACKPOINT_UPLOAD_BATCH_BYTES) {
+      throw new SyncPayloadTooLargeError(
+        isZh
+          ? `单个轨迹数据块（${entry.hash}，${entry.points.length} 点，约 ${Math.round(singleRequestBytes / 1024)} KB）超出单批上传体积上限 (${Math.round(MAX_TRACKPOINT_UPLOAD_BATCH_BYTES / 1024)} KB)。`
+          : `Single trackpoint blob "${entry.hash}" (${entry.points.length} pts, ~${Math.round(singleRequestBytes / 1024)} KB) exceeds the ${Math.round(MAX_TRACKPOINT_UPLOAD_BATCH_BYTES / 1024)} KB upload batch budget.`,
+      );
+    }
+    if (
+      currentBatch.length > 0 &&
+      (currentBatch.length >= MAX_TRACKPOINT_UPLOAD_BATCH_BLOBS ||
+        currentBytes + entryBytes > MAX_TRACKPOINT_UPLOAD_BATCH_BYTES)
+    ) {
+      queue.push(currentBatch);
+      currentBatch = [];
+      currentBytes = 12;
+    }
+    currentBatch.push(entry);
+    currentBytes += entryBytes;
+  }
+  if (currentBatch.length > 0) {
+    queue.push(currentBatch);
+  }
+
+  const uploadedHashes = new Set<string>();
+  let totalStored = 0;
+  let totalRequested = 0;
+
+  while (queue.length > 0) {
+    const rawBatch = queue.shift()!;
+    const batch = rawBatch.filter((item) => !uploadedHashes.has(item.hash));
+    if (batch.length === 0) continue;
+
+    const body = JSON.stringify({ blobs: batch });
+    try {
+      const result = await postTrackpointBlobBatch(batch, body, baseUrl, token, isZh);
+      for (const item of batch) {
+        uploadedHashes.add(item.hash);
+      }
+      totalStored += result.stored;
+      totalRequested += result.totalRequested;
+    } catch (err) {
+      if (err instanceof SyncPayloadTooLargeError) {
+        if (batch.length <= 1) {
+          const single = batch[0]!;
+          const sizeBytes = estimateUtf8ByteLength(body);
+          throw new SyncPayloadTooLargeError(
+            isZh
+              ? `单个轨迹数据块（${single.hash}，${single.points.length} 点，约 ${Math.round(sizeBytes / 1024)} KB）超出服务端体积上限 (413)。`
+              : `Single trackpoint blob "${single.hash}" (${single.points.length} pts, ~${Math.round(sizeBytes / 1024)} KB) exceeds the server size limit (413).`,
+          );
+        }
+        const mid = Math.ceil(batch.length / 2);
+        const firstHalf = batch.slice(0, mid);
+        const secondHalf = batch.slice(mid);
+        queue.unshift(secondHalf);
+        queue.unshift(firstHalf);
+        continue;
+      }
+      throw err;
+    }
+  }
+
+  return {
+    ok: true,
+    stored: totalStored,
+    totalRequested,
   };
 }
 
@@ -1009,41 +1253,83 @@ export async function fetchTrackpointBlobs(
   }
   const isZh = locale === 'zh-CN';
   const { baseUrl, token } = await resolveEffectiveConfig(overrideConfig);
-  const res = await fetchWithTimeout(
-    `${baseUrl}/api/sync/trackpoints/fetch`,
-    {
-      method: 'POST',
-      headers: buildAuthHeaders(token, {
-        'Content-Type': 'application/json; charset=utf-8',
-        Accept: 'application/json',
-      }),
-      body: JSON.stringify({ hashes }),
-    },
-    DEFAULT_TRANSFER_TIMEOUT_MS,
-  );
-  if (res.status === 401) {
-    throw new Error(
-      isZh
-        ? '鉴权失败 (401)：请检查访问令牌。'
-        : 'Unauthorized (401): check your Sync Bearer Token.',
+
+  const uniqueHashes = Array.from(new Set(hashes.filter((h) => typeof h === 'string' && h.length > 0)));
+  const mergedBlobs: Record<string, TrackPoint[]> = {};
+  const missingSet = new Set<string>();
+
+  const fetchChunkWithBisect = async (chunk: string[]): Promise<void> => {
+    const res = await fetchWithTimeout(
+      `${baseUrl}/api/sync/trackpoints/fetch`,
+      {
+        method: 'POST',
+        headers: buildAuthHeaders(token, {
+          'Content-Type': 'application/json; charset=utf-8',
+          Accept: 'application/json',
+        }),
+        body: JSON.stringify({ hashes: chunk }),
+      },
+      DEFAULT_TRANSFER_TIMEOUT_MS,
     );
-  }
-  if (!res.ok) {
-    const detail = await readErrorSummary(res);
-    throw new Error(
-      isZh ? `拉取轨迹块失败 (${res.status})：${detail}` : `Fetch blobs failed (${res.status}): ${detail}`,
-    );
-  }
-  const json = (await res.json()) as {
-    blobs?: Record<string, TrackPoint[]>;
-    missingHashes?: unknown;
+    if (res.status === 401) {
+      throw new Error(
+        isZh
+          ? '鉴权失败 (401)：请检查访问令牌。'
+          : 'Unauthorized (401): check your Sync Bearer Token.',
+      );
+    }
+    if (res.status === 413) {
+      if (chunk.length <= 1) {
+        const singleHash = chunk[0] ?? '';
+        throw new SyncPayloadTooLargeError(
+          isZh
+            ? `单个轨迹数据块（${singleHash}）超出服务端拉取体积上限 (413)。`
+            : `Single trackpoint blob "${singleHash}" exceeds server fetch size limit (413).`,
+        );
+      }
+      const mid = Math.floor(chunk.length / 2);
+      await fetchChunkWithBisect(chunk.slice(0, mid));
+      await fetchChunkWithBisect(chunk.slice(mid));
+      return;
+    }
+    if (!res.ok) {
+      const detail = await readErrorSummary(res);
+      throw new Error(
+        isZh ? `拉取轨迹块失败 (${res.status})：${detail}` : `Fetch blobs failed (${res.status}): ${detail}`,
+      );
+    }
+    const json = (await res.json()) as {
+      blobs?: Record<string, unknown>;
+      missingHashes?: unknown;
+    };
+    const chunkMissing = new Set<string>();
+    if (Array.isArray(json.missingHashes)) {
+      for (const h of json.missingHashes) {
+        if (typeof h === 'string' && h.length > 0) {
+          chunkMissing.add(h);
+          missingSet.add(h);
+        }
+      }
+    }
+    const rawBlobs = json.blobs && typeof json.blobs === 'object' ? json.blobs : {};
+    for (const [hash, rawPts] of Object.entries(rawBlobs)) {
+      mergedBlobs[hash] = verifyFetchedTrackpointBlob(hash, rawPts, isZh);
+    }
+    for (const requestedHash of chunk) {
+      if (!mergedBlobs[requestedHash] && !chunkMissing.has(requestedHash)) {
+        missingSet.add(requestedHash);
+      }
+    }
   };
-  const missingHashes = Array.isArray(json.missingHashes)
-    ? json.missingHashes.filter((h): h is string => typeof h === 'string' && h.length > 0)
-    : [];
+
+  for (let i = 0; i < uniqueHashes.length; i += MAX_TRACKPOINT_FETCH_BATCH_HASHES) {
+    const chunk = uniqueHashes.slice(i, i + MAX_TRACKPOINT_FETCH_BATCH_HASHES);
+    await fetchChunkWithBisect(chunk);
+  }
+
   return {
     ok: true,
-    blobs: json.blobs && typeof json.blobs === 'object' ? json.blobs : {},
-    missingHashes,
+    blobs: mergedBlobs,
+    missingHashes: Array.from(missingSet),
   };
 }

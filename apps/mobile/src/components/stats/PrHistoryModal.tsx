@@ -15,10 +15,11 @@ import {
   formatDuration,
   formatPace,
   formatPrDeltaSec,
+  toActivityDayKey,
   type DistanceCategory,
   type PersonalRecord,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 
 export interface PrHistoryModalProps {
   visible: boolean;
@@ -64,7 +65,7 @@ export function PrHistoryModal({
   onOpenLogPr,
   onSelectActivity,
 }: PrHistoryModalProps): React.ReactElement {
-  const { prs, unitSystem, locale, theme, deletePr } = useApp();
+  const { prs, unitSystem, locale, theme, deletePr } = useCoreApp();
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = theme.skinId === 'zine';
@@ -137,8 +138,8 @@ export function PrHistoryModal({
       areaPath,
       fastest,
       slowest,
-      startDate: items[0]!.pr.achievedAt.slice(0, 10),
-      endDate: items[items.length - 1]!.pr.achievedAt.slice(0, 10),
+      startDate: toActivityDayKey(items[0]!.pr.achievedAt),
+      endDate: toActivityDayKey(items[items.length - 1]!.pr.achievedAt),
     };
   }, [progression.chronological, progression.best?.id, chartWidth]);
 
@@ -323,7 +324,7 @@ export function PrHistoryModal({
                           </Text>
                         </Text>
                         <Text style={[styles.metaLine, { color: colors.textSecondary }]}>
-                          {progression.best.achievedAt.slice(0, 10)}
+                          {toActivityDayKey(progression.best.achievedAt)}
                         </Text>
                       </>
                     )}
@@ -476,7 +477,7 @@ export function PrHistoryModal({
                               </Text>
                             </View>
                             <Text style={[styles.dateText, { color: colors.textSecondary }]}>
-                              {entry.pr.achievedAt.slice(0, 10)} ·{' '}
+                              {toActivityDayKey(entry.pr.achievedAt)} ·{' '}
                               {getShortSource(entry.pr.source, isZh)}
                             </Text>
                           </View>

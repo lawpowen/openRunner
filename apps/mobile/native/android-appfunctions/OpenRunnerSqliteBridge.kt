@@ -798,6 +798,7 @@ class OpenRunnerSqliteBridge(private val context: Context) {
                         null,
                     ),
                 )
+                incrementNativeMutationGen(database)
                 database.setTransactionSuccessful()
             } finally {
                 database.endTransaction()
@@ -978,6 +979,7 @@ class OpenRunnerSqliteBridge(private val context: Context) {
                                 nowIso,
                             ),
                         )
+                        incrementNativeMutationGen(database)
                         database.setTransactionSuccessful()
                     }
                 } finally {
@@ -1028,6 +1030,7 @@ class OpenRunnerSqliteBridge(private val context: Context) {
                         null,
                     ),
                 )
+                incrementNativeMutationGen(database)
                 database.setTransactionSuccessful()
             } finally {
                 database.endTransaction()
@@ -1163,6 +1166,24 @@ class OpenRunnerSqliteBridge(private val context: Context) {
     // ========================================================================
     // Internal SQLite Query Helpers
     // ========================================================================
+
+    private fun incrementNativeMutationGen(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS sync_meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )
+            """.trimIndent(),
+        )
+        db.execSQL(
+            """
+            INSERT INTO sync_meta (key, value) VALUES ('native_mutation_gen', '1')
+            ON CONFLICT(key) DO UPDATE SET
+                value = CAST(COALESCE(CAST(sync_meta.value AS INTEGER), 0) + 1 AS TEXT)
+            """.trimIndent(),
+        )
+    }
 
     private fun readProfile(db: SQLiteDatabase): ProfileSnapshot {
         db.rawQuery(

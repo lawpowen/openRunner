@@ -26,13 +26,19 @@ async function migrateAthleteProfileColumns(db: NativeSqliteDb): Promise<void> {
 
 export async function openOpenRunnerNativeDb(): Promise<NativeSqliteDb> {
   if (!nativeDbPromise) {
-    nativeDbPromise = (async () => {
+    const run = (async () => {
       const db = await SQLite.openDatabaseAsync(DB_NAME);
       await db.execAsync(PRAGMA_WAL_SQL);
       await db.execAsync(SCHEMA_SQL);
       await migrateAthleteProfileColumns(db);
       return db;
     })();
+    nativeDbPromise = run;
+    run.catch(() => {
+      if (nativeDbPromise === run) {
+        nativeDbPromise = null;
+      }
+    });
   }
   return nativeDbPromise;
 }

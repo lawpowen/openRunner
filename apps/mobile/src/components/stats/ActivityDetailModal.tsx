@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   LayoutChangeEvent,
   Modal,
@@ -32,10 +32,11 @@ import {
   reconcileLapsWithActivity,
   reconcileTrackpointsToDistance,
   serializeActivityToGpx,
+  toActivityDayKey,
   type ActivityRecord,
   type TrackPoint,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp, useTheme } from '../../store/AppContext';
 import {
   formatDigitsAsDuration,
   formatSecondsToDurationInput,
@@ -79,7 +80,7 @@ export function ActivityDetailModal({
     saveActivity,
     deleteActivity,
     loadActivityTrackpoints,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, typography } = theme;
   const insets = useSafeAreaInsets();
   const topSafePad =
@@ -171,10 +172,21 @@ export function ActivityDetailModal({
   const [savingCal, setSavingCal] = useState(false);
   const [deleteConfirmOpen, setDeleteConfirmOpen] = useState(false);
   const [deleting, setDeleting] = useState(false);
+  const latestIdentityRef = useRef<{ visible: boolean; id?: string; updatedAt?: string }>({
+    visible,
+    id: activity?.id,
+    updatedAt: activity?.updatedAt,
+  });
+  latestIdentityRef.current = {
+    visible,
+    id: activity?.id,
+    updatedAt: activity?.updatedAt,
+  };
 
   useEffect(() => {
     setDeleteConfirmOpen(false);
     setDeleting(false);
+    setSavingCal(false);
     setSplitView('km');
     if (!visible) {
       setEditingCalibration(false);
@@ -211,7 +223,15 @@ export function ActivityDetailModal({
   };
 
   const handleSaveCalibration = async (): Promise<void> => {
-    if (!activity) return;
+    if (!activity || savingCal) return;
+    const targetActivity = activity;
+    const targetId = targetActivity.id;
+    const targetUpdatedAt = targetActivity.updatedAt;
+    const isStillTarget = () =>
+      latestIdentityRef.current.visible &&
+      latestIdentityRef.current.id === targetId &&
+      latestIdentityRef.current.updatedAt === targetUpdatedAt;
+
     const distVal = Number(calDist.replace(',', '.'));
     if (!Number.isFinite(distVal) || distVal <= 0) {
       setCalError(isZh ? '请输入有效距离（例如 6.00）' : 'Enter a valid distance (e.g. 6.00).');
@@ -225,12 +245,17 @@ export function ActivityDetailModal({
       setCalError(isZh ? '用时的分或秒需小于 60' : 'Minutes and seconds must be under 60.');
       return;
     }
-    const nextMovingSec = durRes.seconds ?? (activity.movingSec || activity.elapsedSec);
-    const nextElapsedSec = Math.max(nextMovingSec, activity.elapsedSec === activity.movingSec ? nextMovingSec : activity.elapsedSec);
+    const nextMovingSec = durRes.seconds ?? (targetActivity.movingSec || targetActivity.elapsedSec);
+    const nextElapsedSec = Math.max(
+      nextMovingSec,
+      targetActivity.elapsedSec === targetActivity.movingSec
+        ? nextMovingSec
+        : targetActivity.elapsedSec,
+    );
     const nextPaceSecPerKm =
       nextMeters > 0 && nextMovingSec > 0
         ? Math.round((nextMovingSec / nextMeters) * 1000)
-        : activity.avgPaceSecPerKm;
+        : targetActivity.avgPaceSecPerKm;
 
     const hrNum = Number(calAvgHr.replace(/\D/g, ''));
     const nextAvgHr =
@@ -238,90 +263,116 @@ export function ActivityDetailModal({
         ? undefined
         : Number.isFinite(hrNum) && hrNum >= 40 && hrNum <= 240
           ? Math.round(hrNum)
-          : activity.avgHr;
+          : targetActivity.avgHr;
     const cadNum = Number(calCadence.replace(/\D/g, ''));
     const nextCadence =
       calCadence.trim().length === 0
         ? undefined
         : Number.isFinite(cadNum) && cadNum >= 100 && cadNum <= 250
           ? Math.round(cadNum)
-          : activity.avgCadenceSpm;
+          : targetActivity.avgCadenceSpm;
 
-    const distanceChanged = nextMeters !== activity.distanceMeters;
-    const durationChanged = nextMovingSec !== (activity.movingSec || activity.elapsedSec);
-    let sourceTrackpoints = resolvedTrackpoints;
-    if (
-      sourceTrackpoints.length === 0 &&
-      (activity.trackpointCount ?? 0) > 0 &&
-      (distanceChanged || durationChanged)
-    ) {
-      sourceTrackpoints = await loadActivityTrackpoints(activity.id);
-    }
-    const hasTracks = sourceTrackpoints.length >= 2;
-    const nextTrackpoints =
-      hasTracks && distanceChanged
-        ? reconcileTrackpointsToDistance(sourceTrackpoints, nextMeters)
-        : sourceTrackpoints.length > 0
-          ? sourceTrackpoints
-          : activity.trackpoints;
-    const nextGapRaw =
-      hasTracks && distanceChanged && nextTrackpoints
-        ? computeActivityAverageGap(nextTrackpoints)
-        : null;
-    const nextAvgGapSecPerKm =
-      nextGapRaw !== null ? Math.round(nextGapRaw) : activity.avgGapSecPerKm;
-    const canRebuildKmLaps =
-      hasTracks &&
-      nextTrackpoints &&
-      (activity.laps.length === 0 || activity.laps.every((l) => /^KM\s+\d+/i.test(l.label)));
-    const nextLaps =
-      !distanceChanged && !durationChanged
-        ? activity.laps
-        : canRebuildKmLaps
-          ? buildKmSplitsFromTrackpoints(nextTrackpoints!)
-          : reconcileLapsWithActivity(activity.laps, nextTrackpoints, nextMeters, nextMovingSec);
-
-    const thresholdPace =
-      profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot);
-    const loadPaceSecPerKm = nextAvgGapSecPerKm ?? nextPaceSecPerKm;
-    const nextRtss =
-      loadPaceSecPerKm > 0 && nextMovingSec > 0
-        ? Math.round(computeRtss(nextMovingSec, loadPaceSecPerKm, thresholdPace) * 10) / 10
-        : activity.computedRtss;
-    const nextTrimp =
-      nextAvgHr !== undefined && nextAvgHr > 0 && nextMovingSec > 0
-        ? Math.round(
-            computeTrimp(
-              nextMovingSec,
-              nextAvgHr,
-              profile.restingHr ?? 50,
-              profile.maxHr ?? 190,
-              profile.gender === 'female'
-                ? 'female'
-                : profile.gender === 'male'
-                  ? 'male'
-                  : 'unspecified',
-            ) * 10,
-          ) / 10
-        : undefined;
-
-    const nextKmSplits =
-      hasTracks && nextTrackpoints
-        ? buildKmSplitsFromTrackpoints(nextTrackpoints, 1000, 'KM')
-        : distanceChanged
-          ? undefined
-          : activity.kmSplits;
-    const nextTrackpointsHash =
-      nextTrackpoints && nextTrackpoints.length > 0
-        ? computeTrackpointsHash(nextTrackpoints)
-        : activity.trackpointsHash;
+    const distanceChanged = nextMeters !== targetActivity.distanceMeters;
+    const durationChanged =
+      nextMovingSec !== (targetActivity.movingSec || targetActivity.elapsedSec);
 
     setSavingCal(true);
     setCalError(null);
     try {
+      let sourceTrackpoints = resolvedTrackpoints;
+      const needsRequiredTrackpoints =
+        (targetActivity.trackpointCount ?? 0) > 0 && (distanceChanged || durationChanged);
+      if (sourceTrackpoints.length === 0 && needsRequiredTrackpoints) {
+        sourceTrackpoints = await loadActivityTrackpoints(targetId);
+        if (!isStillTarget()) {
+          return;
+        }
+        if (sourceTrackpoints.length === 0) {
+          throw new Error(
+            isZh
+              ? '无法加载该活动的轨迹点，已中止校准以避免数据不一致。'
+              : 'Could not load required trackpoints; calibration aborted to prevent inconsistent data.',
+          );
+        }
+      }
+      if (!isStillTarget()) {
+        return;
+      }
+
+      const hasTracks = sourceTrackpoints.length >= 2;
+      const nextTrackpoints =
+        hasTracks && distanceChanged
+          ? reconcileTrackpointsToDistance(sourceTrackpoints, nextMeters)
+          : sourceTrackpoints.length > 0
+            ? sourceTrackpoints
+            : targetActivity.trackpoints;
+      const nextGapRaw =
+        hasTracks && distanceChanged && nextTrackpoints
+          ? computeActivityAverageGap(nextTrackpoints)
+          : null;
+      const nextAvgGapSecPerKm =
+        nextGapRaw !== null ? Math.round(nextGapRaw) : targetActivity.avgGapSecPerKm;
+      const canRebuildKmLaps =
+        hasTracks &&
+        nextTrackpoints &&
+        (targetActivity.laps.length === 0 ||
+          targetActivity.laps.every((l) => /^KM\s+\d+/i.test(l.label)));
+      const nextLaps =
+        !distanceChanged && !durationChanged
+          ? targetActivity.laps
+          : canRebuildKmLaps
+            ? buildKmSplitsFromTrackpoints(nextTrackpoints!)
+            : reconcileLapsWithActivity(
+                targetActivity.laps,
+                nextTrackpoints,
+                nextMeters,
+                nextMovingSec,
+              );
+
+      const thresholdPace =
+        profile.thresholdPaceSecPerKm ?? estimateThresholdPaceFromVdot(profile.fitnessVdot);
+      const loadPaceSecPerKm = nextAvgGapSecPerKm ?? nextPaceSecPerKm;
+      const nextRtss =
+        loadPaceSecPerKm > 0 && nextMovingSec > 0
+          ? Math.round(computeRtss(nextMovingSec, loadPaceSecPerKm, thresholdPace) * 10) / 10
+          : targetActivity.computedRtss;
+      const nextTrimp =
+        nextAvgHr !== undefined && nextAvgHr > 0 && nextMovingSec > 0
+          ? Math.round(
+              computeTrimp(
+                nextMovingSec,
+                nextAvgHr,
+                profile.restingHr ?? 50,
+                profile.maxHr ?? 190,
+                profile.gender === 'female'
+                  ? 'female'
+                  : profile.gender === 'male'
+                    ? 'male'
+                    : 'unspecified',
+              ) * 10,
+            ) / 10
+          : undefined;
+
+      const nextKmSplits =
+        hasTracks && nextTrackpoints
+          ? buildKmSplitsFromTrackpoints(nextTrackpoints, 1000, 'KM')
+          : distanceChanged
+            ? undefined
+            : targetActivity.kmSplits;
+      const nextTrackpointsHash =
+        nextTrackpoints && nextTrackpoints.length > 0
+          ? computeTrackpointsHash(nextTrackpoints)
+          : Array.isArray(nextTrackpoints)
+            ? undefined
+            : targetActivity.trackpointsHash;
+
+      if (!isStillTarget()) {
+        return;
+      }
+
       await saveActivity({
-        ...activity,
-        title: calTitle.trim() || activity.title,
+        ...targetActivity,
+        title: calTitle.trim() || targetActivity.title,
         distanceMeters: nextMeters,
         movingSec: nextMovingSec,
         elapsedSec: nextElapsedSec,
@@ -338,12 +389,17 @@ export function ActivityDetailModal({
         trackpointsHash: nextTrackpointsHash,
         updatedAt: new Date().toISOString(),
       });
+      if (!isStillTarget()) {
+        return;
+      }
       setEditingCalibration(false);
       setExportNoticeIsError(false);
       setExportNotice(isZh ? '已校准距离与配速' : 'Calibrated distance & pace');
       setTimeout(() => setExportNotice(null), 2400);
     } catch (err) {
-      setCalError(err instanceof Error ? err.message : String(err));
+      if (isStillTarget()) {
+        setCalError(err instanceof Error ? err.message : String(err));
+      }
     } finally {
       setSavingCal(false);
     }
@@ -460,7 +516,7 @@ export function ActivityDetailModal({
       const gpx = serializeActivityToGpx(
         exportTrackpoints.length > 0 ? { ...activity, trackpoints: exportTrackpoints } : activity,
       );
-      const filename = `openrunner-${activity.startedAt.slice(0, 10)}-${sanitizeFilenameSegment(
+      const filename = `openrunner-${toActivityDayKey(activity.startedAt)}-${sanitizeFilenameSegment(
         activity.title || 'run',
       )}.gpx`;
       const res = await exportOrShareTextFile({
@@ -1508,7 +1564,7 @@ function MetricLedgerCell({
   value: string;
   accentColor: string;
 }) {
-  const { theme } = useApp();
+  const { theme } = useTheme();
   return (
     <View style={styles.metricCell}>
       <Text numberOfLines={1} style={[theme.typography.micro, { color: theme.colors.textMuted }]}>

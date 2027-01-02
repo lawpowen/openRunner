@@ -27,7 +27,7 @@ const artifactsDir = path.join(repoRoot, 'release-artifacts');
 function parseArgs(argv) {
   const opts = {
     clean: false,
-    unsigned: false,
+    allowUnsigned: false,
     debugSigned: false,
     skipPreflight: false,
     version: null,
@@ -37,7 +37,7 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     if (arg === '--clean') opts.clean = true;
-    else if (arg === '--unsigned') opts.unsigned = true;
+    else if (arg === '--unsigned') opts.allowUnsigned = true;
     else if (arg === '--debug-signed') opts.debugSigned = true;
     else if (arg === '--skip-preflight') opts.skipPreflight = true;
     else if (arg === '--version' && argv[i + 1]) {
@@ -109,6 +109,21 @@ function findBuildTool(androidHome, baseName) {
   return null;
 }
 
+function hasCompleteSigningPropertiesFile(filePath) {
+  if (!fs.existsSync(filePath)) return false;
+  const props = {};
+  for (const rawLine of fs.readFileSync(filePath, 'utf8').split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#') || line.startsWith('!')) continue;
+    const sepIdx = line.search(/[=:]/);
+    if (sepIdx <= 0) continue;
+    const key = line.slice(0, sepIdx).trim();
+    const val = line.slice(sepIdx + 1).trim();
+    props[key] = val;
+  }
+  return Boolean(props.storeFile && props.storePassword && props.keyAlias);
+}
+
 function main() {
   const opts = parseArgs(process.argv.slice(2));
   if (!opts.skipPreflight) {
@@ -122,10 +137,18 @@ function main() {
       process.env.OPENRUNNER_UPLOAD_STORE_PASSWORD &&
       process.env.OPENRUNNER_UPLOAD_KEY_ALIAS,
   );
-  const hasPropsSigning = fs.existsSync(signingPropsPath);
+  const propsFileExists = fs.existsSync(signingPropsPath);
+  const hasPropsSigning = hasCompleteSigningPropertiesFile(signingPropsPath);
+  if (propsFileExists && !hasPropsSigning && !hasEnvSigning && !opts.allowUnsigned && !opts.debugSigned) {
+    console.error(
+      `Incomplete Android release signing file: ${signingPropsPath}\n` +
+        'Required non-empty keys: storeFile, storePassword, keyAlias.',
+    );
+    process.exit(1);
+  }
   const hasReleaseSigning = hasEnvSigning || hasPropsSigning;
 
-  if (!hasReleaseSigning && !opts.unsigned && !opts.debugSigned) {
+  if (!hasReleaseSigning && !opts.allowUnsigned && !opts.debugSigned) {
     console.error(
       'No Android release signing credentials found.\n' +
         `Expected either environment variables (OPENRUNNER_UPLOAD_*) or ${signingPropsPath}.\n` +
@@ -168,6 +191,9 @@ function main() {
   if (opts.debugSigned) {
     env.OPENRUNNER_ALLOW_DEBUG_RELEASE_SIGNING = '1';
   }
+  if (opts.allowUnsigned) {
+    env.OPENRUNNER_ALLOW_UNSIGNED_RELEASE = '1';
+  }
 
   const npxCmd = process.platform === 'win32' ? 'npx.cmd' : 'npx';
   const prebuildArgs = ['expo', 'prebuild', '--platform', 'android', '--no-install'];
@@ -202,6 +228,67 @@ function main() {
   }
 
   const isUnsigned = path.basename(builtApk).includes('unsigned');
+  if (isUnsigned && !opts.allowUnsigned) {
+    console.error(
+      `Refusing to publish unexpected unsigned APK (${builtApk}).\n` +
+        'Check your signing credentials or pass `--unsigned` explicitly for an unsigned test build.',
+    );
+    process.exit(1);
+  }
+
+  // Verify the built APK BEFORE copying to release-artifacts or writing SHA256SUMS.txt
+  if (!isUnsigned) {
+    const apksigner = findBuildTool(androidHome, 'apksigner');
+    if (!apksigner) {
+      console.error('Required Android build-tool "apksigner" not found under ANDROID_HOME/build-tools.');
+      process.exit(1);
+    }
+    runOrFail(apksigner, ['verify', '--min-sdk-version', '24', '--print-certs', builtApk], {
+      cwd: repoRoot,
+      env,
+    });
+
+    const zipalign = findBuildTool(androidHome, 'zipalign');
+    if (!zipalign) {
+      console.error('Required Android build-tool "zipalign" not found under ANDROID_HOME/build-tools.');
+      process.exit(1);
+    }
+    runOrFail(zipalign, ['-c', '-P', '16', '4', builtApk], { cwd: repoRoot, env });
+
+    const aapt2 = findBuildTool(androidHome, 'aapt2');
+    if (!aapt2) {
+      console.error('Required Android build-tool "aapt2" not found under ANDROID_HOME/build-tools.');
+      process.exit(1);
+    }
+    const badgingRes = spawnSync(aapt2, ['dump', 'badging', builtApk], {
+      cwd: repoRoot,
+      env,
+      encoding: 'utf8',
+      shell: process.platform === 'win32' && /\.(cmd|bat)$/i.test(aapt2),
+    });
+    if (badgingRes.error || badgingRes.status !== 0) {
+      console.error(
+        `Failed to run aapt2 dump badging on ${builtApk}: ${badgingRes.error?.message || badgingRes.stderr || `exit ${badgingRes.status}`}`,
+      );
+      process.exit(1);
+    }
+    const badging = badgingRes.stdout ?? '';
+    const requiredPerms = [
+      'android.permission.INTERNET',
+      'android.permission.ACCESS_FINE_LOCATION',
+      'android.permission.FOREGROUND_SERVICE',
+      'android.permission.WAKE_LOCK',
+    ];
+    const missingPerms = requiredPerms.filter(
+      (perm) => !badging.includes(`name='${perm}'`) && !badging.includes(`name="${perm}"`),
+    );
+    if (missingPerms.length > 0) {
+      console.error(`Merged APK manifest is missing required permissions: ${missingPerms.join(', ')}`);
+      process.exit(1);
+    }
+    console.log(`Verified merged APK manifest permissions: ${requiredPerms.join(', ')}`);
+  }
+
   const suffix = isUnsigned ? 'unsigned' : opts.debugSigned && !hasReleaseSigning ? 'debug-signed' : 'release';
   const outName = `openRunner-v${versionName}-${suffix}.apk`;
   fs.mkdirSync(artifactsDir, { recursive: true });
@@ -211,20 +298,6 @@ function main() {
   const hash = sha256File(outApk);
   const sumsPath = path.join(artifactsDir, 'SHA256SUMS.txt');
   fs.writeFileSync(sumsPath, `${hash}  ${outName}\n`, 'utf8');
-
-  if (!isUnsigned) {
-    const apksigner = findBuildTool(androidHome, 'apksigner');
-    if (apksigner) {
-      runOrFail(apksigner, ['verify', '--min-sdk-version', '24', '--print-certs', outApk], {
-        cwd: repoRoot,
-        env,
-      });
-    }
-    const zipalign = findBuildTool(androidHome, 'zipalign');
-    if (zipalign) {
-      runOrFail(zipalign, ['-c', '-P', '16', '4', outApk], { cwd: repoRoot, env });
-    }
-  }
 
   const sizeMb = (fs.statSync(outApk).size / (1024 * 1024)).toFixed(2);
   console.log('\n============================================================');

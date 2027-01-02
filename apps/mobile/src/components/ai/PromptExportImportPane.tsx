@@ -26,7 +26,7 @@ import {
   type PlanGoalInput,
   type ValidationErrorItem,
 } from '@openrunner/core';
-import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
+import { useCoreApp, type StoredTrainingPlan } from '../../store/AppContext';
 import {
   clearPlanBuilderJob,
   generatePlanFromGoalInBackground,
@@ -205,7 +205,7 @@ export function PromptExportImportPane({
     unitSystem,
     locale,
     t,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

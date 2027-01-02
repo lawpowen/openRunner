@@ -751,7 +751,7 @@ function buildRhythmBars(
     const bucketCount = lastDay > 28 ? 5 : 4;
     const totals = Array.from({ length: bucketCount }, () => ({ meters: 0, count: 0 }));
     for (const act of periodActivities) {
-      const day = Number(act.startedAt.slice(8, 10));
+      const day = Number(toActivityDayKey(act.startedAt).slice(8, 10));
       const idx = Number.isFinite(day) && day >= 1
         ? Math.min(bucketCount - 1, Math.floor((day - 1) / 7))
         : 0;
@@ -768,7 +768,7 @@ function buildRhythmBars(
   if (period === 'year') {
     const totals = Array.from({ length: 12 }, () => ({ meters: 0, count: 0 }));
     for (const act of periodActivities) {
-      const m = Number(act.startedAt.slice(5, 7));
+      const m = Number(toActivityDayKey(act.startedAt).slice(5, 7));
       if (Number.isFinite(m) && m >= 1 && m <= 12) {
         totals[m - 1]!.meters += Math.max(0, act.distanceMeters);
         totals[m - 1]!.count += 1;
@@ -825,7 +825,7 @@ function buildRhythmBars(
     }
     const meterTotals = new Array<number>(bars.length).fill(0);
     for (const act of periodActivities) {
-      const idx = indexByYm.get(act.startedAt.slice(0, 7));
+      const idx = indexByYm.get(toActivityDayKey(act.startedAt).slice(0, 7));
       if (idx !== undefined) {
         meterTotals[idx] = meterTotals[idx]! + Math.max(0, act.distanceMeters);
         bars[idx]!.runCount += 1;
@@ -840,7 +840,7 @@ function buildRhythmBars(
     byYear.set(y, { meters: 0, count: 0 });
   }
   for (const act of periodActivities) {
-    const y = Number(act.startedAt.slice(0, 4));
+    const y = Number(toActivityDayKey(act.startedAt).slice(0, 4));
     const entry = byYear.get(y);
     if (entry) {
       entry.meters += Math.max(0, act.distanceMeters);
@@ -929,7 +929,7 @@ function buildPeriodRangeLabel(
     const months = Array.from(
       new Set(
         periodActivities
-          .map((a) => Number(a.startedAt.slice(5, 7)))
+          .map((a) => Number(toActivityDayKey(a.startedAt).slice(5, 7)))
           .filter((m) => Number.isFinite(m) && m >= 1 && m <= 12),
       ),
     ).sort((a, b) => a - b);
@@ -947,7 +947,7 @@ function buildPeriodRangeLabel(
     return `${s} — ${e}`;
   }
   if (periodActivities.length > 0) {
-    const ys = periodActivities.map((a) => a.startedAt.slice(0, 4)).sort();
+    const ys = periodActivities.map((a) => toActivityDayKey(a.startedAt).slice(0, 4)).sort();
     const firstY = ys[0]!;
     const lastY = ys[ys.length - 1]!;
     return firstY === lastY ? firstY : `${firstY} — ${lastY}`;
@@ -1318,7 +1318,7 @@ export function detectReadyRecaps(params: DetectReadyRecapsParams): SmartRecapTr
 
   // 1. Year in Sport
   const targetYear = refMonth === 1 && refDay <= 14 ? refYear - 1 : refYear;
-  const yearRuns = activities.filter((a) => a.startedAt.startsWith(`${targetYear}-`));
+  const yearRuns = activities.filter((a) => toActivityDayKey(a.startedAt).startsWith(`${targetYear}-`));
   const isYearSeason = refMonth === 12 || (refMonth === 1 && refDay <= 14);
   if (yearRuns.length > 0 && (isYearSeason || yearRuns.length >= 10)) {
     const yearDist = yearRuns.reduce((acc, a) => acc + Math.max(0, a.distanceMeters), 0);
@@ -1393,8 +1393,8 @@ export function detectReadyRecaps(params: DetectReadyRecapsParams): SmartRecapTr
   const prevMonth = refMonth === 1 ? 12 : refMonth - 1;
   const prevMonthKey = `${prevMonthYear}-${String(prevMonth).padStart(2, '0')}`;
   const curMonthKey = `${refYear}-${String(refMonth).padStart(2, '0')}`;
-  const prevMonthRuns = activities.filter((a) => a.startedAt.startsWith(prevMonthKey));
-  const curMonthRuns = activities.filter((a) => a.startedAt.startsWith(curMonthKey));
+  const prevMonthRuns = activities.filter((a) => toActivityDayKey(a.startedAt).startsWith(prevMonthKey));
+  const curMonthRuns = activities.filter((a) => toActivityDayKey(a.startedAt).startsWith(curMonthKey));
 
   if (refDay <= 7 && prevMonthRuns.length > 0) {
     const dist = prevMonthRuns.reduce((acc, a) => acc + Math.max(0, a.distanceMeters), 0);

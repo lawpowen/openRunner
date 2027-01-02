@@ -244,6 +244,77 @@ export function countSnapshotEntities(raw: unknown): SyncEntityCounts {
   };
 }
 
+const DEFAULT_DISPLAY_NAMES = new Set(['runner', '跑者', 'alex chen', '']);
+
+/**
+ * Returns true when a snapshot or backup bundle contains meaningful non-default
+ * local user state that must NOT be silently overwritten without merging or rollback.
+ * Covers core entities (plans/activities/prs/shoes) as well as AI providers, proposals,
+ * coach memory, and customized profile attributes.
+ */
+export function hasMeaningfulLocalUserState(raw: unknown): boolean {
+  if (!raw || typeof raw !== 'object') {
+    return false;
+  }
+  if (countSnapshotEntities(raw).total > 0) {
+    return true;
+  }
+  const obj = raw as Record<string, unknown>;
+  const data = (obj.data && typeof obj.data === 'object' ? obj.data : obj) as Record<
+    string,
+    unknown
+  >;
+
+  if (Array.isArray(data.aiProviders) && data.aiProviders.length > 0) {
+    return true;
+  }
+  if (Array.isArray(data.proposals) && data.proposals.length > 0) {
+    return true;
+  }
+
+  const profile = data.profile;
+  if (profile && typeof profile === 'object') {
+    const p = profile as Record<string, unknown>;
+    const mem = p.coachMemory;
+    if (mem && typeof mem === 'object') {
+      const m = mem as Record<string, unknown>;
+      if (Array.isArray(m.entries) && m.entries.length > 0) {
+        return true;
+      }
+      if (typeof m.runnerSummary === 'string' && m.runnerSummary.trim().length > 0) {
+        return true;
+      }
+    }
+    const displayName =
+      typeof p.displayName === 'string' ? p.displayName.trim().toLowerCase() : '';
+    if (displayName && !DEFAULT_DISPLAY_NAMES.has(displayName)) {
+      return true;
+    }
+    if (
+      typeof p.fitnessVdot === 'number' &&
+      Number.isFinite(p.fitnessVdot) &&
+      Math.abs(p.fitnessVdot - 45) > 1e-6
+    ) {
+      return true;
+    }
+    if (
+      p.thresholdPaceSecPerKm !== undefined ||
+      p.maxHr !== undefined ||
+      p.restingHr !== undefined ||
+      p.gender !== undefined ||
+      p.birthYear !== undefined ||
+      p.heightCm !== undefined ||
+      p.weightKg !== undefined ||
+      (typeof p.bio === 'string' && p.bio.trim().length > 0) ||
+      p.allowOsAiDirectWrite === true
+    ) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 function parseTimestampMs(iso?: string): number {
   if (!iso) return 0;
   const ms = Date.parse(iso);

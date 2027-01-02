@@ -2,7 +2,7 @@ import React from 'react';
 import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { UnitSystem } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useI18n, useTheme } from '../../store/AppContext';
 import { getHudSemanticPalette } from './hudPalette';
 
 export type SimPacePreset = 'on_pace' | 'too_fast' | 'too_slow';
@@ -29,7 +29,8 @@ export function SimulatorControlStrip({
   onSetTooSlow,
   onToggleRedLightStop,
 }: SimulatorControlStripProps): React.ReactElement {
-  const { theme, locale } = useApp();
+  const { theme } = useTheme();
+  const { locale } = useI18n();
   const { colors } = theme;
   const hud = getHudSemanticPalette(theme);
 

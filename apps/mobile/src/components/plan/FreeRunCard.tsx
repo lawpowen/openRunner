@@ -7,7 +7,7 @@ import {
   formatPace,
   type ActivityRecord,
 } from '@openrunner/core';
-import { useApp, useTheme } from '../../store/AppContext';
+import { useCoreApp, useTheme } from '../../store/AppContext';
 import { getWeekdayLabel, pl } from './planHelpers';
 
 export interface FreeRunCardProps {
@@ -25,7 +25,7 @@ export function FreeRunCard({
   onPressDetails,
   onShareActivity,
 }: FreeRunCardProps): React.ReactElement {
-  const { unitSystem, locale, t } = useApp();
+  const { unitSystem, locale, t } = useCoreApp();
   const { theme } = useTheme();
   const { colors, surface, skinId } = theme;
 

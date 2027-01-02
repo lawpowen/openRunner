@@ -9,7 +9,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { Locale } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { InfoTipButton } from '../common/InfoTipButton';
 import {
   audioCoach,
@@ -36,7 +36,7 @@ export function VoiceSettingsModal({
   visible,
   onClose,
 }: VoiceSettingsModalProps): React.ReactElement {
-  const { locale, coachingSettings, updateCoachingSettings, theme } = useApp();
+  const { locale, coachingSettings, updateCoachingSettings, theme } = useCoreApp();
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = theme.skinId === 'zine';

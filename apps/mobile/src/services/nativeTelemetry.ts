@@ -27,7 +27,7 @@ export interface NativeLocationFix extends NativeFusionExtensions {
   timestampMs: number;
   lat: number;
   lon: number;
-  elevationM: number;
+  elevationM?: number | null;
   accuracyM: number;
   speedMps: number | null;
   speedAccuracyMps: number | null;
@@ -304,7 +304,7 @@ export function subscribeNativeLocationFixes(
       timestampMs: numOrNull(raw.timestampMs) ?? Date.now(),
       lat,
       lon,
-      elevationM: numOrNull(raw.elevationM) ?? 0,
+      elevationM: numOrNull(raw.elevationM),
       accuracyM: numOrNull(raw.accuracyM) ?? 12,
       speedMps: numOrNull(raw.speedMps),
       speedAccuracyMps: numOrNull(raw.speedAccuracyMps),

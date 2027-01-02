@@ -14,11 +14,11 @@ import {
   detectLikelyDuplicateActivities,
   formatDistance,
   formatPace,
-  mergeDuplicatePair,
+  mergeIntoExistingActivity,
   type ActivityRecord,
   type RecapPeriodType,
 } from '@openrunner/core';
-import { useApp } from '../store/AppContext';
+import { useCoreApp } from '../store/AppContext';
 import { PrWallSection } from '../components/stats/PrWallSection';
 import { RacePredictionCard } from '../components/stats/RacePredictionCard';
 import { FitnessCurveChart } from '../components/stats/FitnessCurveChart';
@@ -89,7 +89,7 @@ export function StatsScreen({
     saveActivity,
     deleteActivity,
     loadActivitiesTrackpointsMap,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, typography } = theme;
   const isZine = theme.skinId === 'zine';
   const isChrono = theme.skinId === 'chrono';
@@ -167,9 +167,37 @@ export function StatsScreen({
           duplicate.trackpoints && duplicate.trackpoints.length > 0
             ? duplicate
             : { ...duplicate, trackpoints: tpMap.get(duplicate.id) ?? duplicate.trackpoints };
-        const merged = mergeDuplicatePair(hydratedPrimary, hydratedDuplicate);
-        await saveActivity(merged);
-        await deleteActivity(duplicate.id);
+        const score = (act: ActivityRecord): [number, number, number, number] => {
+          const hasGeo =
+            (act.trackpoints ?? []).some(
+              (tp) =>
+                tp.lat !== undefined &&
+                tp.lon !== undefined &&
+                Number.isFinite(tp.lat) &&
+                Number.isFinite(tp.lon),
+            ) ||
+            (act.routePreview?.length ?? 0) >= 2;
+          return [
+            act.source !== 'manual' ? 1 : 0,
+            hasGeo ? 1 : 0,
+            act.avgHr && act.avgHr > 0 ? 1 : 0,
+            act.trackpoints?.length ?? act.trackpointCount ?? 0,
+          ];
+        };
+        const left = score(hydratedPrimary);
+        const right = score(hydratedDuplicate);
+        let primaryWins = true;
+        for (let i = 0; i < left.length; i++) {
+          if (left[i] !== right[i]) {
+            primaryWins = left[i]! > right[i]!;
+            break;
+          }
+        }
+        const winner = primaryWins ? hydratedPrimary : hydratedDuplicate;
+        const loser = primaryWins ? hydratedDuplicate : hydratedPrimary;
+        const { merged } = mergeIntoExistingActivity(winner, loser, { shoes });
+        await saveActivity({ ...merged, id: winner.id });
+        await deleteActivity(loser.id);
         mergedCount++;
       }
       setMergeToast(
@@ -181,7 +209,7 @@ export function StatsScreen({
     } finally {
       setMergingDuplicates(false);
     }
-  }, [deleteActivity, likelyDuplicates, loadActivitiesTrackpointsMap, locale, mergingDuplicates, saveActivity]);
+  }, [deleteActivity, likelyDuplicates, loadActivitiesTrackpointsMap, locale, mergingDuplicates, saveActivity, shoes]);
 
   const handleOpenRecap = useCallback((period: RecapPeriodType) => {
     setRecapInitialPeriod(period);

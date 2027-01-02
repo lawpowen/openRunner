@@ -11,7 +11,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { AiProviderConfig } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 import { ToggleSwitch } from '../common/ToggleSwitch';
 import {
@@ -55,7 +55,7 @@ export function ProviderManagerModal({
     theme,
     locale,
     t,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

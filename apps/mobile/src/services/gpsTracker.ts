@@ -18,9 +18,11 @@ export interface GpsPermissionState {
 
 export interface GpsSample {
   timestampMs: number;
+  /** Unified JS wall-clock receipt timestamp (Date.now()) for cross-source arbitration. */
+  receiptWallMs?: number;
   lat: number;
   lon: number;
-  elevationM: number;
+  elevationM?: number;
   accuracyM: number;
   speedMps: number | null;
   headingDeg: number | null;
@@ -142,7 +144,7 @@ export async function getCurrentGpsSample(): Promise<GpsSample | null> {
       timestampMs: pos.timestamp,
       lat: pos.coords.latitude,
       lon: pos.coords.longitude,
-      elevationM: pos.coords.altitude ?? 0,
+      elevationM: pos.coords.altitude ?? undefined,
       accuracyM: pos.coords.accuracy ?? 10,
       speedMps: pos.coords.speed ?? null,
       headingDeg: pos.coords.heading ?? null,
@@ -341,12 +343,14 @@ export class GpsTracker {
 
         this.bgUnsubscribe = subscribeBackgroundGpsFixes((fixes) => {
           if (!this.running || this.paused) return;
+          const receiptWallMs = Date.now();
           for (const fix of fixes) {
             options.onSample({
               timestampMs: fix.timestampMs,
+              receiptWallMs,
               lat: fix.lat,
               lon: fix.lon,
-              elevationM: fix.elevationM,
+              elevationM: fix.elevationM ?? undefined,
               accuracyM: fix.accuracyM,
               speedMps: fix.speedMps,
               headingDeg: fix.headingDeg,
@@ -386,11 +390,13 @@ export class GpsTracker {
               },
               (loc) => {
                 if (!this.running || this.paused) return;
+                const receiptWallMs = Date.now();
                 options.onSample({
-                  timestampMs: loc.timestamp || Date.now(),
+                  timestampMs: loc.timestamp || receiptWallMs,
+                  receiptWallMs,
                   lat: loc.coords.latitude,
                   lon: loc.coords.longitude,
-                  elevationM: loc.coords.altitude ?? 0,
+                  elevationM: loc.coords.altitude ?? undefined,
                   accuracyM: loc.coords.accuracy ?? 8,
                   speedMps: loc.coords.speed ?? null,
                   headingDeg: loc.coords.heading ?? null,
@@ -425,11 +431,13 @@ export class GpsTracker {
         },
         (loc) => {
           if (!this.running || this.paused) return;
+          const receiptWallMs = Date.now();
           options.onSample({
-            timestampMs: loc.timestamp || Date.now(),
+            timestampMs: loc.timestamp || receiptWallMs,
+            receiptWallMs,
             lat: loc.coords.latitude,
             lon: loc.coords.longitude,
-            elevationM: loc.coords.altitude ?? 0,
+            elevationM: loc.coords.altitude ?? undefined,
             accuracyM: loc.coords.accuracy ?? 8,
             speedMps: loc.coords.speed ?? null,
             headingDeg: loc.coords.heading ?? null,

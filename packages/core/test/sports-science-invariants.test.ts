@@ -882,6 +882,97 @@ describe('Layer 3: physiological plausibility & cross-sensor guardrails', () => 
     expect(walked).toBeLessThan(0.8 * 299 * 1.3);
   });
 
+  it('P04c slow walk with stale Doppler 0 (cadence 80 or no cadence, accuracy 6-10 m) is not frozen by ZUPT', () => {
+    const lonScale = M_PER_DEG_LAT * Math.cos((31 * Math.PI) / 180);
+
+    // Case 1: slow walk 0.8 m/s, stale Doppler 0, cadence 80, accuracy 10 m
+    const cadSm = new GpsPaceSmoother();
+    let cadDist = 0;
+    for (let s = 0; s < 60; s++) {
+      const u = cadSm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat: 31 + (s * 0.8) / M_PER_DEG_LAT,
+        lon: 121 + 0 / lonScale,
+        accuracyM: 10,
+        speedMps: 0,
+        speedAccuracyMps: 0.3,
+        cadenceSpm: 80,
+      });
+      cadDist = u.cumDistanceM;
+    }
+    expect(cadDist).toBeGreaterThan(0.8 * 59 * 0.75);
+    expect(cadDist).toBeLessThan(0.8 * 59 * 1.25);
+    expect(cadSm.getState().isPaused).toBe(false);
+
+    // Case 2: slow walk 0.8 m/s, stale Doppler 0, no cadence, accuracy 10 m
+    // Coherent directional displacement (> 4 m) releases ZUPT well before the old 25 m (31 s) lock.
+    const noCadSm = new GpsPaceSmoother();
+    let noCadDist = 0;
+    let firstProgressAfterReleaseSec: number | undefined;
+    for (let s = 0; s < 60; s++) {
+      const u = noCadSm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat: 31 + (s * 0.8) / M_PER_DEG_LAT,
+        lon: 121 + 0 / lonScale,
+        accuracyM: 10,
+        speedMps: 0,
+        speedAccuracyMps: 0.3,
+      });
+      noCadDist = u.cumDistanceM;
+      if (s >= 5 && u.deltaDistanceM > 0 && firstProgressAfterReleaseSec === undefined) {
+        firstProgressAfterReleaseSec = s;
+      }
+    }
+    expect(firstProgressAfterReleaseSec).toBeDefined();
+    expect(firstProgressAfterReleaseSec!).toBeLessThanOrEqual(8);
+    expect(noCadDist).toBeGreaterThan(0.8 * 59 * 0.7);
+    expect(noCadDist).toBeLessThan(0.8 * 59 * 1.25);
+    expect(noCadSm.getState().isPaused).toBe(false);
+
+    // Case 3: single stale Doppler 0 glitch during a walk does not trigger ZUPT lock
+    const singleGlitchSm = new GpsPaceSmoother();
+    for (let s = 0; s < 10; s++) {
+      const u = singleGlitchSm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat: 31 + (s * 0.8) / M_PER_DEG_LAT,
+        lon: 121,
+        accuracyM: 8,
+        speedMps: s === 5 ? 0 : 0.8,
+        speedAccuracyMps: 0.3,
+      });
+      if (s === 5) {
+        expect(u.deltaDistanceM).toBeGreaterThan(0);
+      }
+    }
+
+    // Case 4: degraded accuracy (25 m) caps ZUPT radius at 10 m (never 62.5 m)
+    // Walking past 10 m without a teleport spike releases lock and resumes tracking,
+    // and a single 12 m/s spike itself never fabricates 12 m of distance.
+    const capSm = new GpsPaceSmoother();
+    let spikeDelta = 0;
+    let resumedBeyond10m = false;
+    for (let s = 0; s < 20; s++) {
+      const y = s < 4 ? 0 : 12 + (s - 4) * 0.8;
+      const u = capSm.addSample({
+        timestampMs: T0 + s * 1000,
+        lat: 31 + y / M_PER_DEG_LAT,
+        lon: 121,
+        accuracyM: 25,
+        speedMps: 0,
+        speedAccuracyMps: 0.3,
+      });
+      if (s === 4) {
+        spikeDelta = u.deltaDistanceM;
+      }
+      if (s >= 5 && u.deltaDistanceM > 0 && !u.isPaused) {
+        resumedBeyond10m = true;
+      }
+    }
+    expect(spikeDelta).toBe(0);
+    expect(resumedBeyond10m).toBe(true);
+    expect(capSm.getState().cumDistanceM).toBeGreaterThan(8);
+  });
+
   it('P05 pause interval is never double-subtracted when importing TCX with pause gaps', () => {
     const act = parseTcxActivity(tcxWithPause());
     expect(act.distanceMeters).toBe(3000);

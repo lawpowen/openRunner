@@ -1,6 +1,7 @@
 import {
   calculatePaceZonesFromVdot,
   summarizePlanForPatch,
+  toActivityDayKey,
   type ActivePlanSummary,
   type ActivityRecord,
   type AthleteContextSnapshot,
@@ -53,7 +54,7 @@ export function buildAthleteContextSnapshot(params: {
     .reduce((sum, act) => sum + act.distanceMeters, 0);
 
   const recentActivitiesSummary = sortedActivities.slice(0, 7).map((act) => ({
-    date: act.startedAt.slice(0, 10),
+    date: toActivityDayKey(act.startedAt),
     title: act.title?.trim() || 'Run',
     distanceMeters: act.distanceMeters,
     avgPaceSecPerKm: act.avgPaceSecPerKm,

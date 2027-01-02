@@ -27,7 +27,7 @@ import {
   type TrackPoint,
   type WatchSensorSample,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { parsePickedActivityAsset } from '../../services/activityFileImport';
 import {
   getHealthConnectAvailability,
@@ -60,7 +60,7 @@ export function WatchHrMergeModal({
   onClose,
   onMerged,
 }: WatchHrMergeModalProps): React.ReactElement | null {
-  const { profile, unitSystem, locale, theme, t, mergeActivitySensors, loadActivityTrackpoints } = useApp();
+  const { profile, unitSystem, locale, theme, t, mergeActivitySensors, loadActivityTrackpoints } = useCoreApp();
   const { colors, surface, typography } = theme;
 
   const [preview, setPreview] = useState<PreviewBundle | null>(null);
@@ -75,6 +75,7 @@ export function WatchHrMergeModal({
     points: TrackPoint[];
   } | null>(null);
   const sessionRef = useRef(0);
+  const opSeqRef = useRef(0);
   const latestIdentityRef = useRef<{ activityId?: string; updatedAt?: string }>({
     activityId: activity?.id,
     updatedAt: activity?.updatedAt,
@@ -90,6 +91,13 @@ export function WatchHrMergeModal({
     latestIdentityRef.current.activityId === targetId &&
     latestIdentityRef.current.updatedAt === targetUpdatedAt;
 
+  const isOpCurrent = (
+    token: number,
+    opSeq: number,
+    targetId: string,
+    targetUpdatedAt?: string,
+  ): boolean => opSeqRef.current === opSeq && isSessionCurrent(token, targetId, targetUpdatedAt);
+
   const hasInlineTrackpoints = Boolean(activity?.trackpoints && activity.trackpoints.length > 0);
   const needsLazyHydration =
     visible &&
@@ -99,6 +107,7 @@ export function WatchHrMergeModal({
 
   useEffect(() => {
     sessionRef.current += 1;
+    opSeqRef.current += 1;
     const token = sessionRef.current;
     setPreview(null);
     setErrorMsg(null);
@@ -164,9 +173,10 @@ export function WatchHrMergeModal({
 
   const ensureHydratedActivity = async (
     token: number,
+    opSeq: number,
     targetActivity: ActivityRecord,
   ): Promise<ActivityRecord | null> => {
-    if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+    if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
       return null;
     }
     if (
@@ -180,7 +190,7 @@ export function WatchHrMergeModal({
     }
     if ((targetActivity.trackpointCount ?? 0) > 0) {
       const pts = await loadActivityTrackpoints(targetActivity.id);
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return null;
       }
       if (pts.length > 0) {
@@ -237,6 +247,11 @@ export function WatchHrMergeModal({
               avgHr,
               restingHr,
               maxHr,
+              profile.gender === 'female'
+                ? 'female'
+                : profile.gender === 'male'
+                  ? 'male'
+                  : 'unspecified',
             ) * 10,
           ) / 10
         : 0;
@@ -253,10 +268,13 @@ export function WatchHrMergeModal({
   };
 
   const handlePickSensorFile = async () => {
+    if (isProcessing || isCommitting) return;
     const token = sessionRef.current;
+    const opSeq = ++opSeqRef.current;
     const targetActivity = activity;
-    setIsProcessing(true);
+    setPreview(null);
     setErrorMsg(null);
+    setIsProcessing(true);
     try {
       const picked = await DocumentPicker.getDocumentAsync({
         type: '*/*',
@@ -264,7 +282,7 @@ export function WatchHrMergeModal({
         multiple: true,
       });
 
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
 
@@ -290,12 +308,12 @@ export function WatchHrMergeModal({
             isZh: locale === 'zh-CN',
             ignoreFitCrc: true,
           });
-          if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+          if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
             return;
           }
           parsedList.push(parsed);
         } catch (err) {
-          if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+          if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
             return;
           }
           if (!firstError) {
@@ -313,8 +331,8 @@ export function WatchHrMergeModal({
         );
       }
 
-      const targetAct = await ensureHydratedActivity(token, targetActivity);
-      if (!targetAct || !isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      const targetAct = await ensureHydratedActivity(token, opSeq, targetActivity);
+      if (!targetAct || !isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
 
@@ -367,7 +385,7 @@ export function WatchHrMergeModal({
 
       buildPreviewFromInput(bestSummary.activity, sourceLabel, bestSummary.hrMergeSource, targetAct);
     } catch (err) {
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       setErrorMsg(
@@ -378,27 +396,30 @@ export function WatchHrMergeModal({
             : 'Failed to parse file. Please select a valid .gpx, .fit, or .tcx sensor export.',
       );
     } finally {
-      if (isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         setIsProcessing(false);
       }
     }
   };
 
   const handleParsePastedXml = async () => {
+    if (isProcessing || isCommitting) return;
     const raw = pastedXml.trim();
     if (!raw) {
       setErrorMsg(locale === 'zh-CN' ? '请先粘贴 .gpx 或 .tcx 内容' : 'Paste .gpx or .tcx XML first.');
       return;
     }
     const token = sessionRef.current;
+    const opSeq = ++opSeqRef.current;
     const targetActivity = activity;
-    setIsProcessing(true);
+    setPreview(null);
     setErrorMsg(null);
+    setIsProcessing(true);
     try {
       const isTcx = /<TrainingCenterDatabase\b|<Trackpoint\b/i.test(raw);
       const parsed = isTcx ? parseTcxActivity(raw) : parseGpxActivity(raw);
-      const targetAct = await ensureHydratedActivity(token, targetActivity);
-      if (!targetAct || !isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      const targetAct = await ensureHydratedActivity(token, opSeq, targetActivity);
+      if (!targetAct || !isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       buildPreviewFromInput(
@@ -408,26 +429,28 @@ export function WatchHrMergeModal({
         targetAct,
       );
     } catch (err) {
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      if (isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         setIsProcessing(false);
       }
     }
   };
 
   const handleSyncFromHealthConnect = async () => {
+    if (isProcessing || isCommitting) return;
     const token = sessionRef.current;
+    const opSeq = ++opSeqRef.current;
     const targetActivity = activity;
-    setIsProcessing(true);
-    setErrorMsg(null);
     setPreview(null);
+    setErrorMsg(null);
+    setIsProcessing(true);
     try {
       const avail = await getHealthConnectAvailability();
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       if (!avail.available) {
@@ -444,12 +467,12 @@ export function WatchHrMergeModal({
       }
 
       let perms = await getHealthConnectGrantedPermissions();
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       if (!perms.allGranted && perms.granted.length === 0) {
         perms = await requestHealthConnectPermissions();
-        if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+        if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
           return;
         }
       }
@@ -462,8 +485,8 @@ export function WatchHrMergeModal({
         return;
       }
 
-      const targetAct = await ensureHydratedActivity(token, targetActivity);
-      if (!targetAct || !isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      const targetAct = await ensureHydratedActivity(token, opSeq, targetActivity);
+      if (!targetAct || !isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       const result = await backfillSingleActivityFromHealthConnect(
@@ -471,7 +494,7 @@ export function WatchHrMergeModal({
         profile,
         locale,
       );
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
 
@@ -495,7 +518,7 @@ export function WatchHrMergeModal({
         trackpoints: mergedAct.trackpoints,
         laps: mergedAct.laps,
       });
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       if (updated) {
@@ -503,7 +526,7 @@ export function WatchHrMergeModal({
       }
       onClose();
     } catch (err) {
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       setErrorMsg(
@@ -514,7 +537,7 @@ export function WatchHrMergeModal({
             : 'Failed to sync heart rate from Health Connect.',
       );
     } finally {
-      if (isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         setIsCommitting(false);
         setIsProcessing(false);
       }
@@ -522,7 +545,7 @@ export function WatchHrMergeModal({
   };
 
   const handleCommitMerge = async () => {
-    if (!preview) return;
+    if (!preview || isProcessing || isCommitting) return;
     if (preview.activityId !== activity.id || preview.activityUpdatedAt !== activity.updatedAt) {
       setPreview(null);
       setErrorMsg(
@@ -533,6 +556,7 @@ export function WatchHrMergeModal({
       return;
     }
     const token = sessionRef.current;
+    const opSeq = ++opSeqRef.current;
     const targetActivity = activity;
     setIsCommitting(true);
     try {
@@ -546,7 +570,7 @@ export function WatchHrMergeModal({
         trackpoints: mergedAct.trackpoints,
         laps: mergedAct.laps,
       });
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       if (updated) {
@@ -554,12 +578,12 @@ export function WatchHrMergeModal({
       }
       onClose();
     } catch (err) {
-      if (!isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (!isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         return;
       }
       setErrorMsg(err instanceof Error ? err.message : String(err));
     } finally {
-      if (isSessionCurrent(token, targetActivity.id, targetActivity.updatedAt)) {
+      if (isOpCurrent(token, opSeq, targetActivity.id, targetActivity.updatedAt)) {
         setIsCommitting(false);
       }
     }
@@ -635,13 +659,13 @@ export function WatchHrMergeModal({
               <View style={styles.secondaryActionRow}>
                 <Pressable
                   onPress={() => void handlePickSensorFile()}
-                  disabled={isProcessing}
+                  disabled={isProcessing || isCommitting}
                   style={({ pressed }) => [
                     surface.subtleWellStyle,
                     styles.filePickBtn,
                     {
                       borderRadius: surface.buttonRadius,
-                      opacity: pressed ? 0.8 : 1,
+                      opacity: isProcessing || isCommitting ? 0.55 : pressed ? 0.8 : 1,
                     },
                   ]}
                 >
@@ -657,6 +681,7 @@ export function WatchHrMergeModal({
                 </Pressable>
 
                 <Pressable
+                  disabled={isProcessing || isCommitting}
                   onPress={() => setShowPasteBox((prev) => !prev)}
                   style={[
                     surface.subtleWellStyle,
@@ -666,6 +691,7 @@ export function WatchHrMergeModal({
                       backgroundColor: showPasteBox
                         ? colors.skySoft
                         : surface.subtleWellStyle.backgroundColor,
+                      opacity: isProcessing || isCommitting ? 0.55 : 1,
                     },
                   ]}
                 >
@@ -704,12 +730,14 @@ export function WatchHrMergeModal({
                   ]}
                 />
                 <Pressable
+                  disabled={isProcessing || isCommitting}
                   onPress={() => void handleParsePastedXml()}
                   style={[
                     styles.parseBtn,
                     {
                       backgroundColor: colors.sky,
                       borderRadius: surface.buttonRadius,
+                      opacity: isProcessing || isCommitting ? 0.55 : 1,
                     },
                   ]}
                 >
@@ -834,14 +862,14 @@ export function WatchHrMergeModal({
                 </View>
 
                 <Pressable
-                  disabled={isCommitting}
+                  disabled={isProcessing || isCommitting}
                   onPress={() => void handleCommitMerge()}
                   style={({ pressed }) => [
                     styles.commitBtn,
                     {
                       backgroundColor: pressed ? colors.success : colors.emerald,
                       borderRadius: surface.buttonRadius,
-                      opacity: isCommitting ? 0.65 : 1,
+                      opacity: isProcessing || isCommitting ? 0.65 : 1,
                     },
                   ]}
                 >

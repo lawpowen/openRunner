@@ -8,7 +8,7 @@ export interface RawBackgroundGpsFix {
   timestampMs: number;
   lat: number;
   lon: number;
-  elevationM: number;
+  elevationM?: number | null;
   accuracyM: number;
   speedMps: number | null;
   headingDeg: number | null;
@@ -62,7 +62,7 @@ if (Platform.OS !== 'web') {
             timestampMs: loc.timestamp || Date.now(),
             lat: loc.coords.latitude,
             lon: loc.coords.longitude,
-            elevationM: loc.coords.altitude ?? 0,
+            elevationM: loc.coords.altitude ?? null,
             accuracyM: loc.coords.accuracy ?? 8,
             speedMps: loc.coords.speed ?? null,
             headingDeg: loc.coords.heading ?? null,

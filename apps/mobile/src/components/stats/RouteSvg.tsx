@@ -36,6 +36,28 @@ export interface ProjectedRouteResult {
 }
 
 /**
+ * Unwraps a sequence of longitudes so consecutive steps stay within (-180, 180],
+ * preventing ~360 deg horizontal spikes when a route crosses the +/-180 antimeridian.
+ */
+function unwrapLongitudes(longitudes: readonly number[]): number[] {
+  if (longitudes.length === 0) return [];
+  const out = new Array<number>(longitudes.length);
+  let prevRaw = longitudes[0]!;
+  let prevUnwrapped = prevRaw;
+  out[0] = prevUnwrapped;
+  for (let i = 1; i < longitudes.length; i += 1) {
+    const raw = longitudes[i]!;
+    let delta = raw - prevRaw;
+    while (delta > 180) delta -= 360;
+    while (delta < -180) delta += 360;
+    prevUnwrapped += delta;
+    out[i] = prevUnwrapped;
+    prevRaw = raw;
+  }
+  return out;
+}
+
+/**
  * Projects GPS lat/lon trackpoints into an SVG viewport while preserving true
  * geographic aspect ratio (cos(midLat) correction for longitude).
  */
@@ -75,6 +97,8 @@ export function projectTrackpointsToSvg(
     }
   }
 
+  const unwrappedLons = unwrapLongitudes(sampled.map((pt) => pt.lon));
+
   let minLat = Infinity;
   let maxLat = -Infinity;
   let minLon = Infinity;
@@ -84,11 +108,13 @@ export function projectTrackpointsToSvg(
   let minEle = Infinity;
   let maxEle = -Infinity;
 
-  for (const pt of sampled) {
+  for (let i = 0; i < sampled.length; i += 1) {
+    const pt = sampled[i]!;
+    const lon = unwrappedLons[i]!;
     if (pt.lat < minLat) minLat = pt.lat;
     if (pt.lat > maxLat) maxLat = pt.lat;
-    if (pt.lon < minLon) minLon = pt.lon;
-    if (pt.lon > maxLon) maxLon = pt.lon;
+    if (lon < minLon) minLon = lon;
+    if (lon > maxLon) maxLon = lon;
     if (pt.smoothedPaceSecPerKm !== undefined && pt.smoothedPaceSecPerKm > 0) {
       if (pt.smoothedPaceSecPerKm < minPace) minPace = pt.smoothedPaceSecPerKm;
       if (pt.smoothedPaceSecPerKm > maxPace) maxPace = pt.smoothedPaceSecPerKm;
@@ -114,8 +140,8 @@ export function projectTrackpointsToSvg(
   const offsetX = padding + (innerW - drawnW) / 2;
   const offsetY = padding + (innerH - drawnH) / 2;
 
-  const points: ProjectedRoutePoint[] = sampled.map((pt) => {
-    const x = offsetX + (pt.lon - minLon) * lonCos * scale;
+  const points: ProjectedRoutePoint[] = sampled.map((pt, i) => {
+    const x = offsetX + (unwrappedLons[i]! - minLon) * lonCos * scale;
     const y = offsetY + (maxLat - pt.lat) * scale;
     return {
       x: Math.round(x * 10) / 10,
@@ -213,16 +239,20 @@ function projectRoutePreviewToSvg(
     return null;
   }
 
+  const unwrappedLons = unwrapLongitudes(geoPoints.map((pt) => pt.lon));
+
   let minLat = Infinity;
   let maxLat = -Infinity;
   let minLon = Infinity;
   let maxLon = -Infinity;
 
-  for (const pt of geoPoints) {
+  for (let i = 0; i < geoPoints.length; i += 1) {
+    const pt = geoPoints[i]!;
+    const lon = unwrappedLons[i]!;
     if (pt.lat < minLat) minLat = pt.lat;
     if (pt.lat > maxLat) maxLat = pt.lat;
-    if (pt.lon < minLon) minLon = pt.lon;
-    if (pt.lon > maxLon) maxLon = pt.lon;
+    if (lon < minLon) minLon = lon;
+    if (lon > maxLon) maxLon = lon;
   }
 
   const midLatRad = (((minLat + maxLat) / 2) * Math.PI) / 180;
@@ -239,8 +269,8 @@ function projectRoutePreviewToSvg(
   const offsetX = padding + (innerW - drawnW) / 2;
   const offsetY = padding + (innerH - drawnH) / 2;
 
-  const points: ProjectedRoutePoint[] = geoPoints.map((pt) => {
-    const x = offsetX + (pt.lon - minLon) * lonCos * scale;
+  const points: ProjectedRoutePoint[] = geoPoints.map((pt, i) => {
+    const x = offsetX + (unwrappedLons[i]! - minLon) * lonCos * scale;
     const y = offsetY + (maxLat - pt.lat) * scale;
     return {
       x: Math.round(x * 10) / 10,
@@ -265,7 +295,7 @@ function projectRoutePreviewToSvg(
   };
 }
 
-export function RouteSvg({
+export const RouteSvg = React.memo(function RouteSvg({
   trackpoints,
   routePreview,
   width = 72,
@@ -471,7 +501,7 @@ export function RouteSvg({
       )}
     </Svg>
   );
-}
+});
 
 export interface ElevationProfileSvgProps {
   trackpoints?: readonly TrackPoint[];
@@ -481,7 +511,7 @@ export interface ElevationProfileSvgProps {
   showHrOverlay?: boolean;
 }
 
-export function ElevationProfileSvg({
+export const ElevationProfileSvg = React.memo(function ElevationProfileSvg({
   trackpoints,
   width,
   height = 112,
@@ -646,7 +676,7 @@ export function ElevationProfileSvg({
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   emptyRoute: {

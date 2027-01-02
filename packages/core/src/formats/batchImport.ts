@@ -1,5 +1,6 @@
 import { computeActivityAverageGap } from '../pace/gap';
 import { resolveShoeIdByName } from '../stats/shoeMileage';
+import { toActivityDayKey } from '../utils/localDate';
 import type {
   ActivityDeviceMeta,
   ActivityDistanceAudit,
@@ -314,7 +315,7 @@ function isSamePhysicalRun(a: ActivityRecord, b: ActivityRecord): boolean {
   }
 
   const isManualSensorPair = (a.source === 'manual') !== (b.source === 'manual');
-  if (!isManualSensorPair || a.startedAt.slice(0, 10) !== b.startedAt.slice(0, 10)) return false;
+  if (!isManualSensorPair || toActivityDayKey(a.startedAt) !== toActivityDayKey(b.startedAt)) return false;
   if (!(diffDist <= 250 || diffDist / maxDist <= 0.06)) return false;
   if (a.movingSec > 0 && b.movingSec > 0) {
     const maxDur = Math.max(a.movingSec, b.movingSec, 1);
@@ -343,9 +344,9 @@ export function findMatchingExistingActivity(
 function richerActivity(a: ActivityRecord, b: ActivityRecord): ActivityRecord {
   const score = (activity: ActivityRecord) => [
     activity.source === 'manual' ? 0 : 1,
-    countGeoPoints(activity) > 0 ? 1 : 0,
+    countGeoPoints(activity) > 0 || (activity.routePreview?.length ?? 0) >= 2 ? 1 : 0,
     activity.avgHr && activity.avgHr > 0 ? 1 : 0,
-    activity.trackpoints?.length ?? 0,
+    activity.trackpoints?.length ?? activity.trackpointCount ?? 0,
   ];
   const left = score(a);
   const right = score(b);

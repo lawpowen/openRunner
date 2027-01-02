@@ -1,6 +1,7 @@
 import { computeActivityAverageGap } from '../pace/gap';
 import { haversineMeters } from '../running/paceSmoother';
 import type { ActivityRecord, ActivitySource, LapSplit, TrackPoint } from '../types';
+import { toActivityDayKey } from '../utils/localDate';
 import {
   buildKmSplitsFromTrackpoints,
   computeTrackpointMetrics,
@@ -152,7 +153,7 @@ export function parseTcxActivity(tcxXml: string, options: ParseTcxOptions = {}):
   const title =
     notes ||
     options.title?.trim() ||
-    (activityIdText ? `TCX Run ${activityIdText.slice(0, 10)}` : 'Imported TCX Run');
+    (activityIdText ? `TCX Run ${toActivityDayKey(activityIdText)}` : 'Imported TCX Run');
 
   const creatorName =
     extractDeviceName(tcxXml, 'Creator') ?? extractDeviceName(tcxXml, 'Author');
@@ -1379,7 +1380,7 @@ export function parseFitActivity(
     source: options.source ?? 'fit_import',
     hrSource: avgHr !== undefined && avgHr > 0 ? 'fit_merge' : undefined,
     externalId: options.externalId,
-    title: options.title ?? `Imported FIT Run ${startedAt.slice(0, 10)}`,
+    title: options.title ?? `Imported FIT Run ${toActivityDayKey(startedAt)}`,
     startedAt,
     endedAt,
     elapsedSec,

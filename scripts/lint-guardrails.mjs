@@ -402,7 +402,8 @@ function isTextExt(filePath) {
   const ktSrc = readUtf8(ktPath);
   const issues = [];
   if (
-    !runSrc.includes('lastAcceptedNativeFixMonoMsRef') ||
+    (!runSrc.includes('lastNativeFixReceiptMsRef') &&
+      !runSrc.includes('lastAcceptedNativeFixMonoMsRef')) ||
     !runSrc.includes("sample.fixSource === 'expo_fused'")
   ) {
     issues.push('RunScreen missing single authoritative GPS exclusion for expo_fused');
@@ -609,6 +610,69 @@ function isTextExt(filePath) {
     issues.length === 0
       ? 'Sync v2 trackpoint_blobs/protocolVersion/uploadTrackpointBlobs and activity_best_efforts index enforced'
       : issues.join('; '),
+  );
+}
+
+// 21. no-raw-startedat-utc-slice
+{
+  const issues = [];
+  const scanRoots = ['packages/core/src', 'apps/mobile/src'];
+  const sliceRe = /\.(?:startedAt|achievedAt)\.slice\(\s*0\s*,\s*(?:10|7)\s*\)/;
+  const allowSet = new Set([
+    'packages/core/src/utils/localDate.ts',
+    'packages/core/src/formats/syncMerge.ts',
+  ]);
+  for (const relRoot of scanRoots) {
+    for (const absPath of walkFiles(relRoot, (rel) => /\.(ts|tsx)$/.test(rel))) {
+      const rel = path.relative(repoRoot, absPath).replace(/\\/g, '/');
+      if (allowSet.has(rel)) continue;
+      const lines = readUtf8(rel).split(/\r?\n/);
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i];
+        const trimmed = line.trim();
+        if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
+        if (sliceRe.test(line)) {
+          issues.push(`${rel}:${i + 1}: ${trimmed}`);
+        }
+      }
+    }
+  }
+  recordRule(
+    'no-raw-startedat-utc-slice',
+    issues.length === 0,
+    issues.length === 0
+      ? 'All startedAt/achievedAt day/month bucketing uses toActivityDayKey()'
+      : `${issues.length} raw UTC slice(s): ${issues.slice(0, 6).join('; ')}${issues.length > 6 ? ` (+${issues.length - 6} more)` : ''}`,
+  );
+}
+
+// 22. no-nonsync-useapp
+{
+  const issues = [];
+  const allowSet = new Set([
+    'apps/mobile/src/store/AppContext.tsx',
+    'apps/mobile/src/components/settings/SelfHostedSyncSection.tsx',
+  ]);
+  const useAppRe = /\buseApp\s*\(/;
+  for (const absPath of walkFiles('apps/mobile/src', (rel) => /\.(ts|tsx)$/.test(rel))) {
+    const rel = path.relative(repoRoot, absPath).replace(/\\/g, '/');
+    if (allowSet.has(rel)) continue;
+    const lines = readUtf8(rel).split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const trimmed = line.trim();
+      if (trimmed.startsWith('//') || trimmed.startsWith('*') || trimmed.startsWith('/*')) continue;
+      if (useAppRe.test(line)) {
+        issues.push(`${rel}:${i + 1}`);
+      }
+    }
+  }
+  recordRule(
+    'no-nonsync-useapp',
+    issues.length === 0,
+    issues.length === 0
+      ? 'Only SelfHostedSyncSection.tsx calls useApp(); all other modules use useCoreApp()/useTheme()'
+      : `${issues.length} non-sync useApp() call(s): ${issues.slice(0, 8).join(', ')}${issues.length > 8 ? ` (+${issues.length - 8} more)` : ''}`,
   );
 }
 

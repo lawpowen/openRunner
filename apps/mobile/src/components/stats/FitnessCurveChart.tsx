@@ -9,9 +9,10 @@ import {
 import Svg, { Circle, Line, Path, Rect } from 'react-native-svg';
 import {
   computeFitnessCurve,
+  toActivityDayKey,
   type DailyFitnessMetric,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { addDaysIsoDate, formatIsoDateLocal, formatShortDate } from './statsHelpers';
 
 type RangeDays = 28 | 42 | 90;
@@ -48,7 +49,7 @@ function buildSmoothSplinePath(pts: readonly ChartPoint[]): string {
 }
 
 export function FitnessCurveChart(): React.ReactElement {
-  const { activities, dailyFitness: storedFitness, theme, locale, t } = useApp();
+  const { activities, dailyFitness: storedFitness, theme, locale, t } = useCoreApp();
   const { colors, surface } = theme;
 
   const [rangeDays, setRangeDays] = useState<RangeDays>(28);
@@ -61,7 +62,7 @@ export function FitnessCurveChart(): React.ReactElement {
     const startIso = addDaysIsoDate(todayIso, -(rangeDays - 1));
 
     const earliestActivityIso = activities.reduce<string | null>((earliest, act) => {
-      const d = act.startedAt.slice(0, 10);
+      const d = toActivityDayKey(act.startedAt);
       if (!earliest || d < earliest) return d;
       return earliest;
     }, null);

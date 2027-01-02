@@ -21,10 +21,11 @@ import {
   formatPace,
   formatPaceRange,
   parsePaceString,
+  toActivityDayKey,
   type DistanceCategory,
   type PersonalRecord,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { formatIsoDateLocal, parseRaceTimeString } from './statsHelpers';
 import { formatDigitsAsDuration, formatDigitsAsIsoDate, parseIsoDateInput } from '../../utils/digitTimeInput';
 import { PrHistoryModal } from './PrHistoryModal';
@@ -66,7 +67,7 @@ export function PrWallSection({
     t,
     upsertPr,
     updateProfile,
-  } = useApp();
+  } = useCoreApp();
 
   const { colors, surface, typography } = theme;
   const isZine = theme.skinId === 'zine';
@@ -199,6 +200,8 @@ export function PrWallSection({
     try {
       const existingBest = bestPrByCategory[selectedCategory];
       const isRace = prSourceType === 'manual_race';
+      const [prYear, prMonth, prDay] = cleanDate.split('-').map(Number);
+      const achievedAtIso = new Date(prYear!, prMonth! - 1, prDay!, 8, 0, 0).toISOString();
       const newPr: PersonalRecord = {
         id: `pr-${selectedCategory.toLowerCase()}-${isRace ? 'race' : 'self'}-${Date.now()}`,
         distanceCategory: selectedCategory,
@@ -206,7 +209,7 @@ export function PrWallSection({
         durationSec: prLivePreview.durationSec,
         avgPaceSecPerKm: prLivePreview.avgPaceSecPerKm,
         estimatedVdot: prLivePreview.vdot,
-        achievedAt: `${cleanDate}T08:00:00.000Z`,
+        achievedAt: achievedAtIso,
         source: prSourceType,
         raceName:
           raceNameInput.trim() ||
@@ -357,11 +360,12 @@ export function PrWallSection({
             ]}
           >
             {pr
-              ? `${getShortSourceLabel(pr.source)}${
-                  pr.achievedAt && pr.achievedAt.length >= 10
-                    ? ` · ${pr.achievedAt.slice(2, 10).replace(/-/g, '/')}`
-                    : ''
-                }`
+              ? (() => {
+                  const dayKey = pr.achievedAt ? toActivityDayKey(pr.achievedAt) : '';
+                  return `${getShortSourceLabel(pr.source)}${
+                    dayKey.length >= 10 ? ` · ${dayKey.slice(2).replace(/-/g, '/')}` : ''
+                  }`;
+                })()
               : locale === 'zh-CN'
                 ? '+ 录入'
                 : '+ Log'}

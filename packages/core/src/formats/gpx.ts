@@ -6,6 +6,7 @@ import {
 import { computeElevationGainLoss, haversineMeters } from '../running/paceSmoother';
 import { alignTrackOvalTrajectory } from '../running/trackOvalAligner';
 import type { ActivityRecord, ActivitySource, LapSplit, TrackPoint } from '../types';
+import { toActivityDayKey } from '../utils/localDate';
 import {
   buildDistanceAudit,
   detectSamplingMode,
@@ -70,7 +71,7 @@ export function normalizeCadenceToSpm(rawCadence: number, normalizeHalfCadence =
  * (`gpxtpx:hr` and `gpxtpx:cad`) for full interoperability with Strava, Garmin, and open tools.
  */
 export function serializeActivityToGpx(activity: ActivityRecord): string {
-  const name = activity.title?.trim() || `openRunner Run ${activity.startedAt.slice(0, 10)}`;
+  const name = activity.title?.trim() || `openRunner Run ${toActivityDayKey(activity.startedAt)}`;
   const lines: string[] = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     '<gpx version="1.1" creator="openRunner" xmlns="http://www.topografix.com/GPX/1/1" xmlns:gpxtpx="http://www.garmin.com/xmlschemas/TrackPointExtension/v1">',
@@ -987,6 +988,7 @@ export function parseGpxActivity(gpxXml: string, options: ParseGpxOptions = {}):
       lon: pt.lon,
       elevationM: pt.elevationM,
       cumDistanceM: Math.round(cumDistanceM * 100) / 100,
+      isPaused: false,
       smoothedPaceSecPerKm,
       hrBpm: pt.hrBpm,
     };

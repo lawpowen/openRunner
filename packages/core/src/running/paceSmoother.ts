@@ -718,6 +718,10 @@ export class GpsPaceSmoother {
   private distanceDebtM = 0;
   private stationaryAnchorLat: number | null = null;
   private stationaryAnchorLon: number | null = null;
+  private stationaryZuptLocked = false;
+  private stationaryNearZeroStreak = 0;
+  private stationaryReleasedByMotion = false;
+  private stationaryPathPoints: Array<{ lat: number; lon: number; tMs: number }> = [];
 
   // GNSS Doppler & IMU cadence fusion state
   private hasSeenPositiveDoppler = false;
@@ -840,8 +844,7 @@ export class GpsPaceSmoother {
     this.coastedDistM = 0;
     this.coastActiveSec = 0;
     this.distanceDebtM = 0;
-    this.stationaryAnchorLat = null;
-    this.stationaryAnchorLon = null;
+    this.clearStationaryZupt();
     this.coherentHighSpeedStreak = 0;
     this.paceConfidence = 'warming';
     this.turnStreakSign = 0;
@@ -947,8 +950,7 @@ export class GpsPaceSmoother {
       this.coastedDistM = 0;
       this.coastActiveSec = 0;
       this.distanceDebtM = 0;
-      this.stationaryAnchorLat = null;
-      this.stationaryAnchorLon = null;
+      this.clearStationaryZupt();
       this.elapsedSec = Math.max(this.elapsedSec, (sample.timestampMs - this.startTimestampMs) / 1000);
       this.lastAccepted = sample;
       this.lastTimelineMs = Math.max(this.lastTimelineMs ?? 0, sample.timestampMs);
@@ -983,8 +985,7 @@ export class GpsPaceSmoother {
       this.coastedDistM = 0;
       this.coastActiveSec = 0;
       this.distanceDebtM = 0;
-      this.stationaryAnchorLat = null;
-      this.stationaryAnchorLon = null;
+      this.clearStationaryZupt();
       this.reanchorEnuPosition(sample.lat, sample.lon, sample.accuracyM);
     }
 
@@ -1136,34 +1137,81 @@ export class GpsPaceSmoother {
       this.hasSeenPositiveDoppler = true;
     }
 
-    const hasTrustedDoppler =
+    const rawHasTrustedDoppler =
       rawDoppler !== undefined &&
       (rawDoppler > 0.05 ||
         this.hasSeenPositiveDoppler ||
         rawPosSpeedMps < 1.2 ||
         rawPosSpeedMps > activeMaxSpeedMps);
 
-    // Reject unassisted raw position teleport spikes before updating ENU state
-    if (!hasTrustedDoppler && rawPosSpeedMps > activeMaxSpeedMps) {
+    // Reject unassisted raw position teleport spikes before updating ENU or ZUPT state
+    if (!rawHasTrustedDoppler && rawPosSpeedMps > activeMaxSpeedMps) {
       this.rejectedCount++;
       return this.buildRejectedUpdate('speed_spike', rawPosSpeedMps);
     }
 
-    // Stationary ZUPT lock check: near-zero Doppler speed with no stepping evidence and
-    // displacement from stationary anchor within max(6, accuracyM * 2.5) m.
-    const stationaryZuptCandidate =
+    // Stationary ZUPT lock check:
+    // - Radius capped at min(10, max(6, accuracyM * 2.5)) m so degraded accuracy cannot freeze walking.
+    // - Requires >= 2 consecutive near-zero Doppler samples without motion cues before locking.
+    // - Releases immediately on isStepping === true, credible walking cadence >= 70 spm,
+    //   displacement outside the lock radius, or coherent directional displacement (> 4 m from anchor
+    //   with net/path >= 0.75 across >= 3 consecutive fixes with advancing timestamps).
+    const hasNearZeroDoppler =
       !returningFromTunnelBridge &&
       isFiniteNum(sample.speedMps) &&
       sample.speedMps >= 0 &&
-      sample.speedMps <= 0.25 &&
-      sample.isStepping !== true &&
-      !(isFiniteNum(sample.cadenceSpm) && sample.cadenceSpm >= 100);
+      sample.speedMps <= 0.25;
+    const hasMotionCue =
+      sample.isStepping === true ||
+      (sample.isStepping !== false &&
+        isFiniteNum(sample.cadenceSpm) &&
+        sample.cadenceSpm >= 70);
+    const stationaryZuptCandidate = hasNearZeroDoppler && !hasMotionCue;
+    const wasStationaryZuptLocked = this.stationaryZuptLocked;
     let stationaryZuptActive = false;
-    if (stationaryZuptCandidate) {
+    let zuptReleasedThisTick = false;
+
+    if (!stationaryZuptCandidate) {
+      zuptReleasedThisTick = wasStationaryZuptLocked;
+      this.clearStationaryZupt();
+    } else if (this.stationaryReleasedByMotion) {
+      // Only re-arm ZUPT after coherent motion stops (low positional speed).
+      if (rawPosSpeedMps < 0.35) {
+        this.stationaryReleasedByMotion = false;
+        this.stationaryNearZeroStreak = 1;
+        const anchor = this.enuToLatLon(this.kfEast, this.kfNorth);
+        this.stationaryAnchorLat = anchor.lat;
+        this.stationaryAnchorLon = anchor.lon;
+        this.stationaryPathPoints = [
+          { lat: this.lastAccepted.lat, lon: this.lastAccepted.lon, tMs: this.lastAccepted.timestampMs },
+          { lat: sample.lat, lon: sample.lon, tMs: sample.timestampMs },
+        ];
+      } else {
+        this.stationaryPathPoints.push({
+          lat: sample.lat,
+          lon: sample.lon,
+          tMs: sample.timestampMs,
+        });
+        if (this.stationaryPathPoints.length > 6) {
+          this.stationaryPathPoints.shift();
+        }
+      }
+    } else {
       if (this.stationaryAnchorLat === null || this.stationaryAnchorLon === null) {
         const anchor = this.enuToLatLon(this.kfEast, this.kfNorth);
         this.stationaryAnchorLat = anchor.lat;
         this.stationaryAnchorLon = anchor.lon;
+        this.stationaryPathPoints = [
+          { lat: this.lastAccepted.lat, lon: this.lastAccepted.lon, tMs: this.lastAccepted.timestampMs },
+        ];
+      }
+      this.stationaryPathPoints.push({
+        lat: sample.lat,
+        lon: sample.lon,
+        tMs: sample.timestampMs,
+      });
+      if (this.stationaryPathPoints.length > 6) {
+        this.stationaryPathPoints.shift();
       }
       const anchorDistM = haversineMeters(
         this.stationaryAnchorLat,
@@ -1171,16 +1219,37 @@ export class GpsPaceSmoother {
         sample.lat,
         sample.lon,
       );
-      const zuptRadiusM = Math.max(6, (sample.accuracyM ?? 6) * 2.5);
-      if (anchorDistM <= zuptRadiusM) {
-        stationaryZuptActive = true;
-      } else {
+      const zuptRadiusM = Math.min(10, Math.max(6, (sample.accuracyM ?? 6) * 2.5));
+      const coherentDisplacement =
+        anchorDistM > 4 && this.hasCoherentStationaryDisplacement(this.stationaryPathPoints);
+
+      if (anchorDistM > zuptRadiusM || coherentDisplacement) {
+        zuptReleasedThisTick = wasStationaryZuptLocked;
+        this.stationaryZuptLocked = false;
+        this.stationaryNearZeroStreak = 0;
         this.stationaryAnchorLat = null;
         this.stationaryAnchorLon = null;
+        this.stationaryReleasedByMotion = coherentDisplacement;
+      } else {
+        this.stationaryNearZeroStreak++;
+        if (this.stationaryZuptLocked || this.stationaryNearZeroStreak >= 2) {
+          this.stationaryZuptLocked = true;
+          stationaryZuptActive = true;
+        }
       }
-    } else {
-      this.stationaryAnchorLat = null;
-      this.stationaryAnchorLon = null;
+    }
+
+    // Bypass stale zero Doppler when active motion cues (isStepping / cadence >= 70) or
+    // coherent directional displacement already disproved standstill.
+    const staleZeroDopplerBypass =
+      hasNearZeroDoppler &&
+      sample.isStepping !== false &&
+      rawPosSpeedMps <= activeMaxSpeedMps &&
+      (hasMotionCue || this.stationaryReleasedByMotion);
+    const hasTrustedDoppler = rawHasTrustedDoppler && !staleZeroDopplerBypass;
+
+    if (zuptReleasedThisTick) {
+      this.reanchorEnuPosition(sample.lat, sample.lon, sample.accuracyM);
     }
 
     // 2. Step 2D ENU Position+Velocity Kalman Filter (kills lateral zig-zag & multipath spikes!)
@@ -1202,7 +1271,15 @@ export class GpsPaceSmoother {
             kalmanPosSpeedMps: 0,
             zScore: 0,
           }
-        : this.stepEnuKalman(
+        : zuptReleasedThisTick
+          ? {
+              east: this.kfEast,
+              north: this.kfNorth,
+              filteredDistM: rawDistM,
+              kalmanPosSpeedMps: rawPosSpeedMps,
+              zScore: 0,
+            }
+          : this.stepEnuKalman(
             sample.lat,
             sample.lon,
             gpsDtSec,
@@ -1879,6 +1956,16 @@ export class GpsPaceSmoother {
     return this.trackpoints.slice();
   }
 
+  public getLastTrackpoint(): TrackPoint | undefined {
+    return this.trackpoints.length > 0
+      ? this.trackpoints[this.trackpoints.length - 1]
+      : undefined;
+  }
+
+  public getTrackpointCount(): number {
+    return this.trackpoints.length;
+  }
+
   public reset(): void {
     this.startTimestampMs = null;
     this.lastAccepted = null;
@@ -1905,8 +1992,7 @@ export class GpsPaceSmoother {
     this.coastedDistM = 0;
     this.coastActiveSec = 0;
     this.distanceDebtM = 0;
-    this.stationaryAnchorLat = null;
-    this.stationaryAnchorLon = null;
+    this.clearStationaryZupt();
     this.hasSeenPositiveDoppler = false;
     this.coherentHighSpeedStreak = 0;
     this.strideCalibrator.reset();
@@ -1945,6 +2031,41 @@ export class GpsPaceSmoother {
     this.elevationSource = 'gps';
     this.lastGpsAltSource = undefined;
     this.baroOffsetM = 0;
+  }
+
+  private clearStationaryZupt(): void {
+    this.stationaryAnchorLat = null;
+    this.stationaryAnchorLon = null;
+    this.stationaryZuptLocked = false;
+    this.stationaryNearZeroStreak = 0;
+    this.stationaryReleasedByMotion = false;
+    this.stationaryPathPoints = [];
+  }
+
+  private hasCoherentStationaryDisplacement(
+    points: ReadonlyArray<{ lat: number; lon: number; tMs: number }>,
+  ): boolean {
+    if (points.length < 3) return false;
+    const checkSlice = (start: number): boolean => {
+      if (points.length - start < 3) return false;
+      let pathLen = 0;
+      for (let i = start + 1; i < points.length; i++) {
+        const prev = points[i - 1]!;
+        const curr = points[i]!;
+        if (curr.tMs <= prev.tMs) return false;
+        const segDist = haversineMeters(prev.lat, prev.lon, curr.lat, curr.lon);
+        // Require actual movement on each step so a single teleport jump [0, 0, 12]
+        // is not misclassified as coherent directional travel.
+        if (segDist < 0.2) return false;
+        pathLen += segDist;
+      }
+      if (pathLen < 1.2) return false;
+      const first = points[start]!;
+      const last = points[points.length - 1]!;
+      const netDist = haversineMeters(first.lat, first.lon, last.lat, last.lon);
+      return netDist / pathLen >= 0.75;
+    };
+    return checkSlice(points.length - 3) || (points.length >= 4 && checkSlice(0));
   }
 
   /**
@@ -2034,8 +2155,11 @@ export class GpsPaceSmoother {
   private latLonToEnu(lat: number, lon: number): { east: number; north: number } {
     const oLat = this.originLat ?? lat;
     const oLon = this.originLon ?? lon;
+    let dLon = lon - oLon;
+    while (dLon > 180) dLon -= 360;
+    while (dLon < -180) dLon += 360;
     return {
-      east: (lon - oLon) * this.metersPerDegLon,
+      east: dLon * this.metersPerDegLon,
       north: (lat - oLat) * METERS_PER_DEG_LAT,
     };
   }
@@ -2044,9 +2168,12 @@ export class GpsPaceSmoother {
     if (this.originLat === null || this.originLon === null) {
       return { lat: 0, lon: 0 };
     }
+    let lon = this.originLon + east / this.metersPerDegLon;
+    while (lon > 180) lon -= 360;
+    while (lon < -180) lon += 360;
     return {
       lat: Number((this.originLat + north / METERS_PER_DEG_LAT).toFixed(7)),
-      lon: Number((this.originLon + east / this.metersPerDegLon).toFixed(7)),
+      lon: Number(lon.toFixed(7)),
     };
   }
 

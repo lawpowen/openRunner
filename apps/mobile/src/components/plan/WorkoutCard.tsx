@@ -18,7 +18,7 @@ import {
   formatPace,
   formatPaceRange,
 } from '@openrunner/core';
-import { useApp, useTheme } from '../../store/AppContext';
+import { useCoreApp, useTheme } from '../../store/AppContext';
 import { RouteSvg } from '../stats/RouteSvg';
 import { formatShortDate } from '../stats/statsHelpers';
 import {
@@ -50,7 +50,7 @@ export interface WorkoutCardProps {
   onShareActivity?: (activity: ActivityRecord) => void;
 }
 
-export function WorkoutCard({
+export const WorkoutCard = React.memo(function WorkoutCard({
   workout,
   expanded,
   paceZones,
@@ -66,7 +66,7 @@ export function WorkoutCard({
   onViewActivity,
   onShareActivity,
 }: WorkoutCardProps): React.ReactElement {
-  const { unitSystem, locale, t } = useApp();
+  const { unitSystem, locale, t } = useCoreApp();
   const { theme } = useTheme();
   const { colors, surface, skinId } = theme;
   const [cardViewMode, setCardViewMode] = useState(false);
@@ -1031,7 +1031,7 @@ export function WorkoutCard({
       </View>
     </View>
   );
-}
+});
 
 const styles = StyleSheet.create({
   card: {

@@ -547,7 +547,10 @@ export function reconstructTrajectoryRts(
 
     for (let k = start; k <= end; k++) {
       const tp = trackpoints[k] as TrackPoint & { lat: number; lon: number };
-      zE[k] = (tp.lon - lon0) * kE;
+      let dLon = tp.lon - lon0;
+      while (dLon > 180) dLon -= 360;
+      while (dLon < -180) dLon += 360;
+      zE[k] = dLon * kE;
       zN[k] = (tp.lat - lat0) * kN;
       const acc =
         tp.accuracyM !== undefined && Number.isFinite(tp.accuracyM) && tp.accuracyM > 0
@@ -698,7 +701,9 @@ export function reconstructTrajectoryRts(
     for (let k = start; k <= end; k++) {
       const xo = k * 4;
       const lat = lat0 + xs[xo + 1]! / kN;
-      const lon = lon0 + xs[xo]! / kE;
+      let lon = lon0 + xs[xo]! / kE;
+      while (lon > 180) lon -= 360;
+      while (lon < -180) lon += 360;
       const o = out[k]!;
       o.lat = lat;
       o.lon = lon;

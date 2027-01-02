@@ -33,6 +33,7 @@ import {
   GpsPaceSmoother,
   METERS_PER_MILE,
   PaceAlertPolicy,
+  reconcileTrackpointsToDistance,
   reconstructTrajectoryRts,
   resolveEffectiveCarryMode,
   resolveImuSteppingDecision,
@@ -61,7 +62,7 @@ import {
   type WorkoutRunnerSnapshot,
   type WorkoutType,
 } from '@openrunner/core';
-import { useApp } from '../store/AppContext';
+import { useCoreApp } from '../store/AppContext';
 import {
   checkGpsPermissions,
   createGpsTracker,
@@ -133,6 +134,12 @@ import {
 
 type RunScreenPhase = 'pre_run' | 'running';
 type ModeCategory = 'gps' | 'sim' | 'treadmill';
+type PendingLiveGpsSample = TrackerGpsSample &
+  NativeFusionExtensions & {
+    speedAccuracyMps?: number | null;
+    replayWallMs?: number;
+    fixSource?: 'native_gnss' | 'expo_fused' | 'sim';
+  };
 
 interface LiveTelemetryState {
   snapshot: WorkoutRunnerSnapshot;
@@ -410,7 +417,7 @@ export function RunScreen({
     t,
     updateCoachingSettings,
     toggleWorkoutVariant,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, shadows, skinId } = theme;
   const isZine = skinId === 'zine';
   const isChrono = skinId === 'chrono';
@@ -757,7 +764,7 @@ export function RunScreen({
   const lastFusionSessionRef = useRef<string>('');
   const latestFusionFrameRef = useRef<NativeFusionFrame | null>(null);
   const lastNativeFixMonoRef = useRef<number>(0);
-  const lastAcceptedNativeFixMonoMsRef = useRef<number>(0);
+  const lastNativeFixReceiptMsRef = useRef<number>(0);
   const nativeRecoveryStreakRef = useRef<number>(0);
   const activeGpsSourceRef = useRef<'native_gnss' | 'expo_fused' | null>(null);
   const lastPriorityCueWallMsRef = useRef<number>(0);
@@ -765,6 +772,9 @@ export function RunScreen({
   const lastHandlingEndMsRef = useRef<number>(0);
   const baroSeenRef = useRef<boolean>(false);
   const fusionReplayRef = useRef<(() => Promise<void>) | null>(null);
+  const isReplayingNativeFramesRef = useRef<boolean>(false);
+  const pendingLiveFixesDuringReplayRef = useRef<PendingLiveGpsSample[]>([]);
+  const lastHudWallMsRef = useRef<number>(Date.now());
   const lastAcceptedGpsWallMsRef = useRef<number>(0);
   const lastHudTickWallMsRef = useRef<number>(0);
   const lastSampleWallMsRef = useRef<number>(0);
@@ -980,6 +990,7 @@ export function RunScreen({
       void gpsTrackerRef.current.stop();
       void stopRunKeepAlive();
       liveTelemetryOwnedByRunRef.current = false;
+      pendingLiveFixesDuringReplayRef.current = [];
       void stopNativeTelemetrySensors();
       if (treadmillTimerRef.current) {
         clearInterval(treadmillTimerRef.current);
@@ -1219,7 +1230,10 @@ export function RunScreen({
       suggestedVdot: null,
     };
     if (!isTreadmill && !isSimulated && cp.trackpoints.length >= 2) {
-      bestEfforts = detectBestEfforts(cp.trackpoints);
+      const reconciledPts = reconcileTrackpointsToDistance(cp.trackpoints, cp.distanceMeters);
+      bestEfforts = detectBestEfforts(reconciledPts).filter(
+        (cand) => cand.distanceMeters <= cp.distanceMeters,
+      );
       const existingPrsMap: Partial<Record<DistanceCategory, PersonalRecord>> = {};
       for (const existing of prsRef.current) {
         const prev = existingPrsMap[existing.distanceCategory];
@@ -1236,6 +1250,7 @@ export function RunScreen({
 
     setCompletedDraft({
       mode: cp.runMode,
+      isSimulated: isSimulated ? true : undefined,
       defaultTitle: cp.workoutTitle,
       startedAt: cp.startedAtIso,
       endedAt: new Date(cp.lastSavedAtMs).toISOString(),
@@ -1553,6 +1568,7 @@ export function RunScreen({
 
     setCompletedDraft({
       mode: currentRunMode,
+      isSimulated: isSimulated ? true : undefined,
       defaultTitle: workoutTitle,
       startedAt: new Date(startedAtMs).toISOString(),
       endedAt: new Date(endedAtMs).toISOString(),
@@ -1790,6 +1806,7 @@ export function RunScreen({
     liveGpsClockOffsetMsRef.current = null;
     lastLiveSampleTsRef.current = null;
     lastAcceptedGpsWallMsRef.current = startWallMs;
+    lastHudWallMsRef.current = startWallMs;
     lastHudTickWallMsRef.current = startWallMs;
     lastSampleWallMsRef.current = startWallMs;
     lastAutoPausedRef.current = false;
@@ -1800,7 +1817,8 @@ export function RunScreen({
     lastFusionSessionRef.current = '';
     latestFusionFrameRef.current = null;
     lastNativeFixMonoRef.current = 0;
-    lastAcceptedNativeFixMonoMsRef.current = 0;
+    lastNativeFixReceiptMsRef.current = 0;
+    pendingLiveFixesDuringReplayRef.current = [];
     nativeRecoveryStreakRef.current = 0;
     activeGpsSourceRef.current = null;
     lastPriorityCueWallMsRef.current = 0;
@@ -1969,33 +1987,26 @@ export function RunScreen({
           ? 'simulated_track'
           : 'simulated_outdoor';
 
-    const handleGpsSample = (
-      sample: TrackerGpsSample &
-        NativeFusionExtensions & {
-          speedAccuracyMps?: number | null;
-          replayWallMs?: number;
-          fixSource?: 'native_gnss' | 'expo_fused' | 'sim';
-        },
-    ) => {
+    const handleGpsSample = (sample: PendingLiveGpsSample) => {
       const currentSmoother = smootherRef.current;
       const currentEngine = runnerEngineRef.current;
       const currentPolicy = alertPolicyRef.current;
       if (!currentSmoother || !currentEngine || !currentPolicy || isFinishingRef.current) return;
 
-      // Single authoritative GPS arbitrator (monotonic clock, accepted-fix freshness,
-      // and 2-fix recovery hysteresis before switching back from expo_fused -> native_gnss)
-      const fixMonoMs =
-        !sample.simulated && typeof sample.monotonicMs === 'number' && Number.isFinite(sample.monotonicMs)
-          ? sample.monotonicMs
+      // Single authoritative GPS arbitrator on ONE unified wall clock (Date.now() receipt time)
+      // with 3.5s native priority guard and 2-fix recovery hysteresis before switching back
+      // from expo_fused -> native_gnss.
+      const fixReceiptWallMs =
+        typeof sample.receiptWallMs === 'number' && Number.isFinite(sample.receiptWallMs)
+          ? sample.receiptWallMs
           : Date.now();
       let isNativeRecoveringFirstFix = false;
       if (!sample.simulated) {
-        if (
-          sample.fixSource === 'expo_fused' &&
-          lastAcceptedNativeFixMonoMsRef.current > 0 &&
-          fixMonoMs - lastAcceptedNativeFixMonoMsRef.current <= 3500
-        ) {
-          return;
+        if (sample.fixSource === 'expo_fused' && lastNativeFixReceiptMsRef.current > 0) {
+          const nativeAgeMs = fixReceiptWallMs - lastNativeFixReceiptMsRef.current;
+          if (nativeAgeMs >= 0 && nativeAgeMs <= 3500) {
+            return;
+          }
         }
         if (sample.fixSource === 'expo_fused') {
           activeGpsSourceRef.current = 'expo_fused';
@@ -2005,6 +2016,9 @@ export function RunScreen({
           if (activeGpsSourceRef.current === 'expo_fused') {
             if (accOk) {
               nativeRecoveryStreakRef.current += 1;
+              // Record receipt on the unified wall clock so alternating Expo callbacks
+              // within the 3.5s window cannot reset native recovery progress.
+              lastNativeFixReceiptMsRef.current = fixReceiptWallMs;
               if (nativeRecoveryStreakRef.current < 2) {
                 isNativeRecoveringFirstFix = true;
               }
@@ -2222,7 +2236,7 @@ export function RunScreen({
           sample.fixSource === 'native_gnss' &&
           typeof sample.replayWallMs !== 'number'
         ) {
-          lastAcceptedNativeFixMonoMsRef.current = fixMonoMs;
+          lastNativeFixReceiptMsRef.current = fixReceiptWallMs;
           activeGpsSourceRef.current = 'native_gnss';
           nativeRecoveryStreakRef.current = 0;
         }
@@ -2435,16 +2449,12 @@ export function RunScreen({
         nativeLocUnsubRef.current = subscribeNativeLocationFixes((fix) => {
           if (isFinishingRef.current) return;
           if (runnerEngineRef.current?.getSnapshot().status === 'paused') return;
-          // Exact dedupe key shared with fusion-frame replay: native monotonic fix time
-          if (typeof fix.monotonicMs === 'number' && Number.isFinite(fix.monotonicMs)) {
-            if (fix.monotonicMs <= lastNativeFixMonoRef.current) return;
-            lastNativeFixMonoRef.current = fix.monotonicMs;
-          }
-          handleGpsSample({
+          const payload: PendingLiveGpsSample = {
             timestampMs: fix.timestampMs,
+            receiptWallMs: Date.now(),
             lat: fix.lat,
             lon: fix.lon,
-            elevationM: fix.elevationM,
+            elevationM: fix.elevationM ?? undefined,
             accuracyM: fix.accuracyM,
             speedMps: fix.speedMps,
             speedAccuracyMps: fix.speedAccuracyMps,
@@ -2462,7 +2472,19 @@ export function RunScreen({
             top4AvgCn0DbHz: fix.top4AvgCn0DbHz,
             l5UsedCount: fix.l5UsedCount,
             baroRelativeAltM: fix.baroRelativeAltM,
-          });
+          };
+          if (isReplayingNativeFramesRef.current) {
+            // Defer ingestion until buffered replay completes so newer live fixes
+            // cannot advance lastNativeFixMonoRef and discard older buffered frames.
+            pendingLiveFixesDuringReplayRef.current.push(payload);
+            return;
+          }
+          // Exact dedupe key shared with fusion-frame replay: native monotonic fix time
+          if (typeof fix.monotonicMs === 'number' && Number.isFinite(fix.monotonicMs)) {
+            if (fix.monotonicMs <= lastNativeFixMonoRef.current) return;
+            lastNativeFixMonoRef.current = fix.monotonicMs;
+          }
+          handleGpsSample(payload);
         });
 
         const acceptFusionFrameMeta = (frame: NativeFusionFrame): boolean => {
@@ -2487,56 +2509,104 @@ export function RunScreen({
         // Screen-off catch-up: replay buffered frames whose GNSS fix never reached JS.
         // Fixes are deduped by native monotonic fix time, so nothing is double-counted.
         fusionReplayRef.current = async () => {
-          if (isFinishingRef.current) return;
-          const frames = await readBufferedNativeFramesAfter(lastFusionReplaySeqRef.current);
-          const startFixMono = lastNativeFixMonoRef.current;
-          let batchDeltaHeading = 0;
-          for (const frame of frames) {
-            if (isFinishingRef.current) return;
-            acceptFusionFrameMeta(frame);
-            if (frame.sequenceNumber <= lastFusionReplaySeqRef.current) continue;
-            lastFusionReplaySeqRef.current = frame.sequenceNumber;
-            if (frame.monotonicMs > startFixMono) {
-              batchDeltaHeading += frame.deltaHeadingRad;
+          if (isFinishingRef.current || isReplayingNativeFramesRef.current) return;
+          isReplayingNativeFramesRef.current = true;
+          try {
+            const frames = await readBufferedNativeFramesAfter(lastFusionReplaySeqRef.current);
+            const startFixMono = lastNativeFixMonoRef.current;
+            let batchDeltaHeading = 0;
+            for (const frame of frames) {
+              if (isFinishingRef.current) return;
+              acceptFusionFrameMeta(frame);
+              if (frame.sequenceNumber <= lastFusionReplaySeqRef.current) continue;
+              lastFusionReplaySeqRef.current = frame.sequenceNumber;
+              if (frame.monotonicMs > startFixMono) {
+                batchDeltaHeading += frame.deltaHeadingRad;
+              }
+              if (runnerEngineRef.current?.getSnapshot().status !== 'running') continue;
+              if (
+                !frame.hasFreshGnss ||
+                frame.lat === null ||
+                frame.lon === null ||
+                frame.gnssAgeMs === null
+              ) {
+                continue;
+              }
+              const fixMono = frame.monotonicMs - frame.gnssAgeMs;
+              if (fixMono <= lastNativeFixMonoRef.current) continue;
+              lastNativeFixMonoRef.current = fixMono;
+              const fixWallMs = frame.wallTimeMs - frame.gnssAgeMs;
+              handleGpsSample({
+                timestampMs: fixWallMs,
+                replayWallMs: fixWallMs,
+                lat: frame.lat,
+                lon: frame.lon,
+                elevationM: frame.elevationM ?? undefined,
+                accuracyM: frame.accuracyM ?? 12,
+                speedMps: frame.speedMps,
+                speedAccuracyMps: frame.speedAccuracyMps,
+                headingDeg: frame.headingDeg,
+                simulated: false,
+                fixSource: 'native_gnss',
+                monotonicMs: fixMono,
+                deltaHeadingRad: batchDeltaHeading,
+                yawRateRadPerSec: frame.yawRateRadPerSec,
+                gyroConfidence: frame.gyroConfidence,
+                verticalOscillationRmsG: frame.verticalOscillationRmsG,
+                verticalImpactRmsG: frame.verticalImpactRmsG,
+                carryModeHint: frame.carryModeHint,
+                isHandlingTransient: frame.isHandlingTransient,
+                top4AvgCn0DbHz: frame.top4AvgCn0DbHz,
+                l5UsedCount: frame.l5UsedCount,
+                baroRelativeAltM: frame.baroRelativeAltM,
+              });
+              batchDeltaHeading = 0;
             }
-            if (runnerEngineRef.current?.getSnapshot().status !== 'running') continue;
-            if (
-              !frame.hasFreshGnss ||
-              frame.lat === null ||
-              frame.lon === null ||
-              frame.gnssAgeMs === null
-            ) {
-              continue;
+          } finally {
+            try {
+              while (pendingLiveFixesDuringReplayRef.current.length > 0) {
+                const queuedFixes = pendingLiveFixesDuringReplayRef.current.splice(0);
+                if (isFinishingRef.current) break;
+                queuedFixes.sort((a, b) => {
+                  if (
+                    a.fixSource === 'native_gnss' &&
+                    b.fixSource === 'native_gnss' &&
+                    typeof a.monotonicMs === 'number' &&
+                    Number.isFinite(a.monotonicMs) &&
+                    typeof b.monotonicMs === 'number' &&
+                    Number.isFinite(b.monotonicMs)
+                  ) {
+                    return a.monotonicMs - b.monotonicMs;
+                  }
+                  return (
+                    a.timestampMs - b.timestampMs ||
+                    (a.receiptWallMs ?? 0) - (b.receiptWallMs ?? 0)
+                  );
+                });
+                for (const pendingFix of queuedFixes) {
+                  if (isFinishingRef.current) break;
+                  if (
+                    pendingFix.fixSource === 'native_gnss' &&
+                    runnerEngineRef.current?.getSnapshot().status === 'paused'
+                  ) {
+                    continue;
+                  }
+                  if (
+                    pendingFix.fixSource === 'native_gnss' &&
+                    typeof pendingFix.monotonicMs === 'number' &&
+                    Number.isFinite(pendingFix.monotonicMs)
+                  ) {
+                    if (pendingFix.monotonicMs <= lastNativeFixMonoRef.current) continue;
+                    lastNativeFixMonoRef.current = pendingFix.monotonicMs;
+                  }
+                  handleGpsSample(pendingFix);
+                }
+              }
+            } finally {
+              pendingLiveFixesDuringReplayRef.current = [];
+              isReplayingNativeFramesRef.current = false;
+              lastHudWallMsRef.current = Date.now();
             }
-            const fixMono = frame.monotonicMs - frame.gnssAgeMs;
-            if (fixMono <= lastNativeFixMonoRef.current) continue;
-            lastNativeFixMonoRef.current = fixMono;
-            const fixWallMs = frame.wallTimeMs - frame.gnssAgeMs;
-            handleGpsSample({
-              timestampMs: fixWallMs,
-              replayWallMs: fixWallMs,
-              lat: frame.lat,
-              lon: frame.lon,
-              elevationM: frame.elevationM ?? 0,
-              accuracyM: frame.accuracyM ?? 12,
-              speedMps: frame.speedMps,
-              speedAccuracyMps: frame.speedAccuracyMps,
-              headingDeg: frame.headingDeg,
-              simulated: false,
-              fixSource: 'native_gnss',
-              monotonicMs: fixMono,
-              deltaHeadingRad: batchDeltaHeading,
-              yawRateRadPerSec: frame.yawRateRadPerSec,
-              gyroConfidence: frame.gyroConfidence,
-              verticalOscillationRmsG: frame.verticalOscillationRmsG,
-              verticalImpactRmsG: frame.verticalImpactRmsG,
-              carryModeHint: frame.carryModeHint,
-              isHandlingTransient: frame.isHandlingTransient,
-              top4AvgCn0DbHz: frame.top4AvgCn0DbHz,
-              l5UsedCount: frame.l5UsedCount,
-              baroRelativeAltM: frame.baroRelativeAltM,
-            });
-            batchDeltaHeading = 0;
           }
         };
 
@@ -2572,6 +2642,20 @@ export function RunScreen({
           if (curSnap.status !== 'running' && curSnap.status !== 'paused') return;
 
           const nowMs = Date.now();
+          if (
+            isReplayingNativeFramesRef.current ||
+            (Platform.OS === 'android' &&
+              trackerMode === 'live' &&
+              nowMs - lastHudWallMsRef.current > 2000 &&
+              fusionReplayRef.current)
+          ) {
+            lastHudWallMsRef.current = nowMs;
+            if (!isReplayingNativeFramesRef.current && fusionReplayRef.current) {
+              void fusionReplayRef.current().catch(() => undefined);
+            }
+            return;
+          }
+          lastHudWallMsRef.current = nowMs;
           if (
             nowMs - lastHudTickWallMsRef.current < 900 ||
             nowMs - lastAcceptedGpsWallMsRef.current < 900
@@ -2749,11 +2833,18 @@ export function RunScreen({
         distanceIntervalM: 0,
         simulatedPaceSecPerKm: initialPace,
         simulatedSpeedMultiplier: 1,
-        onSample: (s) =>
-          handleGpsSample({
+        onSample: (s) => {
+          const payload: PendingLiveGpsSample = {
             ...s,
+            receiptWallMs: s.receiptWallMs ?? Date.now(),
             fixSource: s.simulated ? 'sim' : 'expo_fused',
-          }),
+          };
+          if (!s.simulated && isReplayingNativeFramesRef.current) {
+            pendingLiveFixesDuringReplayRef.current.push(payload);
+            return;
+          }
+          handleGpsSample(payload);
+        },
         onError: (err) => {
           setGpsLaunchError(err.message);
         },
@@ -2764,6 +2855,7 @@ export function RunScreen({
     } catch (err) {
       void stopRunKeepAlive();
       liveTelemetryOwnedByRunRef.current = false;
+      pendingLiveFixesDuringReplayRef.current = [];
       void stopNativeTelemetrySensors();
       if (telemetryPollRef.current) {
         clearInterval(telemetryPollRef.current);

@@ -3,7 +3,7 @@ import { Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { OpenRunnerPlanV1, PaceZone } from '@openrunner/core';
 import { formatPace, formatPaceRange, resolvePlanPaceZones } from '@openrunner/core';
-import { useApp, useTheme } from '../../store/AppContext';
+import { useCoreApp, useTheme } from '../../store/AppContext';
 import type { TranslationKey } from '../../i18n';
 import { pl } from './planHelpers';
 
@@ -19,7 +19,7 @@ const EXPANDED_ZONES: Array<Exclude<PaceZone, 'FREE'>> = ['RECOVERY', 'E', 'M', 
  * the compact "Zones" trigger in the 1-line week switcher bar.
  */
 export function PaceZonesBanner({ plan, onClose }: PaceZonesBannerProps): React.ReactElement {
-  const { profile, unitSystem, locale, t } = useApp();
+  const { profile, unitSystem, locale, t } = useCoreApp();
   const { theme } = useTheme();
   const { colors } = theme;
 

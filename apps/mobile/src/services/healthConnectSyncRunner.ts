@@ -1,12 +1,14 @@
 import { Platform } from 'react-native';
 import * as SecureStore from 'expo-secure-store';
 import {
+  activityNeedsPointLevelHr,
   backfillActivityFromHealthConnect,
   detectBestEfforts,
   evaluateNewPrs,
   formatHealthConnectSourceLabel,
   matchActivityToPlannedWorkout,
   planHealthConnectSyncBatch,
+  reconcileTrackpointsToDistance,
   resolveImportedActivityShoeId,
   type ActivityRecord,
   type AthleteProfile,
@@ -327,16 +329,17 @@ export async function runHealthConnectSync(
   options: RunHealthConnectSyncOptions,
 ): Promise<HealthConnectSyncResult> {
   const days = Math.max(1, Math.min(90, Math.round(options.days ?? DEFAULT_SYNC_DAYS)));
-  const state = await options.callbacks.getState();
-  const locale: Locale = options.locale ?? state.profile.locale;
-  const isZh = locale === 'zh-CN';
+  const initialLocale: Locale = options.locale ?? 'en';
+  const initialIsZh = initialLocale === 'zh-CN';
 
+  // Perform all eligibility & mutex checks BEFORE calling callbacks.getState()
+  // so unsupported or already-running syncs never trigger lifetime trackpoint hydration.
   if (syncInFlight) {
     return {
       ok: false,
       skipped: true,
       reason: 'already_running',
-      summary: isZh ? 'Health Connect 正在同步中…' : 'Health Connect sync already running…',
+      summary: initialIsZh ? 'Health Connect 正在同步中…' : 'Health Connect sync already running…',
       backfilledCount: 0,
       mergedCount: 0,
       importedCount: 0,
@@ -352,7 +355,7 @@ export async function runHealthConnectSync(
         ok: false,
         skipped: true,
         reason: 'unsupported',
-        summary: isZh
+        summary: initialIsZh
           ? 'Health Connect 仅支持 Android 设备'
           : 'Health Connect is only available on Android',
         backfilledCount: 0,
@@ -363,6 +366,15 @@ export async function runHealthConnectSync(
         sourcePackages: [],
       };
     }
+
+    let locale: Locale = initialLocale;
+    let isZh = initialIsZh;
+    let backfilledCount = 0;
+    let mergedCount = 0;
+    let importedCount = 0;
+    let matchedWorkouts = 0;
+    let newPrCount = 0;
+    const allSourcePackages = new Set<string>();
 
     try {
       const availability = await getHealthConnectAvailability();
@@ -415,16 +427,19 @@ export async function runHealthConnectSync(
         }
       }
 
+      // Only hydrate app state & trackpoints after platform, availability, and permissions pass.
+      const state = await options.callbacks.getState();
+      locale = options.locale ?? state.profile.locale;
+      isZh = locale === 'zh-CN';
+
       const cutoffMs = Date.now() - days * 86_400_000;
       const missingHrRuns = state.activities.filter((act) => {
-        const hasHr = act.avgHr !== undefined && act.avgHr > 0;
-        if (hasHr) return false;
+        if (!activityNeedsPointLevelHr(act)) return false;
         const startMs = Date.parse(act.startedAt);
         return Number.isFinite(startMs) && startMs >= cutoffMs;
       });
 
       const hrByActivityId: Record<string, HealthConnectActivityHrPayload> = {};
-      const allSourcePackages = new Set<string>();
 
       for (const act of missingHrRuns) {
         const window = getActivityTimeWindow(act);
@@ -461,12 +476,6 @@ export async function runHealthConnectSync(
         hrByActivityId,
         state.profile,
       );
-
-      let backfilledCount = 0;
-      let mergedCount = 0;
-      let importedCount = 0;
-      let matchedWorkouts = 0;
-      let newPrCount = 0;
 
       for (const item of plan.backfills) {
         await options.callbacks.saveActivity(item.merged);
@@ -534,7 +543,13 @@ export async function runHealthConnectSync(
         }
 
         if (saved.trackpoints && saved.trackpoints.length >= 2) {
-          const candidates = detectBestEfforts(saved.trackpoints);
+          const reconciledPts = reconcileTrackpointsToDistance(
+            saved.trackpoints,
+            saved.distanceMeters,
+          );
+          const candidates = detectBestEfforts(reconciledPts).filter(
+            (cand) => cand.distanceMeters <= saved.distanceMeters,
+          );
           if (candidates.length > 0) {
             const evalRes = evaluateNewPrs(
               candidates,
@@ -601,18 +616,22 @@ export async function runHealthConnectSync(
         ? `Health Connect 同步失败：${msg}`
         : `Health Connect sync failed: ${msg}`;
       if (!options.silent) {
-        await saveHealthConnectSyncMeta({ lastSummary: summary });
+        try {
+          await saveHealthConnectSyncMeta({ lastSummary: summary });
+        } catch {
+          // Preserve partial mutation counts even if persisting error summary fails
+        }
       }
       return {
         ok: false,
         reason: 'error',
         summary,
-        backfilledCount: 0,
-        mergedCount: 0,
-        importedCount: 0,
-        newPrCount: 0,
-        matchedWorkouts: 0,
-        sourcePackages: [],
+        backfilledCount,
+        mergedCount,
+        importedCount,
+        newPrCount,
+        matchedWorkouts,
+        sourcePackages: Array.from(allSourcePackages),
       };
     }
   };

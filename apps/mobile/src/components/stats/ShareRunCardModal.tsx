@@ -8,7 +8,7 @@ import {
   Text,
   View,
 } from 'react-native';
-import Svg, { Rect } from 'react-native-svg';
+import Svg, { Defs, Pattern, Rect } from 'react-native-svg';
 import { Ionicons } from '@expo/vector-icons';
 import {
   alignTrackOvalTrajectory,
@@ -17,13 +17,14 @@ import {
   formatDuration,
   formatPace,
   serializeActivityToGpx,
+  toActivityDayKey,
   type ActivityRecord,
   type PersonalRecord,
   type ShoeRecord,
   type TrackPoint,
   type UnitSystem,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { RouteSvg, projectTrackpointsToSvg } from './RouteSvg';
 import {
   copyTextToClipboard,
@@ -85,7 +86,7 @@ function buildStandaloneSvg(params: {
   const eleStr = `+${formatElevation(activity.elevationGainMeters, unitSystem)}`;
   const hrStr = activity.avgHr ? `${activity.avgHr} bpm` : '--';
   const titleStr = escapeXml(activity.title || 'openRunner');
-  const dateStr = escapeXml(activity.startedAt.slice(0, 10));
+  const dateStr = escapeXml(toActivityDayKey(activity.startedAt));
 
   const inkStroke =
     inkPalette === 'white_orange'
@@ -276,26 +277,6 @@ async function tryDownloadPngOnWeb(svgString: string, width: number, height: num
 }
 
 export function SubtleGridBackdrop({ width, height }: { width: number; height: number }): React.ReactElement {
-  const cell = 14;
-  const cols = Math.ceil(width / cell);
-  const rows = Math.ceil(height / cell);
-  const rects: React.ReactElement[] = [];
-  for (let r = 0; r < rows; r++) {
-    for (let c = 0; c < cols; c++) {
-      if ((r + c) % 2 === 0) {
-        rects.push(
-          <Rect
-            key={`bg-${r}-${c}`}
-            x={c * cell}
-            y={r * cell}
-            width={cell}
-            height={cell}
-            fill="rgba(148, 163, 184, 0.14)"
-          />,
-        );
-      }
-    }
-  }
   return (
     <Svg
       width="100%"
@@ -304,8 +285,14 @@ export function SubtleGridBackdrop({ width, height }: { width: number; height: n
       preserveAspectRatio="xMidYMid slice"
       style={StyleSheet.absoluteFill}
     >
+      <Defs>
+        <Pattern id="subtleGrid" width="28" height="28" patternUnits="userSpaceOnUse">
+          <Rect x="0" y="0" width="14" height="14" fill="rgba(148, 163, 184, 0.14)" />
+          <Rect x="14" y="14" width="14" height="14" fill="rgba(148, 163, 184, 0.14)" />
+        </Pattern>
+      </Defs>
       <Rect width={width} height={height} fill="#1E293B" />
-      {rects}
+      <Rect width="100%" height="100%" fill="url(#subtleGrid)" />
     </Svg>
   );
 }
@@ -316,7 +303,7 @@ export function ShareRunCardModal({
   initialVariant = 'card',
   onClose,
 }: ShareRunCardModalProps): React.ReactElement | null {
-  const { prs, shoes, unitSystem, locale, theme, t, loadActivityTrackpoints } = useApp();
+  const { prs, shoes, unitSystem, locale, theme, t, loadActivityTrackpoints } = useCoreApp();
   const { colors, surface, typography, skinId, mode } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
@@ -410,7 +397,7 @@ export function ShareRunCardModal({
 
   if (!activity) return null;
 
-  const baseName = `${activity.startedAt.slice(0, 10)}-${sanitizeFilenameSegment(
+  const baseName = `${toActivityDayKey(activity.startedAt)}-${sanitizeFilenameSegment(
     activity.title || 'run',
   )}`;
 
@@ -601,7 +588,7 @@ export function ShareRunCardModal({
 
   const handleCopySummary = async () => {
     const lines = [
-      `🏃 ${activity.title || 'openRunner Run'} (${activity.startedAt.slice(0, 10)})`,
+      `🏃 ${activity.title || 'openRunner Run'} (${toActivityDayKey(activity.startedAt)})`,
       `${t('common.distance')}: ${formatDistance(activity.distanceMeters, unitSystem, 2)}`,
       `${t('common.pace')}: ${formatPace(activity.avgPaceSecPerKm, unitSystem)}${
         metrics.gap && activity.avgGapSecPerKm

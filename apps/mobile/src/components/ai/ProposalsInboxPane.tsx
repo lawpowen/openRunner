@@ -15,7 +15,7 @@ import {
   previewPlanPatch,
   type AiProposal,
 } from '@openrunner/core';
-import { useApp, type StoredTrainingPlan } from '../../store/AppContext';
+import { useCoreApp, type StoredTrainingPlan } from '../../store/AppContext';
 import { syncChatProposalStatus } from '../../services/aiChatStore';
 import { estimatePlanStats } from './athleteContext';
 import { PlanDiffCard } from './PlanDiffCard';
@@ -56,7 +56,7 @@ export function ProposalsInboxPane({
     unitSystem,
     locale,
     t,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

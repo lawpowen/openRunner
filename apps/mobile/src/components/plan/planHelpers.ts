@@ -19,10 +19,12 @@ import type {
   WorkoutType,
 } from '@openrunner/core';
 import {
+  computeWorkoutDate,
   formatDistance,
   formatDuration,
   METERS_PER_KM,
   METERS_PER_MILE,
+  toActivityDayKey,
 } from '@openrunner/core';
 import type { TranslationKey, TranslationVars } from '../../i18n';
 
@@ -84,24 +86,17 @@ export function getWeekDateRange(
   planStartIso: string,
   week: PlanWeek,
 ): { startIso: string; endIso: string } {
-  const datedWorkouts = week.workouts
-    .map((w) => w.date)
-    .filter((d): d is string => Boolean(d))
-    .sort();
-
-  const computedStart = addDaysIsoLocal(planStartIso, (week.weekNumber - 1) * 7);
-  const computedEnd = addDaysIsoLocal(computedStart, 6);
-
-  if (datedWorkouts.length > 0) {
-    const first = datedWorkouts[0]!;
-    const last = datedWorkouts[datedWorkouts.length - 1]!;
+  // Always use canonical ISO Mon-Sun week boundaries matching hydrateStoredPlan relocation
+  // so mid-week start dates (e.g. Wednesday) never create overlapping week ranges.
+  if (/^\d{4}-\d{2}-\d{2}$/.test(planStartIso)) {
     return {
-      startIso: first < computedStart ? first : computedStart,
-      endIso: last > computedEnd ? last : computedEnd,
+      startIso: computeWorkoutDate(planStartIso, week.weekNumber, 1),
+      endIso: computeWorkoutDate(planStartIso, week.weekNumber, 7),
     };
   }
-
-  return { startIso: computedStart, endIso: computedEnd };
+  const startIso = addDaysIsoLocal(planStartIso, (week.weekNumber - 1) * 7);
+  const endIso = addDaysIsoLocal(startIso, 6);
+  return { startIso, endIso };
 }
 
 export function findInitialWeekNumber(plan: OpenRunnerPlanV1, todayIso: string): number {
@@ -149,7 +144,7 @@ export function getWeekActivities(
     if (act.plannedWorkoutId && otherWeekWorkoutIds.has(act.plannedWorkoutId)) {
       continue;
     }
-    const actDate = act.startedAt.slice(0, 10);
+    const actDate = toActivityDayKey(act.startedAt);
     if (actDate >= startIso && actDate <= endIso) {
       seen.add(act.id);
       matched.push(act);
@@ -198,7 +193,7 @@ export function getWeekUnplannedActivities(
   for (const act of weekActivities) {
     if (linkedIds.has(act.id)) continue;
 
-    const isoPrefix = act.startedAt.slice(0, 10);
+    const isoPrefix = toActivityDayKey(act.startedAt);
     let matchedDay = dayByIso.get(isoPrefix);
     let dateIso = isoPrefix;
 
@@ -385,14 +380,18 @@ export function getWeekCalendarDays(
     }
   }
   if (!weekMondayIso) {
-    const startLocal = parseIsoDateLocal(planStartIso);
-    if (startLocal) {
-      const jsDay = startLocal.getDay(); // 0=Sun..6=Sat
-      const isoDay = jsDay === 0 ? 7 : jsDay;
-      const week1Monday = addDaysIsoLocal(planStartIso, -(isoDay - 1));
-      weekMondayIso = addDaysIsoLocal(week1Monday, (week.weekNumber - 1) * 7);
+    if (/^\d{4}-\d{2}-\d{2}$/.test(planStartIso)) {
+      weekMondayIso = computeWorkoutDate(planStartIso, week.weekNumber, 1);
     } else {
-      weekMondayIso = addDaysIsoLocal(planStartIso, (week.weekNumber - 1) * 7);
+      const startLocal = parseIsoDateLocal(planStartIso);
+      if (startLocal) {
+        const jsDay = startLocal.getDay(); // 0=Sun..6=Sat
+        const isoDay = jsDay === 0 ? 7 : jsDay;
+        const week1Monday = addDaysIsoLocal(planStartIso, -(isoDay - 1));
+        weekMondayIso = addDaysIsoLocal(week1Monday, (week.weekNumber - 1) * 7);
+      } else {
+        weekMondayIso = addDaysIsoLocal(planStartIso, (week.weekNumber - 1) * 7);
+      }
     }
   }
 

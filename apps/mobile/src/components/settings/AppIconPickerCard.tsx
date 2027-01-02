@@ -2,7 +2,7 @@ import React, { useEffect, useState } from 'react';
 import { Platform, Pressable, StyleSheet, Text, View } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import Svg, { Circle, Defs, LinearGradient, Path, Rect, Stop } from 'react-native-svg';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import {
   APP_ICON_OPTIONS,
   DEFAULT_APP_ICON_ID,
@@ -160,7 +160,7 @@ export function AppIconArtwork({
 }
 
 export function AppIconPickerCard(): React.ReactElement {
-  const { locale, skinId, theme } = useApp();
+  const { locale, skinId, theme } = useCoreApp();
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

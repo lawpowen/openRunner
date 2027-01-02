@@ -9,14 +9,13 @@ import {
   View,
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { ToggleSwitch } from '../common/ToggleSwitch';
 import {
   clearStravaCredentials,
   hasOAuthRefreshCredentials,
   hasStravaCredentials,
   loadStravaConfig,
-  runStravaAutoPull,
   saveStravaConfig,
   testStravaConnection,
   type StravaAuthMode,
@@ -57,7 +56,7 @@ export function StravaAutoPullSection({
   syncing = false,
   statusText,
 }: StravaAutoPullSectionProps): React.ReactElement {
-  const { activities, profile, saveActivity, theme, locale } = useApp();
+  const { pullStravaNow, theme, locale } = useCoreApp();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';
@@ -188,21 +187,7 @@ export function StravaAutoPullSection({
       if (onPullNow) {
         result = await onPullNow();
       } else {
-        result = await runStravaAutoPull({
-          existingActivities: activities,
-          athleteProfile: profile,
-          daysBack: 14,
-          locale,
-          silent: false,
-          onImportActivities: async (items) => {
-            for (const item of items) {
-              await saveActivity(item);
-            }
-          },
-          onUpdateActivity: async (updated) => {
-            await saveActivity(updated);
-          },
-        });
+        result = await pullStravaNow({ daysBack: 14, silent: false });
       }
       const latest = await loadStravaConfig();
       setConfig(latest);

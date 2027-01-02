@@ -11,7 +11,7 @@ import {
   type PaceZone,
   type UnitSystem,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useI18n, useTheme } from '../../store/AppContext';
 import { getHudSemanticPalette } from './hudPalette';
 
 export type PaceZoneStatus = 'in_zone' | 'too_fast' | 'too_slow' | 'free' | 'paused' | 'waiting';
@@ -65,7 +65,8 @@ export function PaceZoneGauge({
   isTreadmill = false,
   paceConfidence,
 }: PaceZoneGaugeProps): React.ReactElement {
-  const { theme, locale } = useApp();
+  const { theme } = useTheme();
+  const { locale } = useI18n();
   const { colors, surface, typography } = theme;
   const hud = getHudSemanticPalette(theme);
 

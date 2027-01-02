@@ -14,9 +14,11 @@ import {
   countSnapshotEntities,
   detectBestEfforts,
   evaluateNewPrs,
+  hasMeaningfulLocalUserState,
   matchActivityToPlannedWorkout,
   mergeSyncSnapshots,
   normalizePrAllTimeFlags,
+  reconcileTrackpointsToDistance,
   resolveImportedActivityShoeId,
   sanitizeAiProvidersForSync,
   sha256Hex,
@@ -44,6 +46,7 @@ import {
   exportFullJsonBackup as repoExportFullJsonBackup,
   getActivitiesTrackpointsMap as repoGetActivitiesTrackpointsMap,
   getActivityTrackpoints as repoGetActivityTrackpoints,
+  getNativeMutationGen,
   importFullJsonBackup as repoImportFullJsonBackup,
   initDb,
   loadAppState,
@@ -83,16 +86,23 @@ import {
   fetchTrackpointBlobs,
   getSyncConfig,
   getSyncStatus,
+  MAX_TRACKPOINT_UPLOAD_BATCH_BLOBS,
+  MAX_TRACKPOINT_UPLOAD_BATCH_BYTES,
+  normalizeSyncServerUrl,
   pullSyncSnapshot,
   pushSyncSnapshot,
   saveSyncConfig,
   SyncConflictError,
   SyncMissingBlobsError,
+  SyncPayloadTooLargeError,
   uploadTrackpointBlobs,
+  type SyncConfig,
 } from '../services/syncClient';
+import { setAiRuntimeSnapshotProvider } from '../services/aiChatStore';
 import {
   getHealthConnectSyncMeta,
   runHealthConnectSync,
+  type HealthConnectSyncResult,
 } from '../services/healthConnectSyncRunner';
 import {
   hasStravaCredentials,
@@ -379,9 +389,23 @@ export interface AppContextValue {
   setAutoSyncEnabled: (enabled: boolean) => Promise<void>;
   refreshSyncConfig: (opts?: { syncNow?: boolean }) => Promise<void>;
   restoreLocalRollbackBackup: () => Promise<boolean>;
+  forcePullFromHub: (
+    overrideConfig?: SyncConfig,
+  ) => Promise<{ revision: number; sizeBytes: number }>;
+  restoreHistoricalRevision: (
+    revision: number,
+    overrideConfig?: SyncConfig,
+  ) => Promise<{ revision: number; sizeBytes: number }>;
 
   // BYO Strava read-only pull helper
   pullStravaNow: (options?: { daysBack?: number; silent?: boolean }) => Promise<StravaPullResult>;
+
+  // Health Connect sync helper (always loads full trackpoints safely)
+  syncHealthConnectNow: (options?: {
+    days?: number;
+    requestPermissionsIfMissing?: boolean;
+    silent?: boolean;
+  }) => Promise<HealthConnectSyncResult>;
 }
 
 const DEFAULT_GEMINI_HELIUM_MODEL = 'gemini-4-helium';
@@ -471,6 +495,39 @@ export interface SyncStatusContextValue {
 }
 
 type CoreAppContextValue = Omit<AppContextValue, 'syncState'>;
+export type { CoreAppContextValue };
+
+function verifyTrackpointsIntegrity(
+  points: readonly TrackPoint[] | undefined,
+  expectedHash: string,
+  expectedCount?: number,
+): points is TrackPoint[] {
+  if (!Array.isArray(points) || points.length === 0) return false;
+  if (expectedCount !== undefined && points.length !== expectedCount) return false;
+  try {
+    return computeTrackpointsHash(points) === expectedHash;
+  } catch {
+    return false;
+  }
+}
+
+function estimateJsonUtf8Bytes(str: string): number {
+  let bytes = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    const code = str.charCodeAt(i);
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      bytes += 4;
+      i += 1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 
 function serializeFullJsonBackup(state: AppStateSnapshot): string {
   const sanitizedState: AppStateSnapshot = {
@@ -520,6 +577,216 @@ function areSyncSnapshotsEqual(a: AppStateSnapshot, b: AppStateSnapshot): boolea
     { ...a, aiProviders: sanitizeAiProvidersForSync(a.aiProviders) },
     { ...b, aiProviders: sanitizeAiProvidersForSync(b.aiProviders) },
   );
+}
+
+type LocalHashIndex = {
+  hashToActivityIds: Map<string, string[]>;
+  activityIdToHash: Map<string, string>;
+  inlineByHash: Map<string, TrackPoint[]>;
+};
+
+function addHashMapping(
+  map: Map<string, string[]>,
+  hash: string,
+  activityId: string,
+): void {
+  const existing = map.get(hash);
+  if (!existing) {
+    map.set(hash, [activityId]);
+  } else if (!existing.includes(activityId)) {
+    existing.push(activityId);
+  }
+}
+
+async function buildLocalHashIndex(
+  summaryState: AppStateSnapshot,
+): Promise<LocalHashIndex> {
+  const hashToActivityIds = new Map<string, string[]>();
+  const activityIdToHash = new Map<string, string>();
+  const inlineByHash = new Map<string, TrackPoint[]>();
+  const unhashedIds: string[] = [];
+
+  for (const act of summaryState.activities) {
+    if (Array.isArray(act.trackpoints)) {
+      if (act.trackpoints.length === 0) continue;
+      const hash = computeTrackpointsHash(act.trackpoints);
+      if (hash) {
+        addHashMapping(hashToActivityIds, hash, act.id);
+        activityIdToHash.set(act.id, hash);
+        if (!inlineByHash.has(hash)) {
+          inlineByHash.set(hash, act.trackpoints);
+        }
+      }
+    } else if (act.trackpointsHash) {
+      addHashMapping(hashToActivityIds, act.trackpointsHash, act.id);
+      activityIdToHash.set(act.id, act.trackpointsHash);
+    } else if ((act.trackpointCount ?? 0) > 0) {
+      unhashedIds.push(act.id);
+    }
+  }
+  if (unhashedIds.length > 0) {
+    const ptsMap = await repoGetActivitiesTrackpointsMap(unhashedIds);
+    for (const id of unhashedIds) {
+      const pts = ptsMap.get(id);
+      if (!pts || pts.length === 0) continue;
+      const hash = computeTrackpointsHash(pts);
+      if (hash) {
+        addHashMapping(hashToActivityIds, hash, id);
+        activityIdToHash.set(id, hash);
+      }
+    }
+  }
+
+  return { hashToActivityIds, activityIdToHash, inlineByHash };
+}
+
+async function hydrateRemoteV2StateWithConfig(
+  remoteSlim: AppStateSnapshot,
+  localIndexSource: AppStateSnapshot,
+  targetCfg: Pick<SyncConfig, 'serverUrl' | 'token'>,
+  activeLocale: Locale,
+): Promise<AppStateSnapshot> {
+  const isZh = activeLocale === 'zh-CN';
+  const { hashToActivityIds, inlineByHash } = await buildLocalHashIndex(localIndexSource);
+  const neededRemoteHashes = new Set<string>();
+  const verifiedBlobByHash = new Map<string, TrackPoint[]>();
+  const localIdsToLoad = new Set<string>();
+  const requiredHashes = new Set<string>();
+
+  for (const act of remoteSlim.activities) {
+    if (Array.isArray(act.trackpoints) && act.trackpoints.length > 0) {
+      if (act.trackpointsHash) {
+        if (
+          verifyTrackpointsIntegrity(
+            act.trackpoints,
+            act.trackpointsHash,
+            act.trackpointCount,
+          )
+        ) {
+          verifiedBlobByHash.set(act.trackpointsHash, act.trackpoints);
+          continue;
+        }
+        requiredHashes.add(act.trackpointsHash);
+      } else {
+        continue;
+      }
+    }
+    if (!act.trackpointsHash) {
+      if ((act.trackpointCount ?? 0) > 0) {
+        throw new Error(
+          isZh
+            ? `云端活动「${act.title || act.id}」缺少轨迹数据和哈希值，已中止拉取。`
+            : `Remote activity "${act.id}" declares ${act.trackpointCount} trackpoints without points or hash; aborted pull.`,
+        );
+      }
+      continue;
+    }
+    requiredHashes.add(act.trackpointsHash);
+    const inlineLocal = inlineByHash.get(act.trackpointsHash);
+    if (verifyTrackpointsIntegrity(inlineLocal, act.trackpointsHash)) {
+      verifiedBlobByHash.set(act.trackpointsHash, inlineLocal);
+      continue;
+    }
+    const candidateIds = hashToActivityIds.get(act.trackpointsHash);
+    if (candidateIds && candidateIds.length > 0) {
+      for (const id of candidateIds) {
+        localIdsToLoad.add(id);
+      }
+    }
+  }
+
+  const localPtsMap =
+    localIdsToLoad.size > 0
+      ? await repoGetActivitiesTrackpointsMap(Array.from(localIdsToLoad))
+      : new Map<string, TrackPoint[]>();
+
+  for (const act of remoteSlim.activities) {
+    const hash = act.trackpointsHash;
+    if (!hash || !requiredHashes.has(hash)) continue;
+    const existingVerified = verifiedBlobByHash.get(hash);
+    if (verifyTrackpointsIntegrity(existingVerified, hash, act.trackpointCount)) {
+      continue;
+    }
+    let matchedLocal: TrackPoint[] | undefined;
+    const candidateIds = hashToActivityIds.get(hash) ?? [];
+    for (const localId of candidateIds) {
+      const candidatePts = localPtsMap.get(localId);
+      if (verifyTrackpointsIntegrity(candidatePts, hash, act.trackpointCount)) {
+        matchedLocal = candidatePts;
+        break;
+      }
+    }
+    if (matchedLocal) {
+      verifiedBlobByHash.set(hash, matchedLocal);
+    } else {
+      neededRemoteHashes.add(hash);
+    }
+  }
+
+  if (neededRemoteHashes.size > 0) {
+    const remoteFetched = await fetchTrackpointBlobs(
+      Array.from(neededRemoteHashes),
+      targetCfg,
+      activeLocale,
+    );
+    if (remoteFetched.missingHashes.length > 0) {
+      throw new Error(
+        isZh
+          ? `云端缺少 ${remoteFetched.missingHashes.length} 个轨迹数据块，已中止拉取。`
+          : `Missing ${remoteFetched.missingHashes.length} remote trackpoint blob(s); aborted pull.`,
+      );
+    }
+    for (const hash of neededRemoteHashes) {
+      const pts = remoteFetched.blobs[hash];
+      if (!verifyTrackpointsIntegrity(pts, hash)) {
+        throw new Error(
+          isZh
+            ? `云端返回的轨迹块 ${hash} 哈希校验失败，已中止拉取。`
+            : `Remote trackpoint blob "${hash}" failed integrity verification; aborted pull.`,
+        );
+      }
+      verifiedBlobByHash.set(hash, pts);
+    }
+  }
+
+  const hydratedActivities = remoteSlim.activities.map((act) => {
+    const hash = act.trackpointsHash;
+    if (!hash) {
+      if ((act.trackpointCount ?? 0) > 0 && (!act.trackpoints || act.trackpoints.length === 0)) {
+        throw new Error(
+          isZh
+            ? `云端活动「${act.title || act.id}」缺少轨迹数据，已中止拉取。`
+            : `Remote activity "${act.id}" is missing required trackpoints; aborted pull.`,
+        );
+      }
+      return act;
+    }
+    if (
+      Array.isArray(act.trackpoints) &&
+      act.trackpoints.length > 0 &&
+      verifyTrackpointsIntegrity(act.trackpoints, hash, act.trackpointCount)
+    ) {
+      return act;
+    }
+    const pts = verifiedBlobByHash.get(hash);
+    if (!verifyTrackpointsIntegrity(pts, hash, act.trackpointCount)) {
+      throw new Error(
+        isZh
+          ? `活动「${act.title || act.id}」的轨迹块 ${hash} 校验失败或缺失，已中止拉取。`
+          : `Trackpoint blob "${hash}" for activity "${act.id}" failed verification or is missing; aborted pull.`,
+      );
+    }
+    return {
+      ...act,
+      trackpoints: pts,
+      trackpointCount: pts.length,
+    };
+  });
+
+  return {
+    ...remoteSlim,
+    activities: hydratedActivities,
+  };
 }
 
 export interface ThemeContextValue {
@@ -585,6 +852,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const themeMode: ThemeMode = theme.mode;
 
   const syncInFlightRef = useRef<Promise<{ ok: boolean; message: string }> | null>(null);
+  const localMutationSeqRef = useRef<number>(0);
   const debounceSyncTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const lastForegroundSyncMsRef = useRef<number>(0);
   const lastForegroundHcSyncMsRef = useRef<number>(0);
@@ -593,6 +861,16 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   localeRef.current = snapshot.profile.locale;
   const coachingSettingsRef = useRef<CoachingSettings>(coachingSettings);
   coachingSettingsRef.current = coachingSettings;
+  const snapshotRef = useRef<AppStateSnapshot>(snapshot);
+  snapshotRef.current = snapshot;
+
+  // P1-15: Register provider-lifetime snapshot getter so background AI tool diagnostics never read stale unmounted refs.
+  useEffect(() => {
+    setAiRuntimeSnapshotProvider(() => snapshotRef.current);
+    return () => {
+      setAiRuntimeSnapshotProvider(null);
+    };
+  }, []);
 
   const refreshSyncConfigState = useCallback(async () => {
     const cfg = await getSyncConfig();
@@ -660,7 +938,12 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       const task = (async (): Promise<{ ok: boolean; message: string }> => {
         const activeLocale = localeRef.current;
         const isZh = activeLocale === 'zh-CN';
-        const cfg = await getSyncConfig();
+        // P0-1: Capture local mutation sequence BEFORE any config/DB/network I/O.
+        const seqBeforeSync = localMutationSeqRef.current;
+        const [cfg, nativeGenAtStart] = await Promise.all([
+          getSyncConfig(),
+          getNativeMutationGen(),
+        ]);
 
         if (!cfg.serverUrl.trim()) {
           setSyncState((prev) => ({
@@ -688,6 +971,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
         }));
 
         try {
+          const normalizedServerUrl = normalizeSyncServerUrl(cfg.serverUrl);
           const [status, protocolVersion] = await Promise.all([
             getSyncStatus(cfg, activeLocale),
             detectSyncProtocolVersion(cfg),
@@ -697,82 +981,96 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
           const knownRev = cfg.lastRevision ?? 0;
 
           const localState = await loadAppState();
-          const localCounts = countSnapshotEntities(localState);
           const untouchedDemo = isUntouchedDemoState(localState);
-          const hasRealLocalData = localCounts.total > 0 && !untouchedDemo;
           const pendingPush = Boolean(cfg.pendingPush);
+          const lastSyncedNativeGen = cfg.lastSyncedNativeMutationGen ?? 0;
+          const nativeMutationDirty = nativeGenAtStart > lastSyncedNativeGen;
+          const hasDirtyLocalChanges = pendingPush || nativeMutationDirty;
+          const hasRealLocalData =
+            !untouchedDemo &&
+            (hasMeaningfulLocalUserState(localState) || hasDirtyLocalChanges);
 
-          const buildLocalHashIndex = async (
-            summaryState: AppStateSnapshot,
-          ): Promise<{
-            hashToActivityId: Map<string, string>;
-            activityIdToHash: Map<string, string>;
-          }> => {
-            const hashToActivityId = new Map<string, string>();
-            const activityIdToHash = new Map<string, string>();
-            const unhashedIds: string[] = [];
-            for (const act of summaryState.activities) {
-              if (act.trackpointsHash) {
-                hashToActivityId.set(act.trackpointsHash, act.id);
-                activityIdToHash.set(act.id, act.trackpointsHash);
-              } else if ((act.trackpointCount ?? 0) > 0) {
-                unhashedIds.push(act.id);
-              }
-            }
-            if (unhashedIds.length > 0) {
-              const ptsMap = await repoGetActivitiesTrackpointsMap(unhashedIds);
-              for (const id of unhashedIds) {
-                const pts = ptsMap.get(id);
-                const hash = computeTrackpointsHash(pts);
-                if (hash) {
-                  hashToActivityId.set(hash, id);
-                  activityIdToHash.set(id, hash);
-                }
-              }
-            }
-            return { hashToActivityId, activityIdToHash };
+          type BlobSourceEntry = {
+            activityId: string;
+            points?: TrackPoint[];
+            localActivityIds: string[];
           };
 
           const buildSlimSnapshotPayload = async (
             state: AppStateSnapshot,
-            localHashIndex: {
-              hashToActivityId: Map<string, string>;
-              activityIdToHash: Map<string, string>;
-            },
+            localHashIndex: LocalHashIndex,
           ): Promise<{
             slimJson: string;
-            blobSources: Map<string, { activityId: string; points?: TrackPoint[]; localActivityId?: string }>;
+            blobSources: Map<string, BlobSourceEntry>;
           }> => {
-            const blobSources = new Map<
-              string,
-              { activityId: string; points?: TrackPoint[]; localActivityId?: string }
-            >();
+            const blobSources = new Map<string, BlobSourceEntry>();
             const slimActivities: ActivityRecord[] = state.activities.map((act) => {
-              if (Array.isArray(act.trackpoints) && act.trackpoints.length > 0) {
-                const hash =
-                  act.trackpointsHash ||
-                  localHashIndex.activityIdToHash.get(act.id) ||
-                  computeTrackpointsHash(act.trackpoints);
-                if (hash) {
-                  blobSources.set(hash, {
-                    activityId: act.id,
-                    points: act.trackpoints,
-                    localActivityId: localHashIndex.hashToActivityId.get(hash),
-                  });
+              if (Array.isArray(act.trackpoints)) {
+                if (act.trackpoints.length === 0) {
+                  const {
+                    trackpoints: _omitted,
+                    trackpointsHash: _omittedHash,
+                    ...rest
+                  } = act;
+                  return {
+                    ...rest,
+                    trackpointCount: 0,
+                  };
                 }
+                const hash = computeTrackpointsHash(act.trackpoints);
+                if (!hash) {
+                  throw new Error(
+                    isZh
+                      ? `活动「${act.title || act.id}」的轨迹哈希计算失败，已中止推送。`
+                      : `Failed to compute trackpoints hash for activity "${act.id}"; aborted push.`,
+                  );
+                }
+                const existingSrc = blobSources.get(hash);
+                blobSources.set(hash, {
+                  activityId: existingSrc?.activityId ?? act.id,
+                  points: act.trackpoints,
+                  localActivityIds:
+                    localHashIndex.hashToActivityIds.get(hash) ??
+                    existingSrc?.localActivityIds ??
+                    [],
+                });
                 const { trackpoints: _omitted, ...rest } = act;
                 return {
                   ...rest,
-                  ...(hash ? { trackpointsHash: hash } : {}),
+                  trackpointsHash: hash,
                   trackpointCount: act.trackpoints.length,
                 };
               }
+
               const resolvedHash =
                 act.trackpointsHash || localHashIndex.activityIdToHash.get(act.id);
+              const candidateLocalIds = resolvedHash
+                ? (localHashIndex.hashToActivityIds.get(resolvedHash) ?? [])
+                : [];
+              const inlinePts = resolvedHash
+                ? localHashIndex.inlineByHash.get(resolvedHash)
+                : undefined;
+
+              if (
+                (act.trackpointCount ?? 0) > 0 &&
+                (!resolvedHash || (!inlinePts && candidateLocalIds.length === 0))
+              ) {
+                throw new Error(
+                  isZh
+                    ? `活动「${act.title || act.id}」声明有 ${act.trackpointCount} 个轨迹点，但本地缺少可解析的轨迹数据，已中止推送。`
+                    : `Activity "${act.id}" declares ${act.trackpointCount} trackpoints, but neither inline points nor a resolvable local blob exists; aborted push.`,
+                );
+              }
+
               if (resolvedHash) {
+                const existingSrc = blobSources.get(resolvedHash);
+                const mergedLocalIds = Array.from(
+                  new Set([...(existingSrc?.localActivityIds ?? []), ...candidateLocalIds]),
+                );
                 blobSources.set(resolvedHash, {
-                  activityId: act.id,
-                  localActivityId: localHashIndex.hashToActivityId.get(resolvedHash),
+                  activityId: existingSrc?.activityId ?? act.id,
+                  points: existingSrc?.points ?? inlinePts,
+                  localActivityIds: mergedLocalIds,
                 });
                 if (!act.trackpointsHash) {
                   const { trackpoints: _omitted, ...rest } = act;
@@ -793,39 +1091,101 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
           const uploadSpecificBlobs = async (
             hashes: readonly string[],
-            blobSources: Map<string, { activityId: string; points?: TrackPoint[]; localActivityId?: string }>,
+            blobSources: Map<string, BlobSourceEntry>,
           ): Promise<void> => {
-            if (hashes.length === 0) return;
-            const localIdsNeeded: string[] = [];
-            for (const hash of hashes) {
-              const src = blobSources.get(hash);
-              if (src && (!src.points || src.points.length === 0) && src.localActivityId) {
-                localIdsNeeded.push(src.localActivityId);
+            const uniqueHashes = Array.from(
+              new Set(hashes.filter((h) => typeof h === 'string' && h.length > 0)),
+            );
+            if (uniqueHashes.length === 0) return;
+
+            const uploadedHashes = new Set<string>();
+            let batchEntries: Array<{ hash: string; activityId?: string; points: TrackPoint[] }> = [];
+            let batchBytes = 12; // '{"blobs":[]}'.length
+
+            const flushBatch = async (): Promise<void> => {
+              if (batchEntries.length === 0) return;
+              const toSend = batchEntries;
+              batchEntries = [];
+              batchBytes = 12;
+              await uploadTrackpointBlobs(toSend, cfg, activeLocale);
+              for (const item of toSend) {
+                uploadedHashes.add(item.hash);
+              }
+            };
+
+            // Load and upload in bounded windows to avoid holding the entire history in memory.
+            for (let i = 0; i < uniqueHashes.length; i += MAX_TRACKPOINT_UPLOAD_BATCH_BLOBS) {
+              const windowHashes = uniqueHashes.slice(i, i + MAX_TRACKPOINT_UPLOAD_BATCH_BLOBS);
+              const localIdsNeeded = new Set<string>();
+              for (const hash of windowHashes) {
+                if (uploadedHashes.has(hash)) continue;
+                const src = blobSources.get(hash);
+                if (!src) {
+                  throw new Error(
+                    isZh
+                      ? `无法上传缺失的轨迹块 ${hash}：本地未找到对应活动来源，已中止推送。`
+                      : `Cannot upload missing trackpoint blob "${hash}": no local source found; aborted push.`,
+                  );
+                }
+                const hasValidInline = verifyTrackpointsIntegrity(src.points, hash);
+                if (!hasValidInline) {
+                  for (const localId of src.localActivityIds) {
+                    localIdsNeeded.add(localId);
+                  }
+                }
+              }
+
+              const loadedMap =
+                localIdsNeeded.size > 0
+                  ? await repoGetActivitiesTrackpointsMap(Array.from(localIdsNeeded))
+                  : new Map<string, TrackPoint[]>();
+
+              for (const hash of windowHashes) {
+                if (uploadedHashes.has(hash)) continue;
+                const src = blobSources.get(hash)!;
+                let verifiedPts: TrackPoint[] | undefined;
+                if (verifyTrackpointsIntegrity(src.points, hash)) {
+                  verifiedPts = src.points;
+                } else {
+                  for (const localId of src.localActivityIds) {
+                    const candidate = loadedMap.get(localId);
+                    if (verifyTrackpointsIntegrity(candidate, hash)) {
+                      verifiedPts = candidate;
+                      break;
+                    }
+                  }
+                }
+                if (!verifiedPts) {
+                  throw new Error(
+                    isZh
+                      ? `无法上传轨迹块 ${hash}：本地数据为空或哈希校验失败，已中止推送。`
+                      : `Cannot upload trackpoint blob "${hash}": local points missing or failed hash verification; aborted push.`,
+                  );
+                }
+
+                const entry = { hash, activityId: src.activityId, points: verifiedPts };
+                const entryBytes = estimateJsonUtf8Bytes(JSON.stringify(entry)) + 1;
+                const singleRequestBytes = 12 + entryBytes;
+                if (singleRequestBytes > MAX_TRACKPOINT_UPLOAD_BATCH_BYTES) {
+                  throw new SyncPayloadTooLargeError(
+                    isZh
+                      ? `单个轨迹数据块（${hash}，${verifiedPts.length} 点，约 ${Math.round(singleRequestBytes / 1024)} KB）超出单批上传体积上限 (${Math.round(MAX_TRACKPOINT_UPLOAD_BATCH_BYTES / 1024)} KB)。`
+                      : `Single trackpoint blob "${hash}" (${verifiedPts.length} pts, ~${Math.round(singleRequestBytes / 1024)} KB) exceeds the ${Math.round(MAX_TRACKPOINT_UPLOAD_BATCH_BYTES / 1024)} KB upload batch budget.`,
+                  );
+                }
+                if (
+                  batchEntries.length > 0 &&
+                  (batchEntries.length >= MAX_TRACKPOINT_UPLOAD_BATCH_BLOBS ||
+                    batchBytes + entryBytes > MAX_TRACKPOINT_UPLOAD_BATCH_BYTES)
+                ) {
+                  await flushBatch();
+                }
+                batchEntries.push(entry);
+                batchBytes += entryBytes;
               }
             }
-            const loadedMap =
-              localIdsNeeded.length > 0
-                ? await repoGetActivitiesTrackpointsMap(Array.from(new Set(localIdsNeeded)))
-                : new Map<string, TrackPoint[]>();
 
-            const toUpload: Array<{ hash: string; activityId?: string; points: TrackPoint[] }> = [];
-            for (const hash of hashes) {
-              const src = blobSources.get(hash);
-              if (!src) continue;
-              const pts =
-                src.points && src.points.length > 0
-                  ? src.points
-                  : src.localActivityId
-                    ? loadedMap.get(src.localActivityId)
-                    : undefined;
-              if (pts && pts.length > 0) {
-                toUpload.push({ hash, activityId: src.activityId, points: pts });
-              }
-            }
-
-            if (toUpload.length > 0) {
-              await uploadTrackpointBlobs(toUpload, cfg, activeLocale);
-            }
+            await flushBatch();
           };
 
           const pushV2SlimWithBlobSync = async (
@@ -854,77 +1214,34 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
             }
           };
 
-          const hydrateRemoteV2State = async (
+          const hydrateRemoteV2State = (
             remoteSlim: AppStateSnapshot,
-            localSummary: AppStateSnapshot,
-          ): Promise<AppStateSnapshot> => {
-            const { hashToActivityId: localHashIndex } = await buildLocalHashIndex(localSummary);
-            const neededRemoteHashes: string[] = [];
-            const localIdsToLoad: string[] = [];
-            const seenRemote = new Set<string>();
-            const seenLocal = new Set<string>();
+            localIndexSource: AppStateSnapshot,
+          ): Promise<AppStateSnapshot> =>
+            hydrateRemoteV2StateWithConfig(remoteSlim, localIndexSource, cfg, activeLocale);
 
-            for (const act of remoteSlim.activities) {
-              if (Array.isArray(act.trackpoints) && act.trackpoints.length > 0) continue;
-              if (!act.trackpointsHash) continue;
-              const localId = localHashIndex.get(act.trackpointsHash);
-              if (localId) {
-                if (!seenLocal.has(localId)) {
-                  seenLocal.add(localId);
-                  localIdsToLoad.push(localId);
-                }
-              } else if (!seenRemote.has(act.trackpointsHash)) {
-                seenRemote.add(act.trackpointsHash);
-                neededRemoteHashes.push(act.trackpointsHash);
-              }
-            }
-
-            const [localPtsMap, remoteFetched] = await Promise.all([
-              localIdsToLoad.length > 0
-                ? repoGetActivitiesTrackpointsMap(localIdsToLoad)
-                : Promise.resolve(new Map<string, TrackPoint[]>()),
-              neededRemoteHashes.length > 0
-                ? fetchTrackpointBlobs(neededRemoteHashes, cfg, activeLocale)
-                : Promise.resolve({ ok: true as const, blobs: {} as Record<string, TrackPoint[]>, missingHashes: [] as string[] }),
-            ]);
-
-            if (remoteFetched.missingHashes.length > 0) {
-              throw new Error(
-                isZh
-                  ? `云端缺少 ${remoteFetched.missingHashes.length} 个轨迹数据块，已中止拉取。`
-                  : `Missing ${remoteFetched.missingHashes.length} remote trackpoint blob(s); aborted pull.`,
-              );
-            }
-
-            const hydratedActivities = remoteSlim.activities.map((act) => {
-              if (Array.isArray(act.trackpoints) && act.trackpoints.length > 0) return act;
-              if (!act.trackpointsHash) return act;
-              const localId = localHashIndex.get(act.trackpointsHash);
-              const pts = localId
-                ? localPtsMap.get(localId)
-                : remoteFetched.blobs[act.trackpointsHash];
-              if (pts && pts.length > 0) {
-                return {
-                  ...act,
-                  trackpoints: pts,
-                  trackpointCount: pts.length,
-                };
-              }
-              return act;
-            });
-
-            return {
-              ...remoteSlim,
-              activities: hydratedActivities,
-            };
+          const markPendingPushIfMutated = async (
+            expectedSeq: number,
+            expectedNativeGen?: number,
+          ): Promise<boolean> => {
+            const seqChanged = localMutationSeqRef.current !== expectedSeq;
+            const nativeChanged =
+              expectedNativeGen !== undefined &&
+              (await getNativeMutationGen()) > expectedNativeGen;
+            if (!seqChanged && !nativeChanged) return false;
+            await saveSyncConfig({ pendingPush: true });
+            setSyncState((prev) => ({
+              ...prev,
+              pendingPush: true,
+              status: 'offline_pending',
+            }));
+            return true;
           };
 
           const mergeAndPush = async (
             baseRemoteRev: number,
-            initialFullLocalState?: AppStateSnapshot,
           ): Promise<{ ok: boolean; message: string }> => {
             let currentRev = baseRemoteRev;
-            let preloadedLocal = initialFullLocalState;
             let rollbackSaved = false;
             let mergedStats = {
               addedActivities: 0,
@@ -935,29 +1252,72 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
               resolvedConflicts: 0,
             };
 
-            for (let attempt = 0; attempt < 2; attempt += 1) {
-              const pulled = await pullSyncSnapshot(cfg, activeLocale, { slim: useV2 });
-              const fullLocalState =
-                preloadedLocal ?? (await loadAppState({ includeTrackpoints: true }));
-              preloadedLocal = undefined;
-              const rawRemoteState = parseRemoteSnapshotState(pulled.snapshotJson, fullLocalState);
+            const maxAttempts = 3; // initial attempt + up to 2 retries
+            for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
+              const seqBefore = localMutationSeqRef.current;
+              const [attemptLocalState, attemptNativeGen] = await Promise.all([
+                loadAppState({ includeTrackpoints: true }),
+                getNativeMutationGen(),
+              ]);
+              if (localMutationSeqRef.current !== seqBefore) {
+                if (attempt < maxAttempts - 1) continue;
+                throw new Error(
+                  isZh
+                    ? '同步期间本地数据持续变更，请稍后重试。'
+                    : 'Local data changed concurrently during sync; please try again.',
+                );
+              }
+              const attemptHasRealLocalData =
+                !isUntouchedDemoState(attemptLocalState) &&
+                (hasMeaningfulLocalUserState(attemptLocalState) || hasDirtyLocalChanges);
+
+              const pulled = await pullSyncSnapshot(cfg, activeLocale, {
+                slim: useV2,
+                persistMeta: false,
+              });
+              const rawRemoteState = parseRemoteSnapshotState(
+                pulled.snapshotJson,
+                attemptLocalState,
+              );
+              // Always hydrate against this attempt's freshly loaded local state (P1-8).
               const remoteState = useV2
-                ? await hydrateRemoteV2State(rawRemoteState, localState)
+                ? await hydrateRemoteV2State(rawRemoteState, attemptLocalState)
                 : rawRemoteState;
-              const { merged, stats } = mergeSyncSnapshots(fullLocalState, remoteState);
+              const { merged, stats } = mergeSyncSnapshots(attemptLocalState, remoteState);
               if (attempt === 0) {
                 mergedStats = stats;
               }
 
-              const localNeedsUpdate = !areSyncSnapshotsEqual(fullLocalState, merged);
+              // Re-check local mutation generation before committing or clearing pendingPush (P1-11).
+              if (localMutationSeqRef.current !== seqBefore) {
+                if (attempt < maxAttempts - 1) continue;
+                await markPendingPushIfMutated(seqBefore);
+                throw new Error(
+                  isZh
+                    ? '同步期间本地数据发生变更，已中止覆盖，请稍后重试。'
+                    : 'Local data changed during sync; aborted overwrite to protect local edits.',
+                );
+              }
+
+              const localNeedsUpdate = !areSyncSnapshotsEqual(attemptLocalState, merged);
               const remoteNeedsUpdate = !areSyncSnapshotsEqual(remoteState, merged);
 
               if (!localNeedsUpdate && !remoteNeedsUpdate) {
+                if (await markPendingPushIfMutated(seqBefore, attemptNativeGen)) {
+                  if (attempt < maxAttempts - 1) continue;
+                  return {
+                    ok: true,
+                    message: isZh ? '检测到新改动，等待下次同步。' : 'Local edits detected; queued next sync.',
+                  };
+                }
                 await saveSyncConfig({
-                  lastRevision: pulled.revision,
+                  serverUrl: normalizedServerUrl,
+                  lastSyncedServerUrl: normalizedServerUrl,
+                  ...(pulled.revision > 0 ? { lastRevision: pulled.revision } : {}),
                   lastSyncedSha256: pulled.sha256,
                   lastSyncAt: pulled.updatedAt ?? new Date().toISOString(),
                   pendingPush: false,
+                  lastSyncedNativeMutationGen: attemptNativeGen,
                 });
                 const summary = isZh
                   ? `已是最新 · #${pulled.revision}`
@@ -975,11 +1335,20 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
               }
 
               let serializedMerged: string | null = null;
-              let latestLocalSummary = localState;
+              let latestLocalSummary = attemptLocalState;
               if (localNeedsUpdate) {
-                if (hasRealLocalData && !rollbackSaved) {
-                  await savePreSyncRollbackBackup(serializeFullJsonBackup(fullLocalState));
+                if (attemptHasRealLocalData && !rollbackSaved) {
+                  await savePreSyncRollbackBackup(serializeFullJsonBackup(attemptLocalState));
                   rollbackSaved = true;
+                }
+                if (localMutationSeqRef.current !== seqBefore) {
+                  if (attempt < maxAttempts - 1) continue;
+                  await markPendingPushIfMutated(seqBefore);
+                  throw new Error(
+                    isZh
+                      ? '同步期间本地数据发生变更，已中止覆盖，请稍后重试。'
+                      : 'Local data changed during sync; aborted overwrite to protect local edits.',
+                  );
                 }
                 serializedMerged = serializeFullJsonBackup(merged);
                 const restored = await repoImportFullJsonBackup(serializedMerged);
@@ -993,11 +1362,21 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
               }
 
               if (!remoteNeedsUpdate) {
+                if (await markPendingPushIfMutated(seqBefore, attemptNativeGen)) {
+                  if (attempt < maxAttempts - 1) continue;
+                  return {
+                    ok: true,
+                    message: isZh ? '已拉取更新，本地新改动待推送。' : 'Pulled update; local edits queued.',
+                  };
+                }
                 await saveSyncConfig({
-                  lastRevision: pulled.revision,
+                  serverUrl: normalizedServerUrl,
+                  lastSyncedServerUrl: normalizedServerUrl,
+                  ...(pulled.revision > 0 ? { lastRevision: pulled.revision } : {}),
                   lastSyncedSha256: pulled.sha256,
                   lastSyncAt: pulled.updatedAt ?? new Date().toISOString(),
                   pendingPush: false,
+                  lastSyncedNativeMutationGen: attemptNativeGen,
                 });
                 const summary = isZh
                   ? `已自动拉取云端更新 · #${pulled.revision}`
@@ -1014,15 +1393,28 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
                 return { ok: true, message: summary };
               }
 
+              // Always push with the revision of the snapshot this merge was derived from (P2-3).
+              const expectedRevision = pulled.revision >= 0 ? pulled.revision : currentRev;
               try {
                 const pushed = useV2
-                  ? await pushV2SlimWithBlobSync(merged, latestLocalSummary, currentRev)
+                  ? await pushV2SlimWithBlobSync(merged, latestLocalSummary, expectedRevision)
                   : await pushSyncSnapshot(
                       serializedMerged ?? serializeFullJsonBackup(merged),
                       cfg,
                       activeLocale,
-                      { expectedRevision: currentRev },
+                      { expectedRevision },
                     );
+                const mutatedDuringPush = await markPendingPushIfMutated(
+                  seqBefore,
+                  attemptNativeGen,
+                );
+                if (!mutatedDuringPush) {
+                  await saveSyncConfig({
+                    serverUrl: normalizedServerUrl,
+                    lastSyncedServerUrl: normalizedServerUrl,
+                    lastSyncedNativeMutationGen: attemptNativeGen,
+                  });
+                }
                 const totalMerged =
                   mergedStats.addedActivities +
                   mergedStats.mergedActivities +
@@ -1042,15 +1434,15 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
                 setSyncState({
                   configured: true,
                   autoSyncEnabled: cfg.autoSyncEnabled,
-                  status: 'synced',
-                  pendingPush: false,
+                  status: mutatedDuringPush ? 'offline_pending' : 'synced',
+                  pendingPush: mutatedDuringPush,
                   lastRevision: pushed.revision,
                   lastSyncAt: pushed.updatedAt,
                   lastSummary: summary,
                 });
                 return { ok: true, message: summary };
               } catch (pushErr) {
-                if (pushErr instanceof SyncConflictError && attempt === 0) {
+                if (pushErr instanceof SyncConflictError && attempt < maxAttempts - 1) {
                   currentRev = pushErr.currentRevision;
                   continue;
                 }
@@ -1065,22 +1457,51 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
             );
           };
 
+          // P0-1: If a local mutation happened while reading config / status, never overwrite via Branch A.
+          if (remoteRev > knownRev && localMutationSeqRef.current !== seqBeforeSync) {
+            return await mergeAndPush(remoteRev);
+          }
+
           // Branch A: Remote ahead & no pending local edits (or local is blank/untouched demo)
-          if (remoteRev > knownRev && (!pendingPush || !hasRealLocalData)) {
-            const pulled = await pullSyncSnapshot(cfg, activeLocale, { slim: useV2 });
+          if (remoteRev > knownRev && (!hasDirtyLocalChanges || untouchedDemo)) {
+            const pulled = await pullSyncSnapshot(cfg, activeLocale, {
+              slim: useV2,
+              persistMeta: false,
+            });
+            if (
+              localMutationSeqRef.current !== seqBeforeSync ||
+              (await getNativeMutationGen()) > nativeGenAtStart
+            ) {
+              return await mergeAndPush(pulled.revision);
+            }
             const rawRemoteState = parseRemoteSnapshotState(pulled.snapshotJson, localState);
             const remoteState = useV2
               ? await hydrateRemoteV2State(rawRemoteState, localState)
               : rawRemoteState;
+            if (
+              localMutationSeqRef.current !== seqBeforeSync ||
+              (await getNativeMutationGen()) > nativeGenAtStart
+            ) {
+              return await mergeAndPush(pulled.revision);
+            }
 
             if (hasRealLocalData) {
               const fullLocalState = await loadAppState({ includeTrackpoints: true });
+              if (
+                localMutationSeqRef.current !== seqBeforeSync ||
+                (await getNativeMutationGen()) > nativeGenAtStart
+              ) {
+                return await mergeAndPush(pulled.revision);
+              }
               if (areSyncSnapshotsEqual(fullLocalState, remoteState)) {
                 await saveSyncConfig({
-                  lastRevision: pulled.revision,
+                  serverUrl: normalizedServerUrl,
+                  lastSyncedServerUrl: normalizedServerUrl,
+                  ...(pulled.revision > 0 ? { lastRevision: pulled.revision } : {}),
                   lastSyncedSha256: pulled.sha256,
                   lastSyncAt: pulled.updatedAt ?? new Date().toISOString(),
                   pendingPush: false,
+                  lastSyncedNativeMutationGen: nativeGenAtStart,
                 });
                 const summary = isZh
                   ? `已是最新 · #${pulled.revision}`
@@ -1096,7 +1517,14 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
                 });
                 return { ok: true, message: summary };
               }
+              // P0-12: Rollback backup errors propagate and abort BEFORE destructive import.
               await savePreSyncRollbackBackup(serializeFullJsonBackup(fullLocalState));
+              if (
+                localMutationSeqRef.current !== seqBeforeSync ||
+                (await getNativeMutationGen()) > nativeGenAtStart
+              ) {
+                return await mergeAndPush(pulled.revision);
+              }
             }
             const restored = await repoImportFullJsonBackup(
               useV2 ? serializeFullJsonBackup(remoteState) : pulled.snapshotJson,
@@ -1107,14 +1535,29 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
               writeUiPrefs({ onboardingCompleted: true });
               setNeedsOnboarding(false);
             }
+            const mutatedDuringPull = await markPendingPushIfMutated(
+              seqBeforeSync,
+              nativeGenAtStart,
+            );
+            if (!mutatedDuringPull) {
+              await saveSyncConfig({
+                serverUrl: normalizedServerUrl,
+                lastSyncedServerUrl: normalizedServerUrl,
+                ...(pulled.revision > 0 ? { lastRevision: pulled.revision } : {}),
+                lastSyncedSha256: pulled.sha256,
+                lastSyncAt: pulled.updatedAt ?? new Date().toISOString(),
+                pendingPush: false,
+                lastSyncedNativeMutationGen: nativeGenAtStart,
+              });
+            }
             const summary = isZh
               ? `已自动拉取云端更新 · #${pulled.revision}`
               : `Pulled cloud update · #${pulled.revision}`;
             setSyncState({
               configured: true,
               autoSyncEnabled: cfg.autoSyncEnabled,
-              status: 'synced',
-              pendingPush: false,
+              status: mutatedDuringPull ? 'offline_pending' : 'synced',
+              pendingPush: mutatedDuringPull,
               lastRevision: pulled.revision,
               lastSyncAt: pulled.updatedAt ?? new Date().toISOString(),
               lastSummary: summary,
@@ -1123,15 +1566,32 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
           }
 
           // Branch B: Both remote and local changed -> lossless union merge & push
-          if (remoteRev > knownRev && pendingPush && hasRealLocalData) {
+          if (remoteRev > knownRev && hasDirtyLocalChanges && hasRealLocalData) {
             return await mergeAndPush(remoteRev);
           }
 
           // Branch C: Remote matches knownRev (or empty cloud) & local has real data
-          if (hasRealLocalData && (pendingPush || remoteRev === 0 || reason === 'manual')) {
+          if (
+            hasRealLocalData &&
+            (hasDirtyLocalChanges || remoteRev === 0 || reason === 'manual')
+          ) {
+            if (localMutationSeqRef.current !== seqBeforeSync) {
+              return await mergeAndPush(remoteRev);
+            }
             if (useV2) {
               try {
                 const pushed = await pushV2SlimWithBlobSync(localState, localState, remoteRev);
+                const mutatedDuringPush = await markPendingPushIfMutated(
+                  seqBeforeSync,
+                  nativeGenAtStart,
+                );
+                if (!mutatedDuringPush) {
+                  await saveSyncConfig({
+                    serverUrl: normalizedServerUrl,
+                    lastSyncedServerUrl: normalizedServerUrl,
+                    lastSyncedNativeMutationGen: nativeGenAtStart,
+                  });
+                }
                 const summary = pushed.unchanged
                   ? isZh
                     ? `已是最新 · #${pushed.revision}`
@@ -1142,8 +1602,8 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
                 setSyncState({
                   configured: true,
                   autoSyncEnabled: cfg.autoSyncEnabled,
-                  status: 'synced',
-                  pendingPush: false,
+                  status: mutatedDuringPush ? 'offline_pending' : 'synced',
+                  pendingPush: mutatedDuringPush,
                   lastRevision: pushed.revision,
                   lastSyncAt: pushed.updatedAt,
                   lastSummary: summary,
@@ -1158,14 +1618,20 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
             }
 
             const fullLocalState = await loadAppState({ includeTrackpoints: true });
+            if (localMutationSeqRef.current !== seqBeforeSync) {
+              return await mergeAndPush(remoteRev);
+            }
             const payload = serializeFullJsonBackup(fullLocalState);
             const localSha = sha256Hex(payload.trim());
             if (status.sha256 && localSha.toLowerCase() === status.sha256.toLowerCase()) {
               await saveSyncConfig({
-                lastRevision: remoteRev,
+                serverUrl: normalizedServerUrl,
+                lastSyncedServerUrl: normalizedServerUrl,
+                ...(remoteRev > 0 ? { lastRevision: remoteRev } : {}),
                 lastSyncedSha256: status.sha256,
                 lastSyncAt: status.updatedAt ?? new Date().toISOString(),
                 pendingPush: false,
+                lastSyncedNativeMutationGen: nativeGenAtStart,
               });
               const summary = isZh ? `已是最新 · #${remoteRev}` : `Up to date · #${remoteRev}`;
               setSyncState({
@@ -1184,6 +1650,17 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
               const pushed = await pushSyncSnapshot(payload, cfg, activeLocale, {
                 expectedRevision: remoteRev,
               });
+              const mutatedDuringPush = await markPendingPushIfMutated(
+                seqBeforeSync,
+                nativeGenAtStart,
+              );
+              if (!mutatedDuringPush) {
+                await saveSyncConfig({
+                  serverUrl: normalizedServerUrl,
+                  lastSyncedServerUrl: normalizedServerUrl,
+                  lastSyncedNativeMutationGen: nativeGenAtStart,
+                });
+              }
               const summary = pushed.unchanged
                 ? isZh
                   ? `已是最新 · #${pushed.revision}`
@@ -1194,8 +1671,8 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
               setSyncState({
                 configured: true,
                 autoSyncEnabled: cfg.autoSyncEnabled,
-                status: 'synced',
-                pendingPush: false,
+                status: mutatedDuringPush ? 'offline_pending' : 'synced',
+                pendingPush: mutatedDuringPush,
                 lastRevision: pushed.revision,
                 lastSyncAt: pushed.updatedAt,
                 lastSummary: summary,
@@ -1203,7 +1680,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
               return { ok: true, message: summary };
             } catch (pushErr) {
               if (pushErr instanceof SyncConflictError) {
-                return await mergeAndPush(pushErr.currentRevision, fullLocalState);
+                return await mergeAndPush(pushErr.currentRevision);
               }
               throw pushErr;
             }
@@ -1260,9 +1737,19 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   );
 
   const markLocalDirtyAndScheduleSync = useCallback(() => {
+    localMutationSeqRef.current += 1;
     void getSyncConfig().then((cfg) => {
       if (!cfg.serverUrl.trim()) return;
-      void saveSyncConfig({ pendingPush: true });
+      void saveSyncConfig({ pendingPush: true }).catch((err) => {
+        const msg = err instanceof Error ? err.message : String(err);
+        setSyncState((prev) => ({
+          ...prev,
+          configured: true,
+          pendingPush: true,
+          status: 'error',
+          lastError: msg,
+        }));
+      });
       setSyncState((prev) => ({
         ...prev,
         configured: true,
@@ -1391,6 +1878,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
         silent: options?.silent ?? false,
         onImportActivities: async (items) => {
           for (const activity of items) {
+            localMutationSeqRef.current += 1;
             let candidate = activity;
             let matchedWorkout: PlannedWorkout | undefined;
             if (active && mutableWorkouts.length > 0) {
@@ -1429,7 +1917,13 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
             }
 
             if (saved.trackpoints && saved.trackpoints.length >= 2) {
-              const candidates = detectBestEfforts(saved.trackpoints);
+              const reconciledPts = reconcileTrackpointsToDistance(
+                saved.trackpoints,
+                saved.distanceMeters,
+              );
+              const candidates = detectBestEfforts(reconciledPts).filter(
+                (cand) => cand.distanceMeters <= saved.distanceMeters,
+              );
               if (candidates.length > 0) {
                 const evalRes = evaluateNewPrs(
                   candidates,
@@ -1458,6 +1952,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
           }
         },
         onUpdateActivity: async (updated) => {
+          localMutationSeqRef.current += 1;
           await repoSaveActivity(updated);
           didMutate = true;
         },
@@ -1469,6 +1964,80 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
         markLocalDirtyAndScheduleSync();
       }
       return result;
+    },
+    [markLocalDirtyAndScheduleSync],
+  );
+
+  const syncHealthConnectNow = useCallback(
+    async (options?: {
+      days?: number;
+      requestPermissionsIfMissing?: boolean;
+      silent?: boolean;
+    }): Promise<HealthConnectSyncResult> => {
+      let didMutateLocal = false;
+      let result: HealthConnectSyncResult | undefined;
+      try {
+        result = await runHealthConnectSync({
+          days: options?.days ?? 14,
+          requestPermissionsIfMissing: options?.requestPermissionsIfMissing ?? true,
+          silent: options?.silent ?? false,
+          locale: localeRef.current,
+          callbacks: {
+            getState: async () => {
+              // P2-6: Lazy load — invoked only after healthConnectSyncRunner passes eligibility & in-flight checks.
+              const current = await loadAppState({ includeTrackpoints: true });
+              const active =
+                current.plans.find((p) => p.status === 'active') ?? current.plans[0] ?? null;
+              return {
+                activities: current.activities,
+                profile: current.profile,
+                prs: current.prs,
+                shoes: current.shoes,
+                activePlan: active,
+              };
+            },
+            saveActivity: async (act) => {
+              localMutationSeqRef.current += 1;
+              const saved = await repoSaveActivity(act);
+              didMutateLocal = true;
+              return saved;
+            },
+            updateWorkoutStatus: async (planId, workoutId, status, linkedId) => {
+              localMutationSeqRef.current += 1;
+              const updated = await repoUpdateWorkoutStatus(planId, workoutId, status, linkedId);
+              if (updated) {
+                didMutateLocal = true;
+              }
+              return updated;
+            },
+            upsertPr: async (pr) => {
+              localMutationSeqRef.current += 1;
+              const saved = await repoUpsertPr(pr);
+              didMutateLocal = true;
+              return saved;
+            },
+          },
+        });
+        return result;
+      } finally {
+        const reportedMutations = Boolean(
+          result &&
+            (result.backfilledCount > 0 ||
+              result.mergedCount > 0 ||
+              result.importedCount > 0 ||
+              result.newPrCount > 0),
+        );
+        // P1-4: Always refresh UI and mark dirty if any write succeeded, even on partial failure.
+        if (didMutateLocal || reportedMutations) {
+          markLocalDirtyAndScheduleSync();
+          try {
+            const reloaded = await loadAppState();
+            setSnapshot(reloaded);
+          } catch {
+            // Preserve original Health Connect sync error if state reload also fails.
+          }
+        }
+      }
     },
     [markLocalDirtyAndScheduleSync],
   );
@@ -1492,41 +2061,11 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       void (async () => {
         const meta = await getHealthConnectSyncMeta();
         if (!meta.autoBackfillEnabled) return;
-        const result = await runHealthConnectSync({
+        await syncHealthConnectNow({
           days: 14,
           requestPermissionsIfMissing: false,
           silent: true,
-          locale: localeRef.current,
-          callbacks: {
-            getState: async () => {
-              // Load full trackpoints so Health Connect HR backfill merges per-second points safely.
-              const current = await loadAppState({ includeTrackpoints: true });
-              const active =
-                current.plans.find((p) => p.status === 'active') ?? current.plans[0] ?? null;
-              return {
-                activities: current.activities,
-                profile: current.profile,
-                prs: current.prs,
-                shoes: current.shoes,
-                activePlan: active,
-              };
-            },
-            saveActivity: repoSaveActivity,
-            updateWorkoutStatus: repoUpdateWorkoutStatus,
-            upsertPr: repoUpsertPr,
-          },
         });
-        if (
-          result.ok &&
-          (result.backfilledCount > 0 ||
-            result.mergedCount > 0 ||
-            result.importedCount > 0 ||
-            result.newPrCount > 0)
-        ) {
-          const reloaded = await loadAppState();
-          setSnapshot(reloaded);
-          markLocalDirtyAndScheduleSync();
-        }
       })();
     };
 
@@ -1583,7 +2122,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
         debounceSyncTimerRef.current = null;
       }
     };
-  }, [isReady, runBidirectionalSync]);
+  }, [isReady, runBidirectionalSync, syncHealthConnectNow]);
 
   // Keep AudioCoach synchronized with active locale and voice/haptics/timbre settings
   useEffect(() => {
@@ -1655,6 +2194,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const saveProfile = useCallback(
     async (profile: AthleteProfile) => {
+      localMutationSeqRef.current += 1;
       const saved = await repoSaveProfile(profile);
       setSnapshot((prev) => ({ ...prev, profile: saved }));
       markLocalDirtyAndScheduleSync();
@@ -1691,6 +2231,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const savePlan = useCallback(
     async (storedPlan: StoredTrainingPlan, options?: { setActive?: boolean }) => {
+      localMutationSeqRef.current += 1;
       const saved = await repoSavePlan(storedPlan, options);
       const reloaded = await loadAppState();
       setSnapshot(reloaded);
@@ -1702,6 +2243,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const setActivePlan = useCallback(
     async (planId: string) => {
+      localMutationSeqRef.current += 1;
       const current = await loadAppState();
       const target = current.plans.find((p) => p.id === planId);
       if (!target) return;
@@ -1715,6 +2257,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const toggleWorkoutVariant = useCallback(
     async (planId: string, workoutId: string, variant?: VariantChoice) => {
+      localMutationSeqRef.current += 1;
       const updated = await repoToggleWorkoutVariant(planId, workoutId, variant);
       if (updated) {
         setSnapshot((prev) => ({
@@ -1735,6 +2278,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       status: WorkoutStatus,
       linkedActivityId?: string,
     ) => {
+      localMutationSeqRef.current += 1;
       const updated = await repoUpdateWorkoutStatus(planId, workoutId, status, linkedActivityId);
       if (updated) {
         setSnapshot((prev) => ({
@@ -1750,6 +2294,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const saveActivity = useCallback(
     async (activity: ActivityRecord) => {
+      localMutationSeqRef.current += 1;
       const { activity: saved, state: nextState } = await repoSaveActivityWithState(activity);
       setSnapshot(nextState);
       markLocalDirtyAndScheduleSync();
@@ -1770,6 +2315,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const deleteActivity = useCallback(
     async (activityId: string) => {
+      localMutationSeqRef.current += 1;
       const deleted = await repoDeleteActivity(activityId);
       if (deleted) {
         const reloaded = await loadAppState();
@@ -1783,6 +2329,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const mergeActivitySensors = useCallback(
     async (activityId: string, payload: SensorMergePayload) => {
+      localMutationSeqRef.current += 1;
       const merged = await repoMergeActivitySensors(activityId, payload);
       if (merged) {
         const reloaded = await loadAppState();
@@ -1796,6 +2343,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const recalculateAllMetrics = useCallback(
     async (options?: RecalculateMetricsOptions) => {
+      localMutationSeqRef.current += 1;
       const { state: nextState, report } = await repoRecalculateAllMetrics(options);
       setSnapshot(nextState);
       markLocalDirtyAndScheduleSync();
@@ -1806,6 +2354,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const updateCoachMemory = useCallback(
     async (updater: (prev: CoachMemory) => CoachMemory) => {
+      localMutationSeqRef.current += 1;
       const current = await loadAppState();
       const base: CoachMemory = current.profile.coachMemory ?? {
         entries: [],
@@ -1829,6 +2378,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const upsertPr = useCallback(
     async (pr: PersonalRecord) => {
+      localMutationSeqRef.current += 1;
       const saved = await repoUpsertPr(pr);
       setSnapshot((prev) => {
         const idx = prev.prs.findIndex((item) => item.id === saved.id);
@@ -1846,6 +2396,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const deletePr = useCallback(
     async (prId: string) => {
+      localMutationSeqRef.current += 1;
       const deleted = await repoDeletePr(prId);
       if (deleted) {
         setSnapshot((prev) => ({
@@ -1861,6 +2412,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const saveShoe = useCallback(
     async (shoe: ShoeRecord) => {
+      localMutationSeqRef.current += 1;
       const saved = await repoSaveShoe(shoe);
       setSnapshot((prev) => {
         const idx = prev.shoes.findIndex((s) => s.id === saved.id);
@@ -1878,6 +2430,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const retireShoe = useCallback(
     async (shoeId: string, isRetired = true) => {
+      localMutationSeqRef.current += 1;
       const updated = await repoRetireShoe(shoeId, isRetired);
       if (updated) {
         setSnapshot((prev) => ({
@@ -1893,6 +2446,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const saveAiProvider = useCallback(
     async (provider: AiProviderConfig) => {
+      localMutationSeqRef.current += 1;
       const saved = await repoSaveAiProvider(provider);
       setSnapshot((prev) => {
         const cleared = prev.aiProviders.map((p) =>
@@ -1913,6 +2467,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const deleteAiProvider = useCallback(
     async (providerId: string) => {
+      localMutationSeqRef.current += 1;
       await repoDeleteAiProvider(providerId);
       setSnapshot((prev) => ({
         ...prev,
@@ -1925,6 +2480,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const saveProposal = useCallback(
     async (proposal: AiProposal) => {
+      localMutationSeqRef.current += 1;
       const saved = await repoSaveProposal(proposal);
       setSnapshot((prev) => {
         const idx = prev.proposals.findIndex((p) => p.id === saved.id);
@@ -1942,6 +2498,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const resolveProposal = useCallback(
     async (proposalId: string, status: 'applied' | 'rejected' | 'reverted') => {
+      localMutationSeqRef.current += 1;
       const resolved = await repoResolveProposal(proposalId, status);
       if (resolved) {
         setSnapshot((prev) => ({
@@ -1966,6 +2523,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   }, []);
 
   const resetToCleanState = useCallback(async (options?: CleanStateOptions) => {
+    localMutationSeqRef.current += 1;
     const clean = await repoResetToCleanState(options);
     setSnapshot(clean);
     if (debounceSyncTimerRef.current) {
@@ -1989,6 +2547,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   }, []);
 
   const resetToSeedData = useCallback(async () => {
+    localMutationSeqRef.current += 1;
     const seeded = await repoResetToSeedData();
     setSnapshot(seeded);
     if (debounceSyncTimerRef.current) {
@@ -2010,6 +2569,7 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
 
   const importFullJsonBackup = useCallback(
     async (jsonString: string, options?: { skipAutoSync?: boolean }) => {
+      localMutationSeqRef.current += 1;
       const restored = await repoImportFullJsonBackup(jsonString);
       setSnapshot(restored);
       writeUiPrefs({ onboardingCompleted: true });
@@ -2058,10 +2618,175 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
   const restoreLocalRollbackBackup = useCallback(async (): Promise<boolean> => {
     const raw = await loadPreSyncRollbackBackup();
     if (!raw) return false;
+    localMutationSeqRef.current += 1;
     const restored = await repoImportFullJsonBackup(raw);
     setSnapshot(restored);
+    markLocalDirtyAndScheduleSync();
     return true;
-  }, []);
+  }, [markLocalDirtyAndScheduleSync]);
+
+  const forcePullFromHub = useCallback(
+    async (
+      overrideConfig?: SyncConfig,
+    ): Promise<{ revision: number; sizeBytes: number }> => {
+      const effectiveCfg = overrideConfig ?? (await getSyncConfig());
+      const activeLocale = localeRef.current;
+      const isZh = activeLocale === 'zh-CN';
+      const normalizedUrl = normalizeSyncServerUrl(effectiveCfg.serverUrl);
+      const protocolVersion = await detectSyncProtocolVersion(effectiveCfg);
+      const useV2 = protocolVersion >= 2;
+
+      const [localState, nativeGen] = await Promise.all([
+        loadAppState({ includeTrackpoints: true }),
+        getNativeMutationGen(),
+      ]);
+
+      const pulled = await pullSyncSnapshot(effectiveCfg, activeLocale, {
+        slim: useV2,
+        persistMeta: false,
+      });
+      const rawRemoteState = parseRemoteSnapshotState(pulled.snapshotJson, localState);
+      const remoteState = useV2
+        ? await hydrateRemoteV2StateWithConfig(
+            rawRemoteState,
+            localState,
+            effectiveCfg,
+            activeLocale,
+          )
+        : rawRemoteState;
+
+      // P0-12: Save rollback backup BEFORE destructive import; propagate failure to abort!
+      if (hasMeaningfulLocalUserState(localState) && !isUntouchedDemoState(localState)) {
+        await savePreSyncRollbackBackup(serializeFullJsonBackup(localState));
+      }
+
+      if (debounceSyncTimerRef.current) {
+        clearTimeout(debounceSyncTimerRef.current);
+        debounceSyncTimerRef.current = null;
+      }
+      localMutationSeqRef.current += 1;
+      const restored = await repoImportFullJsonBackup(
+        useV2 ? serializeFullJsonBackup(remoteState) : pulled.snapshotJson,
+      );
+      setSnapshot(restored);
+      if (hasMeaningfulLocalUserState(restored) && !isUntouchedDemoState(restored)) {
+        writeUiPrefs({ onboardingCompleted: true });
+        setNeedsOnboarding(false);
+      }
+
+      const updatedAt = pulled.updatedAt ?? new Date().toISOString();
+      await saveSyncConfig({
+        serverUrl: normalizedUrl,
+        token: effectiveCfg.token,
+        autoSyncEnabled: effectiveCfg.autoSyncEnabled,
+        lastSyncedServerUrl: normalizedUrl,
+        ...(pulled.revision > 0 ? { lastRevision: pulled.revision } : {}),
+        lastSyncedSha256: pulled.sha256,
+        lastSyncAt: updatedAt,
+        pendingPush: false,
+        lastSyncedNativeMutationGen: nativeGen,
+      });
+
+      const summary = isZh
+        ? `已从云端覆盖拉取 · #${pulled.revision}`
+        : `Force-pulled rev #${pulled.revision}`;
+      setSyncState({
+        configured: true,
+        autoSyncEnabled: effectiveCfg.autoSyncEnabled,
+        status: 'synced',
+        pendingPush: false,
+        lastRevision: pulled.revision,
+        lastSyncAt: updatedAt,
+        lastSummary: summary,
+      });
+
+      return { revision: pulled.revision, sizeBytes: pulled.sizeBytes };
+    },
+    [parseRemoteSnapshotState],
+  );
+
+  const restoreHistoricalRevision = useCallback(
+    async (
+      revision: number,
+      overrideConfig?: SyncConfig,
+    ): Promise<{ revision: number; sizeBytes: number }> => {
+      const effectiveCfg = overrideConfig ?? (await getSyncConfig());
+      const activeLocale = localeRef.current;
+      const isZh = activeLocale === 'zh-CN';
+      const normalizedUrl = normalizeSyncServerUrl(effectiveCfg.serverUrl);
+      const protocolVersion = await detectSyncProtocolVersion(effectiveCfg);
+      const useV2 = protocolVersion >= 2;
+
+      const [localState, nativeGen] = await Promise.all([
+        loadAppState({ includeTrackpoints: true }),
+        getNativeMutationGen(),
+      ]);
+
+      const pulled = await pullSyncSnapshot(effectiveCfg, activeLocale, {
+        revision,
+        slim: useV2,
+        persistMeta: false,
+      });
+      const rawRemoteState = parseRemoteSnapshotState(pulled.snapshotJson, localState);
+      const remoteState = useV2
+        ? await hydrateRemoteV2StateWithConfig(
+            rawRemoteState,
+            localState,
+            effectiveCfg,
+            activeLocale,
+          )
+        : rawRemoteState;
+
+      // P0-12: Save rollback backup BEFORE destructive import; propagate failure to abort!
+      if (hasMeaningfulLocalUserState(localState) && !isUntouchedDemoState(localState)) {
+        await savePreSyncRollbackBackup(serializeFullJsonBackup(localState));
+      }
+
+      if (debounceSyncTimerRef.current) {
+        clearTimeout(debounceSyncTimerRef.current);
+        debounceSyncTimerRef.current = null;
+      }
+      localMutationSeqRef.current += 1;
+      const restored = await repoImportFullJsonBackup(
+        useV2 ? serializeFullJsonBackup(remoteState) : pulled.snapshotJson,
+      );
+      setSnapshot(restored);
+      if (hasMeaningfulLocalUserState(restored) && !isUntouchedDemoState(restored)) {
+        writeUiPrefs({ onboardingCompleted: true });
+        setNeedsOnboarding(false);
+      }
+
+      const updatedAt = pulled.updatedAt ?? new Date().toISOString();
+      // P0-2: Suspend automatic sync and clear pendingPush so restoring an older revision NEVER overwrites cloud head!
+      await saveSyncConfig({
+        serverUrl: normalizedUrl,
+        token: effectiveCfg.token,
+        autoSyncEnabled: false,
+        lastSyncedServerUrl: normalizedUrl,
+        ...(pulled.revision > 0 ? { lastRevision: pulled.revision } : {}),
+        lastSyncedSha256: pulled.sha256,
+        lastSyncAt: updatedAt,
+        pendingPush: false,
+        lastSyncedNativeMutationGen: nativeGen,
+      });
+
+      const summary = isZh
+        ? `已恢复历史版本 #${pulled.revision}（自动同步已暂停）`
+        : `Restored rev #${pulled.revision} (auto-sync paused)`;
+      setSyncState({
+        configured: true,
+        autoSyncEnabled: false,
+        status: 'idle',
+        pendingPush: false,
+        lastRevision: pulled.revision,
+        lastSyncAt: updatedAt,
+        lastSummary: summary,
+      });
+
+      return { revision: pulled.revision, sizeBytes: pulled.sizeBytes };
+    },
+    [parseRemoteSnapshotState],
+  );
 
   const isUntouchedDemo = useMemo(() => isUntouchedDemoState(snapshot), [snapshot]);
 
@@ -2151,7 +2876,10 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       setAutoSyncEnabled,
       refreshSyncConfig,
       restoreLocalRollbackBackup,
+      forcePullFromHub,
+      restoreHistoricalRevision,
       pullStravaNow,
+      syncHealthConnectNow,
     }),
     [
       isReady,
@@ -2208,7 +2936,10 @@ export function AppProvider({ children }: AppProviderProps): React.JSX.Element {
       setAutoSyncEnabled,
       refreshSyncConfig,
       restoreLocalRollbackBackup,
+      forcePullFromHub,
+      restoreHistoricalRevision,
       pullStravaNow,
+      syncHealthConnectNow,
     ],
   );
 
@@ -2261,6 +2992,26 @@ export function useSyncStatus(): SyncStatusContextValue {
     throw new Error('useSyncStatus must be used inside <AppProvider>.');
   }
   return ctx;
+}
+
+export function useCoreApp(): CoreAppContextValue {
+  const ctx = useContext(AppContext);
+  const themeCtx = useContext(ThemeContext);
+  if (!ctx || !themeCtx) {
+    throw new Error('useCoreApp must be used inside <AppProvider>.');
+  }
+  return useMemo(
+    () => ({
+      ...ctx,
+      theme: themeCtx.theme,
+      skinId: themeCtx.skinId,
+      setSkinId: themeCtx.setSkinId,
+      themeMode: themeCtx.themeMode,
+      setThemeMode: themeCtx.setThemeMode,
+      toggleThemeMode: themeCtx.toggleThemeMode,
+    }),
+    [ctx, themeCtx],
+  );
 }
 
 export function useApp(): AppContextValue {

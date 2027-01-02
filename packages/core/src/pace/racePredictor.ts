@@ -4,6 +4,7 @@ import type {
   DistanceCategory,
   PersonalRecord,
 } from '../types';
+import { toActivityDayKey } from '../utils/localDate';
 import {
   calculateOxygenCost,
   calculateVdotFromRace,
@@ -244,7 +245,7 @@ function analyzeRecentTraining(
 
     if (ageDays <= 28) {
       dist28dMeters += act.distanceMeters;
-      activeDays28d.add(act.startedAt.slice(0, 10));
+      activeDays28d.add(toActivityDayKey(act.startedAt));
 
       const pace =
         act.avgGapSecPerKm && act.avgGapSecPerKm > 0

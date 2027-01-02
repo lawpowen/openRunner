@@ -10,7 +10,7 @@ import {
   type UnitSystem,
   type WorkoutRunnerSnapshot,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { getHudSemanticPalette } from './hudPalette';
 
 export type RunExecutionMode = 'gps_live' | 'sim_hills' | 'sim_track' | 'treadmill';
@@ -50,7 +50,7 @@ export function StepProgressPanel({
   speedMultiplier = 1,
   onToggleSpeed5x,
 }: StepProgressPanelProps): React.ReactElement {
-  const { theme, t, locale } = useApp();
+  const { theme, t, locale } = useCoreApp();
   const { colors, surface } = theme;
   const hud = getHudSemanticPalette(theme);
 

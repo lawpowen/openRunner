@@ -15,7 +15,7 @@ import {
   METERS_PER_MILE,
   resolvePlanPaceZones,
 } from '@openrunner/core';
-import { useApp, useTheme, type StoredTrainingPlan } from '../../store/AppContext';
+import { useCoreApp, useTheme, type StoredTrainingPlan } from '../../store/AppContext';
 import {
   daysBetweenIso,
   formatShortDate,
@@ -53,7 +53,7 @@ export function PhaseTimelineBar({
   zonesExpanded,
   onToggleZones,
 }: PhaseTimelineBarProps): React.ReactElement {
-  const { profile, unitSystem, locale, t } = useApp();
+  const { profile, unitSystem, locale, t } = useCoreApp();
   const { theme } = useTheme();
   const { colors, surface, skinId } = theme;
   const [weekPickerOpen, setWeekPickerOpen] = useState(false);

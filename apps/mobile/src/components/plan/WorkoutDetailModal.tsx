@@ -26,7 +26,7 @@ import {
   formatPace,
   formatPaceRange,
 } from '@openrunner/core';
-import { useApp, useTheme } from '../../store/AppContext';
+import { useCoreApp, useTheme } from '../../store/AppContext';
 import {
   formatDigitsAsPace,
   formatSecToPaceInput,
@@ -150,7 +150,7 @@ export function WorkoutDetailModal({
   onViewActivity,
   onShareActivity,
 }: WorkoutDetailModalProps): React.ReactElement | null {
-  const { activePlan, savePlan, unitSystem, locale, t } = useApp();
+  const { activePlan, savePlan, unitSystem, locale, t } = useCoreApp();
   const { theme } = useTheme();
   const isZh = locale === 'zh-CN';
 

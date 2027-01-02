@@ -20,6 +20,7 @@ import {
   formatPace,
   projectStackedRoutes,
   projectSuperimposedRoutes,
+  toActivityDayKey,
   type ActivityRecord,
   type RecapPeriodType,
   type RecapPosterTemplate,
@@ -29,7 +30,7 @@ import {
   type TrackPoint,
   type UnitSystem,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { ToggleSwitch } from '../common/ToggleSwitch';
 import {
   RECAP_POSTER_PALETTE_LIST,
@@ -308,7 +309,7 @@ function filterActivitiesForSummary(
   const end = summary.endDate;
   if (!start || !end) return activities.slice();
   return activities.filter((a) => {
-    const d = a.startedAt.slice(0, 10);
+    const d = toActivityDayKey(a.startedAt);
     return d >= start && d <= end;
   });
 }
@@ -1022,7 +1023,7 @@ export function RecapPosterModal({
     locale,
     theme,
     loadActivitiesTrackpointsMap,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, skinId, mode } = theme;
   const { width: windowWidth } = useWindowDimensions();
   const isZh = locale === 'zh-CN';
@@ -1036,7 +1037,7 @@ export function RecapPosterModal({
   const latestActivityDate = useMemo(() => {
     let best = '';
     for (const a of activities) {
-      const d = a.startedAt.slice(0, 10);
+      const d = toActivityDayKey(a.startedAt);
       if (d > best) best = d;
     }
     if (/^\d{4}-\d{2}-\d{2}$/.test(best)) {
@@ -1097,27 +1098,6 @@ export function RecapPosterModal({
   const activitiesRef = useRef(activities);
   activitiesRef.current = activities;
 
-  useEffect(() => {
-    setHydratedTrackpointsMap((prev) => {
-      if (prev.size === 0) return prev;
-      const byId = new Map(activities.map((a) => [a.id, a]));
-      let changed = false;
-      const next = new Map(prev);
-      for (const [id, entry] of prev.entries()) {
-        const current = byId.get(id);
-        if (
-          !current ||
-          current.updatedAt !== entry.updatedAt ||
-          current.trackpointCount !== entry.trackpointCount
-        ) {
-          next.delete(id);
-          changed = true;
-        }
-      }
-      return changed ? next : prev;
-    });
-  }, [activities]);
-
   const baseSummary = useMemo(
     () =>
       buildRecapSummary({
@@ -1148,6 +1128,33 @@ export function RecapPosterModal({
       heatmapHeight,
     ],
   );
+
+  const periodActivityIds = useMemo(() => {
+    const inPeriod = filterActivitiesForSummary(activities, baseSummary);
+    return new Set(inPeriod.map((a) => a.id));
+  }, [activities, baseSummary]);
+
+  useEffect(() => {
+    setHydratedTrackpointsMap((prev) => {
+      if (prev.size === 0) return prev;
+      const byId = new Map(activities.map((a) => [a.id, a]));
+      let changed = false;
+      const next = new Map(prev);
+      for (const [id, entry] of prev.entries()) {
+        const current = byId.get(id);
+        if (
+          !periodActivityIds.has(id) ||
+          !current ||
+          current.updatedAt !== entry.updatedAt ||
+          current.trackpointCount !== entry.trackpointCount
+        ) {
+          next.delete(id);
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [activities, periodActivityIds]);
 
   const missingTrackpointTargets = useMemo(() => {
     if (!visible) return [];

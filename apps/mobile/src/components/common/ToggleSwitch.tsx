@@ -1,6 +1,6 @@
 import React from 'react';
 import { Pressable, StyleSheet, View } from 'react-native';
-import { useApp } from '../../store/AppContext';
+import { useTheme } from '../../store/AppContext';
 
 export interface ToggleSwitchProps {
   value: boolean;
@@ -18,7 +18,7 @@ export function ToggleSwitch({
   disabled = false,
   accessibilityLabel,
 }: ToggleSwitchProps): React.ReactElement {
-  const { theme } = useApp();
+  const { theme } = useTheme();
   const { colors, mode } = theme;
 
   const trackBg = value

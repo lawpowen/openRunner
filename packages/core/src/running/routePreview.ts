@@ -22,11 +22,19 @@ const FNV_OFFSET_2 = 0x9e3779b9;
 const FNV_PRIME = 0x01000193;
 
 /**
+ * Validates that a trackpoint entry is a non-null plain object (not an array or primitive).
+ */
+export function isValidTrackpointEntry(pt: unknown): pt is TrackPoint {
+  return pt !== null && typeof pt === 'object' && !Array.isArray(pt);
+}
+
+/**
  * Computes a deterministic 64-bit hex content hash (two independent FNV-1a 32-bit lanes)
  * over the canonical trackpoint fields:
  *   seq, timestampMs, lat, lon, elevationM, cumDistanceM, isPaused, hrBpm, cadenceSpm, stepIndex
  * Pure, zero-dependency, < 1 ms for 2,000 points, identical across Node, Hermes, and browsers.
  * Returns `undefined` when `trackpoints` is missing or empty.
+ * Throws `TypeError` if any element is not a non-null object.
  */
 export function computeTrackpointsHash(
   trackpoints: readonly TrackPoint[] | undefined,
@@ -68,14 +76,21 @@ export function computeTrackpointsHash(
   mixU32(trackpoints.length);
 
   for (let i = 0; i < trackpoints.length; i++) {
-    const tp = trackpoints[i]!;
+    const tp = trackpoints[i];
+    if (!isValidTrackpointEntry(tp)) {
+      throw new TypeError(
+        `Invalid trackpoint entry at index ${i}: expected a non-null object`,
+      );
+    }
     mixOptionalF64(tp.seq);
     mixOptionalF64(tp.timestampMs);
     mixOptionalF64(tp.lat);
     mixOptionalF64(tp.lon);
     mixOptionalF64(tp.elevationM);
     mixOptionalF64(tp.cumDistanceM);
-    mixByte(tp.isPaused === undefined ? 0 : tp.isPaused ? 2 : 1);
+    // Canonicalize `isPaused` to a boolean so `undefined` and `false` produce identical hashes
+    // across SQLite/JSON round-trips (matches apps/sync-server/src/server.mjs).
+    mixByte(Boolean(tp.isPaused) ? 2 : 1);
     mixOptionalF64(tp.hrBpm);
     mixOptionalF64(tp.cadenceSpm);
     mixOptionalF64(tp.stepIndex);
@@ -256,15 +271,23 @@ export function buildRoutePreview(
     ];
   }
 
-  // Project to local planar meters relative to the first valid point.
+  // Project to local planar meters relative to the first valid point,
+  // unwrapping consecutive longitude differences across the antimeridian (±180°).
   const refLat = valid[0]!.lat;
-  const refLon = valid[0]!.lon;
   const mPerDegLon = M_PER_DEG_LAT * Math.max(0.01, Math.cos(refLat * DEG_TO_RAD));
   const xs = new Float64Array(n);
   const ys = new Float64Array(n);
-  for (let i = 0; i < n; i++) {
+  let unwrappedLonOffset = 0;
+  xs[0] = 0;
+  ys[0] = 0;
+  for (let i = 1; i < n; i++) {
+    const prev = valid[i - 1]!;
     const p = valid[i]!;
-    xs[i] = (p.lon - refLon) * mPerDegLon;
+    let dlon = p.lon - prev.lon;
+    while (dlon > 180) dlon -= 360;
+    while (dlon < -180) dlon += 360;
+    unwrappedLonOffset += dlon;
+    xs[i] = unwrappedLonOffset * mPerDegLon;
     ys[i] = (p.lat - refLat) * M_PER_DEG_LAT;
   }
 
@@ -329,7 +352,7 @@ export function computeCanonicalActivityAnalysis(
 ): CanonicalActivityAnalysis {
   const sanitization = sanitizeActivityElevation(activity);
   const sanitized = sanitization.activity;
-  const hasLoadedTrackpoints = sanitized.trackpoints !== undefined;
+  const hasLoadedTrackpoints = Array.isArray(sanitized.trackpoints);
 
   if (!hasLoadedTrackpoints) {
     const laps = reconcileLapsWithActivity(
@@ -355,7 +378,7 @@ export function computeCanonicalActivityAnalysis(
         ...(trackpointsHash !== undefined ? { trackpointsHash } : {}),
         routePreview,
         trackpointCount,
-        analysisVersion: CURRENT_ANALYSIS_VERSION,
+        analysisVersion: activity.analysisVersion,
       },
       kmSplits,
       routePreview,
@@ -365,6 +388,31 @@ export function computeCanonicalActivityAnalysis(
 
   const rawTrackpoints = sanitized.trackpoints!;
   const trackpointCount = rawTrackpoints.length;
+  if (trackpointCount === 0) {
+    const laps = reconcileLapsWithActivity(
+      sanitized.laps,
+      [],
+      sanitized.distanceMeters,
+      sanitized.movingSec || sanitized.elapsedSec,
+    );
+    const nextActivity: ActivityRecord = {
+      ...sanitized,
+      laps,
+      kmSplits: [],
+      trackpointsHash: undefined,
+      trackpoints: [],
+      routePreview: [],
+      trackpointCount: 0,
+      analysisVersion: CURRENT_ANALYSIS_VERSION,
+    };
+    return {
+      activity: nextActivity,
+      kmSplits: [],
+      routePreview: [],
+      trackpointCount: 0,
+    };
+  }
+
   const reconciledTrackpoints =
     sanitized.distanceMeters > 0
       ? reconcileTrackpointsToDistance(rawTrackpoints, sanitized.distanceMeters)
@@ -383,7 +431,7 @@ export function computeCanonicalActivityAnalysis(
     ...sanitized,
     laps,
     kmSplits,
-    ...(trackpointsHash !== undefined ? { trackpointsHash } : {}),
+    trackpointsHash,
     trackpoints: reconciledTrackpoints,
     routePreview,
     trackpointCount,

@@ -17,7 +17,7 @@ import {
   formatFullDigestForPrompt,
   type CoachMemoryCategory,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import {
   compactChatSessionNow,
   type ChatSession,
@@ -71,7 +71,7 @@ export function CoachContextModal({
     theme,
     locale,
     unitSystem,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, typography, skinId, mode } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

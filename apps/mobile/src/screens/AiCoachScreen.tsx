@@ -9,7 +9,7 @@ import {
 } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
 import type { AiProviderConfig } from '@openrunner/core';
-import { useApp } from '../store/AppContext';
+import { useCoreApp } from '../store/AppContext';
 import {
   hasProviderApiKey,
   isLocalNetworkUrl,
@@ -50,7 +50,7 @@ export function AiCoachScreen({
     saveAiProvider,
     theme,
     locale,
-  } = useApp();
+  } = useCoreApp();
   const { colors, surface, typography, skinId } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

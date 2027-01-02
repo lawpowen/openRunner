@@ -6,6 +6,7 @@ import type {
   TrackPoint,
   WorkoutStepNode,
 } from '../types';
+import { toActivityDayKey } from '../utils/localDate';
 
 export interface WatchSensorSample {
   timestampMs: number;
@@ -586,7 +587,7 @@ export function matchActivityToPlannedWorkout(
   const maxDateDiffDays = options.maxDateDiffDays ?? 1;
   const minScore = options.minScore ?? 0.35;
 
-  const activityDateMs = parseYyyyMmDdUtcMs(activity.startedAt.slice(0, 10));
+  const activityDateMs = parseYyyyMmDdUtcMs(toActivityDayKey(activity.startedAt));
   if (activityDateMs === undefined) {
     return null;
   }

@@ -16,14 +16,162 @@ function extractSchemaSql(src) {
   return match[1];
 }
 
+function initTestDb(db) {
+  db.exec(extractSchemaSql(schemaSrc));
+  db.exec('ALTER TABLE activities ADD COLUMN is_simulated INTEGER NOT NULL DEFAULT 0;');
+}
+
 function extractInsertSql(src, fnName) {
   const fnIdx = src.indexOf(`function ${fnName}(`);
   assert.ok(fnIdx >= 0, `Function ${fnName} not found in repository.ts`);
-  const snippet = src.slice(fnIdx, fnIdx + 4000);
+  const snippet = src.slice(fnIdx, fnIdx + 8000);
   const match = snippet.match(/`(INSERT INTO[\s\S]*?)`/);
   assert.ok(match, `INSERT INTO SQL not found inside ${fnName}`);
   return match[1];
 }
+
+test('Wave 3 P0-3, P1-1, P1-5, P1-6, P1-8, P1-10: native DB serialization, v1.1->v1.2 self-heal, reconciled PR scan, female TRIMP, day keys, and plan relocation', () => {
+  const seedSrc = readFileSync(resolve(import.meta.dirname, '../src/db/seedData.ts'), 'utf8');
+
+  // --- P0-3: initDbPromise singleton & zero re-entrant native lock acquisitions ---
+  assert.ok(
+    !repoSrc.includes('let initialized = false;') &&
+      repoSrc.includes('let initDbPromise: Promise<void> | null = null;'),
+    'repository.ts must replace initialized flag with initDbPromise singleton',
+  );
+  const initDbBody = repoSrc.slice(
+    repoSrc.indexOf('export function initDb('),
+    repoSrc.indexOf('export interface LoadAppStateOptions'),
+  );
+  assert.ok(
+    initDbBody.includes('if (initDbPromise) return initDbPromise;') &&
+      initDbBody.includes('initDbPromise = null;'),
+    'initDb must memoize in-flight promise and reset on rejection for retry',
+  );
+  assert.ok(
+    repoSrc.includes('async function savePlanSqliteUnlocked(') &&
+      repoSrc.includes('async function updateWorkoutStatusSqliteUnlocked('),
+    'repository.ts must extract savePlanSqliteUnlocked and updateWorkoutStatusSqliteUnlocked',
+  );
+
+  const saveUnlockedBody = repoSrc.slice(
+    repoSrc.indexOf('async function saveActivityWithStateCore('),
+    repoSrc.indexOf('export async function saveActivityWithState('),
+  );
+  const nativeLockStart = saveUnlockedBody.indexOf('await withTrackpointWriteLock(');
+  assert.ok(
+    nativeLockStart >= 0 || saveUnlockedBody.includes('withTrackpointWriteLock(() =>'),
+    'saveActivityWithStateUnlocked must wrap native read-modify-write in withTrackpointWriteLock',
+  );
+  const nativeCoreBody = saveUnlockedBody.slice(0, saveUnlockedBody.indexOf('async function saveActivityWithStateUnlocked('));
+  assert.ok(
+    nativeCoreBody.includes('updateWorkoutStatusSqliteUnlocked(') &&
+      !nativeCoreBody.includes('await updateWorkoutStatus(') &&
+      !nativeCoreBody.includes('await getActivityTrackpoints(') &&
+      !nativeCoreBody.includes('await getActivitiesTrackpointsMap('),
+    'saveActivityWithStateCore must use unlocked SQLite helpers inside the write lock',
+  );
+
+  const nativeLockedFns = [
+    'saveProfile',
+    'savePlan',
+    'toggleWorkoutVariant',
+    'updateWorkoutStatus',
+    'upsertPr',
+    'deletePr',
+    'saveShoe',
+    'retireShoe',
+    'saveAiProvider',
+    'deleteAiProvider',
+    'saveProposal',
+    'resolveProposal',
+  ];
+  for (const fnName of nativeLockedFns) {
+    const fnStart = repoSrc.indexOf(`export async function ${fnName}(`);
+    assert.ok(fnStart >= 0, `Missing ${fnName}`);
+    const nextExport = repoSrc.indexOf('\nexport async function ', fnStart + 1);
+    const body = repoSrc.slice(fnStart, nextExport > fnStart ? nextExport : repoSrc.length);
+    const lockIdx = body.indexOf('withTrackpointWriteLock(');
+    assert.ok(lockIdx >= 0, `${fnName} must wrap native SQLite writes in withTrackpointWriteLock`);
+    const lockBody = body.slice(lockIdx);
+    for (const forbidden of ['await savePlan(', 'await saveShoe(', 'await saveProposal(', 'await updateWorkoutStatus(']) {
+      assert.ok(!lockBody.includes(forbidden), `${fnName} must not re-entrantly call ${forbidden} inside withTrackpointWriteLock`);
+    }
+  }
+
+  // --- P1-1: v1.1.0 -> v1.2.0 self-heal predicate on Native and Web ---
+  const loadSqliteBody = repoSrc.slice(
+    repoSrc.indexOf('async function readConsistentSqliteStateUnlocked('),
+    repoSrc.indexOf('function mutateWorkoutInPlan('),
+  );
+  assert.ok(
+    loadSqliteBody.includes('(row.trackpoint_count ?? 0) > 0 && (!row.trackpoints_hash || !row.km_splits_json)'),
+    'loadStateFromSqlite must heal v1.1.0 rows missing trackpoints_hash or km_splits_json',
+  );
+  assert.ok(
+    loadSqliteBody.includes('await upsertActivitySqlite(db, act);') &&
+      loadSqliteBody.includes('await replaceActivityBestEffortsSqlite(db, act);'),
+    'loadStateFromSqlite must rebuild activity_best_efforts for both healedFullUpdates and healedMetaUpdates',
+  );
+  const upsertActBody = repoSrc.slice(
+    repoSrc.indexOf('async function upsertActivitySqlite('),
+    repoSrc.indexOf('async function upsertPrSqlite('),
+  );
+  assert.ok(
+    upsertActBody.includes('await replaceActivityBestEffortsSqlite(db, activity);'),
+    'upsertActivitySqlite must call replaceActivityBestEffortsSqlite when writing trackpoints',
+  );
+  const loadAppBody = repoSrc.slice(
+    repoSrc.indexOf('export async function loadAppState('),
+    repoSrc.indexOf('export async function saveProfile('),
+  );
+  assert.ok(
+    loadAppBody.includes('(a.trackpointCount ?? 0) > 0 && (!a.trackpointsHash || !a.kmSplits)') &&
+      loadAppBody.includes('getWebTrackpointsBulk(idsNeedingTrackMeta, webActiveTrackpointGeneration)'),
+    'Web loadAppState must backfill missing trackpointsHash / kmSplits from Web trackpoint store',
+  );
+
+  // --- P1-5: recalculateAllMetrics reconciles trackpoints before PR scan ---
+  const recalcBody = repoSrc.slice(
+    repoSrc.indexOf('export async function recalculateAllMetrics('),
+    repoSrc.indexOf('export async function exportFullJsonBackup('),
+  );
+  assert.ok(
+    recalcBody.includes('reconcileTrackpointsToDistance(act.trackpoints, act.distanceMeters)') &&
+      recalcBody.includes('cand.distanceMeters > act.distanceMeters'),
+    'recalculateAllMetrics must reconcile trackpoints and filter candidates exceeding calibrated distanceMeters',
+  );
+
+  // --- P1-6: Female TRIMP formula ---
+  const enrichBody = repoSrc.slice(
+    repoSrc.indexOf('function enrichActivityDerivedMetrics('),
+    repoSrc.indexOf('function recomputeShoesAndFitness('),
+  );
+  assert.ok(
+    enrichBody.includes("profile.gender === 'female'") &&
+      enrichBody.includes('computeTrimp(durationSec, working.avgHr, restingHr, maxHr, sex)'),
+    'enrichActivityDerivedMetrics must pass athlete sex to computeTrimp',
+  );
+
+  // --- P1-8: seedData uses toActivityDayKey ---
+  assert.ok(
+    seedSrc.includes('toActivityDayKey(act.startedAt)') &&
+      !seedSrc.includes('act.startedAt.slice(0, 10)'),
+    'seedData.ts must bucket activity dates using toActivityDayKey',
+  );
+
+  // --- P1-10: hydrateStoredPlan overlays dayOfWeek, relocates across weeks, and sorts ---
+  const hydrateBody = repoSrc.slice(
+    repoSrc.indexOf('function hydrateStoredPlan('),
+    repoSrc.indexOf('async function queryActivityTrackpointsSqlite('),
+  );
+  assert.ok(
+    hydrateBody.includes('workout.dayOfWeek = dbWorkout.day_of_week;') &&
+      hydrateBody.includes('relocations.push({ fromWeek: week, toWeek: target.week, workout });') &&
+      hydrateBody.includes('week.workouts.sort('),
+    'hydrateStoredPlan must overlay dayOfWeek, relocate workouts across weeks, and sort week workouts',
+  );
+});
 
 test('repository.ts contains zero INSERT OR REPLACE statements that trigger SQLite FK ON DELETE cascades', () => {
   const hits = repoSrc.match(/INSERT\s+OR\s+REPLACE/gi) ?? [];
@@ -33,7 +181,7 @@ test('repository.ts contains zero INSERT OR REPLACE statements that trigger SQLi
 test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackpoints with PRAGMA foreign_keys = ON', () => {
   const db = new DatabaseSync(':memory:');
   try {
-    db.exec(extractSchemaSql(schemaSrc));
+    initTestDb(db);
     const fkState = db.prepare('PRAGMA foreign_keys').get();
     assert.equal(fkState.foreign_keys, 1, 'foreign_keys must be enabled');
 
@@ -92,6 +240,7 @@ test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackp
       1,
       '[{"lapIndex":1,"label":"KM 1","distanceMeters":1000,"elapsedSec":380,"movingSec":380,"avgPaceSecPerKm":380}]',
       '0123456789abcdef',
+      0,
       '2026-12-20T18:30:00.000Z',
       '2026-12-20T17:14:32.000Z',
     );
@@ -170,6 +319,7 @@ test('upsertShoeSqlite and upsertActivitySqlite preserve foreign keys and trackp
       null,
       null,
       null,
+      0,
       '2026-12-30T14:00:00.000Z',
       '2026-12-20T17:14:32.000Z',
     );
@@ -225,8 +375,16 @@ test('v0.1.28 audit regression checks: WatchHrMergeModal wiring, FIT CRC toleran
   assert.ok(!watchHrSrc.includes('ignoreFitCrc: false'), 'WatchHrMergeModal must not pass ignoreFitCrc: false');
 
   const syncSectionSrc = readFileSync(resolve(import.meta.dirname, '../src/components/settings/SelfHostedSyncSection.tsx'), 'utf8');
-  const skipMatches = syncSectionSrc.match(/importFullJsonBackup\(pulled\.snapshotJson,\s*\{\s*skipAutoSync:\s*true\s*\}\)/g) ?? [];
-  assert.equal(skipMatches.length, 2, 'Both Force Pull and Restore Revision must pass { skipAutoSync: true }');
+  assert.ok(
+    syncSectionSrc.includes('forcePullFromHub(cfg)') &&
+      syncSectionSrc.includes('restoreHistoricalRevision(revision, cfg)'),
+    'SelfHostedSyncSection must delegate Force Pull and Restore Revision to AppContext forcePullFromHub/restoreHistoricalRevision',
+  );
+  const appCtxSrc = readFileSync(resolve(import.meta.dirname, '../src/store/AppContext.tsx'), 'utf8');
+  assert.ok(
+    appCtxSrc.includes('autoSyncEnabled: false') && appCtxSrc.includes('pendingPush: false'),
+    'AppContext restoreHistoricalRevision must suspend autoSyncEnabled and clear pendingPush after historical restore',
+  );
 
   assert.ok(
     repoSrc.includes("return { ...wo, linkedActivityId: undefined, status: 'planned' as WorkoutStatus };"),
@@ -484,7 +642,7 @@ test('v0.1.35 CarryModePreference UI/settings/AI wiring and native setter contra
 
 test('v0.1.36 single GPS source exclusion, RTS smoothed elevation, and accel-primary cadence contract', () => {
   const runSrc = readFileSync(resolve(import.meta.dirname, '../src/screens/RunScreen.tsx'), 'utf8');
-  assert.ok(runSrc.includes('lastAcceptedNativeFixMonoMsRef'), 'RunScreen must track accepted native GPS freshness on monotonic clock');
+  assert.ok(runSrc.includes('lastNativeFixReceiptMsRef'), 'RunScreen must track accepted native GPS freshness on unified receipt clock');
   assert.ok(runSrc.includes("sample.fixSource === 'expo_fused'"), 'RunScreen must drop lagged expo_fused fixes when native GPS is active');
   assert.ok(runSrc.includes('rts.smoothedElevationMeters'), 'RunScreen must compute final elevation gain/loss from RTS smoothed elevation');
   assert.ok(runSrc.includes('elevationDeadbandM: runMode === \'gps_live\' ? 4 : 2'), 'RunScreen must use 4m deadband for live GPS elevation');
@@ -564,7 +722,7 @@ test('Stage 2 summary-only SQLite: schema indexes, 0-row trackpoint load contrac
   const fullTpScans = repoSrc.match(/SELECT\s+\*\s+FROM\s+activity_trackpoints\s+ORDER\s+BY\s+activity_id/gi) ?? [];
   assert.equal(fullTpScans.length, 1, 'Expected exactly one full trackpoint scan in repository.ts');
   const scanIdx = repoSrc.search(/SELECT\s+\*\s+FROM\s+activity_trackpoints\s+ORDER\s+BY\s+activity_id/i);
-  const enclosing = repoSrc.slice(Math.max(0, scanIdx - 120), scanIdx);
+  const enclosing = repoSrc.slice(Math.max(0, scanIdx - 180), scanIdx);
   assert.ok(enclosing.includes('if (includeTrackpoints)'), 'Full trackpoint scan must be gated by if (includeTrackpoints)');
 
   // Verify single-entity mutations do not call loadAppState() on native paths
@@ -572,12 +730,22 @@ test('Stage 2 summary-only SQLite: schema indexes, 0-row trackpoint load contrac
     const start = repoSrc.indexOf(`export async function ${fnName}(`);
     assert.ok(start >= 0, `Missing ${fnName}`);
     const body = repoSrc.slice(start, start + 1400);
+    const unlockedHelperStart =
+      fnName === 'updateWorkoutStatus'
+        ? repoSrc.indexOf('async function updateWorkoutStatusSqliteUnlocked(')
+        : fnName === 'saveShoe'
+          ? repoSrc.indexOf('async function saveShoeSqliteUnlocked(')
+          : -1;
+    const effectiveBody =
+      unlockedHelperStart >= 0
+        ? `${body}\n${repoSrc.slice(unlockedHelperStart, unlockedHelperStart + 1000)}`
+        : body;
     assert.ok(
-      body.includes('loadPrsFromSqlite') ||
-        body.includes('loadSummaryActivitiesFromSqlite') ||
-        body.includes('loadPlanByIdSqlite') ||
-        body.includes('SELECT * FROM shoes WHERE id = ?') ||
-        body.includes('SELECT * FROM ai_proposals WHERE id = ?'),
+      effectiveBody.includes('loadPrsFromSqlite') ||
+        effectiveBody.includes('loadSummaryActivitiesFromSqlite') ||
+        effectiveBody.includes('loadPlanByIdSqlite') ||
+        effectiveBody.includes('SELECT * FROM shoes WHERE id = ?') ||
+        effectiveBody.includes('SELECT * FROM ai_proposals WHERE id = ?'),
       `${fnName} must use a lightweight SQLite query on native instead of full loadAppState()`,
     );
   }
@@ -585,7 +753,7 @@ test('Stage 2 summary-only SQLite: schema indexes, 0-row trackpoint load contrac
   // 2. Real node:sqlite test verifying indexes, 0-row summary load, and keyed ordered retrieval
   const db = new DatabaseSync(':memory:');
   try {
-    db.exec(extractSchemaSql(schemaSrc));
+    initTestDb(db);
 
     const indexes = db
       .prepare("SELECT name FROM sqlite_master WHERE type = 'index' AND name IN ('idx_activities_started_at', 'idx_activities_shoe_id', 'idx_tp_activity_seq')")
@@ -625,6 +793,7 @@ test('Stage 2 summary-only SQLite: schema indexes, 0-row trackpoint load contrac
       1,
       '[]',
       'fedcba9876543210',
+      0,
       '2026-12-25T07:45:00.000Z',
       '2026-12-25T07:00:00.000Z',
     );
@@ -819,39 +988,40 @@ test('Stage 3 Web IndexedDB trackpoint separation: fallback store behavior & sum
   assert.ok(storeSrc.includes("keyPath: 'activityId'"));
 
   assert.ok(
-    repoSrc.includes('const summaryState = stripStateTrackpoints(state);'),
-    'writeWebStore must strip trackpoints before writing localStorage',
+    repoSrc.includes('preserveExistingInlineTrackpoints(stripStateTrackpoints(state), webMemoryCache)'),
+    'writeWebStore must strip trackpoints while preserving unmigrated inline trackpoints',
   );
   assert.ok(
     repoSrc.includes('async function migrateLegacyWebTrackpoints('),
     'repository must define automatic one-time legacy Web trackpoint migration',
   );
   assert.ok(
-    repoSrc.includes('return getWebTrackpoints(activityId);') &&
-      repoSrc.includes('return getWebTrackpointsBulk(uniqueIds);'),
-    'Web getActivityTrackpoints/getActivitiesTrackpointsMap must read from IndexedDB wrapper',
+    repoSrc.includes('return getWebTrackpoints(activityId, webActiveTrackpointGeneration);') &&
+      repoSrc.includes('return getWebTrackpointsBulk(uniqueIds, webActiveTrackpointGeneration);'),
+    'Web getActivityTrackpoints/getActivitiesTrackpointsMap must read from IndexedDB wrapper with active generation',
   );
   assert.ok(
-    repoSrc.includes('await putWebTrackpoints(enrichedActivity.id, enrichedActivity.trackpoints);'),
+    repoSrc.includes('await putWebTrackpoints(enrichedActivity.id, enrichedActivity.trackpoints, {'),
     'Web saveActivityWithState must persist trackpoints to IndexedDB before writing summary localStorage',
   );
   assert.ok(
-    repoSrc.includes('await deleteWebTrackpoints(activityId);'),
+    repoSrc.includes('await deleteWebTrackpoints(activityId, webActiveTrackpointGeneration);'),
     'Web deleteActivity must remove activity trackpoints from IndexedDB',
   );
   assert.ok(
-    (repoSrc.match(/await clearWebTrackpoints\(\);/g) ?? []).length >= 3,
-    'Web resetToCleanState, resetToSeedData, and importFullJsonBackup must clear IndexedDB trackpoints',
+    (repoSrc.match(/await clearWebTrackpoints\(\);/g) ?? []).length >= 1 &&
+      (repoSrc.match(/await stageWebTrackpointsGeneration\(/g) ?? []).length >= 2,
+    'Web resetToCleanState must call clearWebTrackpoints() and resetToSeedData/importFullJsonBackup must stage generations',
   );
 
-  // Verify putWebTrackpoints occurs strictly BEFORE writeWebStore inside saveActivityWithState
-  const saveStart = repoSrc.indexOf('export async function saveActivityWithState(');
-  const saveEnd = repoSrc.indexOf('\nexport async function saveActivity(', saveStart);
+  // Verify putWebTrackpoints occurs strictly BEFORE writeWebStore inside saveActivityWithStateCore
+  const saveStart = repoSrc.indexOf('async function saveActivityWithStateCore(');
+  const saveEnd = repoSrc.indexOf('\nasync function saveActivityWithStateUnlocked(', saveStart);
   const saveBody = repoSrc.slice(saveStart, saveEnd);
-  const webIdx = saveBody.indexOf('if (isWeb) {');
+  const webIdx = saveBody.indexOf('if (isWebMode) {');
   const putIdx = saveBody.indexOf('await putWebTrackpoints(', webIdx);
-  const writeIdx = saveBody.indexOf('writeWebStore(recomputed);', webIdx);
-  assert.ok(webIdx >= 0 && putIdx > webIdx && writeIdx > putIdx, 'Web saveActivityWithState must write IndexedDB trackpoints before localStorage');
+  const writeIdx = saveBody.indexOf('writeWebStore(recomputed, { throwOnError: true });', webIdx);
+  assert.ok(webIdx >= 0 && putIdx > webIdx && writeIdx > putIdx, 'Web saveActivityWithStateCore must write IndexedDB trackpoints before localStorage');
 
   // 3. Regression check: transient IDB transaction errors must rethrow and NOT poison subsequent reads
   const backing = new Map();
@@ -983,7 +1153,7 @@ test('Stage 4 persisted canonical analysis, activity_best_efforts index, O(1) PR
     'COALESCE(excluded.trackpoints_hash, activities.trackpoints_hash)',
     'CREATE TABLE IF NOT EXISTS activity_best_efforts',
     'FROM activity_best_efforts',
-    'ORDER BY duration_sec ASC',
+    'ORDER BY e.duration_sec ASC',
     'act.analysisVersion === CURRENT_ANALYSIS_VERSION &&',
     'act.avgGapSecPerKm !== undefined &&',
     'act.computedRtss !== undefined &&',
@@ -1008,7 +1178,7 @@ test('Stage 4 persisted canonical analysis, activity_best_efforts index, O(1) PR
   // 2. Real node:sqlite test for activity_best_efforts CASCADE, idx_best_efforts_rank & 0-trackpoint PR promotion
   const db = new DatabaseSync(':memory:');
   try {
-    db.exec(extractSchemaSql(schemaSrc));
+    initTestDb(db);
     assert.equal(db.prepare('PRAGMA foreign_keys').get().foreign_keys, 1);
 
     const actStmt = db.prepare(extractInsertSql(repoSrc, 'upsertActivitySqlite'));
@@ -1044,6 +1214,7 @@ test('Stage 4 persisted canonical analysis, activity_best_efforts index, O(1) PR
         1,
         kmSplitsJson,
         hash,
+        0,
         startedAt,
         startedAt,
       );
@@ -1134,6 +1305,706 @@ test('Stage 4 persisted canonical analysis, activity_best_efforts index, O(1) PR
       '[{"lapIndex":1,"label":"KM 1","distanceMeters":1000,"elapsedSec":255,"movingSec":255,"avgPaceSecPerKm":255}]',
     );
     assert.equal(preserved.trackpoints_hash, 'cccc3333dddd4444');
+  } finally {
+    db.close();
+  }
+});
+
+test('Wave 1 Astra fixes P0-1/P0-2/P0-3/P0-4/P1-1/P1-2/P1-3/P1-7/P2-1', async () => {
+  const storeSrc = readFileSync(resolve(import.meta.dirname, '../src/db/webTrackpointStore.ts'), 'utf8');
+
+  // --- P0-1: requireDurable throws when IndexedDB is unavailable and returns { durable: true } when available ---
+  const prevIdb = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  delete globalThis.indexedDB;
+  try {
+    const noIdbStore = await import('../src/db/webTrackpointStore.ts?case=p0-1-no-idb');
+    await assert.rejects(
+      () =>
+        noIdbStore.putWebTrackpointsBulk(
+          [{ activityId: 'legacy-1', points: [{ seq: 0, timestampMs: 1, cumDistanceM: 0, isPaused: false }] }],
+          { requireDurable: true },
+        ),
+      /IndexedDB is unavailable/,
+      'putWebTrackpointsBulk({ requireDurable: true }) must throw when IndexedDB is unavailable',
+    );
+    const nonDurableResult = await noIdbStore.putWebTrackpointsBulk([
+      { activityId: 'mem-1', points: [{ seq: 0, timestampMs: 1, cumDistanceM: 0, isPaused: false }] },
+    ]);
+    assert.deepEqual(nonDurableResult, { durable: false });
+    assert.deepEqual(
+      await noIdbStore.getWebTrackpoints('legacy-1'),
+      [],
+      'requireDurable failure must not silently populate memoryFallback',
+    );
+  } finally {
+    if (prevIdb) Object.defineProperty(globalThis, 'indexedDB', prevIdb);
+    else delete globalThis.indexedDB;
+  }
+
+  // migrateLegacyWebTrackpoints contract
+  assert.ok(
+    repoSrc.includes('requireDurable: true') &&
+      repoSrc.includes('hasInlineTrackpoints: true') &&
+      repoSrc.includes('if (!migration.migrated && !migration.hasInlineTrackpoints)'),
+    'migrateLegacyWebTrackpoints must require durable IDB persistence and keep original localStorage payload intact on failure',
+  );
+
+  // --- P0-2: replaceAllWebTrackpoints executes clear + puts in ONE transaction and rolls back on abort ---
+  let txCount = 0;
+  let abortOnSecondPut = false;
+  const committed = new Map([
+    ['existing-run', { activityId: 'existing-run', points: [{ seq: 0, timestampMs: 10, cumDistanceM: 0, isPaused: false }] }],
+  ]);
+  const transactionalFactory = {
+    open() {
+      const db = {
+        objectStoreNames: { contains: () => true },
+        createObjectStore: () => ({}),
+        onclose: null,
+        onversionchange: null,
+        close() {},
+        transaction() {
+          txCount += 1;
+          const staged = new Map(committed);
+          let putCount = 0;
+          let failed = false;
+          let commitScheduled = false;
+          const scheduleCommit = () => {
+            if (commitScheduled) return;
+            commitScheduled = true;
+            setTimeout(() => {
+              if (failed) return;
+              committed.clear();
+              for (const [k, v] of staged) committed.set(k, v);
+              tx.oncomplete?.();
+            }, 0);
+          };
+          const tx = {
+            oncomplete: null,
+            onerror: null,
+            onabort: null,
+            error: null,
+            objectStore() {
+              return {
+                get(key) {
+                  const req = { result: staged.get(key), error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => req.onsuccess?.());
+                  scheduleCommit();
+                  return req;
+                },
+                clear() {
+                  staged.clear();
+                  const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => req.onsuccess?.());
+                  scheduleCommit();
+                  return req;
+                },
+                put(value) {
+                  putCount += 1;
+                  const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  if (abortOnSecondPut && putCount === 2) {
+                    failed = true;
+                    tx.error = new Error('QuotaExceededError');
+                    queueMicrotask(() => {
+                      req.error = tx.error;
+                      req.onerror?.();
+                      tx.onabort?.();
+                    });
+                    return req;
+                  }
+                  staged.set(value.activityId, value);
+                  queueMicrotask(() => req.onsuccess?.());
+                  scheduleCommit();
+                  return req;
+                },
+                delete() {
+                  const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => req.onsuccess?.());
+                  scheduleCommit();
+                  return req;
+                },
+              };
+            },
+          };
+          return tx;
+        },
+      };
+      const req = { result: db, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  };
+  Object.defineProperty(globalThis, 'indexedDB', {
+    configurable: true,
+    writable: true,
+    value: transactionalFactory,
+  });
+  try {
+    const idbStore = await import('../src/db/webTrackpointStore.ts?case=p0-2-atomic-replace');
+    const pt = [{ seq: 0, timestampMs: 100, cumDistanceM: 0, isPaused: false }];
+
+    // Abort on second put -> single tx rolls back clear(), existing-run survives!
+    abortOnSecondPut = true;
+    await assert.rejects(
+      () =>
+        idbStore.replaceAllWebTrackpoints([
+          { activityId: 'new-1', points: pt },
+          { activityId: 'new-2', points: pt },
+        ]),
+      /QuotaExceededError/,
+    );
+    assert.equal(txCount, 1, 'replaceAllWebTrackpoints must perform clear + all puts in ONE transaction');
+    assert.equal(committed.has('existing-run'), true, 'Aborted replaceAllWebTrackpoints must preserve existing data');
+    assert.equal(committed.has('new-1'), false, 'Aborted replaceAllWebTrackpoints must roll back partial inserts');
+
+    // Succeed -> replaces atomically in ONE transaction
+    abortOnSecondPut = false;
+    await idbStore.replaceAllWebTrackpoints([
+      { activityId: 'new-1', points: pt },
+      { activityId: 'new-2', points: pt },
+    ]);
+    assert.equal(txCount, 2, 'Successful replaceAllWebTrackpoints must use ONE transaction');
+    assert.equal(committed.has('existing-run'), false);
+    assert.equal(committed.has('new-1'), true);
+    assert.equal(committed.has('new-2'), true);
+
+    const okBulk = await idbStore.putWebTrackpointsBulk([{ activityId: 'bulk-ok', points: pt }], { requireDurable: true });
+    assert.deepEqual(okBulk, { durable: true });
+  } finally {
+    if (prevIdb) Object.defineProperty(globalThis, 'indexedDB', prevIdb);
+    else delete globalThis.indexedDB;
+  }
+
+  assert.ok(
+    storeSrc.includes('export async function replaceAllWebTrackpoints('),
+    'webTrackpointStore.ts must export replaceAllWebTrackpoints',
+  );
+  assert.ok(
+    repoSrc.includes('throwOnError?: boolean;') &&
+      (repoSrc.includes('if (options?.throwOnError) {\n        throw error;\n      }') ||
+        repoSrc.includes('if (options?.throwOnError) {\r\n        throw error;\r\n      }')),
+    'writeWebStore must propagate errors when throwOnError is true',
+  );
+  assert.ok(
+    repoSrc.indexOf('globalThis.localStorage.setItem(WEB_STORAGE_KEY, serialized);') <
+      repoSrc.indexOf('webMemoryCache = cloneState(baseState);'),
+    'writeWebStore must only update webMemoryCache after localStorage.setItem completes',
+  );
+  for (const fnName of ['importFullJsonBackup', 'resetToSeedData', 'recalculateAllMetrics']) {
+    const fnStart = repoSrc.indexOf(`export async function ${fnName}(`);
+    const fnEnd = repoSrc.indexOf('\nexport async function ', fnStart + 1);
+    const body = repoSrc.slice(fnStart, fnEnd > fnStart ? fnEnd : repoSrc.length);
+    assert.ok(body.includes('throwOnError: true'), `${fnName} must pass throwOnError: true to writeWebStore`);
+  }
+
+  // --- P0-3: Importer integrity guard before destructive clear/replace ---
+  const importIdx = repoSrc.indexOf('export async function importFullJsonBackup(');
+  const importBody = repoSrc.slice(importIdx);
+  const guardCallIdx = importBody.indexOf('validateFullBackupActivitiesIntegrity(data.activities);');
+  const replaceIdx = importBody.indexOf('stageWebTrackpointsGeneration(');
+  const persistIdx = importBody.indexOf('persistFullStateToSqlite(');
+  assert.ok(
+    guardCallIdx > 0 && guardCallIdx < replaceIdx && guardCallIdx < persistIdx,
+    'importFullJsonBackup must run validateFullBackupActivitiesIntegrity before any destructive clear/replace',
+  );
+  assert.ok(
+    repoSrc.includes('Incomplete backup: activity ${act.id} missing trackpoints'),
+    'validateFullBackupActivitiesIntegrity must throw explicit Incomplete backup error',
+  );
+
+  // --- P0-4: Web mutation lock serializes concurrent mutations and never wedges on rejection ---
+  assert.ok(repoSrc.includes('function withWebMutationLock<T>('), 'repository.ts must define withWebMutationLock');
+  for (const fnName of [
+    'saveProfile',
+    'savePlan',
+    'toggleWorkoutVariant',
+    'updateWorkoutStatus',
+    'saveActivityWithState',
+    'mergeActivitySensors',
+    'upsertPr',
+    'deletePr',
+    'saveShoe',
+    'retireShoe',
+    'saveAiProvider',
+    'deleteAiProvider',
+    'saveProposal',
+    'resolveProposal',
+    'resetToCleanState',
+    'resetToSeedData',
+    'deleteActivity',
+    'recalculateAllMetrics',
+    'importFullJsonBackup',
+  ]) {
+    const fnStart = repoSrc.indexOf(`export async function ${fnName}(`);
+    assert.ok(fnStart >= 0, `Missing ${fnName}`);
+    const nextExport = repoSrc.indexOf('\nexport async function ', fnStart + 1);
+    const body = repoSrc.slice(fnStart, nextExport > fnStart ? nextExport : repoSrc.length);
+    assert.ok(body.includes('withWebMutationLock('), `${fnName} must serialize Web mutations with withWebMutationLock`);
+  }
+
+  // --- P1-1: Native trackpoint read/write barrier + finally invalidation ---
+  for (const token of [
+    'function withTrackpointReadLock<T>(',
+    'function withTrackpointWriteLock<T>(',
+  ]) {
+    assert.ok(repoSrc.includes(token), `repository.ts must define ${token}`);
+  }
+  const getTpBody = repoSrc.slice(
+    repoSrc.indexOf('export async function getActivityTrackpoints('),
+    repoSrc.indexOf('export async function getActivitiesTrackpointsMap('),
+  );
+  assert.ok(getTpBody.includes('withTrackpointReadLock('), 'getActivityTrackpoints must use withTrackpointReadLock');
+  const getBulkBody = repoSrc.slice(
+    repoSrc.indexOf('export async function getActivitiesTrackpointsMap('),
+    repoSrc.indexOf('export async function loadAppState('),
+  );
+  assert.ok(getBulkBody.includes('withTrackpointReadLock('), 'getActivitiesTrackpointsMap must use withTrackpointReadLock');
+  for (const fnName of ['resetToCleanState', 'resetToSeedData', 'deleteActivity', 'recalculateAllMetrics', 'importFullJsonBackup']) {
+    const fnStart = repoSrc.indexOf(`export async function ${fnName}(`);
+    const nextExport = repoSrc.indexOf('\nexport async function ', fnStart + 1);
+    const body = repoSrc.slice(fnStart, nextExport > fnStart ? nextExport : repoSrc.length);
+    assert.ok(body.includes('withTrackpointWriteLock('), `${fnName} must wrap native transaction in withTrackpointWriteLock`);
+    assert.ok(
+      /finally\s*\{[\s\S]{0,120}invalidateTrackpointCache\(/.test(body),
+      `${fnName} must invalidate trackpoint cache in finally`,
+    );
+  }
+  const saveUnlockedBody = repoSrc.slice(
+    repoSrc.indexOf('async function saveActivityWithStateCore('),
+    repoSrc.indexOf('export async function saveActivityWithState('),
+  );
+  assert.ok(
+    saveUnlockedBody.includes('withTrackpointWriteLock(') &&
+      /finally\s*\{[\s\S]{0,120}invalidateTrackpointCache\(/.test(saveUnlockedBody),
+    'saveActivityWithStateUnlocked must wrap native transaction in withTrackpointWriteLock with finally invalidation',
+  );
+
+  // --- P1-2: Summary-only distance/duration edit hydrates trackpoints & rebuilds best efforts ---
+  assert.ok(
+    saveUnlockedBody.includes('const needsDerivedRefresh = timingOrDistanceChanged && !trackpointsProvidedByCaller;') &&
+      saveUnlockedBody.includes('const shouldRefreshBestEfforts = !skipTrackpoints || needsDerivedRefresh || distanceChanged;') &&
+      (saveUnlockedBody.includes('if (skipTrackpoints && shouldRefreshBestEfforts) {\n        await replaceActivityBestEffortsSqlite(db, enrichedActivity);\n      }') ||
+        saveUnlockedBody.includes('if (skipTrackpoints && shouldRefreshBestEfforts) {\r\n        await replaceActivityBestEffortsSqlite(db, enrichedActivity);\r\n      }')),
+    'saveActivityWithStateCore must separate skipTrackpoints from derived-analysis refresh and rebuild activity_best_efforts',
+  );
+
+  // --- P1-3: Shared PR runner-up promotion logic on both Web and native deleteActivity ---
+  const deleteBody = repoSrc.slice(
+    repoSrc.indexOf('export async function deleteActivity('),
+    repoSrc.indexOf('export async function recalculateAllMetrics('),
+  );
+  assert.ok(
+    repoSrc.includes('function applyRunnerUpPrPromotions(') &&
+      (deleteBody.match(/applyRunnerUpPrPromotions\(/g) ?? []).length >= 2,
+    'deleteActivity must call shared applyRunnerUpPrPromotions on both Web and native paths',
+  );
+  assert.ok(
+    deleteBody.includes('getWebTrackpointsBulk(') &&
+      deleteBody.includes('webActiveTrackpointGeneration') &&
+      deleteBody.includes('detectBestEfforts(reconciledPts)'),
+    'Web deleteActivity must hydrate candidate trackpoints and compute runner-up best efforts',
+  );
+
+  // --- P1-7: Canonical stampedFinalState in recalculateAllMetrics ---
+  const recalcBody = repoSrc.slice(
+    repoSrc.indexOf('export async function recalculateAllMetrics('),
+    repoSrc.indexOf('export async function exportFullJsonBackup('),
+  );
+  assert.ok(
+    recalcBody.includes('const stampedFinalState: AppStateSnapshot =') &&
+      recalcBody.includes('route_preview_json = ?,') &&
+      recalcBody.includes('trackpoint_count = ?,') &&
+      recalcBody.includes('analysis_version = ?,') &&
+      recalcBody.includes('return { state: stripStateTrackpoints(stampedFinalState), report };'),
+    'recalculateAllMetrics must persist all derived columns from one canonical stampedFinalState and return it stripped',
+  );
+
+  // --- P2-1: Explicit trackpoint clearing SQL overwrites obsolete trackpoints_hash with NULL ---
+  const fnIdx = repoSrc.indexOf('function upsertActivitySqlite(');
+  const fnSnippet = repoSrc.slice(fnIdx, fnIdx + 8500);
+  const allInserts = [...fnSnippet.matchAll(/`(INSERT INTO activities[\s\S]*?)`/g)].map((m) => m[1]);
+  assert.equal(allInserts.length, 2, 'upsertActivitySqlite must have summary COALESCE SQL and explicit replacement SQL');
+  const [coalesceSql, explicitSql] = allInserts;
+  assert.ok(coalesceSql.includes('COALESCE(excluded.trackpoints_hash, activities.trackpoints_hash)'));
+  assert.ok(
+    explicitSql.includes('trackpoints_hash = excluded.trackpoints_hash') &&
+      !explicitSql.includes('COALESCE(excluded.trackpoints_hash'),
+    'Explicit trackpoint write SQL must overwrite trackpoints_hash directly without COALESCE',
+  );
+
+  const db = new DatabaseSync(':memory:');
+  try {
+    initTestDb(db);
+    const explicitStmt = db.prepare(explicitSql);
+    const coalesceStmt = db.prepare(coalesceSql);
+
+    const runParams = (count, hash) => [
+      'act-clear-test', null, null, 'phone_gps', null, null, 'Clear Test',
+      '2026-12-20T07:00:00.000Z', '2026-12-20T07:30:00.000Z', 1800, 1800, 5000,
+      360, null, 0, 0, null, null, null, null, null, null,
+      '[]', null, null, count > 0 ? '[{"lat":3.1,"lon":101.6}]' : '[]',
+      count, 1, count > 0 ? '[{"lapIndex":1}]' : '[]', hash, 0,
+      '2026-12-20T07:30:00.000Z', '2026-12-20T07:00:00.000Z',
+    ];
+
+    // Insert with 2 trackpoints and oldHash
+    explicitStmt.run(...runParams(2, 'oldHash1234567890'));
+    let row = db.prepare('SELECT trackpoint_count, trackpoints_hash FROM activities WHERE id = ?').get('act-clear-test');
+    assert.equal(row.trackpoint_count, 2);
+    assert.equal(row.trackpoints_hash, 'oldHash1234567890');
+
+    // Summary-only update with null preserves count & hash
+    coalesceStmt.run(
+      'act-clear-test', null, null, 'phone_gps', null, null, 'Clear Test Edited',
+      '2026-12-20T07:00:00.000Z', '2026-12-20T07:30:00.000Z', 1800, 1800, 5000,
+      360, null, 0, 0, null, null, null, null, null, null,
+      '[]', 'note', null, null, null, null, null, null, 0,
+      '2026-12-20T07:31:00.000Z', '2026-12-20T07:00:00.000Z',
+    );
+    row = db.prepare('SELECT trackpoint_count, trackpoints_hash FROM activities WHERE id = ?').get('act-clear-test');
+    assert.equal(row.trackpoint_count, 2);
+    assert.equal(row.trackpoints_hash, 'oldHash1234567890');
+
+    // Explicit clear to 0 trackpoints with null hash overwrites to (0, NULL)
+    explicitStmt.run(...runParams(0, null));
+    row = db.prepare('SELECT trackpoint_count, trackpoints_hash, route_preview_json, km_splits_json FROM activities WHERE id = ?').get('act-clear-test');
+    assert.equal(row.trackpoint_count, 0, 'Explicit clear must set trackpoint_count = 0');
+    assert.equal(row.trackpoints_hash, null, 'Explicit clear must clear obsolete trackpoints_hash to NULL');
+    assert.equal(row.route_preview_json, '[]');
+    assert.equal(row.km_splits_json, '[]');
+  } finally {
+    db.close();
+  }
+});
+
+test('Wave 4 Astra re-review fixes P0-5/P0-6/P0-7/P0-9/P0-10/P0-11/P0-12/P1-1/P1-8/P1-9/P1-10/P1-14/P2-1', async () => {
+  const driverSrc = readFileSync(resolve(import.meta.dirname, '../src/db/sqliteDriver.ts'), 'utf8');
+  const storeSrc = readFileSync(resolve(import.meta.dirname, '../src/db/webTrackpointStore.ts'), 'utf8');
+  const ktSrc = readFileSync(
+    resolve(import.meta.dirname, '../native/android-appfunctions/OpenRunnerSqliteBridge.kt'),
+    'utf8',
+  );
+
+  // --- P2-1: sqliteDriver resets cached nativeDbPromise on rejection ---
+  assert.ok(
+    driverSrc.includes('run.catch(() => {') && driverSrc.includes('if (nativeDbPromise === run) {\n        nativeDbPromise = null;') ||
+      driverSrc.includes('if (nativeDbPromise === run) {\r\n        nativeDbPromise = null;'),
+    'sqliteDriver.ts must reset nativeDbPromise inside .catch so transient open errors never poison retries',
+  );
+
+  // --- P0-5: Browser IndexedDB failure rejects durable writes instead of RAM-only fallback ---
+  const prevIdb = Object.getOwnPropertyDescriptor(globalThis, 'indexedDB');
+  const failingFactory = {
+    open() {
+      const req = { result: null, error: new Error('IDB blocked'), onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      queueMicrotask(() => req.onerror?.());
+      return req;
+    },
+  };
+  Object.defineProperty(globalThis, 'indexedDB', {
+    configurable: true,
+    writable: true,
+    value: failingFactory,
+  });
+  try {
+    const brokenBrowserStore = await import('../src/db/webTrackpointStore.ts?case=w4-p0-5-broken-idb');
+    const pt = [{ seq: 0, timestampMs: 1000, cumDistanceM: 0, isPaused: false }];
+    await assert.rejects(
+      () => brokenBrowserStore.putWebTrackpoints('dur-1', pt),
+      /IndexedDB is unavailable/,
+      'putWebTrackpoints must throw in browser when IDB open fails (default requireDurable)',
+    );
+    await assert.rejects(
+      () => brokenBrowserStore.putWebTrackpointsBulk([{ activityId: 'dur-2', points: pt }]),
+      /IndexedDB is unavailable/,
+      'putWebTrackpointsBulk must throw in browser when IDB open fails',
+    );
+    await assert.rejects(
+      () => brokenBrowserStore.stageWebTrackpointsGeneration([{ activityId: 'dur-3', points: pt }]),
+      /IndexedDB is unavailable/,
+      'stageWebTrackpointsGeneration must throw in browser when IDB open fails',
+    );
+    await assert.rejects(
+      () => brokenBrowserStore.replaceAllWebTrackpoints([{ activityId: 'dur-4', points: pt }]),
+      /IndexedDB is unavailable/,
+      'replaceAllWebTrackpoints must throw in browser when IDB open fails',
+    );
+  } finally {
+    if (prevIdb) Object.defineProperty(globalThis, 'indexedDB', prevIdb);
+    else delete globalThis.indexedDB;
+  }
+
+  // --- P0-6: Staged-generation atomic replacement, abort rollback, legacy fallback & prune ---
+  const backing = new Map([
+    ['legacy-run', { activityId: 'legacy-run', points: [{ seq: 0, timestampMs: 1, cumDistanceM: 0, isPaused: false, hrBpm: 120 }] }],
+    ['gOld::old-run', { activityId: 'gOld::old-run', generation: 'gOld', points: [{ seq: 0, timestampMs: 2, cumDistanceM: 0, isPaused: false, hrBpm: 130 }] }],
+  ]);
+  const stagedFactory = {
+    open() {
+      const db = {
+        objectStoreNames: { contains: () => true },
+        createObjectStore: () => ({}),
+        onclose: null,
+        onversionchange: null,
+        close() {},
+        transaction() {
+          let commitScheduled = false;
+          const schedule = () => {
+            if (commitScheduled) return;
+            commitScheduled = true;
+            setTimeout(() => tx.oncomplete?.(), 0);
+          };
+          const tx = {
+            oncomplete: null,
+            onerror: null,
+            onabort: null,
+            error: null,
+            objectStore() {
+              return {
+                get(key) {
+                  const req = { result: backing.get(key), error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => req.onsuccess?.());
+                  schedule();
+                  return req;
+                },
+                put(val) {
+                  backing.set(val.activityId, val);
+                  const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => req.onsuccess?.());
+                  schedule();
+                  return req;
+                },
+                delete(key) {
+                  backing.delete(key);
+                  const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => req.onsuccess?.());
+                  schedule();
+                  return req;
+                },
+                clear() {
+                  backing.clear();
+                  const req = { result: undefined, error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => req.onsuccess?.());
+                  schedule();
+                  return req;
+                },
+                getAllKeys() {
+                  const req = { result: Array.from(backing.keys()), error: null, onsuccess: null, onerror: null };
+                  queueMicrotask(() => req.onsuccess?.());
+                  schedule();
+                  return req;
+                },
+              };
+            },
+          };
+          return tx;
+        },
+      };
+      const req = { result: db, error: null, onsuccess: null, onerror: null, onupgradeneeded: null, onblocked: null };
+      queueMicrotask(() => req.onsuccess?.());
+      return req;
+    },
+  };
+  Object.defineProperty(globalThis, 'indexedDB', {
+    configurable: true,
+    writable: true,
+    value: stagedFactory,
+  });
+  try {
+    const genStore = await import('../src/db/webTrackpointStore.ts?case=w4-p0-6-gen');
+    // Stage gen A without deleting legacy or gOld
+    const { generation: genA } = await genStore.stageWebTrackpointsGeneration([
+      { activityId: 'new-run', points: [{ seq: 0, timestampMs: 3, cumDistanceM: 0, isPaused: false, hrBpm: 165 }] },
+      { activityId: 'legacy-run', points: [] },
+    ]);
+    assert.equal(backing.has('legacy-run'), true, 'Staging must not delete legacy entries');
+    assert.equal(backing.has('gOld::old-run'), true, 'Staging must not delete old generation entries');
+    assert.equal((await genStore.getWebTrackpoints('new-run', genA))[0].hrBpm, 165);
+    assert.deepEqual(
+      await genStore.getWebTrackpoints('legacy-run', genA),
+      [],
+      'Explicit empty array in active generation must NOT fall back to stale legacy points',
+    );
+    assert.equal(
+      (await genStore.getWebTrackpoints('legacy-run', 'gOld'))[0].hrBpm,
+      120,
+      'Missing entry in gOld must fall back to legacy unprefixed entry',
+    );
+
+    // Abort genA -> leaves gOld and legacy completely intact
+    await genStore.abortWebTrackpointsGeneration(genA);
+    assert.equal(backing.has(`${genA}::new-run`), false);
+    assert.equal(backing.has('legacy-run'), true);
+    assert.equal(backing.has('gOld::old-run'), true);
+
+    // Stage genB and prune everything except genB
+    const { generation: genB } = await genStore.stageWebTrackpointsGeneration([
+      { activityId: 'final-run', points: [{ seq: 0, timestampMs: 4, cumDistanceM: 0, isPaused: false, hrBpm: 170 }] },
+    ]);
+    await genStore.pruneWebTrackpointsExceptGeneration(genB);
+    assert.deepEqual(Array.from(backing.keys()), [`${genB}::final-run`]);
+  } finally {
+    if (prevIdb) Object.defineProperty(globalThis, 'indexedDB', prevIdb);
+    else delete globalThis.indexedDB;
+  }
+  assert.ok(
+    storeSrc.includes('export async function stageWebTrackpointsGeneration(') &&
+      storeSrc.includes('export async function pruneWebTrackpointsExceptGeneration(') &&
+      storeSrc.includes('export async function abortWebTrackpointsGeneration('),
+    'webTrackpointStore.ts must export staged generation lifecycle helpers',
+  );
+  assert.ok(
+    repoSrc.includes('await abortWebTrackpointsGeneration(staged.generation);') &&
+      repoSrc.includes('await pruneWebTrackpointsExceptGeneration(staged.generation);') &&
+      repoSrc.includes('allowStripInlineTrackpoints: true'),
+    'repository.ts must stage -> commit pointer -> prune (abort on commit error) and preserve unmigrated inline trackpoints',
+  );
+
+  // --- P0-7: Strict backup validation (parseOpenRunnerBackup + exact count & hash) ---
+  assert.ok(
+    repoSrc.includes('strictChecksum: true,') &&
+      repoSrc.includes('strictCollections: true,') &&
+      repoSrc.includes('act.trackpoints.length !== claimedCount') &&
+      repoSrc.includes('computeTrackpointsHash(act.trackpoints)') &&
+      repoSrc.includes('Corrupted backup: activity ${act.id} trackpointsHash mismatch') &&
+      repoSrc.includes('!Array.isArray(data.prs)') &&
+      repoSrc.includes('!Array.isArray(data.shoes)'),
+    'importFullJsonBackup must enforce strictChecksum, strictCollections, exact trackpointCount, and trackpointsHash before destructive clear',
+  );
+
+  // --- P0-9: Read path never auto-seeds & serializes via withTrackpointReadLock ---
+  const readConsistentBody = repoSrc.slice(
+    repoSrc.indexOf('async function readConsistentSqliteStateUnlocked('),
+    repoSrc.indexOf('async function loadStateFromSqliteUnlocked('),
+  );
+  assert.equal(
+    readConsistentBody.includes('persistFullStateToSqlite'),
+    false,
+    'readConsistentSqliteStateUnlocked must NEVER perform destructive persistFullStateToSqlite auto-seeding',
+  );
+  assert.equal(
+    readConsistentBody.includes('withTrackpointWriteLock('),
+    false,
+    'readConsistentSqliteStateUnlocked must NOT acquire write lock while read lock is held',
+  );
+  const loadWrapperBody = repoSrc.slice(
+    repoSrc.indexOf('async function loadStateFromSqlite('),
+    repoSrc.indexOf('function mutateWorkoutInPlan('),
+  );
+  assert.ok(
+    loadWrapperBody.includes('withTrackpointReadLock(() =>'),
+    'loadStateFromSqlite must serialize consistent snapshot reads with withTrackpointReadLock',
+  );
+
+  // --- P0-10: Native RMW locked inside withTrackpointWriteLock & selective shoe mileage update ---
+  const saveCoreBody = repoSrc.slice(
+    repoSrc.indexOf('async function saveActivityWithStateCore('),
+    repoSrc.indexOf('async function saveActivityWithStateUnlocked('),
+  );
+  assert.ok(
+    saveCoreBody.includes('prevShoe.loggedDistanceMeters !== shoe.loggedDistanceMeters') &&
+      saveCoreBody.includes('loadStateFromSqliteUnlocked(context.db, false)'),
+    'Native saveActivity must read state inside write lock and only upsert shoes whose mileage changed',
+  );
+
+  // --- P0-11: sync_meta native_mutation_gen in Kotlin bridge & repository.ts ---
+  assert.ok(
+    ktSrc.includes('CREATE TABLE IF NOT EXISTS sync_meta') &&
+      ktSrc.includes("VALUES ('native_mutation_gen', '1')") &&
+      !ktSrc.includes('INSERT OR REPLACE'),
+    'OpenRunnerSqliteBridge.kt must maintain sync_meta.native_mutation_gen using ON CONFLICT DO UPDATE (zero INSERT OR REPLACE)',
+  );
+  assert.equal(
+    (ktSrc.match(/incrementNativeMutationGen\(database\)/g) ?? []).length,
+    3,
+    'OpenRunnerSqliteBridge.kt must increment native_mutation_gen in all 3 AppFunctions write transactions',
+  );
+  assert.ok(
+    repoSrc.includes('CREATE TABLE IF NOT EXISTS sync_meta') &&
+      repoSrc.includes('export async function getNativeMutationGen(): Promise<number>'),
+    'repository.ts must create sync_meta table and export getNativeMutationGen()',
+  );
+
+  // --- P0-12: savePreSyncRollbackBackup must NOT swallow errors ---
+  const rollbackBody = repoSrc.slice(
+    repoSrc.indexOf('export async function savePreSyncRollbackBackup('),
+    repoSrc.indexOf('export async function loadPreSyncRollbackBackup('),
+  );
+  assert.equal(
+    rollbackBody.includes('catch'),
+    false,
+    'savePreSyncRollbackBackup must propagate errors instead of swallowing write/quota failures',
+  );
+
+  // --- P1-1 / P1-8 / P1-9 / P1-10 / P1-14 ---
+  assert.ok(
+    readConsistentBody.includes('computeTrackpointsHash(tpByActivity.get(row.id) ?? []) !== (row.trackpoints_hash ?? undefined)'),
+    'P1-1: loadStateFromSqlite must heal mismatched trackpoints_hash when trackpoints are loaded',
+  );
+  assert.ok(
+    saveCoreBody.includes('const shouldRefreshBestEfforts = !skipTrackpoints || needsDerivedRefresh || distanceChanged;'),
+    'P1-8: saveActivity must refresh best efforts on any distanceMeters change even with skipTrackpoints',
+  );
+  assert.ok(
+    repoSrc.includes("return source === 'gps_auto' || source === 'imported_gpx';") &&
+      repoSrc.includes("source IN ('gps_auto', 'imported_gpx')"),
+    'P1-9: repository must treat imported_gpx PRs identically to gps_auto PRs',
+  );
+  assert.ok(
+    repoSrc.includes("{ name: 'is_simulated', sqlType: 'INTEGER NOT NULL DEFAULT 0' }") &&
+      repoSrc.includes('if (activity.isSimulated === true) return;') &&
+      repoSrc.includes('if (act.isSimulated === true) continue;') &&
+      repoSrc.includes('COALESCE(a.is_simulated, 0) = 0'),
+    'P1-10: is_simulated must be migrated, persisted, and excluded from best efforts, PR rescans, and promotion',
+  );
+  const upsertPlanBody = repoSrc.slice(
+    repoSrc.indexOf('async function upsertPlanSqlite('),
+    repoSrc.indexOf('async function replaceDailyFitnessSqlite('),
+  );
+  assert.ok(
+    upsertPlanBody.includes('computeWorkoutDate(plan.meta.startDate, week.weekNumber, 1)') &&
+      upsertPlanBody.includes('computeWorkoutDate(plan.meta.startDate, week.weekNumber, workout.dayOfWeek)'),
+    'P1-14: upsertPlanSqlite must use computeWorkoutDate consistently with hydrateStoredPlan',
+  );
+
+  // Real node:sqlite verification of P1-10 runner-up query excluding simulated runs
+  const db = new DatabaseSync(':memory:');
+  try {
+    initTestDb(db);
+    const insAct = db.prepare(extractInsertSql(repoSrc, 'upsertActivitySqlite'));
+    const addAct = (id, isSim) =>
+      insAct.run(
+        id, null, null, 'phone_gps', null, null, id,
+        '2026-12-20T07:00:00.000Z', '2026-12-20T07:30:00.000Z', 1800, 1800, 5000,
+        360, null, 0, 0, null, null, null, null, null, null,
+        '[]', null, null, '[]', 2, 1, '[]', 'hash1234', isSim ? 1 : 0,
+        '2026-12-20T07:30:00.000Z', '2026-12-20T07:00:00.000Z',
+      );
+    addAct('deleted-run', false);
+    addAct('sim-fast-run', true);
+    addAct('real-runner-up', false);
+
+    const insEff = db.prepare(`
+      INSERT INTO activity_best_efforts (
+        activity_id, distance_category, distance_meters, duration_sec,
+        avg_pace_sec_per_km, estimated_vdot, achieved_at
+      ) VALUES (?, '5K', 5000, ?, ?, 45, '2026-12-20T07:00:00.000Z')
+    `);
+    insEff.run('sim-fast-run', 900, 180);
+    insEff.run('real-runner-up', 1200, 240);
+
+    const promo = db.prepare(`
+      SELECT e.activity_id, e.duration_sec
+        FROM activity_best_efforts e
+        INNER JOIN activities a ON a.id = e.activity_id
+       WHERE e.distance_category = '5K'
+         AND e.activity_id != 'deleted-run'
+         AND COALESCE(a.is_simulated, 0) = 0
+       ORDER BY e.duration_sec ASC
+       LIMIT 1
+    `).get();
+    assert.equal(promo.activity_id, 'real-runner-up', 'Simulated run must NEVER be promoted as a real PR');
+    assert.equal(promo.duration_sec, 1200);
   } finally {
     db.close();
   }

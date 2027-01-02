@@ -60,6 +60,8 @@ export interface CreateBackupOptions {
 export interface ParseBackupOptions {
   /** Reject the backup if the integrity checksum does not match (default: false -> emits warning) */
   strictChecksum?: boolean;
+  /** Reject the backup if required collections (`plans`, `activities`, `personalRecords`, `shoes`) are missing or not arrays */
+  strictCollections?: boolean;
 }
 
 export type ParseBackupResult =
@@ -232,17 +234,31 @@ export function parseOpenRunnerBackup(
   }
 
   const rawData = value.data;
-  if (!rawData.plans) {
-    warnings.push('Backup data.plans missing; defaulted to empty array');
+  const missingCollections: string[] = [];
+  if (!Array.isArray(rawData.plans)) {
+    missingCollections.push('data.plans');
   }
-  if (!rawData.activities) {
-    warnings.push('Backup data.activities missing; defaulted to empty array');
+  if (!Array.isArray(rawData.activities)) {
+    missingCollections.push('data.activities');
   }
-  if (!rawData.personalRecords) {
-    warnings.push('Backup data.personalRecords missing; defaulted to empty array');
+  if (!Array.isArray(rawData.personalRecords)) {
+    missingCollections.push('data.personalRecords');
   }
-  if (!rawData.shoes) {
-    warnings.push('Backup data.shoes missing; defaulted to empty array');
+  if (!Array.isArray(rawData.shoes)) {
+    missingCollections.push('data.shoes');
+  }
+  if (missingCollections.length > 0) {
+    if (options.strictCollections) {
+      return {
+        ok: false,
+        errors: missingCollections.map(
+          (name) => `Required backup collection ${name} is missing or not an array`,
+        ),
+      };
+    }
+    for (const name of missingCollections) {
+      warnings.push(`Backup ${name} missing; defaulted to empty array`);
+    }
   }
 
   const normalizedData: OpenRunnerBackupData = {

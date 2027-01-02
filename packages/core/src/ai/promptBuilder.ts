@@ -11,7 +11,7 @@ import type {
 } from '../types';
 import type { MacroOutline } from '../schema/plan.schema';
 import { sanitizeCoachMemoryForPrompt } from './harness/memoryFirewall';
-import { toLocalIsoDate } from '../utils/localDate';
+import { toActivityDayKey, toLocalIsoDate } from '../utils/localDate';
 import type { RoutedKnowledgeResult } from './harness/knowledgeRouter';
 import {
   formatPmcDiagnosticsForPrompt,
@@ -115,7 +115,7 @@ function formatPrEntry(
   if (!pr) {
     return 'N/A';
   }
-  return `${formatDurationHms(pr.durationSec)} (VDOT ${pr.estimatedVdot.toFixed(1)}, ${pr.achievedAt.slice(0, 10)})`;
+  return `${formatDurationHms(pr.durationSec)} (VDOT ${pr.estimatedVdot.toFixed(1)}, ${toActivityDayKey(pr.achievedAt)})`;
 }
 
 function formatPaceZonesBlock(context: AthleteContextSnapshot): string {

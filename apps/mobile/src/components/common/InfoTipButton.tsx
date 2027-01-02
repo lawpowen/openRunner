@@ -1,7 +1,7 @@
 import React, { useState } from 'react';
 import { Modal, Pressable, StyleSheet, Text, View } from 'react-native';
 import { Ionicons } from '@expo/vector-icons';
-import { useApp } from '../../store/AppContext';
+import { useTheme } from '../../store/AppContext';
 
 export interface InfoTipButtonProps {
   title: string;
@@ -14,7 +14,7 @@ export function InfoTipButton({
   items,
   accessibilityLabel,
 }: InfoTipButtonProps): React.ReactElement {
-  const { theme } = useApp();
+  const { theme } = useTheme();
   const { colors, surface } = theme;
   const [open, setOpen] = useState(false);
 

@@ -15,6 +15,7 @@ import type {
   PlannedWorkout,
   UnitSystem,
 } from '../../types';
+import { toActivityDayKey, toLocalIsoDate } from '../../utils/localDate';
 
 export type SimulatedWorkoutDisposition =
   | 'completed'
@@ -199,7 +200,9 @@ export function simulateWeekLoadOutcome(params: {
   skipWorkoutIds?: readonly string[];
 }): WeekLoadSimulationResult {
   const normalizedPlan = normalizePlanDates(params.plan);
-  const refIso = (params.referenceDateIso ?? new Date().toISOString()).slice(0, 10);
+  const refIso = params.referenceDateIso
+    ? toActivityDayKey(params.referenceDateIso)
+    : toLocalIsoDate(new Date());
   const scaleFactor =
     typeof params.scaleFactor === 'number' && Number.isFinite(params.scaleFactor)
       ? clamp(params.scaleFactor, 0.3, 1.25)
@@ -233,7 +236,7 @@ export function simulateWeekLoadOutcome(params: {
 
   for (const act of params.activities) {
     if (!act.startedAt || act.startedAt.length < 10) continue;
-    const dayKey = act.startedAt.slice(0, 10);
+    const dayKey = toActivityDayKey(act.startedAt);
     if (dayKey > weekEndDate) continue;
 
     const load = computeActivityLoad(act, paceZones.thresholdPaceSecPerKm);

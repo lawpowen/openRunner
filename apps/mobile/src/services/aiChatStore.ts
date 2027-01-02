@@ -46,9 +46,11 @@ import {
   executeConfirmedDestructiveAction,
   getToolDisplayLabel,
   type AgentRuntimeBridge,
+  type AgentSnapshotView,
   type PendingAgentAction,
 } from './aiAgentTools';
 import { addDaysIso, formatIsoDate } from '../db/seedData';
+import type { AppStateSnapshot } from '../db/repository';
 import {
   extractJsonCandidate,
   stripJsonFencesForDisplay,
@@ -189,6 +191,39 @@ let state: AiChatStoreState = {
   planBuilderJob: { status: 'idle' },
 };
 
+let runtimeSnapshotProvider: (() => AppStateSnapshot) | null = null;
+
+/**
+ * Registers a provider-lifetime snapshot getter (owned by AppProvider) so background
+ * AI tool executions and post-tool diagnostics always read fresh state even after
+ * CoachChatPane unmounts on tab switch.
+ */
+export function setAiRuntimeSnapshotProvider(
+  getter: (() => AppStateSnapshot) | null,
+): void {
+  runtimeSnapshotProvider = getter;
+}
+
+function resolveRuntimeSnapshotView(fallback: AgentSnapshotView): AgentSnapshotView {
+  const fresh = runtimeSnapshotProvider?.();
+  if (!fresh) return fallback;
+  const activePlan =
+    fresh.plans.find((p) => p.status === 'active') ?? fresh.plans[0] ?? null;
+  return {
+    ...fallback,
+    profile: fresh.profile,
+    plans: fresh.plans,
+    activePlan,
+    activities: fresh.activities,
+    prs: fresh.prs,
+    shoes: fresh.shoes,
+    dailyFitness: fresh.dailyFitness,
+    proposals: fresh.proposals,
+    locale: fresh.profile.locale ?? fallback.locale,
+    unitSystem: fresh.profile.unitSystem ?? fallback.unitSystem,
+  };
+}
+
 const listeners = new Set<() => void>();
 const activeControllers = new Map<string, AbortController>();
 let planBuilderController: AbortController | null = null;
@@ -311,7 +346,9 @@ function setState(updater: (prev: AiChatStoreState) => AiChatStoreState, persist
   }
 }
 
-async function persistSessionsToDisk(
+let persistSessionsChain: Promise<void> = Promise.resolve();
+
+function persistSessionsToDisk(
   sessions: ChatSession[],
   activeSessionId: string,
 ): Promise<void> {
@@ -325,24 +362,31 @@ async function persistSessionsToDisk(
     sessions: trimmed,
   });
 
-  if (Platform.OS === 'web') {
-    try {
-      const storage = (
-        globalThis as unknown as { localStorage?: { setItem(k: string, v: string): void } }
-      ).localStorage;
-      storage?.setItem(WEB_CHAT_STORAGE_KEY, payload);
-    } catch {
-      // Ignore quota / private browsing errors
-    }
-    return;
-  }
+  const nextWrite = persistSessionsChain
+    .catch(() => undefined)
+    .then(async () => {
+      if (Platform.OS === 'web') {
+        try {
+          const storage = (
+            globalThis as unknown as { localStorage?: { setItem(k: string, v: string): void } }
+          ).localStorage;
+          storage?.setItem(WEB_CHAT_STORAGE_KEY, payload);
+        } catch {
+          // Ignore quota / private browsing errors
+        }
+        return;
+      }
 
-  try {
-    const file = new ExpoFile(Paths.document, NATIVE_CHAT_FILENAME);
-    file.write(payload);
-  } catch {
-    // Ignore native disk write issues
-  }
+      try {
+        const file = new ExpoFile(Paths.document, NATIVE_CHAT_FILENAME);
+        file.write(payload);
+      } catch {
+        // Ignore native disk write issues
+      }
+    });
+
+  persistSessionsChain = nextWrite;
+  return nextWrite;
 }
 
 async function loadSessionsFromDisk(): Promise<{
@@ -739,7 +783,11 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
         }));
       }
 
-      const liveView = agentBridge.getState();
+      const liveAgentBridge: AgentRuntimeBridge = {
+        ...agentBridge,
+        getState: () => resolveRuntimeSnapshotView(agentBridge.getState()),
+      };
+      const liveView = liveAgentBridge.getState();
       const todayIso = formatIsoDate(new Date());
       const digest = buildFullAthleteDigest({
         profile: liveView.profile,
@@ -855,7 +903,7 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
           const label = getToolDisplayLabel(call.name, isZh);
           setSessionAgentStatus(sessionId, isZh ? `正在执行：${label}…` : `Running: ${label}…`);
 
-          const execRes = await executeAgentTool(call, agentBridge);
+          const execRes = await executeAgentTool(call, liveAgentBridge);
           toolExecutions.push({
             id: call.id,
             name: call.name,
@@ -916,7 +964,7 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
       }
 
       if (finalText.trim()) {
-        const latestView = agentBridge.getState();
+        const latestView = liveAgentBridge.getState();
         const latestWeekSim = latestView.activePlan
           ? simulateWeekLoadOutcome({
               plan: latestView.activePlan.plan,
@@ -926,10 +974,19 @@ export async function sendAiChatMessageInBackground(ctx: SendChatContext): Promi
               referenceDateIso: todayIso,
             })
           : weekLoadSimulation;
+        const latestDiagnostics =
+          toolExecutions.length > 0
+            ? diagnosePmcState({
+                activities: latestView.activities,
+                dailyFitness: latestView.dailyFitness,
+                referenceDateIso: todayIso,
+                profile: latestView.profile,
+              })
+            : pmcDiagnostics;
         const guardResult = await runCoachOutputGuardWithSilentRewrite({
           draftText: finalText,
           userMessage: raw,
-          diagnostics: pmcDiagnostics,
+          diagnostics: latestDiagnostics,
           weekSimulation: latestWeekSim,
           locale,
           signal: controller.signal,

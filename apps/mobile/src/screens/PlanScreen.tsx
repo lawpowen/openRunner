@@ -14,7 +14,7 @@ import {
   expandWorkout,
   resolvePlanPaceZones,
 } from '@openrunner/core';
-import { useApp, useTheme } from '../store/AppContext';
+import { useCoreApp, useTheme } from '../store/AppContext';
 import { PaceZonesBanner } from '../components/plan/PaceZonesBanner';
 import { PhaseTimelineBar } from '../components/plan/PhaseTimelineBar';
 import { QuickJsonImportModal } from '../components/plan/QuickJsonImportModal';
@@ -56,7 +56,7 @@ export function PlanScreen({
     setActivePlan,
     toggleWorkoutVariant,
     updateWorkoutStatus,
-  } = useApp();
+  } = useCoreApp();
   const { theme } = useTheme();
   const { colors, surface, skinId } = theme;
 

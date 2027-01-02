@@ -14,7 +14,7 @@ import {
   formatPace,
   type AthleteProfile,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { KeyboardSafeView } from '../common/KeyboardSafeView';
 
 const CURRENT_YEAR = new Date().getFullYear();
@@ -63,7 +63,7 @@ function getInitials(name: string): string {
 }
 
 export function AthleteProfileCard(): React.ReactElement {
-  const { profile, updateProfile, theme, locale, unitSystem } = useApp();
+  const { profile, updateProfile, theme, locale, unitSystem } = useCoreApp();
   const { colors, surface, typography, skinId, mode } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = skinId === 'zine';

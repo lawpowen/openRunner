@@ -33,26 +33,34 @@ function crossesPrCategoryBoundary(previousMeters: number, nextMeters: number): 
   return PR_CATEGORY_BOUNDARIES_M.some((b) => low < b && high >= b);
 }
 
+function isLinkedAutoPr(pr: PersonalRecord, activityId: string): boolean {
+  return (
+    pr.activityId === activityId &&
+    (pr.source === 'gps_auto' || pr.source === 'imported_gpx')
+  );
+}
+
 /**
- * True when saving `next` over `previous` must re-validate GPS PRs: the distance
- * moved by more than 5 m, crossed a standard PR category boundary in either
- * direction (e.g. 4998 m <-> 5002 m), or any linked `gps_auto` PR now exceeds
- * the activity distance.
+ * True when saving `next` over `previous` must re-validate GPS PRs: the activity
+ * is marked simulated while owning auto PRs, the distance moved by more than 5 m,
+ * crossed a standard PR category boundary in either direction (e.g. 4998 m <-> 5002 m),
+ * or any linked `gps_auto` / `imported_gpx` PR now exceeds the activity distance.
  */
 export function needsPrRescan(
   prs: ReadonlyArray<PersonalRecord>,
   previous: ActivityRecord,
   next: ActivityRecord,
 ): boolean {
+  if (next.isSimulated === true && prs.some((pr) => isLinkedAutoPr(pr, next.id))) return true;
   if (isPrRescanDistanceChange(previous.distanceMeters, next.distanceMeters)) return true;
   if (crossesPrCategoryBoundary(previous.distanceMeters, next.distanceMeters)) return true;
   return prs.some(
-    (pr) =>
-      pr.activityId === next.id && pr.source === 'gps_auto' && pr.distanceMeters > next.distanceMeters,
+    (pr) => isLinkedAutoPr(pr, next.id) && pr.distanceMeters > next.distanceMeters,
   );
 }
 
 function bestEffortsForActivity(act: ActivityRecord): BestEffortCandidate[] {
+  if (act.isSimulated === true) return [];
   const tps = act.trackpoints;
   if (!tps || tps.length < 2) return [];
   const reconciled =
@@ -65,11 +73,14 @@ function bestEffortsForActivity(act: ActivityRecord): BestEffortCandidate[] {
 }
 
 /**
- * Drops stale `gps_auto` PRs linked to `activity` and rebuilds every affected
- * distance category from all eligible activities, so an uncalibrated distance
- * can never leave a phantom PR on the wall and a previously shadowed effort
- * (from another run) is promoted when the stale record disappears.
- * Manual/race PRs are never touched.
+ * Drops stale `gps_auto` / `imported_gpx` PRs linked to `activity` and rebuilds
+ * every affected distance category from all eligible (non-simulated) activities,
+ * so an uncalibrated distance can never leave a phantom PR on the wall and a
+ * previously shadowed effort (from another run) is promoted when the stale record
+ * disappears. Manual/race PRs are never touched.
+ *
+ * Simulated activities (`activity.isSimulated === true`) always yield zero
+ * candidates and revoke any linked auto/imported PRs.
  *
  * Known limitation (#9): when the activity's trackpoints are not loaded (e.g.
  * summary-only state), only PRs that are provably impossible (longer than the
@@ -84,12 +95,13 @@ export function rescanActivityGpsPrs(
   nowMs: number = Date.now(),
 ): { prs: PersonalRecord[]; removedIds: string[]; addedIds: string[] } {
   const hasTracks = (activity.trackpoints?.length ?? 0) >= 2;
+  const isSimulated = activity.isSimulated === true;
   const removedIds: string[] = [];
   const affected = new Map<DistanceCategory, number>();
   const kept: PersonalRecord[] = [];
   for (const pr of prs) {
-    const linkedGps = pr.activityId === activity.id && pr.source === 'gps_auto';
-    if (linkedGps && (hasTracks || pr.distanceMeters > activity.distanceMeters)) {
+    const linkedAuto = isLinkedAutoPr(pr, activity.id);
+    if (linkedAuto && (isSimulated || hasTracks || pr.distanceMeters > activity.distanceMeters)) {
       removedIds.push(pr.id);
       affected.set(pr.distanceCategory, pr.distanceMeters);
     } else {

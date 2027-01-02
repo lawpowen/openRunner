@@ -23,7 +23,7 @@ import {
   type ShoeRecord,
   type WorkoutType,
 } from '@openrunner/core';
-import { useApp } from '../../store/AppContext';
+import { useCoreApp } from '../../store/AppContext';
 import { formatDigitsAsIsoDate, parseIsoDateInput } from '../../utils/digitTimeInput';
 import type { TranslationKey } from '../../i18n';
 
@@ -46,7 +46,7 @@ function getTodayIso(): string {
 }
 
 export function ShoeTrackerSection(): React.ReactElement {
-  const { shoes, activities, unitSystem, locale, theme, t, saveShoe, retireShoe } = useApp();
+  const { shoes, activities, unitSystem, locale, theme, t, saveShoe, retireShoe } = useCoreApp();
   const { colors, surface, typography } = theme;
   const isZh = locale === 'zh-CN';
   const isZine = theme.skinId === 'zine';

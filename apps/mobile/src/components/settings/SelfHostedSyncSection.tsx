@@ -11,15 +11,14 @@ import { Ionicons } from '@expo/vector-icons';
 import { useApp, useSyncStatus } from '../../store/AppContext';
 import { InfoTipButton } from '../common/InfoTipButton';
 import { ToggleSwitch } from '../common/ToggleSwitch';
-import { savePreSyncRollbackBackup } from '../../db/repository';
 import {
   checkSyncServerHealth,
   getSyncConfig,
   getSyncHistory,
   isInsecurePublicHttpUrl,
-  pullSyncSnapshot,
   pushSyncSnapshot,
   saveSyncConfig,
+  type SyncConfig,
   type SyncHistoryEntry,
 } from '../../services/syncClient';
 
@@ -52,7 +51,8 @@ export function SelfHostedSyncSection({
 }: SelfHostedSyncSectionProps): React.ReactElement {
   const {
     exportFullJsonBackup,
-    importFullJsonBackup,
+    forcePullFromHub,
+    restoreHistoricalRevision,
     theme,
     locale,
   } = useApp();
@@ -95,7 +95,7 @@ export function SelfHostedSyncSection({
     };
   }, []);
 
-  const persistInputs = async (): Promise<{ serverUrl: string; token: string }> => {
+  const persistInputs = async (): Promise<SyncConfig> => {
     const saved = await saveSyncConfig({
       serverUrl,
       token,
@@ -103,16 +103,27 @@ export function SelfHostedSyncSection({
     setServerUrl(saved.serverUrl);
     setToken(saved.token);
     await refreshSyncConfig();
-    return { serverUrl: saved.serverUrl, token: saved.token };
+    return saved;
   };
 
   const handleTestConnection = async (): Promise<void> => {
     setFeedback(null);
     setConfirmAdvanced(null);
+    const trimmedUrl = serverUrl.trim();
+    if (!trimmedUrl) {
+      setFeedback({
+        kind: 'error',
+        text: isZh ? '请先输入同步服务器地址。' : 'Enter a Sync Server URL first.',
+      });
+      return;
+    }
     setBusyAction('test');
     try {
-      const cfg = await persistInputs();
-      const result = await checkSyncServerHealth(cfg, locale);
+      // Connection tests remain strictly provisional and never mutate stored SyncConfig or lastRevision.
+      const result = await checkSyncServerHealth(
+        { serverUrl: trimmedUrl, token: token.trim() },
+        locale,
+      );
       if (result.ok) {
         setFeedback({
           kind: 'success',
@@ -188,17 +199,15 @@ export function SelfHostedSyncSection({
     setBusyAction('restore_rev');
     try {
       const cfg = await persistInputs();
-      const pulled = await pullSyncSnapshot(cfg, locale, { revision });
-      const preBackup = await exportFullJsonBackup();
-      await savePreSyncRollbackBackup(preBackup);
-      await importFullJsonBackup(pulled.snapshotJson, { skipAutoSync: true });
+      const restored = await restoreHistoricalRevision(revision, cfg);
       await refreshSyncConfig();
       setConfirmRestoreRev(null);
+      const sizeKb = Math.max(1, Math.round(restored.sizeBytes / 1024));
       setFeedback({
         kind: 'success',
         text: isZh
-          ? `已回滚到版本 #${revision}（本地生效，如需覆盖云端请点强制推送）`
-          : `Restored revision #${revision} locally (use Force Push to overwrite cloud).`,
+          ? `已回滚到版本 #${restored.revision}（${sizeKb} KB）。自动同步已暂停，避免覆盖云端最新记录。`
+          : `Restored revision #${restored.revision} (${sizeKb} KB). Auto-sync was paused to prevent overwriting the cloud head.`,
       });
     } catch (err) {
       setFeedback({
@@ -241,10 +250,7 @@ export function SelfHostedSyncSection({
     setBusyAction('pull');
     try {
       const cfg = await persistInputs();
-      const pulled = await pullSyncSnapshot(cfg, locale);
-      const preBackup = await exportFullJsonBackup();
-      await savePreSyncRollbackBackup(preBackup);
-      await importFullJsonBackup(pulled.snapshotJson, { skipAutoSync: true });
+      const pulled = await forcePullFromHub(cfg);
       await refreshSyncConfig();
       setConfirmAdvanced(null);
       const sizeKb = Math.max(1, Math.round(pulled.sizeBytes / 1024));
