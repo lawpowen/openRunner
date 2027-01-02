@@ -89,6 +89,45 @@
           &middot;
           <a href="media/overview-zh.mp4" target="_blank" rel="noopener">中文 MP4 (1280&times;720)</a>
         </p>
+
+        <div class="clips-head">
+          <h3 data-i18n="clips.title">Feature spotlights</h3>
+          <p data-i18n="clips.sub">Short 9:16 clips with voiceover — jump straight to the workflow you care about.</p>
+        </div>
+        <div class="clip-grid">
+          <article class="clip-card">
+            <video class="clip-player" data-clip="plan" controls playsinline preload="none" poster="media/poster-plan-en.jpg">
+              <source src="media/clip-plan-en.mp4" type="video/mp4" />
+            </video>
+            <div class="clip-meta"><span class="clip-tag">01</span><span class="clip-dur">20s</span></div>
+            <h4 data-i18n="clip.plan.title">Plans &amp; VDOT</h4>
+            <p data-i18n="clip.plan.desc">Nested intervals, Plan A/B swaps, and instant JSON import.</p>
+          </article>
+          <article class="clip-card">
+            <video class="clip-player" data-clip="run" controls playsinline preload="none" poster="media/poster-run-en.jpg">
+              <source src="media/clip-run-en.mp4" type="video/mp4" />
+            </video>
+            <div class="clip-meta"><span class="clip-tag">02</span><span class="clip-dur">25s</span></div>
+            <h4 data-i18n="clip.run.title">Live GPS &amp; Voice</h4>
+            <p data-i18n="clip.run.desc">GAP pacing HUD, hysteresis alerts, and auto-pause.</p>
+          </article>
+          <article class="clip-card">
+            <video class="clip-player" data-clip="stats" controls playsinline preload="none" poster="media/poster-stats-en.jpg">
+              <source src="media/clip-stats-en.mp4" type="video/mp4" />
+            </video>
+            <div class="clip-meta"><span class="clip-tag">03</span><span class="clip-dur">29s</span></div>
+            <h4 data-i18n="clip.stats.title">PRs, Watches &amp; Posters</h4>
+            <p data-i18n="clip.stats.desc">CTL/ATL curves, offline recap studio, and 8-brand import.</p>
+          </article>
+          <article class="clip-card">
+            <video class="clip-player" data-clip="ai" controls playsinline preload="none" poster="media/poster-ai-en.jpg">
+              <source src="media/clip-ai-en.mp4" type="video/mp4" />
+            </video>
+            <div class="clip-meta"><span class="clip-tag">04</span><span class="clip-dur">26s</span></div>
+            <h4 data-i18n="clip.ai.title">AI Coach &amp; 10 Skins</h4>
+            <p data-i18n="clip.ai.desc">Diff proposals, local Ollama, and OLED/daylight themes.</p>
+          </article>
+        </div>
       </div>
     </section>
 
@@ -219,7 +258,17 @@ docker compose up -d --build</code></pre>
         'nav.video': 'Video',
         'nav.features': 'Features',
         'video.title': 'See openRunner in action.',
-        'video.sub': 'A 42-second walkthrough recorded straight from the live app — periodized plans, GAP live HUD, PR analytics, AI diffs, and 10 skins.',
+        'video.sub': 'A 44-second walkthrough recorded straight from the live app — periodized plans, GAP live HUD, PR analytics, AI diffs, and 10 skins.',
+        'clips.title': 'Feature spotlights',
+        'clips.sub': 'Short 9:16 clips with voiceover — jump straight to the workflow you care about.',
+        'clip.plan.title': 'Plans & VDOT',
+        'clip.plan.desc': 'Nested intervals, Plan A/B swaps, and instant JSON import.',
+        'clip.run.title': 'Live GPS & Voice',
+        'clip.run.desc': 'GAP pacing HUD, hysteresis alerts, and auto-pause.',
+        'clip.stats.title': 'PRs, Watches & Posters',
+        'clip.stats.desc': 'CTL/ATL curves, offline recap studio, and 8-brand import.',
+        'clip.ai.title': 'AI Coach & 10 Skins',
+        'clip.ai.desc': 'Diff proposals, local Ollama, and OLED/daylight themes.',
         'nav.screens': 'Screenshots',
         'nav.watches': 'Watches',
         'nav.selfhost': 'Self-Host',
@@ -261,8 +310,18 @@ docker compose up -d --build</code></pre>
       zh: {
         'nav.video': '视频演示',
         'nav.features': '核心功能',
-        'video.title': '42 秒看懂 openRunner。',
+        'video.title': '44 秒看懂 openRunner。',
         'video.sub': '真实应用实录演示：周期课表与 A/B 备选、GAP 实跑语音 HUD、PR 墙与离线海报、AI Diff 提案及 10 套皮肤切换。',
+        'clips.title': '分功能精讲短视频',
+        'clips.sub': '四支带配音的竖屏功能短片，直击你最关心的训练场景。',
+        'clip.plan.title': '课表与配速',
+        'clip.plan.desc': '多层间歇展开、A/B 备选切换与 VDOT 自动配速。',
+        'clip.run.title': '实跑与语音',
+        'clip.run.desc': 'GAP 坡度配速 HUD、防骚扰语音与红灯自动暂停。',
+        'clip.stats.title': '数据、手表与海报',
+        'clip.stats.desc': 'PR 墙、体能曲线、离线海报与 8 大品牌导入。',
+        'clip.ai.title': 'AI 教练与 10 套皮肤',
+        'clip.ai.desc': 'Diff 提案审核、本地 Ollama 与明暗主题切换。',
         'nav.screens': '应用截图',
         'nav.watches': '手表兼容',
         'nav.selfhost': '自托管',
@@ -333,13 +392,36 @@ docker compose up -d --build</code></pre>
         const nextSrc = `media/overview-${l}.mp4`;
         const nextPoster = `media/poster-${l}.png`;
         if (vidSrc.getAttribute('src') !== nextSrc) {
+          vid.pause();
           vidSrc.setAttribute('src', nextSrc);
           vid.setAttribute('poster', nextPoster);
           vid.load();
         }
       }
+      document.querySelectorAll('video[data-clip]').forEach((clip) => {
+        const key = clip.getAttribute('data-clip');
+        const srcEl = clip.querySelector('source');
+        const nextSrc = `media/clip-${key}-${l}.mp4`;
+        const nextPoster = `media/poster-${key}-${l}.jpg`;
+        if (srcEl && srcEl.getAttribute('src') !== nextSrc) {
+          clip.pause();
+          srcEl.setAttribute('src', nextSrc);
+          clip.setAttribute('poster', nextPoster);
+          clip.load();
+        }
+      });
       try { localStorage.setItem('openrunner-site-lang', l); } catch {}
     }
+
+    // Pause other videos when one starts playing
+    const allVideos = Array.from(document.querySelectorAll('video'));
+    allVideos.forEach((v) => {
+      v.addEventListener('play', () => {
+        allVideos.forEach((other) => {
+          if (other !== v && !other.paused) other.pause();
+        });
+      });
+    });
 
     document.querySelectorAll('[data-lang-btn]').forEach((btn) => {
       btn.addEventListener('click', () => applyLang(btn.getAttribute('data-lang-btn')));
